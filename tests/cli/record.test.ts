@@ -278,6 +278,30 @@ describe("recordEvent attributes every event to a session", () => {
     }
   });
 
+  it("does not stamp another client's latest session from a project directory", async () => {
+    mkdirSync(dataDir, { recursive: true });
+    const conn = dbMod.openDatabase(path.join(dataDir, "memory.db"));
+    let otherId: string;
+    try {
+      await dbMod.applySchema(conn);
+      otherId = (await dbMod.createSession(conn, { source_tool: "Cursor", project: null })).id;
+    } finally {
+      await dbMod.closeDatabase(conn);
+    }
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: "/home/alex/dev/web" };
+    delete env.FACTHOUSE_PROJECT;
+    await recordEvent({ role: "user", eventType: "message", content: "no id", dataDir, env });
+    const check = dbMod.openDatabase(path.join(dataDir, "memory.db"));
+    try {
+      const row = (await check
+        .prepare(`SELECT project FROM sessions WHERE id = ?`)
+        .get(otherId)) as { project: string | null };
+      expect(row.project).toBeNull();
+    } finally {
+      await dbMod.closeDatabase(check);
+    }
+  });
+
   it("the most-recent fallback is not how pull attributes conversations", async () => {
     await recordEvent({
       role: "user",

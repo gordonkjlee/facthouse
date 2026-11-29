@@ -13,7 +13,7 @@ import {
   envValue,
 } from "./identity.js";
 import { dataDirFromEnvOrDefault, resolveUserPath } from "./paths.js";
-import { sessionProject } from "./sources/resolve.js";
+import { clientProjectKey, sessionProject } from "./sources/resolve.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { closeDatabase, type Db } from "./db/connection.js";
@@ -238,7 +238,7 @@ async function main() {
     runConsolidate: (steps) =>
       factManager.runConsolidate(steps, {
         trigger: "scheduler",
-        project: sessionProject(),
+        project: envValue("PROJECT") ?? null,
       }),
     threshold: config.consolidation.threshold,
   });
@@ -249,10 +249,19 @@ async function main() {
   // Start session when the MCP handshake completes.
   server.server.oninitialized = async () => {
     const clientInfo = server.server.getClientVersion();
-    sessionManager.startSession(
-      clientInfo?.name ?? null,
-      sessionProject(),
-    );
+    const clientName = clientInfo?.name ?? null;
+    // A failed session write must not take the server down after the handshake.
+    sessionManager
+      .startSession(
+        clientName,
+        sessionProject(process.env, clientName),
+        clientProjectKey(process.env, clientName),
+      )
+      .catch((err: unknown) => {
+        console.error(
+          `[facthouse] Could not start the session: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
 
     // Listener for moments another process reports (threshold, compaction).
     // The moment → steps policy is MOMENT_POLICY; the listener only relays.

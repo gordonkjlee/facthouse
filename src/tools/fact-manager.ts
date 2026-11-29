@@ -12,7 +12,7 @@ import { type CaptureConfig, type ServerConfig } from "../types/config.js";
 import type { SessionManager } from "./session-manager.js";
 import type { IntelligenceProvider } from "../intelligence/types.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
-import { sessionProject } from "../sources/resolve.js";
+import { envValue } from "../identity.js";
 import {
   insertSessionFact,
   getUnconsolidatedSessionFacts,
@@ -243,7 +243,7 @@ export function createFactManager(
           sourceTool: caller.sourceTool ?? session?.source_tool ?? null,
           project:
             caller.project ??
-            sessionProject() ??
+            envValue("PROJECT") ??
             session?.project ??
             null,
         },

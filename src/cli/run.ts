@@ -45,9 +45,9 @@ import {
   PRODUCT_NAME,
   cliDataArg,
   envIsSet,
+  envValue,
   npmPackageSpec,
 } from "../identity.js";
-import { sessionProject } from "../sources/resolve.js";
 import {
   CLI_STORE_DEFAULT_HELP,
   cliStoreDir,
@@ -991,7 +991,7 @@ export async function consolidateInProcess(
     await applySchema(db);
     const result = await consolidate(db, provider, config, embedding, steps, {
       trigger: "cli",
-      project: sessionProject(),
+      project: envValue("PROJECT") ?? null,
       copy: () => copySources(db, config.sources),
       extractLimit: opts.extractLimit,
       extractSince: opts.extractSince,

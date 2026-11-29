@@ -9,6 +9,8 @@ import {
   projectRelation,
   resolveSources,
   resolveUserPath,
+  CLAUDE_CODE_CLIENT,
+  clientProjectKey,
   sessionProject,
 } from "../../src/sources/resolve.js";
 import { expandTilde } from "../../src/paths.js";
@@ -194,40 +196,39 @@ describe("resolveUserPath", () => {
 });
 
 describe("sessionProject", () => {
-  const win = "win32" as const;
-  const posix = "linux" as const;
+  const CC = CLAUDE_CODE_CLIENT;
 
   it("is null with no explicit signal, whatever the process cwd is", () => {
-    // The cwd is never consulted: some clients start servers in an app folder.
+    // The cwd is never consulted: some clients start servers outside the workspace.
     expect(process.cwd()).toBeTruthy();
-    expect(sessionProject({}, win)).toBeNull();
-    expect(sessionProject({ CLAUDE_PROJECT_DIR: "  ", WORKSPACE_FOLDER_PATHS: "" }, win)).toBeNull();
+    expect(sessionProject({}, CC)).toBeNull();
+    expect(sessionProject({ CLAUDE_PROJECT_DIR: "  " }, CC)).toBeNull();
   });
 
   it("FACTHOUSE_PROJECT wins and is stored as given", () => {
-    const env = { FACTHOUSE_PROJECT: "atlas", CLAUDE_PROJECT_DIR: "C:\\dev\\app" };
-    expect(sessionProject(env, win)).toBe("atlas");
+    expect(sessionProject({ FACTHOUSE_PROJECT: "atlas", CLAUDE_PROJECT_DIR: "C:\\dev\\app" }, CC)).toBe("atlas");
+    expect(sessionProject({ FACTHOUSE_PROJECT: "atlas" }, "Cursor")).toBe("atlas");
   });
 
-  it("a client project directory is stored as its projectKey", () => {
-    const key = sessionProject({ CLAUDE_PROJECT_DIR: "C:\\dev\\app" }, win);
+  it("Claude Code's project directory is stored as its projectKey", () => {
+    const key = sessionProject({ CLAUDE_PROJECT_DIR: "C:\\dev\\app" }, CC);
     expect(key).toBe(projectKey("C:\\dev\\app"));
     // The same workspace pulled from a transcript group compares `same`.
     expect(projectRelation(key, "C--dev-app")).toBe("same");
   });
 
-  it("the project directory beats a workspace-folders list", () => {
-    const env = { CLAUDE_PROJECT_DIR: "/home/alex/dev/app", WORKSPACE_FOLDER_PATHS: "/home/alex/dev/other" };
-    expect(sessionProject(env, posix)).toBe(projectKey("/home/alex/dev/app"));
+  it("ignores an inherited project directory when another client connects", () => {
+    // An editor launched from a Claude Code terminal inherits the variable.
+    expect(sessionProject({ CLAUDE_PROJECT_DIR: "C:\\dev\\app" }, "Cursor")).toBeNull();
+    expect(sessionProject({ CLAUDE_PROJECT_DIR: "C:\\dev\\app" }, null)).toBeNull();
   });
 
-  it("a workspace-folders list counts only when it names exactly one folder", () => {
-    expect(sessionProject({ WORKSPACE_FOLDER_PATHS: "C:\\dev\\app" }, win)).toBe(projectKey("C:\\dev\\app"));
-    expect(sessionProject({ WORKSPACE_FOLDER_PATHS: '["/home/alex/dev/app"]' }, posix)).toBe(projectKey("/home/alex/dev/app"));
-    expect(sessionProject({ WORKSPACE_FOLDER_PATHS: "C:\\dev\\app,C:\\dev\\web" }, win)).toBeNull();
-    expect(sessionProject({ WORKSPACE_FOLDER_PATHS: "C:\\dev\\app;C:\\dev\\web" }, win)).toBeNull();
-    expect(sessionProject({ WORKSPACE_FOLDER_PATHS: "/home/alex/app:/home/alex/web" }, posix)).toBeNull();
-    expect(sessionProject({ WORKSPACE_FOLDER_PATHS: '["/a","/b"]' }, posix)).toBeNull();
-    expect(sessionProject({ WORKSPACE_FOLDER_PATHS: "[not json" }, posix)).toBeNull();
+  it("does not read an unmeasured workspace-folders variable", () => {
+    expect(sessionProject({ WORKSPACE_FOLDER_PATHS: "C:\\dev\\app" }, "Cursor")).toBeNull();
+  });
+
+  it("clientProjectKey never returns a FACTHOUSE_PROJECT label", () => {
+    expect(clientProjectKey({ FACTHOUSE_PROJECT: "atlas" }, CC)).toBeNull();
+    expect(clientProjectKey({ FACTHOUSE_PROJECT: "atlas", CLAUDE_PROJECT_DIR: "C:\\dev\\app" }, CC)).toBe(projectKey("C:\\dev\\app"));
   });
 });
