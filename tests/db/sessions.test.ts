@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Db } from "../../src/db/connection.js";
 
 
@@ -122,30 +122,37 @@ describe("sessions", () => {
     expect(kept.project).toBe("C--dev-app");
   });
 
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
   it("getLatestSession returns the most recently active", async () => {
-    const s1 = await createSession(db, { source_tool: "a", project: null });
-    await sleep(5000);
-    const s2 = await createSession(db, { source_tool: "b", project: null });
+    // Timestamps are ISO with millisecond resolution. Pin the clock instead
+    // of sleeping, so the ordering is exact and the test costs no wall time.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const t0 = Date.parse("2026-01-01T00:00:00.000Z");
+      vi.setSystemTime(t0);
+      const s1 = await createSession(db, { source_tool: "a", project: null });
+      vi.setSystemTime(t0 + 5000);
+      const s2 = await createSession(db, { source_tool: "b", project: null });
 
-    // s2 was created 5 s later, so it's the latest
-    const latest = await getLatestSession(db);
-    expect(latest).not.toBeNull();
-    expect(latest!.id).toBe(s2.id);
+      // s2 was created 5 s later, so it's the latest
+      const latest = await getLatestSession(db);
+      expect(latest).not.toBeNull();
+      expect(latest!.id).toBe(s2.id);
 
-    // Insert an event into s1 — its last_activity_at is now ahead of s2's
-    await sleep(5000);
-    await insertEvent(db, {
-      mcp_session_id: s1.id,
-      event_type: "message",
-      role: "user",
-      content: "hello",
-    });
+      // Insert an event into s1 — its last_activity_at is now ahead of s2's
+      vi.setSystemTime(t0 + 10_000);
+      await insertEvent(db, {
+        mcp_session_id: s1.id,
+        event_type: "message",
+        role: "user",
+        content: "hello",
+      });
 
-    const updated = await getLatestSession(db);
-    expect(updated!.id).toBe(s1.id);
-  }, 15_000);
+      const updated = await getLatestSession(db);
+      expect(updated!.id).toBe(s1.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("returns null when no sessions exist", async () => {
     expect(await getLatestSession(db)).toBeNull();

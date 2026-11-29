@@ -1,15 +1,22 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
     globals: true,
-    // GitHub Windows runners often spend more than vitest's 5s default on
-    // CLI-spawn tests (init + log-event). The assertions still catch hangs;
-    // 20s is a wall-clock budget, not a latency claim.
-    testTimeout: process.platform === "win32" ? 20_000 : 5_000,
+    // A local checkout carries private, untracked .claude/ and .grok/ trees
+    // (process scripts, staged CI files). They are not the product; a stray
+    // *.spec.ts there must not join the suite.
+    exclude: [...configDefaults.exclude, ".claude/**", ".grok/**"],
+    // GitHub Windows runners sometimes run the whole suite 3-6x slower than
+    // usual (one run: cli-entry 251s against a typical 87s, init 131s against
+    // 22s). Spawn-heavy tests that take ~3s on a quiet runner then crossed a
+    // 20s budget, a different test each time. 60s still fails a real hang well
+    // inside the job's 20-minute limit; it is a wall-clock budget, not a
+    // latency claim.
+    testTimeout: process.platform === "win32" ? 60_000 : 5_000,
     // beforeEach/afterEach open and delete file-backed SQLite. Vitest's 10s
     // default is a load detector on a contended Windows runner (applySchema +
-    // rmSync of WAL files), not a hang detector. 20s still fails a stuck close.
-    hookTimeout: process.platform === "win32" ? 20_000 : 10_000,
+    // rmSync of WAL files), not a hang detector. 60s still fails a stuck close.
+    hookTimeout: process.platform === "win32" ? 60_000 : 10_000,
   },
 });
