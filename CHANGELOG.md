@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.37.0](https://github.com/gordonkjlee/facthouse/compare/v0.36.1...v0.37.0) (2026-11-29)
+
+
+### Features
+
+* **mcp:** record the client's project on sessions it starts ([#347](https://github.com/gordonkjlee/facthouse/issues/347)) ([a09d023](https://github.com/gordonkjlee/facthouse/commit/a09d023392e0c6557eb11a7fe48c8e80a659e802))
+
 ## [0.36.1](https://github.com/gordonkjlee/facthouse/compare/v0.36.0...v0.36.1) (2026-11-29)
 
 
