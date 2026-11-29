@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { Session, SessionEvent } from "../types/data.js";
 import {
   createSession as dbCreateSession,
+  ensureSession,
   insertEvent,
   getSession,
   getEvents,
@@ -65,6 +66,12 @@ export function createSessionManager(
         source_tool: sourceTool,
         project,
       });
+      // Events also carry the client's own conversation id. Give that row the
+      // same project so facts from one conversation compare `same`, not
+      // `not_comparable`. Fill-null only: an existing project is never changed.
+      if (clientSessionId && project != null) {
+        await ensureSession(db, { id: clientSessionId, source_tool: sourceTool, project });
+      }
       return activeSession;
     },
 

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { projectKey } from "../../src/sources/resolve.js";
 import type { Db } from "../../src/db/connection.js";
 
 
@@ -252,6 +253,28 @@ describe("recordEvent attributes every event to a session", () => {
     } finally {
       if (previous === undefined) delete process.env.FACTHOUSE_PROJECT;
       else process.env.FACTHOUSE_PROJECT = previous;
+    }
+  });
+
+  it("stamps the client's project directory when FACTHOUSE_PROJECT is unset", async () => {
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: "/home/alex/dev/app" };
+    delete env.FACTHOUSE_PROJECT;
+    await recordEvent({
+      role: "user",
+      eventType: "message",
+      content: "from a hook",
+      sessionId: "client-def-456",
+      dataDir,
+      env,
+    });
+    const conn = dbMod.openDatabase(path.join(dataDir, "memory.db"));
+    try {
+      const row = (await conn
+        .prepare(`SELECT project FROM sessions WHERE id = ?`)
+        .get("client-def-456")) as { project: string | null };
+      expect(row.project).toBe(projectKey("/home/alex/dev/app"));
+    } finally {
+      await dbMod.closeDatabase(conn);
     }
   });
 

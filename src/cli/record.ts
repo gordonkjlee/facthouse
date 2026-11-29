@@ -14,7 +14,7 @@ import {
   createSession,
   ensureSession,
 } from "../db/sessions.js";
-import { envValue } from "../identity.js";
+import { sessionProject } from "../sources/resolve.js";
 import { notifyServer } from "../ipc/scheduler-ipc.js";
 import type { SessionEvent } from "../types/data.js";
 
@@ -73,7 +73,7 @@ export async function recordEvent(args: RecordEventArgs): Promise<SessionEvent> 
     // client_session_id. Our fallback resolves a row in `sessions`, so it goes
     // in mcp_session_id, which also keeps last_activity_at current and makes
     // "most recent" mean something on the next call.
-    const project = envValue("PROJECT")?.trim() || null;
+    const project = sessionProject(env);
     const mcpSessionId = args.sessionId
       ? null
       : await resolveOwnSession(db, project);
@@ -115,8 +115,8 @@ export async function recordEvent(args: RecordEventArgs): Promise<SessionEvent> 
  *
  * `source_tool: "cli"` records how the session came about, so a store seeded
  * from the command line is distinguishable from one an MCP client produced.
- * `project` is FACTHOUSE_PROJECT when set — the same env the MCP session
- * uses — provenance, not a tenant.
+ * `project` is `sessionProject` — the same rule the MCP session uses —
+ * provenance, not a tenant.
  */
 async function resolveOwnSession(
   db: Db,

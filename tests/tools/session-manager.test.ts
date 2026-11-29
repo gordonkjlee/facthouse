@@ -16,6 +16,35 @@ afterEach(async () => {
   await dbMod.closeDatabase(db);
 });
 
+describe("session manager: client conversation project", () => {
+  async function projectOf(id: string) {
+    const row = (await db.prepare(`SELECT project FROM sessions WHERE id = ?`).get(id)) as
+      | { project: string | null }
+      | undefined;
+    return row;
+  }
+
+  it("stamps the client conversation row with the session's project", async () => {
+    const manager = createSessionManager(db, "client-conv-1");
+    await manager.startSession("cursor", "c-dev-app");
+    expect((await projectOf("client-conv-1"))?.project).toBe("c-dev-app");
+  });
+
+  it("fills a null project but never changes an existing one", async () => {
+    await dbMod.ensureSession(db, { id: "client-conv-2", source_tool: "claude-code", project: null });
+    await dbMod.ensureSession(db, { id: "client-conv-3", source_tool: "claude-code", project: "C--dev-web" });
+    await createSessionManager(db, "client-conv-2").startSession("cursor", "c-dev-app");
+    await createSessionManager(db, "client-conv-3").startSession("cursor", "c-dev-app");
+    expect((await projectOf("client-conv-2"))?.project).toBe("c-dev-app");
+    expect((await projectOf("client-conv-3"))?.project).toBe("C--dev-web");
+  });
+
+  it("writes no client row when there is no project to stamp", async () => {
+    await createSessionManager(db, "client-conv-4").startSession("cursor", null);
+    expect(await projectOf("client-conv-4")).toBeUndefined();
+  });
+});
+
 describe("session manager", () => {
   it("starts a session and returns it via getActiveSession", async () => {
     const manager = createSessionManager(db);

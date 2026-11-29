@@ -15,6 +15,7 @@ import {
 } from "../types/config.js";
 import type { ContextVerdict } from "../types/data.js";
 import { expandTilde, resolveUserPath } from "../paths.js";
+import { envValue } from "../identity.js";
 
 export { expandTilde, resolveUserPath } from "../paths.js";
 
@@ -193,6 +194,56 @@ export function projectKey(v: string | null): string | null {
 
   const key = encodeCursorProjectDir(raw);
   return key === "" ? null : key;
+}
+
+/**
+ * The project a session started by this process is stamped with.
+ *
+ * Only an explicit signal counts, in this order: `FACTHOUSE_PROJECT` (stored
+ * as given, as before), then a workspace folder the client names — the
+ * client's project-directory variable, or a workspace-folders variable that
+ * names exactly one folder — stored as its `projectKey`. Otherwise null.
+ *
+ * The process cwd is never used: some clients start stdio servers in an
+ * app or user folder rather than the workspace, and a stamp is permanent
+ * (`ensureSession` fills a null project, never overwrites one). A constant
+ * wrong key is worse than null, which compares `not_comparable` — exactly
+ * the behaviour before any project was recorded. A multi-root window names
+ * no single project, so it is null too.
+ */
+export function sessionProject(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const explicit = envValue("PROJECT", env);
+  if (explicit) return explicit;
+  for (const dir of [env.CLAUDE_PROJECT_DIR, singleFolder(env.WORKSPACE_FOLDER_PATHS, platform)]) {
+    const key = dir?.trim() ? projectKey(dir.trim()) : null;
+    if (key) return key;
+  }
+  return null;
+}
+
+/** One folder from a workspace-folders list, or null when it names zero or several. */
+function singleFolder(
+  v: string | undefined,
+  platform: NodeJS.Platform,
+): string | null {
+  const s = v?.trim();
+  if (!s) return null;
+  if (s.startsWith("[")) {
+    try {
+      const list: unknown = JSON.parse(s);
+      return Array.isArray(list) && list.length === 1 && typeof list[0] === "string"
+        ? list[0]
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  // Separators a list could use. A Windows drive colon is not one.
+  const separators = platform === "win32" ? /[,;\r\n]/ : /[,;:\r\n]/;
+  return separators.test(s) ? null : s;
 }
 
 /**
