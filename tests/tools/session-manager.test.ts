@@ -4,6 +4,7 @@ import type { Db } from "../../src/db/connection.js";
 
 const dbMod = await import("../../src/db/index.js");
 const { createSessionManager, withEventLogging } = await import("../../src/tools/session-manager.js");
+const { projectRelation } = await import("../../src/sources/resolve.js");
 
 let db: Db;
 
@@ -14,6 +15,51 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await dbMod.closeDatabase(db);
+});
+
+describe("session manager: client conversation project", () => {
+  async function projectOf(id: string) {
+    const row = (await db.prepare(`SELECT project FROM sessions WHERE id = ?`).get(id)) as
+      | { project: string | null }
+      | undefined;
+    return row;
+  }
+
+  it("stamps the client conversation row with the session's project", async () => {
+    const manager = createSessionManager(db, "client-conv-1");
+    const session = await manager.startSession("claude-code", "c-dev-app", "c-dev-app");
+    expect((await projectOf("client-conv-1"))?.project).toBe("c-dev-app");
+    // This server's own row stays the latest session.
+    expect((await dbMod.getLatestSession(db))?.id).toBe(session.id);
+  });
+
+  it("a later transcript pull of the same conversation leaves the key comparable", async () => {
+    await createSessionManager(db, "client-conv-5").startSession("claude-code", "c-dev-app", "c-dev-app");
+    // Pull fills null only; the stamped key stays and still keys to the group.
+    await dbMod.ensureSession(db, { id: "client-conv-5", source_tool: "claude-code", project: "C--dev-app" });
+    const stamped = (await projectOf("client-conv-5"))?.project ?? null;
+    expect(stamped).toBe("c-dev-app");
+    expect(projectRelation(stamped, "C--dev-app")).toBe("same");
+  });
+
+  it("a FACTHOUSE_PROJECT label alone does not stamp the conversation row", async () => {
+    await createSessionManager(db, "client-conv-6").startSession("claude-code", "atlas");
+    expect(await projectOf("client-conv-6")).toBeUndefined();
+  });
+
+  it("fills a null project but never changes an existing one", async () => {
+    await dbMod.ensureSession(db, { id: "client-conv-2", source_tool: "claude-code", project: null });
+    await dbMod.ensureSession(db, { id: "client-conv-3", source_tool: "claude-code", project: "C--dev-web" });
+    await createSessionManager(db, "client-conv-2").startSession("claude-code", "c-dev-app", "c-dev-app");
+    await createSessionManager(db, "client-conv-3").startSession("claude-code", "c-dev-app", "c-dev-app");
+    expect((await projectOf("client-conv-2"))?.project).toBe("c-dev-app");
+    expect((await projectOf("client-conv-3"))?.project).toBe("C--dev-web");
+  });
+
+  it("writes no client row when there is no project to stamp", async () => {
+    await createSessionManager(db, "client-conv-4").startSession("cursor", null);
+    expect(await projectOf("client-conv-4")).toBeUndefined();
+  });
 });
 
 describe("session manager", () => {

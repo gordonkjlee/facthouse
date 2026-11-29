@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { Session, SessionEvent } from "../types/data.js";
 import {
   createSession as dbCreateSession,
+  ensureSession,
   insertEvent,
   getSession,
   getEvents,
@@ -24,7 +25,15 @@ export interface SessionManager {
   getActiveSession(): Session | null;
 
   /** Start a new session. Called from server.server.oninitialized. */
-  startSession(sourceTool: string | null, project: string | null): Promise<Session>;
+  /**
+   * `conversationProject` stamps the client's own conversation row (fill-null
+   * only); pass only a directory-derived key, never a free-form label.
+   */
+  startSession(
+    sourceTool: string | null,
+    project: string | null,
+    conversationProject?: string | null,
+  ): Promise<Session>;
 
   /**
    * Log an event in the current session.
@@ -60,7 +69,26 @@ export function createSessionManager(
       return activeSession;
     },
 
-    async startSession(sourceTool, project) {
+    async startSession(sourceTool, project, conversationProject = null) {
+      // Events also carry the client's own conversation id. Give that row the
+      // same project so facts from one conversation compare `same`, not
+      // `not_comparable`. Fill-null only: an existing project is never
+      // changed. Written first so this server's own row stays the latest
+      // session. Provenance must never cost the session, so a failure here
+      // is logged and skipped.
+      if (clientSessionId && conversationProject != null) {
+        try {
+          await ensureSession(db, {
+            id: clientSessionId,
+            source_tool: sourceTool,
+            project: conversationProject,
+          });
+        } catch (err) {
+          console.error(
+            `[facthouse] Could not record the client conversation's project: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
       activeSession = await dbCreateSession(db, {
         source_tool: sourceTool,
         project,

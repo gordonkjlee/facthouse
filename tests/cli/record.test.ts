@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { projectKey } from "../../src/sources/resolve.js";
 import type { Db } from "../../src/db/connection.js";
 
 
@@ -252,6 +253,52 @@ describe("recordEvent attributes every event to a session", () => {
     } finally {
       if (previous === undefined) delete process.env.FACTHOUSE_PROJECT;
       else process.env.FACTHOUSE_PROJECT = previous;
+    }
+  });
+
+  it("stamps the client's project directory when FACTHOUSE_PROJECT is unset", async () => {
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: "/home/alex/dev/app" };
+    delete env.FACTHOUSE_PROJECT;
+    await recordEvent({
+      role: "user",
+      eventType: "message",
+      content: "from a hook",
+      sessionId: "client-def-456",
+      dataDir,
+      env,
+    });
+    const conn = dbMod.openDatabase(path.join(dataDir, "memory.db"));
+    try {
+      const row = (await conn
+        .prepare(`SELECT project FROM sessions WHERE id = ?`)
+        .get("client-def-456")) as { project: string | null };
+      expect(row.project).toBe(projectKey("/home/alex/dev/app"));
+    } finally {
+      await dbMod.closeDatabase(conn);
+    }
+  });
+
+  it("does not stamp another client's latest session from a project directory", async () => {
+    mkdirSync(dataDir, { recursive: true });
+    const conn = dbMod.openDatabase(path.join(dataDir, "memory.db"));
+    let otherId: string;
+    try {
+      await dbMod.applySchema(conn);
+      otherId = (await dbMod.createSession(conn, { source_tool: "Cursor", project: null })).id;
+    } finally {
+      await dbMod.closeDatabase(conn);
+    }
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: "/home/alex/dev/web" };
+    delete env.FACTHOUSE_PROJECT;
+    await recordEvent({ role: "user", eventType: "message", content: "no id", dataDir, env });
+    const check = dbMod.openDatabase(path.join(dataDir, "memory.db"));
+    try {
+      const row = (await check
+        .prepare(`SELECT project FROM sessions WHERE id = ?`)
+        .get(otherId)) as { project: string | null };
+      expect(row.project).toBeNull();
+    } finally {
+      await dbMod.closeDatabase(check);
     }
   });
 

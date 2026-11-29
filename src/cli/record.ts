@@ -15,6 +15,7 @@ import {
   ensureSession,
 } from "../db/sessions.js";
 import { envValue } from "../identity.js";
+import { CLAUDE_CODE_CLIENT, sessionProject } from "../sources/resolve.js";
 import { notifyServer } from "../ipc/scheduler-ipc.js";
 import type { SessionEvent } from "../types/data.js";
 
@@ -73,10 +74,14 @@ export async function recordEvent(args: RecordEventArgs): Promise<SessionEvent> 
     // client_session_id. Our fallback resolves a row in `sessions`, so it goes
     // in mcp_session_id, which also keeps last_activity_at current and makes
     // "most recent" mean something on the next call.
-    const project = envValue("PROJECT")?.trim() || null;
+    // `record` runs from a Claude Code hook or a person's terminal, so the
+    // project directory Claude Code sets is the context it was said in.
+    const project = sessionProject(env, CLAUDE_CODE_CLIENT);
+    // With no session id the event joins the most recent session, which may
+    // belong to another client; only an explicit label may fill its project.
     const mcpSessionId = args.sessionId
       ? null
-      : await resolveOwnSession(db, project);
+      : await resolveOwnSession(db, envValue("PROJECT", env) ?? null);
     if (args.sessionId) {
       await ensureSession(db, {
         id: args.sessionId,
@@ -115,8 +120,7 @@ export async function recordEvent(args: RecordEventArgs): Promise<SessionEvent> 
  *
  * `source_tool: "cli"` records how the session came about, so a store seeded
  * from the command line is distinguishable from one an MCP client produced.
- * `project` is FACTHOUSE_PROJECT when set — the same env the MCP session
- * uses — provenance, not a tenant.
+ * `project` is an explicit FACTHOUSE_PROJECT only — provenance, not a tenant.
  */
 async function resolveOwnSession(
   db: Db,
