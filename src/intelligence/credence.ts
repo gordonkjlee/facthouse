@@ -1,0 +1,330 @@
+/**
+ * What a fact's `confidence` means, and the one function that computes it.
+ *
+ * Confidence is an evidence score: how strongly the rows this store holds
+ * support the fact as recorded. It is derived, never accumulated, so
+ * computing it again from the same rows gives the same number. It is not
+ * calibrated: nothing here has been checked against facts later found wrong.
+ * The parameters below are stated priors with a defended order, not a fit.
+ *
+ * The engine ships no trust in any person or channel (those are opt-in
+ * `interlocutor` weights, which rank search only). What it does ship is how a
+ * claim could be known: someone speaking about themselves, versus a claim
+ * relayed about someone or something else; a local read of a file, versus
+ * content fetched from elsewhere, which earns nothing because it can carry
+ * injected text.
+ *
+ * The consumer is `assertAs`: state it, hedge it, or ask before relying on it.
+ */
+
+import type { Db } from "../db/connection.js";
+import { isAboutTheUser } from "./subject.js";
+import { withTransaction } from "../db/connection.js";
+import type { AssertAs } from "../types/data.js";
+
+export { ASSERT_AS, type AssertAs } from "../types/data.js";
+
+/** Lowest score stated plainly, and lowest score hedged rather than asked. */
+export const STATE_AT = 0.8;
+export const HEDGE_AT = 0.55;
+
+/** Never certainty. */
+export const MAX_SCORE = 0.99;
+
+/**
+ * Starting score by how the claim could be known.
+ * - `self`: the user about themselves, or a fact the owner validated.
+ * - `relayed`: anything else (about another person or thing, or said by the
+ *   assistant). The same for every speaker: not a judgement of who said it.
+ */
+export const ROUTE_PRIOR = { self: 0.85, relayed: 0.7 } as const;
+export type ClaimRoute = keyof typeof ROUTE_PRIOR;
+
+/**
+ * Log-odds added by each kind of evidence, counted once per kind.
+ * Order matters more than the decimals: a local read, then a different
+ * person in another conversation, then the user restating a claim someone
+ * else made, then a different person in the same thread, then the same
+ * speaker in another project, then a bare "yes". Echoes, repetition and
+ * paraphrase add nothing (hearing it again is not new evidence).
+ */
+export const EVIDENCE_WEIGHT = {
+  local_observation: 1.5,
+  other_person_elsewhere: 1.0,
+  user_restates: 0.6,
+  other_person_same_thread: 0.4,
+  same_speaker_other_project: 0.25,
+  assent: 0.2,
+} as const;
+export type EvidenceKind = keyof typeof EVIDENCE_WEIGHT;
+
+/**
+ * Tools whose output is a deterministic local read. Anything else, including
+ * an unknown name, a shell and every fetch, earns no observation weight: its
+ * output can contain text a third party wrote. A local read is not proof of
+ * first-party content either (a downloaded file can be read locally); it is
+ * the strongest evidence the store can see, not a guarantee.
+ */
+export const LOCAL_READ_TOOLS: ReadonlySet<string> = new Set([
+  "Read",
+  "Grep",
+  "Glob",
+  "LS",
+  "NotebookRead",
+  "read_file",
+  "grep_search",
+  "file_search",
+  "list_dir",
+  "codebase_search",
+]);
+
+export interface CredenceInput {
+  route: ClaimRoute;
+  /** A value a caller or extract gave. It can only lower the start. */
+  given: number | null;
+  evidence: ReadonlySet<EvidenceKind>;
+}
+
+const logit = (p: number) => Math.log(p / (1 - p));
+const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
+
+/** The score. Pure: same input, same number. */
+export function evidenceScore(input: CredenceInput): number {
+  let start: number = ROUTE_PRIOR[input.route];
+  if (input.given !== null && Number.isFinite(input.given)) {
+    start = Math.min(start, Math.max(0.01, input.given));
+  }
+  let x = logit(start);
+  for (const kind of input.evidence) x += EVIDENCE_WEIGHT[kind];
+  const score = Math.min(MAX_SCORE, sigmoid(x));
+  return Math.round(score * 1000) / 1000;
+}
+
+/** How a client should use a fact with this score. */
+export function assertAs(score: number | null | undefined): AssertAs {
+  const s = score ?? 0;
+  if (s >= STATE_AT) return "state";
+  if (s >= HEDGE_AT) return "hedge";
+  return "ask";
+}
+
+// ---------------------------------------------------------------------------
+// Reading the evidence a store holds for one fact
+// ---------------------------------------------------------------------------
+
+interface FactRow {
+  id: string;
+  content: string;
+  source_type: string | null;
+  speaker_role: string | null;
+  speaker: string | null;
+  session_id: string | null;
+  source_metadata: string | null;
+}
+
+interface SessionFactRow {
+  id: string;
+  session_id: string;
+  source_origin: string;
+  speaker_role: string | null;
+  speaker: string | null;
+  confidence: number | null;
+  confidence_signal: number | null;
+}
+
+interface BackingRow {
+  extraction_type: string;
+  event_id: string;
+  role: string;
+  speaker: string | null;
+  sequence: number;
+  mcp_session_id: string | null;
+  client_session_id: string | null;
+}
+
+function sessionFactIdOf(metadata: string | null): string | null {
+  if (!metadata) return null;
+  try {
+    const parsed = JSON.parse(metadata) as { session_fact_id?: unknown };
+    return typeof parsed.session_fact_id === "string" ? parsed.session_fact_id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A value a caller or extract gave. (Explicit captures written before schema
+ * 28 stored the shipped default when the caller gave none; that upgrade
+ * clears those, so a value here was given.)
+ */
+function givenValue(sf: SessionFactRow | null): number | null {
+  if (!sf) return null;
+  if (sf.confidence !== null && sf.confidence !== undefined) {
+    return Number(sf.confidence);
+  }
+  return sf.confidence_signal === null || sf.confidence_signal === undefined
+    ? null
+    : Number(sf.confidence_signal);
+}
+
+/**
+ * True only when the tool result is known to come from a local read.
+ *
+ * A transcript can list several calls before their results (parallel tool
+ * use), so the nearest call is not necessarily this result's. Fail safe:
+ * every call in the run of calls and results before this result must be a
+ * local read, and there must be at least one.
+ */
+async function isLocalReadResult(db: Db, row: BackingRow): Promise<boolean> {
+  const conv = row.client_session_id ?? row.mcp_session_id;
+  if (!conv) return false;
+  const column = row.client_session_id ? "client_session_id" : "mcp_session_id";
+  const prior = (await db
+    .prepare(
+      `SELECT role, event_type, content FROM session_events
+       WHERE ${column} = ? AND sequence < ?
+       ORDER BY sequence DESC LIMIT 16`,
+    )
+    .all(conv, row.sequence)) as Array<{ role: string; event_type: string; content: string | null }>;
+  let calls = 0;
+  for (const e of prior) {
+    if (e.event_type === "tool_result") continue;
+    if (e.event_type !== "tool_call") break;
+    const m = (e.content ?? "").match(/"name"\s*:\s*"([^"]+)"/);
+    if (!m || !LOCAL_READ_TOOLS.has(m[1]!)) return false;
+    calls += 1;
+  }
+  return calls > 0;
+}
+
+function isHuman(role: string | null): boolean {
+  return role === "user";
+}
+
+/** Gather the route, given value and evidence kinds for one fact. */
+export async function credenceInputFor(db: Db, factId: string): Promise<CredenceInput | null> {
+  const fact = (await db
+    .prepare(
+      `SELECT f.id, f.content, f.source_type, f.speaker_role, f.speaker, f.session_id,
+              s.metadata AS source_metadata
+       FROM facts f LEFT JOIN sources s ON s.id = f.source_id
+       WHERE f.id = ?`,
+    )
+    .get(factId)) as FactRow | undefined;
+  if (!fact) return null;
+
+  const sfId = sessionFactIdOf(fact.source_metadata);
+  const sf = sfId
+    ? ((await db
+        .prepare(
+          `SELECT id, session_id, source_origin, speaker_role, speaker, confidence, confidence_signal
+           FROM session_facts WHERE id = ?`,
+        )
+        .get(sfId)) as SessionFactRow | undefined) ?? null
+    : null;
+
+  const role = sf?.speaker_role ?? fact.speaker_role;
+  const aboutUser = isAboutTheUser(fact.content);
+  // An inference the owner confirmed (as the client reports it) starts where
+  // the owner's own statements do. An explicit capture about the user with no
+  // source line also starts there: capture_fact is how a client records what
+  // the user said, and requiring a source line would hedge every fact an
+  // MCP-only store holds.
+  const route: ClaimRoute =
+    fact.source_type === "inference"
+      ? "self"
+      : aboutUser && (role === "user" || (sf?.source_origin === "explicit" && role !== "assistant"))
+        ? "self"
+        : "relayed";
+
+  const evidence = new Set<EvidenceKind>();
+  if (sf) {
+    const backing = (await db
+      .prepare(
+        `SELECT b.extraction_type, b.event_id, e.role, e.speaker, e.sequence,
+                e.mcp_session_id, e.client_session_id
+         FROM session_fact_sources b JOIN session_events e ON e.id = b.event_id
+         WHERE b.session_fact_id = ?
+           AND b.extraction_type IN ('assent', 'observation', 'restatement')`,
+      )
+      .all(sf.id)) as BackingRow[];
+    for (const b of backing) {
+      if (b.extraction_type === "assent") evidence.add("assent");
+      else if (b.extraction_type === "observation") {
+        if (await isLocalReadResult(db, b)) evidence.add("local_observation");
+      } else if (b.extraction_type === "restatement") {
+        // The assistant repeating someone is an echo: nothing.
+        if (b.role === "assistant" || b.role === "tool") continue;
+        if (isHuman(b.role) && !isHuman(role)) evidence.add("user_restates");
+        else if (b.speaker && b.speaker !== (sf.speaker ?? fact.speaker)) {
+          evidence.add("other_person_same_thread");
+        }
+      }
+    }
+  }
+
+  const corroborations = (await db
+    .prepare(
+      `SELECT r.context_verdict, sf.speaker_role, sf.speaker, sf.session_id
+       FROM fact_relations r JOIN session_facts sf ON sf.id = r.session_fact_id
+       WHERE r.fact_id = ? AND r.kind = 'corroborated_by'`,
+    )
+    .all(factId)) as Array<{
+    context_verdict: string;
+    speaker_role: string | null;
+    speaker: string | null;
+    session_id: string;
+  }>;
+  const ownSpeaker = sf?.speaker ?? fact.speaker;
+  const ownSession = sf?.session_id ?? fact.session_id;
+  for (const c of corroborations) {
+    if (c.session_id === ownSession) continue;
+    if (c.speaker_role === "assistant" || c.speaker_role === "tool") continue;
+    // A different person only when both sides say who spoke and they differ.
+    // Unknown is not "someone else": the same remark captured once by a
+    // client and once by extract would otherwise count as a second witness.
+    const differentPerson =
+      (c.speaker != null && ownSpeaker != null && c.speaker !== ownSpeaker) ||
+      (c.speaker_role != null && role != null && c.speaker_role !== role);
+    if (differentPerson) evidence.add("other_person_elsewhere");
+    else if (c.context_verdict === "different") evidence.add("same_speaker_other_project");
+  }
+
+  return { route, given: givenValue(sf), evidence };
+}
+
+/** Recompute and store the score for these facts. Idempotent. */
+export async function recomputeConfidence(db: Db, factIds: Iterable<string>): Promise<void> {
+  const stmt = db.prepare(`UPDATE facts SET confidence = ? WHERE id = ?`);
+  for (const id of new Set(factIds)) {
+    const input = await credenceInputFor(db, id);
+    if (!input) continue;
+    await stmt.run(evidenceScore(input), id);
+  }
+}
+
+/** What capture stored before schema 28 when the caller gave no value. */
+const LEGACY_CAPTURE_DEFAULT = 0.7;
+
+/**
+ * Recompute every fact in the store, in one transaction. Used once when a
+ * store upgrades. Explicit captures from before this rule stored the shipped
+ * default when the caller gave none; those are cleared first so they are not
+ * read as a hedge.
+ */
+export async function recomputeAllConfidence(db: Db): Promise<number> {
+  return withTransaction(db, async () => {
+    await db
+      .prepare(
+        `UPDATE session_facts SET confidence = NULL
+         WHERE source_origin = 'explicit' AND confidence = ?`,
+      )
+      .run(LEGACY_CAPTURE_DEFAULT);
+    const rows = (await db.prepare(`SELECT id FROM facts`).all()) as Array<{ id: string }>;
+    await recomputeConfidence(
+      db,
+      rows.map((r) => r.id),
+    );
+    return rows.length;
+  });
+}

@@ -8,6 +8,7 @@
  * FTS5 on SQLite.
  */
 
+import { recomputeAllConfidence } from "../intelligence/credence.js";
 import type { Db } from "./connection.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
@@ -67,6 +68,10 @@ export async function applyPostgresSchema(db: Db): Promise<void> {
       ALTER TABLE consolidation_lock ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
       UPDATE consolidation_lock SET heartbeat_at = started_at WHERE heartbeat_at IS NULL;
     `);
+  }
+  if (version > 0 && version < 28) {
+    // Confidence is derived from evidence: score existing facts once.
+    await recomputeAllConfidence(db);
   }
   await db
     .prepare(`INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)`)

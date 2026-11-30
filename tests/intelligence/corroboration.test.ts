@@ -3,6 +3,7 @@
  * It does not create a second fact, and it does not raise confidence.
  */
 
+import { evidenceScore } from "../../src/intelligence/credence.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -21,6 +22,12 @@ const { copySources } = await import("../../src/sources/copy.js");
 const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
 
 const LINE = "Alex prefers terse replies.";
+/** The same speaker saying it again in another project: a consistency check. */
+const OTHER_PROJECT = evidenceScore({
+  route: "relayed",
+  given: null,
+  evidence: new Set(["same_speaker_other_project"]),
+});
 
 let db: Db;
 
@@ -88,7 +95,7 @@ describe("restatement in one batch", () => {
     const facts = await getFactsByDomain(db, "preferences");
     expect(facts).toHaveLength(1);
     expect(facts[0]?.session_id).toBe(explicit.session.id);
-    expect(facts[0]?.confidence).toBeCloseTo(0.7);
+    expect(facts[0]?.confidence).toBeCloseTo(OTHER_PROJECT);
     const rows = await relationRows(db);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
@@ -174,7 +181,7 @@ async function laterTwin(database: Db): Promise<void> {
     session_fact_id: twin?.id,
     context_verdict: "different",
   });
-  expect((await getFact(database, prior!.id))?.confidence).toBeCloseTo(0.7);
+  expect((await getFact(database, prior!.id))?.confidence).toBeCloseTo(OTHER_PROJECT);
 }
 
 async function enrichParaphrase(database: Db): Promise<void> {
@@ -207,7 +214,9 @@ async function enrichParaphrase(database: Db): Promise<void> {
   const result = await consolidate(database, provider);
   expect(result.factsIntegrated).toBe(0);
   expect(result.corroborations).toBe(1);
-  expect((await getFact(database, prior.id))?.confidence).toBeCloseTo(0.5);
+  // Derived, not bumped: the paraphrase counts only as the same speaker in
+  // another project, and a rerun cannot add to it.
+  expect((await getFact(database, prior.id))?.confidence).toBeCloseTo(OTHER_PROJECT);
   const rows = await relationRows(database);
   expect(rows.find((row) => row.reason === "paraphrase (enrich)")).toMatchObject({
     kind: "corroborated_by",
@@ -219,11 +228,11 @@ async function enrichParaphrase(database: Db): Promise<void> {
 }
 
 describe("restatement of an integrated fact", () => {
-  it("corroborates on a later run without raising confidence", async () => {
+  it("corroborates on a later run and scores it as a consistency check only", async () => {
     await laterTwin(db);
   });
 
-  it("records an enrich paraphrase and keeps the confidence bump", async () => {
+  it("records an enrich paraphrase without the old +0.1 bump", async () => {
     await enrichParaphrase(db);
   });
 

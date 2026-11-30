@@ -198,9 +198,8 @@ async function main() {
       temporal: config.temporal,
       intelligence: config.intelligence,
     },
-    // Both of these shipped in the default config and never reached the code that
-    // reads them, so the hardcoded defaults always won whatever a store set.
-    captureConfig: config.capture,
+    // This shipped in the default config and never reached the code that
+    // reads it, so the hardcoded default always won whatever a store set.
     autoLinkEvents: config.consolidation.auto_link_events,
     sources: config.sources,
     beforeRead,

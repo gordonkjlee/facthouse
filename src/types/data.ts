@@ -327,9 +327,15 @@ export interface Inference {
   validated_at: string | null;
 }
 
+/** How a client should use a fact: say it, hedge it, or check first. */
+export const ASSERT_AS = ["state", "hedge", "ask"] as const;
+export type AssertAs = (typeof ASSERT_AS)[number];
+
 export interface SearchResult {
   fact: Fact;
   score: number;
+  /** From the fact's evidence score: state it, hedge it, or ask first. */
+  assert_as: AssertAs;
   entities: Entity[];
   source: Source | null;
   /** Extra evidence kinds (assent / observation / restatement), not a score. */

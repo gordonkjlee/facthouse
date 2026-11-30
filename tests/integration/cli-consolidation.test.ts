@@ -6,6 +6,7 @@
  * exercises extraction → entity resolution → reconcile → integrate → summarise.
  */
 
+import { ROUTE_PRIOR } from "../../src/intelligence/credence.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { Db } from "../../src/db/connection.js";
@@ -190,7 +191,11 @@ describe("CLI provider end-to-end consolidation", () => {
     expect(facts.some((f) => f.domain === "medical" && f.subdomain === "allergy")).toBe(true);
     expect(facts.some((f) => f.domain === "preferences" && f.subdomain === "food")).toBe(true);
     expect(facts.every((f) => f.source_quality === "cli")).toBe(true);
-    expect(facts.find((f) => f.domain === "medical")?.confidence).toBeGreaterThan(0.9);
+    // The extract's own high confidence cannot raise a score above where the
+    // evidence puts it: it can only lower.
+    expect(facts.find((f) => f.domain === "medical")?.confidence).toBeLessThanOrEqual(
+      ROUTE_PRIOR.self,
+    );
 
     // entities: mixed types populated from stage 1 output
     const entities = (await db

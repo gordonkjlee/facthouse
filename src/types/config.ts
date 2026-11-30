@@ -121,15 +121,9 @@ export interface InterlocutorConfig {
   speaker_weights?: Record<string, number>;
 }
 
-/** Knowledge capture configuration. */
-export interface CaptureConfig {
-  /** Default confidence when the AI doesn't specify (0.0–1.0). */
-  default_confidence: number;
-  // importance_defaults removed: importance is declared per-domain on DomainDef.
-  // Two homes for one value is how they drift — and the capture-side lookup keyed
-  // off a domain_hint that callers rarely pass and capture cannot know anyway,
-  // because the classifier has not run yet.
-}
+// capture.default_confidence removed: a fact's confidence is derived from its
+// evidence (src/intelligence/credence.ts), and a value a caller gives can only
+// lower it. An old config file that still has the key loads; nothing reads it.
 
 /** Event extraction configuration (D→I during consolidation). */
 export interface ExtractionConfig {
@@ -435,7 +429,6 @@ export interface ServerConfig {
   temporal: TemporalConfig;
   embedding: EmbeddingConfig;
 
-  capture: CaptureConfig;
   extraction: ExtractionConfig;
   intelligence: IntelligenceConfig;
   consolidation: ConsolidationConfig;
@@ -480,9 +473,6 @@ export const DEFAULT_CONFIG: Omit<ServerConfig, "storage" | "temporal"> = {
     min_similarity: null,
     ann: null,
     ann_max_bytes: ANN_DEFAULT_MAX_BYTES,
-  },
-  capture: {
-    default_confidence: DEFAULT_CONFIDENCE,
   },
   extraction: {
     enabled: true,

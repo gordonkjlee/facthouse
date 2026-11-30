@@ -179,15 +179,15 @@ describe("fact manager", () => {
     expect(fact!.importance).toBeNull();
   });
 
-  it("uses configured default confidence", async () => {
-    const sessionManager = sessionMod.createSessionManager(db);
-    await sessionManager.startSession("test", null);
-    const factManager = factMod.createFactManager(db, sessionManager, {
-      captureConfig: { default_confidence: 0.8 },
+  it("stores no confidence when the caller gives none, and keeps a given one", async () => {
+    const { factManager } = await setup();
+    const plain = await factManager.captureFact({ content: "The user prefers tea" });
+    expect(plain!.confidence).toBeNull();
+    const hedged = await factManager.captureFact({
+      content: "The user might be vegetarian",
+      confidence: 0.4,
     });
-
-    const fact = await factManager.captureFact({ content: "High confidence" });
-    expect(fact!.confidence).toBe(0.8);
+    expect(hedged!.confidence).toBe(0.4);
   });
 
   it("auto-links to recent events as contextual sources", async () => {

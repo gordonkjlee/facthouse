@@ -10,15 +10,15 @@ import type { SessionEvent } from "../types/data.js";
 import type { ExtractionType } from "../types/data.js";
 
 /**
- * Whole-line yes-family. Keep short: "yesterday" must not match.
+ * Whole-line yes-family. Keep short: "yesterday" must not match. "ok" is an
+ * acknowledgement, not agreement, and an assistant can draw it out, so it
+ * is not here.
  * One definition — tests and detectors import this list.
  */
 export const ASSENT_LEXICON = [
   "yes",
   "yeah",
   "yep",
-  "ok",
-  "okay",
   "correct",
   "that's right",
   "that is right",
