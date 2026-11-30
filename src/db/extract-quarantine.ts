@@ -139,17 +139,23 @@ export async function streaksDue(db: Db): Promise<QuarantineRow[]> {
   return rows.map(toRow);
 }
 
+/**
+ * Quarantine a due streak. `protectFrom` widens the held interval down to the
+ * first line after the conversation's mark: every line the skip moves past is
+ * kept and retried, not only the chunk that failed.
+ */
 export async function markQuarantined(
   db: Db,
   row: QuarantineRow,
+  protectFrom: number = row.start_sequence,
   now: string = new Date().toISOString(),
 ): Promise<void> {
   await db
     .prepare(
-      `UPDATE extract_quarantine SET quarantined_at = ?
+      `UPDATE extract_quarantine SET quarantined_at = ?, start_sequence = ?
         WHERE kind = ? AND conversation_id = ? AND start_sequence = ?`,
     )
-    .run(now, row.kind, row.conversation_id, row.start_sequence);
+    .run(now, Math.min(protectFrom, row.start_sequence), row.kind, row.conversation_id, row.start_sequence);
 }
 
 export async function deleteQuarantineRow(db: Db, row: QuarantineRow): Promise<void> {

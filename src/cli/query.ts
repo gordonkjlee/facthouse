@@ -172,19 +172,22 @@ function formatEpisodeSlices(episodes: EpisodeSlice[]): string[] {
 
 /** Render knowledge base statistics for a terminal. */
 /**
+ * One wording for held chunks on every CLI surface (the value; each surface
+ * pads its own label). A chunk is quarantined after it failed in two
+ * consecutive runs where the provider was otherwise answering; its lines are
+ * kept, and the retry command is the only thing that reads them again.
+ */
+export function quarantineValue(chunks: number, lines: number): string {
+  return `${chunks} chunk(s), ${lines} line(s) kept`;
+}
+
+/** The command that re-reads quarantined chunks. */
+export const RETRY_QUARANTINE_COMMAND = "facthouse consolidate --retry-quarantine";
+
+/**
  * Human summary of one consolidate run. `--json` prints the result object
  * instead; this is what a person reads at the terminal.
  */
-/**
- * One wording for held chunks on every CLI surface. A chunk is quarantined
- * after it failed in two consecutive runs that otherwise reached the
- * provider; its lines are kept, and the retry is the only thing that reads
- * them again.
- */
-export function quarantineLine(chunks: number, lines: number): string {
-  return `Quarantined        ${chunks} chunk(s), ${lines} line(s) kept — retry: facthouse consolidate --retry-quarantine`;
-}
-
 export function formatConsolidate(r: ConsolidationResult): string {
   const lines: string[] = ["", "Facthouse consolidate", ""];
   if (r.skipped) {
@@ -213,9 +216,22 @@ export function formatConsolidate(r: ConsolidationResult): string {
   }
   if (r.quarantine) {
     const q = r.quarantine;
-    if (q.quarantined > 0) lines.push(`  Newly quarantined  ${q.quarantined} chunk(s)`);
-    if (q.cleared > 0) lines.push(`  Retried and read   ${q.cleared} chunk(s)`);
-    if (q.chunks > 0) lines.push(`  ${quarantineLine(q.chunks, q.lines)}`);
+    if (q.newlyQuarantined > 0) {
+      lines.push(`  Newly quarantined  ${q.newlyQuarantined} chunk(s)`);
+    }
+    if (q.retried > 0) {
+      lines.push(
+        `  Retried            ${q.retried} chunk(s): ${q.cleared} read, ${q.retried - q.cleared} still failing`,
+      );
+    }
+    if (q.chunks > 0) {
+      lines.push(`  Quarantined        ${quarantineValue(q.chunks, q.lines)}`);
+      // A run that just retried has said what happened; do not tell the
+      // person to run the command they just ran.
+      if (!q.retryRequested) lines.push(`  Re-read them       ${RETRY_QUARANTINE_COMMAND}`);
+    } else if (q.retryRequested && q.retried === 0) {
+      lines.push(`  Quarantined        none held — nothing to retry`);
+    }
   }
   if (r.embedding) {
     const e = r.embedding;
@@ -344,7 +360,9 @@ export function formatStats(stats: KnowledgeStats): string {
   lines.push(`    watermark           ${stats.extract.watermark}`);
   lines.push(`    unextracted events  ${stats.extract.unextracted_events}`);
   if (stats.extract.quarantined) {
-    lines.push(`    ${quarantineLine(stats.extract.quarantined.chunks, stats.extract.quarantined.lines)}`);
+    const q = stats.extract.quarantined;
+    lines.push(`    quarantined         ${quarantineValue(q.chunks, q.lines)}`);
+    lines.push(`    Re-read them:  ${RETRY_QUARANTINE_COMMAND}`);
   }
   lines.push(`    pending facts (I)   ${stats.pending_facts}`);
   if (typeof stats.listener === "boolean") {

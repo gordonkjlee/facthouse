@@ -11,13 +11,6 @@ import { getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.
 import { extractWatermark, unexaminedEventCount } from "./extract-watermarks.js";
 import { quarantineCounts } from "./extract-quarantine.js";
 
-/** `extract.quarantined`, only when something is held. */
-async function quarantineField(
-  db: Db,
-): Promise<{ quarantined?: { chunks: number; lines: number } }> {
-  const held = await quarantineCounts(db);
-  return held.chunks > 0 ? { quarantined: held } : {};
-}
 import { currencyClause } from "./facts.js";
 import { listIntelligenceRuns, listIntelligenceRunsSince } from "./intelligence-runs.js";
 import type { SemanticIntent } from "../embedding/provider.js";
@@ -124,6 +117,14 @@ const CURRENT = current();
 async function count(db: Db, sql: string): Promise<number> {
   const row = (await db.prepare(sql).get()) as { count: number } | undefined;
   return row?.count ?? 0;
+}
+
+/** `extract.quarantined`, only when something is held. */
+async function quarantineField(
+  db: Db,
+): Promise<{ quarantined?: { chunks: number; lines: number } }> {
+  const held = await quarantineCounts(db);
+  return held.chunks > 0 ? { quarantined: held } : {};
 }
 
 /** Snapshot of what the knowledge base currently holds. */

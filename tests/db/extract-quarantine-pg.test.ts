@@ -49,4 +49,20 @@ describe("extract quarantine (PGlite)", () => {
     expect(await quarantineCounts(db)).toEqual({ chunks: 1, lines: 1 });
     expect(await streaksDue(db)).toHaveLength(0);
   });
+
+  it("protects only the held conversation's lines when another chat interleaves", async () => {
+    const a1 = await insertEvent(db, { client_session_id: "pg-ccc", event_type: "message", role: "user", content: "POISON one." });
+    const other = await insertEvent(db, { client_session_id: "pg-ddd", event_type: "message", role: "user", content: "Robin chat." });
+    const a2 = await insertEvent(db, { client_session_id: "pg-ccc", event_type: "message", role: "user", content: "Alex at Acme." });
+    await setConversationExtractThrough(db, { kind: "client", id: "pg-ddd" }, other.sequence);
+    await recordExtractFailure(db, { kind: "client", id: "pg-ccc" }, a1.sequence, a2.sequence, "other");
+    await recordExtractFailure(db, { kind: "client", id: "pg-ccc" }, a1.sequence, a2.sequence, "other");
+    const row = (await streaksDue(db)).find((r) => r.conversation_id === "pg-ccc")!;
+    await setConversationExtractThrough(db, { kind: "client", id: "pg-ccc" }, a2.sequence);
+    const before = await prunableEvents(db, 0);
+    await markQuarantined(db, row);
+    const after = await prunableEvents(db, 0);
+    // Only Alex's two lines become protected; Robin's line inside the range stays prunable.
+    expect(before.events - after.events).toBe(2);
+  });
 });

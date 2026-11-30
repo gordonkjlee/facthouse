@@ -417,11 +417,14 @@ export function createFactManager(
             `that have no vector for the working model. A result with ` +
             `facts_integrated: 0 can still have written vectors — read embedding ` +
             `(embedded, missing, error). Call get_stats for store-wide coverage.\n\n` +
-            `quarantine, when present, counts chunks extract skipped after they ` +
-            `failed in two consecutive runs that otherwise reached the model; their ` +
-            `lines are kept. Re-reading them is the user's choice on the command ` +
-            `line, not this tool: tell the user rather than calling consolidate ` +
-            `again for them.`,
+            `quarantine is present when extract holds chunks it skipped: a chunk ` +
+            `that failed in two consecutive runs while the model was otherwise ` +
+            `answering is skipped so its conversation carries on, and its lines ` +
+            `are kept. newly_quarantined is skipped this run; retried and cleared ` +
+            `count a retry the user ran; chunks and lines are what is still held. ` +
+            `When chunks is above 0, tell the user those lines are not in memory ` +
+            `yet and that re-reading them is their choice on the command line; ` +
+            `do not call consolidate again for them.`,
           {
             all: z
               .boolean()
@@ -498,7 +501,13 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
   extraction_degraded: boolean;
   examined_through: number;
   embedding: ReturnType<typeof mcpEmbeddingField>;
-  quarantine: { quarantined: number; cleared: number; chunks: number; lines: number } | null;
+  quarantine: {
+    newly_quarantined: number;
+    retried: number;
+    cleared: number;
+    chunks: number;
+    lines: number;
+  } | null;
   budget_stop: {
     stopped: true;
     provider: string;
@@ -536,7 +545,15 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     extraction_degraded: result.extractionDegraded === true,
     examined_through: result.examinedThrough,
     embedding: mcpEmbeddingField(result),
-    quarantine: result.quarantine ?? null,
+    quarantine: result.quarantine
+      ? {
+          newly_quarantined: result.quarantine.newlyQuarantined,
+          retried: result.quarantine.retried,
+          cleared: result.quarantine.cleared,
+          chunks: result.quarantine.chunks,
+          lines: result.quarantine.lines,
+        }
+      : null,
     budget_stop: result.budgetStop
       ? {
           stopped: true,

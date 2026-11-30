@@ -820,6 +820,15 @@ function nameFixtureSource(dir: string, homeName: string, sessionId: string) {
 }
 
 describe.skipIf(!runnable)("cli entry — consolidate steps", () => {
+  it("--retry-quarantine without the extract step is refused before any work", () => {
+    const dir = path.join(root, "retry-refused");
+    const r = run(["consolidate", "--retry-quarantine", "-i", "--data", dir]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/--retry-quarantine .*needs the extract step/);
+    // Refused before the store was opened.
+    expect(existsSync(path.join(dir, "memory.db"))).toBe(false);
+  });
+
   it("--copy is a no-op when sources is empty", () => {
     const dir = path.join(root, "copy-empty");
     run(["init", dir]);
