@@ -45,14 +45,14 @@ export interface KnowledgeStats {
   checks?: { confirmed: number; denied: number; corrections: number };
   /**
    * The session-start briefing: its approximate size (characters / 4) against
-   * `briefing.max_tokens` (0 = off), and how many key facts it shows of the
-   * current facts stored.
+   * `briefing.max_tokens` (0 = off), and how many facts it shows (key facts
+   * first, by importance) of the current facts stored.
    */
   briefing?: {
     max_tokens: number;
     tokens_estimate: number;
-    key_facts_shown: number;
-    key_facts_total: number;
+    facts_shown: number;
+    facts_total: number;
   };
   entities: number;
   domains: number;
@@ -262,8 +262,8 @@ async function briefingStats(
   return {
     max_tokens: maxTokens,
     tokens_estimate: maxTokens === 0 ? 0 : estimateTokens(composed.text),
-    key_facts_shown: composed.keyShown,
-    key_facts_total: composed.keyTotal,
+    facts_shown: composed.keyShown,
+    facts_total: composed.keyTotal,
   };
 }
 

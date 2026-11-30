@@ -309,7 +309,7 @@ export function formatStats(stats: KnowledgeStats): string {
     lines.push(
       b.max_tokens === 0
         ? `  Briefing        off`
-        : `  Briefing        ~${b.tokens_estimate} of ${b.max_tokens} tokens (${b.key_facts_shown} of ${b.key_facts_total} key facts)`,
+        : `  Briefing        ~${b.tokens_estimate} of ${b.max_tokens} tokens (${b.facts_shown} of ${b.facts_total} facts)`,
     );
   }
 

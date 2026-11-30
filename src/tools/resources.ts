@@ -179,7 +179,9 @@ export function registerResources(
     {
       title: "Key facts",
       description:
-        "The most important facts this store holds, ranked by importance, under a size budget — the fastest cue-less way to see what matters here.",
+        briefingTokens > 0
+          ? "The most important facts this store holds, ranked by importance, under a size budget — the fastest cue-less way to see what matters here."
+          : "Off for this store (briefing.max_tokens is 0). Use search_knowledge.",
       mimeType: "text/markdown",
     },
     async (uri) => {
@@ -198,7 +200,9 @@ export function registerResources(
     {
       title: "Memory briefing",
       description:
-        "The most important things this store knows right now, under a size budget: its key facts, open threads, the last consolidation, and recent knowledge. Read this first — it is the fastest way to load context at the start of a session. Facts marked (hedge) or (ask first) say how to use them.",
+        briefingTokens > 0
+          ? "The most important things this store knows right now, under a size budget: its key facts, open threads, the last consolidation, and recent knowledge. Read this first — it is the fastest way to load context at the start of a session. A fact marked (hedge) or (ask) says how to use it, with its id for check_fact."
+          : "Off for this store (briefing.max_tokens is 0). Use search_knowledge.",
       mimeType: "text/markdown",
     },
     async (uri) => {

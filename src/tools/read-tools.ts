@@ -2,6 +2,7 @@
  * Read tools — search and retrieve integrated knowledge.
  */
 
+import { ASSERT_AS_RULE } from "./assert-rule.js";
 import type { Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -44,12 +45,8 @@ export function registerReadTools(
   // -----------------------------------------------------------------
   // search_knowledge
   // -----------------------------------------------------------------
-  // One definition of how to use assert_as, shared by every tool that
-  // returns facts.
-  const ASSERT_AS_RULE =
-    `state means say it plainly; hedge means present it as something you were ` +
-    `told or believe ("I think…"); ask means check with the user before relying ` +
-    `on it, once per conversation, then report their answer with check_fact.`;
+  // How to use assert_as: one definition (assert-rule.ts), shared with the
+  // briefing's legend.
   const ASSERT_AS_GUIDE =
     `Each result also carries assert_as: ${ASSERT_AS_RULE} fact.confidence scores ` +
     `the evidence behind the fact; it is not a probability that it is true, and ` +
@@ -345,8 +342,9 @@ export function registerReadTools(
       `\`facts.rejected\` counts facts the user denied. Each appears only when ` +
       `non-zero.\n\n` +
       `\`briefing\` is the session-start briefing's estimated size against its ` +
-      `budget (max_tokens; 0 means it is off) and how many key facts it shows ` +
-      `of those stored. The rest are reached by search.\n\n` +
+      `budget (max_tokens; 0 means it is off), and how many facts it shows ` +
+      `(facts_shown) of the current facts stored (facts_total). The rest are ` +
+      `reached by search.\n\n` +
       `\`intelligence\` is billed consolidation spend (calls, tokens, elapsed), ` +
       `broken down by stage and provider for the last 24 hours, all time, and ` +
       `the last few runs. Embeddings are not this number — they are a separate ` +

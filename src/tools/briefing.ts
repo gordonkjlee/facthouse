@@ -1,24 +1,28 @@
 /**
  * The session-start briefing: a budgeted, honest bootstrap.
  *
- * A conversation starts with no cue, so search (which is cue-driven) cannot
- * help with the first reply. The briefing is the cue-less floor: what the
- * assistant must know before it answers — the store's most important facts,
- * unresolved conflicts, the last consolidation, what changed recently. All
- * else is for retrieval, cued by the conversation. Loading more at the start
- * costs tokens in every conversation and crowds the window the work needs.
+ * Search only retrieves what the conversation's cues evoke: a question about
+ * dinner does not evoke a stored shellfish allergy, because recall depends on
+ * the cue overlapping how the fact was encoded. The briefing is the
+ * cue-independent floor: the facts that should shape replies whatever the
+ * cues are — the store's most important facts, unresolved conflicts, the last
+ * consolidation, what changed recently. Everything else is for cued search.
+ * The limit is capacity: what is loaded at the start costs tokens in every
+ * conversation and competes with the work for the context window.
  *
  * So the briefing is:
  * - bounded by one approximate token budget (`briefing.max_tokens`);
- * - filled in a fixed priority order, lower sections dropped before higher
- *   ones are cut;
- * - honest about what it left out ("N more key facts are stored");
+ * - filled in order: key facts first, up to 60% of the budget; then open
+ *   threads, the last consolidation and recent knowledge, each started only
+ *   if its heading and first item fit;
+ * - honest about what it left out ("N more facts are stored");
  * - actionable: a fact the assistant should hedge or check says so;
  * - stable: the same store yields the same text, so client prompt caching
  *   works.
  *
- * Tokens are estimated as characters / 4. That is approximate and
- * model-agnostic on purpose: no tokenizer dependency.
+ * Tokens are estimated as characters / 4, a Latin-script estimate: CJK and
+ * other scripts run at fewer characters per token, so the real count can be
+ * higher. Approximate and model-agnostic on purpose: no tokenizer dependency.
  */
 
 import type { Db } from "../db/connection.js";
@@ -28,6 +32,7 @@ import { getLatestSummarised } from "../db/consolidations.js";
 import { keyFacts } from "../search/key-facts.js";
 import { assertAs } from "../intelligence/credence.js";
 import { BRIEFING_HEADING } from "../identity.js";
+import { ASSERT_AS_RULE } from "./assert-rule.js";
 
 /** Shipped default for `briefing.max_tokens`. */
 export const DEFAULT_BRIEFING_TOKENS = 1200;
@@ -60,26 +65,31 @@ const CURRENT = currencyClause().sql;
 let invalidBudgetNoticeShown = false;
 
 /**
- * The budget a store asked for. 0 is off; an integer from MIN to MAX is the
- * budget; anything else falls back to the default with a one-time notice,
- * the same way a malformed config file falls back.
+ * The budget a store asked for. 0 is off. A number outside 200–16,000 is
+ * clamped to the nearest end (and rounded), so the store gets as close to
+ * what it asked as the range allows: asking for 100 gives 200, not the
+ * default. Anything that is not a number keeps the default. Either case says
+ * so once on stderr.
  */
 export function resolveBriefingTokens(value: unknown): number {
   if (value === undefined || value === null) return DEFAULT_BRIEFING_TOKENS;
-  const ok =
-    typeof value === "number" &&
-    Number.isInteger(value) &&
-    (value === 0 || (value >= MIN_BRIEFING_TOKENS && value <= MAX_BRIEFING_TOKENS));
-  if (ok) return value as number;
-  if (!invalidBudgetNoticeShown) {
-    invalidBudgetNoticeShown = true;
-    console.error(
-      `[facthouse] config.json: briefing.max_tokens must be 0 (off) or a whole ` +
-        `number from ${MIN_BRIEFING_TOKENS} to ${MAX_BRIEFING_TOKENS}. Using ` +
-        `${DEFAULT_BRIEFING_TOKENS}.`,
-    );
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  if (!Number.isFinite(n) || n < 0) {
+    noticeOnce(`is not a number of tokens; using ${DEFAULT_BRIEFING_TOKENS}`);
+    return DEFAULT_BRIEFING_TOKENS;
   }
-  return DEFAULT_BRIEFING_TOKENS;
+  if (n === 0) return 0;
+  const clamped = Math.min(MAX_BRIEFING_TOKENS, Math.max(MIN_BRIEFING_TOKENS, Math.round(n)));
+  if (clamped !== n) {
+    noticeOnce(`must be 0 (off) or a whole number from ${MIN_BRIEFING_TOKENS} to ${MAX_BRIEFING_TOKENS}; using ${clamped}`);
+  }
+  return clamped;
+}
+
+function noticeOnce(detail: string): void {
+  if (invalidBudgetNoticeShown) return;
+  invalidBudgetNoticeShown = true;
+  console.error(`[facthouse] config.json: briefing.max_tokens ${detail}.`);
 }
 
 /** Estimated tokens for a piece of text. */
@@ -89,19 +99,32 @@ export function estimateTokens(text: string): number {
 
 function clip(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1).trimEnd()}…`;
+  if (flat.length <= max) return flat;
+  // By code point, so a character outside the BMP is never split in half.
+  const points = Array.from(flat);
+  let out = "";
+  for (const p of points) {
+    if (out.length + p.length > max - 1) break;
+    out += p;
+  }
+  return `${out.trimEnd()}…`;
 }
 
-/** A fact as a bullet, with how to use it when that is not "state". */
-export function factBullet(f: Pick<Fact, "content" | "confidence">): string {
+/**
+ * A fact as a bullet. A fact that is not "state" carries its assert_as word
+ * and its id, so a client can check it and report the answer with
+ * check_fact. Firm facts stay bare: the common case costs nothing.
+ */
+export function factBullet(f: Pick<Fact, "id" | "content" | "confidence">): string {
   const band = assertAs(f.confidence);
-  const marker = band === "hedge" ? " (hedge)" : band === "ask" ? " (ask first)" : "";
+  const marker = band === "state" ? "" : ` (${band}; id ${f.id})`;
   return `- ${clip(f.content, ITEM_MAX_CHARS)}${marker}`;
 }
 
+/** Shown only when a marked fact is shown. The rule is the one search uses. */
 const LEGEND =
-  "(hedge) means present it as something you were told; (ask first) means " +
-  "check with the user before relying on it.";
+  `A fact marked (hedge) or (ask) says how to use it: ${ASSERT_AS_RULE} ` +
+  `Use the id shown with the fact.`;
 
 async function countCurrent(db: Db): Promise<number> {
   const row = (await db
@@ -138,6 +161,11 @@ class Budget {
   /** Add even when over the limit: used only for the first key fact. */
   force(text: string): void {
     this.parts.push(text);
+    this.used += text.length + 1;
+  }
+  /** Put text right after the first part (the heading); room was reserved. */
+  insertAfterHeading(text: string): void {
+    this.parts.splice(1, 0, text);
     this.used += text.length + 1;
   }
   get text(): string {
@@ -185,15 +213,23 @@ export async function composeBriefing(
   const recent = await recentFacts(db);
   const last = await getLatestSummarised(db);
 
-  const anyMarker = [...pool, ...recent].some((f) => assertAs(f.confidence) !== "state");
+  // Room for the legend is reserved when any candidate could be marked; the
+  // legend itself is printed only if a marked fact is actually shown.
+  const mayMark = [...pool, ...recent].some((f) => assertAs(f.confidence) !== "state");
+  const legendText = `\n${LEGEND}`;
   const footerFor = (n: number) =>
-    `\n${n} more key ${n === 1 ? "fact is" : "facts are"} stored; search for them when a topic comes up.`;
+    `\n${n} more ${n === 1 ? "fact is" : "facts are"} stored; search for them when a topic comes up.`;
   // Reserve room for the footer so it always fits.
   const reserve = footerFor(keyTotal).length + 1;
 
-  const out = new Budget(limit - reserve);
+  const out = new Budget(limit - reserve - (mayMark ? legendText.length + 1 : 0));
   out.force(BRIEFING_HEADING);
-  if (anyMarker) out.add(`\n${LEGEND}`);
+  let marked = false;
+  const bullet = (f: Fact): string => {
+    const line = factBullet(f);
+    if (assertAs(f.confidence) !== "state") marked = true;
+    return line;
+  };
 
   // 1. Key facts, up to their share. The first is always shown.
   const shown = new Set<string>();
@@ -201,20 +237,27 @@ export async function composeBriefing(
   const keyLimit = Math.floor(limit * KEY_FACTS_SHARE);
   let keyChars = 0;
   for (const fact of pool) {
-    const line = factBullet(fact);
+    const line = bullet(fact);
     if (shown.size === 0) out.force(line);
     else if (keyChars + line.length + 1 > keyLimit || !out.add(line)) break;
     keyChars += line.length + 1;
     shown.add(fact.id);
   }
 
-  // 2. Open threads.
-  const threads = (last?.open_threads ?? []).slice(0, THREADS_MAX);
+  // 2. Open threads (conflicts first, as consolidation stores them).
+  const allThreads = last?.open_threads ?? [];
+  const threads = allThreads.slice(0, THREADS_MAX);
   if (threads.length) {
     const first = `- ${clip(threads[0]!, ITEM_MAX_CHARS)}`;
     if (out.fits(`\n## Open threads\n\n${first}`)) {
       out.add("\n## Open threads\n");
-      for (const t of threads) if (!out.add(`- ${clip(t, ITEM_MAX_CHARS)}`)) break;
+      let n = 0;
+      for (const t of threads) {
+        if (!out.add(`- ${clip(t, ITEM_MAX_CHARS)}`)) break;
+        n += 1;
+      }
+      const more = allThreads.length - n;
+      if (more > 0) out.add(`- +${more} more open ${more === 1 ? "thread" : "threads"}`);
     }
   }
 
@@ -235,11 +278,14 @@ export async function composeBriefing(
     if (out.fits(`\n## Recent knowledge\n\n${first}`)) {
       out.add("\n## Recent knowledge\n");
       for (const fact of fresh) {
-        if (!out.add(factBullet(fact))) break;
+        const line = factBullet(fact);
+        if (!out.add(line)) break;
+        bullet(fact);
       }
     }
   }
 
+  if (marked) out.insertAfterHeading(legendText);
   let text = out.text;
   const left = keyTotal - shown.size;
   if (left > 0) text += footerFor(left).slice(1) + "\n";
@@ -263,7 +309,7 @@ export async function composeProfile(
   if (total === 0) return `# Key facts\n\n${await emptyNextStep()}\n`;
   const pool = await keyFacts(db, Math.min(1000, Math.ceil(limit / 40) + 1));
   const footer = (n: number) =>
-    `\n${n} more key ${n === 1 ? "fact is" : "facts are"} stored; search for them when a topic comes up.`;
+    `\n${n} more ${n === 1 ? "fact is" : "facts are"} stored; search for them when a topic comes up.`;
   const out = new Budget(limit - footer(total).length - 1);
   out.force("# Key facts\n");
   let shown = 0;

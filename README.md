@@ -101,12 +101,12 @@ Cursor consumes tools but not resources until a later adapter exists — `search
 
 Resources are context a client can load without a tool call. Whether they load on their own depends on the client: many attach a resource only when you choose it, and Cursor, Windsurf and Grok never fetch resources. The reliable path is `get_session_context`, which the server asks every client to call at the start of a conversation.
 
-- `memory://briefing` — The session-start briefing: the store's key facts, open threads, the last consolidation (dated) and recent knowledge, under one size budget. A fact to hedge or check first is marked `(hedge)` or `(ask first)`, and the last line says how many key facts were left for search.
+- `memory://briefing` — The session-start briefing: the store's key facts, open threads, the last consolidation (dated) and recent knowledge, under one size budget. A fact to hedge or check first is marked `(hedge)` or `(ask)` with its id, so the answer can be reported with `check_fact`; the last line says how many facts were left for search.
 - `memory://profile` — Key facts only, most important first, under twice the briefing budget.
 
 Both are read-only views over the same database the tools query. No second profile schema.
 
-The budget is `briefing.max_tokens` in `config.json`: about 1,200 tokens by default (estimated as characters / 4). Set a whole number from 200 to 16,000 to resize it, or `0` to turn the briefing off — the server then stops asking for a session-start call, and memory is reached through `search_knowledge`. `facthouse stats` shows the briefing's size against the budget.
+The budget is `briefing.max_tokens` in `config.json`: about 1,200 tokens by default (estimated as characters / 4, a Latin-script estimate; other scripts use more tokens per character). Set a number from 200 to 16,000 to resize it (values outside are clamped to that range), or `0` to turn the briefing off — the server then stops asking for a session-start call, and memory is reached through `search_knowledge`. `facthouse stats` shows the briefing's size against the budget.
 
 ### Tools
 
