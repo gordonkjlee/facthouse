@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.39.0](https://github.com/gordonkjlee/facthouse/compare/v0.38.0...v0.39.0) (2026-11-30)
+
+
+### Features
+
+* **intelligence:** make integrate safe to repeat ([#352](https://github.com/gordonkjlee/facthouse/issues/352)) ([9221914](https://github.com/gordonkjlee/facthouse/commit/9221914635ad89dba92e48a0979ff155eb00005b))
+
 ## [0.38.0](https://github.com/gordonkjlee/facthouse/compare/v0.37.0...v0.38.0) (2026-11-30)
 
 
