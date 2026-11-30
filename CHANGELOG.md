@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.42.0](https://github.com/gordonkjlee/facthouse/compare/v0.41.1...v0.42.0) (2026-11-30)
+
+
+### Features
+
+* **mcp:** keep the session-start briefing inside a token budget ([#360](https://github.com/gordonkjlee/facthouse/issues/360)) ([ee4d8ed](https://github.com/gordonkjlee/facthouse/commit/ee4d8ed616537dbb9ffc52650f8efa36bc6cc2d1))
+
 ## [0.41.1](https://github.com/gordonkjlee/facthouse/compare/v0.41.0...v0.41.1) (2026-11-30)
 
 
