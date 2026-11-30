@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.0](https://github.com/gordonkjlee/facthouse/compare/v0.39.0...v0.40.0) (2026-11-30)
+
+
+### Features
+
+* **intelligence:** derive confidence from evidence and tell clients how to use it ([#354](https://github.com/gordonkjlee/facthouse/issues/354)) ([6159b6e](https://github.com/gordonkjlee/facthouse/commit/6159b6e4ee0691e8462f6b8c630176122fde259a))
+
 ## [0.39.0](https://github.com/gordonkjlee/facthouse/compare/v0.38.0...v0.39.0) (2026-11-30)
 
 
