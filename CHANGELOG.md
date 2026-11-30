@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.0](https://github.com/gordonkjlee/facthouse/compare/v0.40.0...v0.41.0) (2026-11-30)
+
+
+### Features
+
+* **intelligence:** record the user's answer on checked facts and tell corrections from changes ([#356](https://github.com/gordonkjlee/facthouse/issues/356)) ([addada2](https://github.com/gordonkjlee/facthouse/commit/addada2a5a32f1b5e197a3e1ef33c294f3cbc7bf))
+
 ## [0.40.0](https://github.com/gordonkjlee/facthouse/compare/v0.39.0...v0.40.0) (2026-11-30)
 
 
