@@ -197,6 +197,53 @@ function suite(name: string, open: () => Promise<Db>) {
       expect((await getFact(db, a))!.confidence).toBeCloseTo(confirmed.fact.confidence);
     });
 
+    it("ends a dispute when consolidation supersedes one side", async () => {
+      const a = await relayedFact("Robin's team sits on floor two");
+      const b = await relayedFact("Robin's team sits on floor three");
+      const session = await createSession(db, { source_tool: "test", project: null });
+      const candidate = await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Robin's team sits on floor three",
+      });
+      await insertFactRelation(db, {
+        consolidationId: "run-0",
+        factId: b,
+        relatedFactId: a,
+        sessionFactId: candidate!.id,
+        kind: "kept_alongside",
+        contextVerdict: "not_comparable",
+        factProject: null,
+        candidateProject: null,
+        basis: "uncertain",
+        reason: "could not tell",
+        decidedBy: null,
+      });
+      await recomputeConfidence(db, [a, b]);
+      expect((await getFact(db, a))!.confidence).toBeLessThan(ROUTE_PRIOR.relayed);
+
+      // A later run supersedes b: the dispute ends for a, which is rescored.
+      await db.prepare(`UPDATE session_facts SET consolidation_id = 'run-0'`).run();
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Robin's team moved to floor four",
+        source_origin: "explicit",
+      });
+      const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+      const provider = {
+        ...base,
+        detectSupersession: async () => ({
+          existingFactId: b,
+          reason: "moved",
+          basis: "change" as const,
+          source_quality: "heuristic" as const,
+        }),
+      };
+      const run = await consolidate(db, provider, undefined, null, integrateOnly);
+      expect(run.supersessions).toBe(1);
+      expect((await getFact(db, b))!.status).toBe("superseded");
+      expect((await getFact(db, a))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
+    });
+
     it("ends a dispute when one side is retired, for the side that remains", async () => {
       const a = await relayedFact("Robin works from Leeds");
       const b = await relayedFact("Robin works from York");
@@ -251,7 +298,7 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(row.basis).toBe("correction");
       expect((await checkCounts(db)).corrections).toBe(1);
       const text = formatStats(await getStats(db));
-      expect(text).toContain("Corrected       1 fact replaced because it was wrong");
+      expect(text).toContain("Corrected       1 replacement read as a correction");
       expect(text).not.toContain("Checked");
     });
 

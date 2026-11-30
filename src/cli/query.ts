@@ -296,7 +296,8 @@ export function formatStats(stats: KnowledgeStats): string {
     }
     if (c.corrections > 0) {
       lines.push(
-        `  Corrected       ${c.corrections} ${c.corrections === 1 ? "fact" : "facts"} replaced because ${c.corrections === 1 ? "it was" : "they were"} wrong`,
+        // The provider's reading of why a fact was replaced, not the user's answer.
+        `  Corrected       ${c.corrections} ${c.corrections === 1 ? "replacement" : "replacements"} read as ${c.corrections === 1 ? "a correction" : "corrections"}`,
       );
     }
   }
