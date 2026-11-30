@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { CHARS_PER_TOKEN, DEFAULT_BRIEFING_TOKENS } from "../../src/tools/briefing.js";
 import type { Db } from "../../src/db/connection.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
@@ -179,7 +180,7 @@ describe("memory://profile", () => {
 
 describe("memory://briefing", () => {
   it("says so plainly when nothing is known", async () => {
-    expect(await buildBriefing(db)).toContain("No knowledge captured yet");
+    expect(await buildBriefing(db)).toContain("Nothing captured yet");
   });
 
   it("assembles profile, narrative, open threads and recent knowledge", async () => {
@@ -195,8 +196,12 @@ describe("memory://briefing", () => {
     expect(md).toContain("Learned about coffee.");
     expect(md).toContain("## Open threads");
     expect(md).toContain("Confirm meeting times");
-    expect(md).toContain("## Recent knowledge");
-    expect(md).toContain("**preferences/food** — Prefers dark roast");
+    expect(md).toContain("Prefers dark roast");
+    // Every fact is already a key fact here, so Recent knowledge repeats
+    // nothing and is left out.
+    expect(md).not.toContain("## Recent knowledge");
+    // The summary is dated, so the assistant can judge how current it is.
+    expect(md).toContain("## Last consolidation (2026-01-01)");
   });
 
   it("uses the last narrative, not a newer summary-less run", async () => {
@@ -213,13 +218,13 @@ describe("memory://briefing", () => {
     expect(md).not.toContain("## Open threads");
   });
 
-  it("stays within its ~100 line budget even with a lot of knowledge", async () => {
+  it("stays within its token budget even with a lot of knowledge", async () => {
     for (let i = 0; i < 60; i++) await fact(`Profile detail ${i}`, "profile", null, 0.5);
     for (let i = 0; i < 60; i++) await fact(`Preference ${i}`, "preferences", "food", 0.5);
     await consolidation("c1", "A summary.", Array.from({ length: 20 }, (_, i) => `Thread ${i}`), "2026-01-01T00:00:00Z");
 
-    const lines = (await buildBriefing(db)).split("\n").length;
-    expect(lines).toBeLessThanOrEqual(100);
+    const md = await buildBriefing(db);
+    expect(md.length).toBeLessThanOrEqual(DEFAULT_BRIEFING_TOKENS * CHARS_PER_TOKEN);
   });
 
   it("exposes the URIs the spec names", () => {
@@ -227,7 +232,7 @@ describe("memory://briefing", () => {
     expect(BRIEFING_URI).toBe("memory://briefing");
   });
 
-  it("names reclaimable raw events when the prune rule matches", async () => {
+  it("leaves housekeeping out: reclaimable raw events belong to get_stats", async () => {
     bindDiskBudget(db, { bytes: 1024 * 1024 * 1024 * 1024, keepPerSession: 0 });
     const session = await createSession(db, { source_tool: "test", project: null });
     await insertEvent(db, {
@@ -238,8 +243,8 @@ describe("memory://briefing", () => {
     });
     await advanceExtractMarksToCurrentMax(db);
     const md = await buildBriefing(db);
-    expect(md).toMatch(/raw events/);
-    expect(md).toContain("facthouse prune");
+    expect(md).not.toMatch(/raw events/);
+    expect(md).not.toContain("facthouse prune");
   });
 });
 

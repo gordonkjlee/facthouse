@@ -99,12 +99,14 @@ Works with any MCP-compatible tool. Default store: `~/.facthouse`. A different p
 
 Cursor consumes tools but not resources until a later adapter exists — `search_knowledge` and `get_entity` still work there; call `get_session_context` at session start.
 
-Resources are context the client loads **automatically** — no tool call. Tools only help if the assistant remembers to reach for them; resources are simply present.
+Resources are context a client can load without a tool call. Whether they load on their own depends on the client: many attach a resource only when you choose it, and Cursor, Windsurf and Grok never fetch resources. The reliable path is `get_session_context`, which the server asks every client to call at the start of a conversation.
 
-- `memory://briefing` — Everything worth knowing right now: profile, what was learned in the last consolidation, open threads, and recent knowledge. Markdown, kept to roughly a screenful.
-- `memory://profile` — Core identity facts, most important first.
+- `memory://briefing` — The session-start briefing: the store's key facts, open threads, the last consolidation (dated) and recent knowledge, under one size budget. A fact to hedge or check first is marked `(hedge)` or `(ask)` with its id, so the answer can be reported with `check_fact`; the last line says how many facts were left for search.
+- `memory://profile` — Key facts only, most important first, under twice the briefing budget.
 
-Both are read-only views over the same database the tools query. Clients that never load resources (Cursor, Windsurf, Grok) get the same briefing by calling `get_session_context` at the start of a conversation. No second profile schema.
+Both are read-only views over the same database the tools query. No second profile schema.
+
+The budget is `briefing.max_tokens` in `config.json`: about 1,200 tokens by default (estimated as characters / 4, a Latin-script estimate; other scripts use more tokens per character). Set a number from 200 to 16,000 to resize it (values outside are clamped to that range), or `0` to turn the briefing off — the server then stops asking for a session-start call, and memory is reached through `search_knowledge`. `facthouse stats` shows the briefing's size against the budget.
 
 ### Tools
 
@@ -537,7 +539,7 @@ Clients with no copy adapter still rely on `log_event` / `capture_fact` until th
 
 | Hook point | When | What to call | Why |
 |---|---|---|---|
-| Session start | Conversation begins | `memory://profile` (automatic), `search_knowledge` | The assistant knows who you are from message one |
+| Session start | Conversation begins | `get_session_context` (or the `memory://briefing` resource) | The assistant starts with the store's key facts, within the briefing budget |
 | Correction | A durable fact is missing from the store | `capture_fact` | Optional; Claude Code conversations are already in `session_events` via copy |
 | Pre-response search | Before generating a reply | `search_knowledge`, `get_context` | Responses informed by stored knowledge |
 | Pre-compaction | Before context window compression | `facthouse notify compaction` | The server copies new lines, extracts, integrates |
@@ -554,7 +556,7 @@ Create `.claude/rules/facthouse.md` in your project (or `~/.claude/rules/facthou
 
 - Conversations are copied from the named Claude Code source (first backfill: `facthouse consolidate` on the CLI)
 - Do not install record hooks on this store — both write the same rows.
-- Identity context loads automatically from the `memory://profile` resource — no tool call needed
+- At the start of a conversation, call `get_session_context` (the briefing) unless the `memory://briefing` resource is already loaded
 - Before answering questions this store might already know, call `search_knowledge`
 - Call `capture_fact` only to correct or add something that is not in the transcript
 - When the conversation is getting long, call `consolidate` (or rely on PreCompact `facthouse notify compaction`)
@@ -585,7 +587,7 @@ Facthouse memory is available. Follow the server's instructions (call `get_sessi
 
 The installable Cursor and Claude Code plugin is `plugins/facthouse`. It ships this same rule.
 
-Cursor and Windsurf consume tools but not resources, so `memory://profile` will not load on its own there. Cursor conversations themselves are copied with `kind: "cursor"` (JSONL under `~/.cursor/projects/`, not the SQLite composer store).
+Cursor and Windsurf consume tools but not resources, so the briefing reaches them through `get_session_context`. Cursor conversations themselves are copied with `kind: "cursor"` (JSONL under `~/.cursor/projects/`, not the SQLite composer store).
 
 Grok Build conversations are copied with `kind: "grok"`: `chat_history.jsonl` under `~/.grok/sessions/` (or `GROK_HOME`), not `updates.jsonl`. Reasoning, system lines, injected reminders and sub-agent runs (sessions a parent lists under its `subagents/`) are skipped.
 

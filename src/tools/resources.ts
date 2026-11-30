@@ -23,13 +23,8 @@ import {
   UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Db } from "../db/connection.js";
-import type { Fact } from "../types/data.js";
-import { structuredSearch } from "../search/index.js";
-import { getLatestSummarised } from "../db/consolidations.js";
-import { keyFacts } from "../search/key-facts.js";
-import { formatDiskBudget } from "../db/disk-budget.js";
-import { getStats } from "../db/stats.js";
 import { unexaminedEventCount } from "../db/extract-watermarks.js";
+import { composeBriefing, composeProfile, DEFAULT_BRIEFING_TOKENS } from "./briefing.js";
 import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 
 // The URI keeps its historical name so existing subscribers do not break; the
@@ -52,28 +47,39 @@ export const SESSION_BOOTSTRAP_INSTRUCTIONS =
   "same working briefing the resource would have injected. Tools-only clients never " +
   "fetch resources.";
 
-/** Tool description for get_session_context. Lead is SESSION_BOOTSTRAP_INSTRUCTIONS. */
-export function sessionContextDescription(): string {
-  return (
-    SESSION_BOOTSTRAP_INSTRUCTIONS +
-    "\n\nAlso returns facts captured in this session that have not been " +
-    "consolidated yet. Call it before re-capturing a fact you may have already " +
-    "stored this session."
-  );
+/**
+ * When a store turns the briefing off (`briefing.max_tokens` 0) there is no
+ * session-start call to ask for: memory is reached by search.
+ */
+export const SEARCH_ONLY_INSTRUCTIONS =
+  "Facthouse memory is available through its tools. Call search_knowledge " +
+  "before answering questions that might benefit from what this store knows.";
+
+/** MCP initialize instructions: the bootstrap call when the briefing is on. */
+export function sessionInstructions(briefingTokens: number): string {
+  return briefingTokens > 0 ? SESSION_BOOTSTRAP_INSTRUCTIONS : SEARCH_ONLY_INSTRUCTIONS;
 }
 
-/** Keep the briefing near the ~100 line budget it is specified to fit in. */
-const KEY_FACTS_LIMIT = 15;
-const RECENT_LIMIT = 20;
-const THREADS_LIMIT = 5;
+const SESSION_FACTS_NOTE =
+  "returns facts captured in this session that have not been consolidated " +
+  "yet. Call it before re-capturing a fact you may have already stored this " +
+  "session.";
+
+/**
+ * Tool description for get_session_context. When the briefing is on, the lead
+ * is SESSION_BOOTSTRAP_INSTRUCTIONS; when it is off, only the session facts.
+ */
+export function sessionContextDescription(
+  briefingTokens: number = DEFAULT_BRIEFING_TOKENS,
+): string {
+  return briefingTokens > 0
+    ? `${SESSION_BOOTSTRAP_INSTRUCTIONS}\n\nAlso ${SESSION_FACTS_NOTE}`
+    : `The session-start briefing is off for this store. This tool ${SESSION_FACTS_NOTE}`;
+}
 
 // ---------------------------------------------------------------------------
 // Content
 // ---------------------------------------------------------------------------
-
-function bullet(f: Fact): string {
-  return `- ${f.content}`;
-}
 
 async function pendingEventCount(db: Db): Promise<number> {
   return unexaminedEventCount(db);
@@ -115,74 +121,24 @@ async function emptyStoreNextStep(db: Db): Promise<string> {
   );
 }
 
-/** `memory://profile` — the store's most important facts as markdown. */
-export async function buildProfile(db: Db): Promise<string> {
-  const facts = await keyFacts(db, 200);
-  if (facts.length === 0) {
-    return `# Key facts\n\n${await emptyStoreNextStep(db)}\n`;
-  }
-  return `# Key facts\n\n${facts.map(bullet).join("\n")}\n`;
+/** `memory://profile` — the store's most important facts, under the budget. */
+export async function buildProfile(
+  db: Db,
+  maxTokens: number = DEFAULT_BRIEFING_TOKENS,
+): Promise<string> {
+  return composeProfile(db, maxTokens, () => emptyStoreNextStep(db));
 }
 
 /**
- * `memory://briefing` — the store's key facts, the last consolidation's
- * narrative, open threads, and recent changes. The one view an assistant should
- * read at the start of a session.
+ * `memory://briefing` — key facts, open threads, the last consolidation and
+ * recent knowledge, under one token budget (src/tools/briefing.ts). The one
+ * view an assistant should read at the start of a session.
  */
-export async function buildBriefing(db: Db): Promise<string> {
-  const parts: string[] = ["# Facthouse Briefing"];
-
-  const key = await keyFacts(db, KEY_FACTS_LIMIT);
-  parts.push(
-    "\n## Key facts\n",
-    key.length
-      ? key.map(bullet).join("\n")
-      : await emptyStoreNextStep(db),
-  );
-
-  // The narrative comes from the last run that actually produced one: a run
-  // records its row before the summary exists, and no-op runs never get one.
-  const last = await getLatestSummarised(db);
-  if (last?.summary) {
-    parts.push(`\n## Last consolidation\n`, last.summary);
-  }
-
-  const threads = (last?.open_threads ?? []).slice(0, THREADS_LIMIT);
-  if (threads.length) {
-    parts.push(
-      "\n## Open threads\n",
-      threads.map((t) => `- ${t}`).join("\n"),
-    );
-  }
-
-  // No domain filter -> most recently integrated facts across every domain.
-  const recent = await structuredSearch(db, { limit: RECENT_LIMIT });
-  if (recent.length) {
-    parts.push(
-      "\n## Recent knowledge\n",
-      recent
-        .map((f) => {
-          const scope = f.subdomain ? `${f.domain}/${f.subdomain}` : f.domain;
-          return `- **${scope}** — ${f.content}`;
-        })
-        .join("\n"),
-    );
-  }
-
-  if (!key.length && !last?.summary && !recent.length) {
-    parts.push(
-      "\nNo knowledge captured yet. Facts appear here once they have been captured and consolidated.",
-    );
-  }
-
-  const reclaim = (await getStats(db)).events.reclaimable;
-  if (reclaim.events > 0) {
-    parts.push(
-      `\n${reclaim.events} raw events (${formatDiskBudget(reclaim.bytes)} of content) can be reclaimed with \`facthouse prune\`.`,
-    );
-  }
-
-  return parts.join("\n") + "\n";
+export async function buildBriefing(
+  db: Db,
+  maxTokens: number = DEFAULT_BRIEFING_TOKENS,
+): Promise<string> {
+  return (await composeBriefing(db, maxTokens, () => emptyStoreNextStep(db))).text;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +169,7 @@ export function registerResources(
   server: McpServer,
   db: Db,
   beforeRead?: () => Promise<void>,
+  briefingTokens: number = DEFAULT_BRIEFING_TOKENS,
 ): ResourceNotifier {
   const subscribed = new Set<string>();
 
@@ -222,14 +179,16 @@ export function registerResources(
     {
       title: "Key facts",
       description:
-        "The most important facts this store holds, ranked by importance — the fastest cue-less way to see what matters here. Loaded automatically; no tool call needed.",
+        briefingTokens > 0
+          ? "The most important facts this store holds, ranked by importance, under a size budget — the fastest cue-less way to see what matters here."
+          : "Off for this store (briefing.max_tokens is 0). Use search_knowledge.",
       mimeType: "text/markdown",
     },
     async (uri) => {
       await beforeRead?.();
       return {
         contents: [
-          { uri: uri.href, mimeType: "text/markdown", text: await buildProfile(db) },
+          { uri: uri.href, mimeType: "text/markdown", text: await buildProfile(db, briefingTokens) },
         ],
       };
     },
@@ -241,14 +200,16 @@ export function registerResources(
     {
       title: "Memory briefing",
       description:
-        "The most important things this store knows right now: its key facts, what was learned in the last consolidation, open threads, and recent knowledge. Read this first — it is the fastest way to load context at the start of a session.",
+        briefingTokens > 0
+          ? "The most important things this store knows right now, under a size budget: its key facts, open threads, the last consolidation, and recent knowledge. Read this first — it is the fastest way to load context at the start of a session. A fact marked (hedge) or (ask) says how to use it, with its id for check_fact."
+          : "Off for this store (briefing.max_tokens is 0). Use search_knowledge.",
       mimeType: "text/markdown",
     },
     async (uri) => {
       await beforeRead?.();
       return {
         contents: [
-          { uri: uri.href, mimeType: "text/markdown", text: await buildBriefing(db) },
+          { uri: uri.href, mimeType: "text/markdown", text: await buildBriefing(db, briefingTokens) },
         ],
       };
     },

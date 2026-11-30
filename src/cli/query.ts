@@ -304,6 +304,14 @@ export function formatStats(stats: KnowledgeStats): string {
   lines.push(`  Entities        ${stats.entities}`);
   lines.push(`  Domains         ${stats.domains}`);
   lines.push(`  Consolidations  ${stats.consolidations}`);
+  if (stats.briefing) {
+    const b = stats.briefing;
+    lines.push(
+      b.max_tokens === 0
+        ? `  Briefing        off`
+        : `  Briefing        ~${b.tokens_estimate} of ${b.max_tokens} tokens (${b.facts_shown} of ${b.facts_total} facts)`,
+    );
+  }
 
   if (stats.domain_distribution.length) {
     lines.push("", "  By domain");

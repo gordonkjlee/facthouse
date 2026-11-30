@@ -70,6 +70,8 @@ export interface FactManager {
 
 export interface FactManagerOpts {
   autoLinkEvents?: number;
+  /** The session-start briefing budget (0 = off). Resolved from config. */
+  briefingTokens?: number;
   intelligence?: IntelligenceProvider;
   /** Null when semantic search is off — the shipped default. */
   embedding?: EmbeddingProvider | null;
@@ -435,7 +437,7 @@ export function createFactManager(
       // ---------------------------------------------------------------
       server.tool(
         "get_session_context",
-        sessionContextDescription(),
+        sessionContextDescription(opts?.briefingTokens),
         {
           session_id: z
             .string()
@@ -457,7 +459,7 @@ export function createFactManager(
                     args.session_id ??
                     sessionManager.getActiveSession()?.id ??
                     null,
-                  briefing: await buildBriefing(db),
+                  briefing: await buildBriefing(db, opts?.briefingTokens),
                   count: facts.length,
                   facts: facts.map((f) => ({
                     id: f.id,

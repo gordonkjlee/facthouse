@@ -10,6 +10,7 @@ import path from "node:path";
 import type { Db } from "../../src/db/connection.js";
 import {
   SESSION_BOOTSTRAP_INSTRUCTIONS,
+  sessionInstructions,
   sessionContextDescription,
   buildBriefing,
 } from "../../src/tools/resources.js";
@@ -41,7 +42,14 @@ describe("SESSION_BOOTSTRAP_INSTRUCTIONS", () => {
 
   it("is the lead of get_session_context and the MCP initialize text", () => {
     expect(sessionContextDescription()).toContain(SESSION_BOOTSTRAP_INSTRUCTIONS);
-    expect(src("server.ts")).toMatch(/SESSION_BOOTSTRAP_INSTRUCTIONS/);
+    // The initialize text is the bootstrap instruction while the briefing is
+    // on (the default), and a search-only line when a store turns it off.
+    expect(src("server.ts")).toMatch(/sessionInstructions\(briefingTokens\)/);
+    expect(sessionInstructions(1200)).toBe(SESSION_BOOTSTRAP_INSTRUCTIONS);
+    expect(sessionInstructions(0)).not.toMatch(/get_session_context/);
+    expect(sessionInstructions(0)).toMatch(/search_knowledge/);
+    expect(sessionContextDescription(0)).not.toContain(SESSION_BOOTSTRAP_INSTRUCTIONS);
+    expect(sessionContextDescription(0)).toMatch(/briefing is off/);
     expect(src("tools/fact-manager.ts")).toMatch(/sessionContextDescription/);
     expect(src("server.ts")).not.toMatch(/At the start of every conversation, before answering/);
     expect(src("tools/fact-manager.ts")).not.toMatch(
