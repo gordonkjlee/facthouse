@@ -200,6 +200,9 @@ export function formatConsolidate(r: ConsolidationResult): string {
   lines.push(`  Lines copied       ${r.eventsCopied}`);
   lines.push(`  Candidates in      ${r.factsIn}`);
   lines.push(`  Facts integrated   ${r.factsIntegrated}`);
+  if (r.recoveredClaims) {
+    lines.push(`  Recovered          ${r.recoveredClaims} fact(s) from an interrupted run`);
+  }
   if (r.factsRejected > 0) lines.push(`  Rejected           ${r.factsRejected}`);
   lines.push(
     `  Entities           ${r.entitiesCreated} created, ${r.entitiesLinked} linked`,

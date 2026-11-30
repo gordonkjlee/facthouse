@@ -486,6 +486,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
   supersessions: number;
   kept_alongside: number;
   corroborations: number;
+  recovered_claims: number;
   reasons: Array<{
     kind: ConsolidationResult["relations"][number]["kind"];
     fact_id: string;
@@ -530,6 +531,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     supersessions: result.supersessions,
     kept_alongside: result.keptAlongside,
     corroborations: result.corroborations,
+    recovered_claims: result.recoveredClaims ?? 0,
     reasons: result.relations.slice(0, MCP_RELATION_CAP).map((row) => ({
       kind: row.kind,
       fact_id: row.fact_id,
