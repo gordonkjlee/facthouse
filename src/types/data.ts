@@ -65,12 +65,27 @@ export const CONTEXT_VERDICTS = ["same", "different", "not_comparable"] as const
 export type ContextVerdict = (typeof CONTEXT_VERDICTS)[number];
 
 /**
- * Why a supersession was proposed. `update` is a change to one specific
- * thing. `coexists` means both statements can hold. `uncertain` means the
- * provider could not tell those apart.
+ * Why a supersession was proposed.
+ * - `correction`: the old statement was wrong ("Robyn, not Robin").
+ * - `change`: it was true and stopped being true ("moved from York to Bath").
+ * - `update`: replaced, cause unknown. What the heuristic says, and what every
+ *   row written before the split means.
+ * - `coexists`: both statements can hold in their own setting.
+ * - `uncertain`: the provider could not tell a replacement from a contextual
+ *   truth.
+ * Correction vs change is the label a later reliability model would learn
+ * from; nothing reads it as one yet.
  */
-export const SUPERSESSION_BASES = ["update", "coexists", "uncertain"] as const;
+export const SUPERSESSION_BASES = ["update", "correction", "change", "coexists", "uncertain"] as const;
 export type SupersessionBasis = (typeof SUPERSESSION_BASES)[number];
+
+/** What a model provider is asked to return: never the cause-unknown `update`. */
+export const PROVIDER_SUPERSESSION_BASES = ["correction", "change", "coexists", "uncertain"] as const;
+
+/** Bases that replace the old fact. */
+export function isReplacementBasis(basis: SupersessionBasis | null | undefined): boolean {
+  return basis === "update" || basis === "correction" || basis === "change";
+}
 
 /**
  * A recorded supersession decision. The row is evidence of what was decided;
@@ -372,11 +387,9 @@ export interface PendingFact {
   /** Suggested domain, not a routing decision — consolidation may disagree. */
   domain_hint: string | null;
   /**
-   * The caller's stated confidence, or the configured default applied at
-   * capture. Nullable because the column is — nothing guarantees a value until
-   * consolidation scores it properly. Treat it as the assistant's own estimate,
-   * not a corroborated score: nothing has yet checked it against what is
-   * already known.
+   * The hedge a caller or extract gave, or null when none was given. Not an
+   * evidence score: a pending fact has not been scored yet, and once it is,
+   * this value can only lower its score.
    */
   confidence: number | null;
   created_at: string;

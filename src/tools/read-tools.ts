@@ -47,7 +47,7 @@ export function registerReadTools(
   const ASSERT_AS_RULE =
     `state means say it plainly; hedge means present it as something you were ` +
     `told or believe ("I think…"); ask means check with the user before relying ` +
-    `on it, once per conversation.`;
+    `on it, once per conversation, then report their answer with check_fact.`;
   const ASSERT_AS_GUIDE =
     `Each result also carries assert_as: ${ASSERT_AS_RULE} fact.confidence scores ` +
     `the evidence behind the fact; it is not a probability that it is true, and ` +
@@ -248,8 +248,8 @@ export function registerReadTools(
       `person, project or system, catching up on a subject, or answering an ` +
       `open-ended question about any of them.\n\n` +
       `Prefer search_knowledge when you want one fact fast; prefer this when ` +
-      `missing a connection would make your answer wrong. Every fact carries ` +
-      `assert_as: ${ASSERT_AS_RULE}`,
+      `missing a connection would make your answer wrong. Every search result ` +
+      `and every connected fact carries assert_as: ${ASSERT_AS_RULE}`,
     {
       topic: z
         .string()
@@ -337,6 +337,11 @@ export function registerReadTools(
       `same chunks consolidate's quarantine reports. Mention it to the user: ` +
       `those lines are kept but not in memory yet, and re-reading them is ` +
       `their choice on the command line.\n\n` +
+      `\`checks\` counts the user's latest answer per fact through check_fact ` +
+      `(confirmed, denied), plus supersessions the provider recorded as ` +
+      `corrections (its reading of a replacement, not the user's answer); ` +
+      `\`facts.rejected\` counts facts the user denied. Each appears only when ` +
+      `non-zero.\n\n` +
       `\`intelligence\` is billed consolidation spend (calls, tokens, elapsed), ` +
       `broken down by stage and provider for the last 24 hours, all time, and ` +
       `the last few runs. Embeddings are not this number — they are a separate ` +

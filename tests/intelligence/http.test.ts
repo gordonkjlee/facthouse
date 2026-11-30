@@ -624,7 +624,8 @@ describe("http detectSupersession", () => {
     expect(result?.source_quality).toBe("http");
     expect(prompt).toContain("named artefact");
     expect(prompt).toContain("a state that cannot hold twice");
-    expect(prompt).toContain('"update"');
+    expect(prompt).toContain('"correction"');
+    expect(prompt).toContain('"change"');
     expect(prompt).toContain('"coexists"');
     expect(prompt).toContain('"uncertain"');
     expect(prompt).toContain("c-dev-home");

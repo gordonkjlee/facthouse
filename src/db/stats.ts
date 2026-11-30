@@ -5,6 +5,7 @@
  * can never disagree about what the store contains.
  */
 
+import { checkCounts } from "./fact-checks.js";
 import type { Db } from "./connection.js";
 import { prunableEvents } from "./prune.js";
 import { getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.js";
@@ -31,7 +32,16 @@ export interface KnowledgeStats {
     active_latest: number;
     /** Every fact ever recorded, including superseded ones (history is kept). */
     total: number;
+    /** Facts the user said were wrong (check_fact denied). Present only when any. */
+    rejected?: number;
   };
+  /**
+   * What the user said when a client checked facts with them (latest answer
+   * per fact), and supersessions recorded as corrections (the old statement
+   * was wrong). Labels only; nothing is learned from them yet. Present only
+   * when any exist.
+   */
+  checks?: { confirmed: number; denied: number; corrections: number };
   entities: number;
   domains: number;
   consolidations: number;
@@ -119,6 +129,20 @@ async function count(db: Db, sql: string): Promise<number> {
   return row?.count ?? 0;
 }
 
+/** `facts.rejected`, only when the user has rejected any. */
+async function rejectedField(db: Db): Promise<{ rejected?: number }> {
+  const n = await count(db, `SELECT COUNT(*) as count FROM facts WHERE status = 'rejected'`);
+  return n > 0 ? { rejected: n } : {};
+}
+
+/** `checks`, only when the user has checked a fact or a correction was recorded. */
+async function checksField(
+  db: Db,
+): Promise<{ checks?: { confirmed: number; denied: number; corrections: number } }> {
+  const c = await checkCounts(db);
+  return c.confirmed + c.denied + c.corrections > 0 ? { checks: c } : {};
+}
+
 /** `extract.quarantined`, only when something is held. */
 async function quarantineField(
   db: Db,
@@ -190,7 +214,9 @@ export async function getStats(
     facts: {
       active_latest: await count(db, `SELECT COUNT(*) as count FROM facts WHERE ${CURRENT}`),
       total: await count(db, `SELECT COUNT(*) as count FROM facts`),
+      ...(await rejectedField(db)),
     },
+    ...(await checksField(db)),
     entities: await count(db, `SELECT COUNT(*) as count FROM entities`),
     domains: await count(db, `SELECT COUNT(*) as count FROM domains`),
     consolidations: await count(db, `SELECT COUNT(*) as count FROM consolidations`),

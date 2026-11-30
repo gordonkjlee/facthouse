@@ -268,7 +268,8 @@ describe("sampling intelligence provider", () => {
     const call = (server.createMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(call.systemPrompt).toContain("named artefact");
     expect(call.systemPrompt).toContain("a state that cannot hold twice");
-    expect(call.systemPrompt).toContain('"update"');
+    expect(call.systemPrompt).toContain('"correction"');
+    expect(call.systemPrompt).toContain('"change"');
     expect(call.systemPrompt).toContain('"coexists"');
     expect(call.systemPrompt).toContain('"uncertain"');
     const payload = JSON.parse(call.messages[0].content.text) as {

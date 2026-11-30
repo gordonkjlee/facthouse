@@ -12,6 +12,7 @@
  * that invents facts nobody said.
  */
 
+import { isReplacementBasis } from "../types/data.js";
 import { randomUUID } from "node:crypto";
 import { withTransaction } from "../db/connection.js";
 import type { Db } from "../db/connection.js";
@@ -111,7 +112,7 @@ import {
   listEntityTypes,
 } from "../db/entities.js";
 import { isAboutTheUser } from "./subject.js";
-import { recomputeConfidence } from "./credence.js";
+import { recomputeAfterRetire, recomputeConfidence } from "./credence.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
 import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
@@ -1119,7 +1120,7 @@ export async function consolidate(
           basis === "coexists" ? false
           : basis === "uncertain" ? false
           : proposedVerdict !== "different" ? true
-          : basis === "update" ? true
+          : isReplacementBasis(basis) ? true
           : NEGATION_WORDS.test(item.content);
         const related = candidates.find((c) => c.id === proposedId);
         const reason = result.reason.trim() !== "" ? result.reason : "no reason returned";
@@ -1465,10 +1466,15 @@ export async function consolidate(
       // Confidence is derived from the evidence rows, never accumulated: a
       // paraphrase (enrich) adds a corroboration row, and the score is
       // recomputed from all rows, so a rerun cannot inflate it.
+      await recomputeAfterRetire(db, [...supersessionMap.values()]);
       await recomputeConfidence(db, [
         ...integratedFacts.map((f) => f.id),
         ...enrichments.map((e) => e.existingFactId),
-        ...relations.filter((r) => r.kind === "corroborated_by").map((r) => r.fact_id),
+        // Every fact a decision row names: corroboration raises it, an
+        // unsettled supersession (kept alongside, uncertain) lowers both sides.
+        ...relations.flatMap((r) =>
+          r.related_fact_id ? [r.fact_id, r.related_fact_id] : [r.fact_id],
+        ),
       ]);
 
       // Insert consolidation record

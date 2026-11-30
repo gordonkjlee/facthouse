@@ -42,19 +42,26 @@ export type ClaimRoute = keyof typeof ROUTE_PRIOR;
 
 /**
  * Log-odds added by each kind of evidence, counted once per kind.
- * Order matters more than the decimals: a local read, then a different
- * person in another conversation, then the user restating a claim someone
- * else made, then a different person in the same thread, then the same
- * speaker in another project, then a bare "yes". Echoes, repetition and
- * paraphrase add nothing (hearing it again is not new evidence).
+ * Order matters more than the decimals: a local read, then the user
+ * confirming it when checked (check_fact) or a different person in another
+ * conversation, then the user restating a claim someone else made, then a
+ * different person in the same thread, then the same speaker in another
+ * project, then a bare "yes". Echoes, repetition and paraphrase add nothing
+ * (hearing it again is not new evidence). An unsettled supersession
+ * (disputed) subtracts while both facts are current and the user has not
+ * confirmed this one.
  */
 export const EVIDENCE_WEIGHT = {
   local_observation: 1.5,
+  /** The user said "yes, that's right" when a client checked it (check_fact). */
+  user_confirmed: 1.0,
   other_person_elsewhere: 1.0,
   user_restates: 0.6,
   other_person_same_thread: 0.4,
   same_speaker_other_project: 0.25,
   assent: 0.2,
+  /** A supersession was proposed and the provider could not settle it. */
+  disputed: -0.3,
 } as const;
 export type EvidenceKind = keyof typeof EVIDENCE_WEIGHT;
 
@@ -91,7 +98,13 @@ const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
 /** The score. Pure: same input, same number. */
 export function evidenceScore(input: CredenceInput): number {
   let start: number = ROUTE_PRIOR[input.route];
-  if (input.given !== null && Number.isFinite(input.given)) {
+  // A hedge lowers the start, unless the user has since confirmed the fact:
+  // their word outranks a client's or extract's guess.
+  if (
+    input.given !== null &&
+    Number.isFinite(input.given) &&
+    !input.evidence.has("user_confirmed")
+  ) {
     start = Math.min(start, Math.max(0.01, input.given));
   }
   let x = logit(start);
@@ -183,19 +196,27 @@ async function isLocalReadResult(db: Db, row: BackingRow): Promise<boolean> {
     .prepare(
       `SELECT role, event_type, content FROM session_events
        WHERE ${column} = ? AND sequence < ?
-       ORDER BY sequence DESC LIMIT 16`,
+       ORDER BY sequence DESC LIMIT ${LOOK_BACK}`,
     )
     .all(conv, row.sequence)) as Array<{ role: string; event_type: string; content: string | null }>;
   let calls = 0;
+  let ended = prior.length < LOOK_BACK;
   for (const e of prior) {
     if (e.event_type === "tool_result") continue;
-    if (e.event_type !== "tool_call") break;
+    if (e.event_type !== "tool_call") {
+      ended = true;
+      break;
+    }
     const m = (e.content ?? "").match(/"name"\s*:\s*"([^"]+)"/);
     if (!m || !LOCAL_READ_TOOLS.has(m[1]!)) return false;
     calls += 1;
   }
-  return calls > 0;
+  // A run longer than the window may hide this result's own call: no credit.
+  return ended && calls > 0;
 }
+
+/** Lines read back when pairing a tool result with its calls. */
+const LOOK_BACK = 16;
 
 function isHuman(role: string | null): boolean {
   return role === "user";
@@ -287,10 +308,83 @@ export async function credenceInputFor(db: Db, factId: string): Promise<Credence
       (c.speaker != null && ownSpeaker != null && c.speaker !== ownSpeaker) ||
       (c.speaker_role != null && role != null && c.speaker_role !== role);
     if (differentPerson) evidence.add("other_person_elsewhere");
-    else if (c.context_verdict === "different") evidence.add("same_speaker_other_project");
+    // The same person, known on both sides, saying it in another project.
+    // Unknown on either side earns nothing: it may be one remark captured twice.
+    else if (
+      c.context_verdict === "different" &&
+      c.speaker_role != null &&
+      role != null
+    ) {
+      evidence.add("same_speaker_other_project");
+    }
+  }
+
+  const checked = (await db
+    .prepare(
+      `SELECT answer FROM fact_checks WHERE fact_id = ?
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+    )
+    .get(factId)) as { answer: string } | undefined;
+  if (checked?.answer === "confirmed") evidence.add("user_confirmed");
+
+  // Open only while both facts are still current, and settled by the user
+  // confirming this one.
+  if (!evidence.has("user_confirmed") && (await disputePartners(db, [factId])).length > 0) {
+    evidence.add("disputed");
   }
 
   return { route, given: givenValue(sf), evidence };
+}
+
+/**
+ * Current facts that share an unsettled supersession (kept alongside,
+ * basis uncertain) with any of these, both sides still current. When one
+ * side is retired or superseded, the other's dispute ends: recompute these.
+ */
+export async function disputePartners(db: Db, factIds: string[]): Promise<string[]> {
+  const out = new Set<string>();
+  for (const id of factIds) {
+    const rows = (await db
+      .prepare(
+        `SELECT CASE WHEN r.fact_id = ? THEN r.related_fact_id ELSE r.fact_id END AS other
+         FROM fact_relations r
+         JOIN facts a ON a.id = r.fact_id
+         JOIN facts b ON b.id = r.related_fact_id
+         WHERE r.kind = 'kept_alongside' AND r.basis = 'uncertain'
+           AND (r.fact_id = ? OR r.related_fact_id = ?)
+           AND a.status = 'active' AND a.is_latest = 1
+           AND b.status = 'active' AND b.is_latest = 1`,
+      )
+      .all(id, id, id)) as Array<{ other: string }>;
+    for (const r of rows) out.add(r.other);
+  }
+  return [...out];
+}
+
+/** Every fact an unsettled supersession ever paired with these (current or not). */
+async function anyDisputePartners(db: Db, factIds: string[]): Promise<string[]> {
+  const out = new Set<string>();
+  for (const id of factIds) {
+    const rows = (await db
+      .prepare(
+        `SELECT CASE WHEN fact_id = ? THEN related_fact_id ELSE fact_id END AS other
+         FROM fact_relations
+         WHERE kind = 'kept_alongside' AND basis = 'uncertain'
+           AND (fact_id = ? OR related_fact_id = ?)`,
+      )
+      .all(id, id, id)) as Array<{ other: string | null }>;
+    for (const r of rows) if (r.other) out.add(r.other);
+  }
+  return [...out];
+}
+
+/**
+ * After facts are retired or superseded: rescore the facts they were in an
+ * unsettled dispute with, whose dispute has now ended.
+ */
+export async function recomputeAfterRetire(db: Db, retiredIds: string[]): Promise<void> {
+  if (retiredIds.length === 0) return;
+  await recomputeConfidence(db, await anyDisputePartners(db, retiredIds));
 }
 
 /** Recompute and store the score for these facts. Idempotent. */

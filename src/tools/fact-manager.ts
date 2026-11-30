@@ -4,6 +4,8 @@
  * get_session_context (retrieves facts captured in the current session).
  */
 
+import { CHECK_ANSWERS, recordFactCheck } from "../db/fact-checks.js";
+import { assertAs } from "../intelligence/credence.js";
 import type { Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -100,6 +102,25 @@ export interface FactManagerOpts {
    */
   copy?: () => Promise<{ events_inserted: number }>;
 }
+
+/**
+ * When to call check_fact. The answer is a label the store keeps; a denial
+ * retires the fact (kept for history, no longer returned).
+ */
+export const CHECK_FACT_DESCRIPTION =
+  `Report the user's answer after you checked a fact with them. Call this ` +
+  `when a fact came back with assert_as ask, or any fact you checked with the ` +
+  `user, and when the user tells you unprompted that something you recalled ` +
+  `was never right.
+
+` +
+  `confirmed raises its confidence, usually to assert_as state. denied means ` +
+  `the user says it was never right: it is retired, kept in history but no ` +
+  `longer returned; if they gave the right version, also call capture_fact ` +
+  `with it. A fact that was right but has changed (they moved, changed job, ` +
+  `renamed something) is not denied: call capture_fact with the new version ` +
+  `and the old one is superseded with its history. unsure records the answer ` +
+  `and changes nothing. Report each check once.`;
 
 export function createFactManager(
   db: Db,
@@ -341,6 +362,58 @@ export function createFactManager(
                     session_id: fact.session_id,
                     content_hash: fact.content_hash,
                     duplicate: false,
+                  }),
+                },
+              ],
+            };
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : String(err);
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify({ error: message }) },
+              ],
+              isError: true,
+            };
+          }
+        },
+      );
+
+      // ---------------------------------------------------------------
+      // check_fact
+      // ---------------------------------------------------------------
+      server.tool(
+        "check_fact",
+        CHECK_FACT_DESCRIPTION,
+        {
+          fact_id: z.string().describe("The id of the fact you checked (fact.id from a result)"),
+          answer: z
+            .enum(CHECK_ANSWERS)
+            .describe(
+              "confirmed: the user said it is right. denied: the user said it " +
+                "was never right (not that it has changed). unsure: the user did " +
+                "not know.",
+            ),
+        },
+        async (args) => {
+          try {
+            await opts?.beforeRead?.();
+            const result = await recordFactCheck(db, {
+              factId: args.fact_id,
+              answer: args.answer,
+              sessionId: sessionManager.getActiveSession()?.id ?? null,
+              retireSystemTime: serverConfig?.temporal?.mode === "bitemporal",
+            });
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: JSON.stringify({
+                    fact_id: result.fact.id,
+                    answer: result.answer,
+                    retired: result.retired,
+                    status: result.fact.status,
+                    confidence: result.fact.confidence,
+                    assert_as: assertAs(result.fact.confidence),
                   }),
                 },
               ],

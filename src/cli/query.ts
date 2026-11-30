@@ -146,7 +146,7 @@ function formatPendingLines(p: PendingFact): string[] {
   const lines = [`  ${p.content}`];
   const meta: string[] = [];
   if (p.domain_hint) meta.push(p.domain_hint);
-  if (p.confidence != null) meta.push(`confidence ${p.confidence.toFixed(2)}`);
+  if (p.confidence != null) meta.push(`hedge ${p.confidence.toFixed(2)}`);
   if (meta.length > 0) lines.push(`    ${meta.join("  ·  ")}`);
   lines.push("");
   return lines;
@@ -280,9 +280,25 @@ export function formatStats(stats: KnowledgeStats): string {
   lines.push(`  Facts           ${stats.facts.active_latest} current`);
   // Superseded facts are kept deliberately — history is never deleted — so the
   // gap between these two is meaningful rather than noise.
-  const superseded = stats.facts.total - stats.facts.active_latest;
-  if (superseded > 0) {
-    lines.push(`                  ${stats.facts.total} total (${superseded} superseded)`);
+  const rejected = stats.facts.rejected ?? 0;
+  const superseded = stats.facts.total - stats.facts.active_latest - rejected;
+  if (superseded > 0 || rejected > 0) {
+    const parts = [
+      ...(superseded > 0 ? [`${superseded} superseded`] : []),
+      ...(rejected > 0 ? [`${rejected} rejected by you`] : []),
+    ];
+    lines.push(`                  ${stats.facts.total} total (${parts.join(", ")})`);
+  }
+  if (stats.checks) {
+    const c = stats.checks;
+    if (c.confirmed + c.denied > 0) {
+      lines.push(`  Checked         ${c.confirmed} confirmed, ${c.denied} denied by you`);
+    }
+    if (c.corrections > 0) {
+      lines.push(
+        `  Corrected       ${c.corrections} ${c.corrections === 1 ? "fact" : "facts"} replaced because ${c.corrections === 1 ? "it was" : "they were"} wrong`,
+      );
+    }
   }
   lines.push(`  Entities        ${stats.entities}`);
   lines.push(`  Domains         ${stats.domains}`);

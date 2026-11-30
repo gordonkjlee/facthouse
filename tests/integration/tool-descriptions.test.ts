@@ -104,6 +104,7 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
       expect(description, name).toContain("assert_as");
       expect(description, name).toMatch(/state means say it plainly/);
       expect(description, name).toMatch(/ask means check with the user/);
+      expect(description, name).toMatch(/report their answer with check_fact/);
     }
   });
 
