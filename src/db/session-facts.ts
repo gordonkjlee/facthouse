@@ -261,6 +261,40 @@ export async function claimForConsolidation(
   return Number(result.changes);
 }
 
+/**
+ * Release claims left by a run that never committed.
+ *
+ * Integrate writes its `consolidations` row in the same transaction as its
+ * facts, so a claim whose run has no row belongs to a run that died between
+ * claim and commit (the client quit, the machine slept and lost the lock).
+ * Nothing else would ever pick those session facts up. Caller must hold the
+ * consolidation lock. Returns the number released.
+ */
+export async function releaseStrandedClaims(
+  db: Db,
+  consolidationId: string,
+): Promise<number> {
+  const result = await db.prepare(
+    `UPDATE session_facts SET consolidation_id = NULL
+     WHERE consolidation_id IS NOT NULL AND consolidation_id <> ?
+       AND NOT EXISTS (
+         SELECT 1 FROM consolidations c WHERE c.id = session_facts.consolidation_id
+       )`,
+  ).run(consolidationId);
+  return Number(result.changes);
+}
+
+/** Count the session facts still claimed by a run. */
+export async function countClaimedFacts(
+  db: Db,
+  consolidationId: string,
+): Promise<number> {
+  const row = (await db
+    .prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id = ?`)
+    .get(consolidationId)) as { n: number | string | bigint } | undefined;
+  return Number(row?.n ?? 0);
+}
+
 /** Retrieve all session facts claimed by a specific consolidation run. */
 export async function getClaimedFacts(
   db: Db,

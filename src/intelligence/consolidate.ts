@@ -68,10 +68,11 @@ import { normaliseForDedup } from "./heuristic.js";
 import { attachBackingSources } from "./backing.js";
 import {
   claimForConsolidation,
+  countClaimedFacts,
   getClaimedFacts,
-  getUnconsolidatedFacts,
   insertSessionFact,
   linkFactSource,
+  releaseStrandedClaims,
   primaryEventForFact,
   speakerRoleOf,
   speakerNameOf,
@@ -91,6 +92,7 @@ import {
 import {
   insertFact,
   getFactsByDomain,
+  isFactActive,
   supersedeFact,
 } from "../db/facts.js";
 import { createSource } from "../db/sources.js";
@@ -263,6 +265,12 @@ export interface ConsolidationResult {
   /** User Ctrl+C / abort. Integrate did not claim, or was unclaimed. */
   aborted?: boolean;
   /**
+   * Session facts a run claimed and never committed (it was killed or lost
+   * the lock), released and integrated by this run. Absent when none, and on
+   * a skipped run (the facts are pending again, not integrated).
+   */
+  recoveredClaims?: number;
+  /**
    * Set when this run stopped because the token budget was reached after
    * work had already started. A normal finish: not `skipped`, not degraded.
    * Absent when the budget is unset, the run stayed under the cap, or the
@@ -430,7 +438,10 @@ export async function consolidate(
 
   let phaseDCommitted = false;
   let quarantineRun: Omit<ExtractQuarantineReport, "chunks" | "lines"> | null = null;
+  let recoveredClaims = 0;
   const finish = async (result: ConsolidationResult) => {
+    // A skipped run integrated nothing; its recovered facts are simply pending.
+    if (recoveredClaims > 0 && !result.skipped) result.recoveredClaims = recoveredClaims;
     if (quarantineRun) {
       const held = await quarantineCounts(db);
       if (
@@ -679,9 +690,16 @@ export async function consolidate(
     if (integrateNow) {
       throwIfAborted(caller.abort);
       // Last check before integrate. Once integrate starts it is not split.
-      if (!(await refreshLock(db, consolidationId))) return await skipLost();
-      caller.onIntegrateStart?.((await getUnconsolidatedFacts(db)).length);
-      await claimForConsolidation(db, consolidationId);
+      // Ownership, recovery and claim in one transaction: a run that slept
+      // between them must not release a live run's claims and take them.
+      // Recovery first, so a crashed run's claims are this run's work.
+      const claimed = await withTransaction(db, async () => {
+        if (!(await refreshLock(db, consolidationId))) return null;
+        recoveredClaims = await releaseStrandedClaims(db, consolidationId);
+        return await claimForConsolidation(db, consolidationId);
+      });
+      if (claimed === null) return await skipLost();
+      caller.onIntegrateStart?.(claimed);
     }
     const sessionFacts = integrateNow
       ? await getClaimedFacts(db, consolidationId)
@@ -1171,12 +1189,24 @@ export async function consolidate(
         }
       }
     }
-    const supersessionCount = supersessionMap.size;
+    let supersessionCount = supersessionMap.size;
+    // Targets another run replaced between this run's read and its write.
+    const staleSupersessions: Array<{ newContent: string; targetedContent: string }> = [];
 
     const integratedFacts: Fact[] = [];
 
     // Phase D: Write results in a transaction
     const writeResults = await withTransaction(db, async () => {
+      // Fence. Everything above was decided against a snapshot of K. If this
+      // run lost the lock, or another run took its claims, writing now would
+      // duplicate facts or fork a supersession chain. Checked first, inside
+      // the transaction, so the batch is written whole or not at all.
+      if (
+        !(await refreshLock(db, consolidationId)) ||
+        (await countClaimedFacts(db, consolidationId)) !== sessionFacts.length
+      ) {
+        throw new IntegrateLockLostError();
+      }
       let entitiesCreated = 0;
       let entitiesLinked = 0;
       const factIdBySessionFact = new Map<string, string>();
@@ -1203,7 +1233,24 @@ export async function consolidate(
           },
         });
 
-        const supersededId = supersessionMap.get(item.sessionFactId);
+        let supersededId = supersessionMap.get(item.sessionFactId);
+        if (supersededId && !(await isFactActive(db, supersededId))) {
+          // Only an active fact can be superseded. Keep the new fact as an
+          // independent one and say so, as for a supersede another candidate won.
+          staleSupersessions.push({
+            newContent: item.content,
+            targetedContent:
+              (await getDomainFacts(item.domain)).find((f) => f.id === supersededId)?.content ??
+              supersededId,
+          });
+          const at = pendingRelations.findIndex(
+            (r) => r.sessionFactId === item.sessionFactId && r.kind === "supersedes",
+          );
+          if (at >= 0) pendingRelations.splice(at, 1);
+          supersessionMap.delete(item.sessionFactId);
+          supersessionCount -= 1;
+          supersededId = undefined;
+        }
 
         // Capture context: prefer the LLM-derived hint over the explicit one.
         const captureContext =
@@ -1475,10 +1522,16 @@ export async function consolidate(
     await releaseLock(db, consolidationId);
 
     // Build open threads from summary + any dropped supersessions
-    const conflictMessages = droppedSupersessions.map(
-      (d) =>
-        `Conflict: "${d.newContent}" also targeted "${d.targetedContent}" for supersession but another candidate won. Integrated as an independent fact — review manually.`,
-    );
+    const conflictMessages = [
+      ...droppedSupersessions.map(
+        (d) =>
+          `Conflict: "${d.newContent}" also targeted "${d.targetedContent}" for supersession but another candidate won. Integrated as an independent fact — review manually.`,
+      ),
+      ...staleSupersessions.map(
+        (d) =>
+          `Conflict: "${d.newContent}" targeted "${d.targetedContent}" for supersession but it had already been superseded. Integrated as an independent fact — review manually.`,
+      ),
+    ];
 
     // Generate summaries (non-critical — don't lose a successful consolidation
     // on failure). One conversation updates the run row. Several conversations
@@ -1609,6 +1662,14 @@ export async function consolidate(
       ...(budgetStop ? { budgetStop } : {}),
     });
   } catch (err) {
+    if (err instanceof IntegrateLockLostError) {
+      // Phase D rolled back. Release only this run's own claims (any another
+      // run took carry its id, not ours) and report a skip, not a crash.
+      await db.prepare(
+        `UPDATE session_facts SET consolidation_id = NULL WHERE consolidation_id = ?`,
+      ).run(consolidationId);
+      return await finish(await skipLost());
+    }
     // Only unclaim if Phase D hasn't committed — otherwise the facts are
     // already integrated and unclaiming would cause re-processing on the next run.
     if (!phaseDCommitted) {
@@ -1653,6 +1714,14 @@ async function persistIntelligenceUsage(
 
 /** session_events row as SQLite returns it — metadata is still a JSON string. */
 type SessionEventRow = Omit<SessionEvent, "metadata"> & { metadata: string | null };
+
+/** Integrate's commit fence failed: the lease or the claims are no longer this run's. */
+class IntegrateLockLostError extends Error {
+  constructor() {
+    super(LOCK_LOST_REASON);
+    this.name = "IntegrateLockLostError";
+  }
+}
 
 function parseEventRow(row: SessionEventRow): SessionEvent {
   return {

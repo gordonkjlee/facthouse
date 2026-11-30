@@ -115,6 +115,22 @@ export function currencyClause(
   };
 }
 
+/** Thrown by supersedeFact when the target exists but is no longer active. */
+export class FactNotActiveError extends Error {
+  constructor(readonly factId: string) {
+    super(`Cannot supersede fact '${factId}': it is no longer active`);
+    this.name = "FactNotActiveError";
+  }
+}
+
+/** True when the fact exists and has not been superseded or rejected. */
+export async function isFactActive(db: Db, id: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 FROM facts WHERE id = ? AND status = 'active'`)
+    .get(id);
+  return row !== undefined && row !== null;
+}
+
 /** Insert a integrated fact. Returns the created Fact.
  *  valid_from defaults to now if not provided. Pass null explicitly for unknown validity start (e.g., historical imports). */
 export async function insertFact(db: Db, fact: NewFact): Promise<Fact> {
@@ -351,15 +367,19 @@ export async function supersedeFact(
           `UPDATE facts
            SET status = 'superseded', superseded_by = ?, is_latest = 0,
                valid_until = ?, system_retired_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND status = 'active'`,
         ).run(newId, now, now, oldId)
       : await db.prepare(
           `UPDATE facts
            SET status = 'superseded', superseded_by = ?, is_latest = 0, valid_until = ?
-           WHERE id = ?`,
+           WHERE id = ? AND status = 'active'`,
         ).run(newId, now, oldId);
 
     if (updated.changes === 0) {
+      // Only an active fact can be superseded. Re-superseding one would
+      // overwrite its superseded_by and leave two live successors.
+      const exists = await db.prepare(`SELECT 1 FROM facts WHERE id = ?`).get(oldId);
+      if (exists) throw new FactNotActiveError(oldId);
       throw new Error(`Cannot supersede fact '${oldId}': not found`);
     }
 
