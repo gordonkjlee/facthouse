@@ -24,6 +24,7 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const { LOCK_LOST_REASON } = await import("../../src/db/consolidation-lock.js");
 const { formatConsolidate } = await import("../../src/cli/query.js");
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
+const { pruneEvents } = await import("../../src/db/prune.js");
 const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
 
 const steps = { copy: false, extract: false, integrate: true } as const;
@@ -65,8 +66,26 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(formatConsolidate(result)).toContain(
         "Recovered          1 fact(s) from an interrupted run",
       );
-      expect(mcpConsolidatePayload(result).recovered_claims).toBe(1);
+      expect(mcpConsolidatePayload(result).facts_recovered).toBe(1);
 
+      const again = await consolidate(db, heuristic(), undefined, null, steps);
+      expect(again.recoveredClaims).toBeUndefined();
+      expect(await factContents(db)).toHaveLength(1);
+    });
+
+    it("keeps every run row that claimed facts through a prune", async () => {
+      await capture(db, "The user works at Acme");
+      const first = await consolidate(db, heuristic(), undefined, null, steps);
+      expect(first.factsIntegrated).toBe(1);
+      await pruneEvents(db, 0);
+      // A missing row would make the next run re-integrate these facts.
+      const orphaned = (await db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM session_facts sf WHERE sf.consolidation_id IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM consolidations c WHERE c.id = sf.consolidation_id)`,
+        )
+        .get()) as { n: number | string };
+      expect(Number(orphaned.n)).toBe(0);
       const again = await consolidate(db, heuristic(), undefined, null, steps);
       expect(again.recoveredClaims).toBeUndefined();
       expect(await factContents(db)).toHaveLength(1);
@@ -84,12 +103,14 @@ function suite(name: string, open: () => Promise<Db>) {
         "The user lives in Leeds",
         "The user works at Acme",
       ]);
-      expect(mcpConsolidatePayload(second).recovered_claims).toBe(0);
+      expect(mcpConsolidatePayload(second).facts_recovered).toBe(0);
       expect(formatConsolidate(second)).not.toContain("Recovered");
     });
 
     it("writes nothing when the lock is lost before commit, then integrates once", async () => {
       await capture(db, "The user prefers tea");
+      // A crashed run's claim: recovered by this run, then pending again.
+      expect(await claimForConsolidation(db, "dead-run")).toBe(1);
       const base = heuristic();
       const provider = {
         ...base,
@@ -104,6 +125,9 @@ function suite(name: string, open: () => Promise<Db>) {
       const lost = await consolidate(db, provider, undefined, null, steps);
       expect(lost.skipped).toBe(true);
       expect(lost.skipReason).toBe(LOCK_LOST_REASON);
+      // Skipped: nothing was integrated, so nothing is reported recovered.
+      expect(lost.recoveredClaims).toBeUndefined();
+      expect(mcpConsolidatePayload(lost).facts_recovered).toBe(0);
       expect(await factContents(db)).toEqual([]);
       const runs = (await db
         .prepare(`SELECT COUNT(*) AS n FROM consolidations`)
@@ -175,7 +199,7 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(result.skipped).toBe(false);
       expect(result.supersessions).toBe(0);
       expect(result.relations.some((r) => r.kind === "supersedes")).toBe(false);
-      expect(result.openThreads.join("\n")).toContain("it had already been replaced");
+      expect(result.openThreads.join("\n")).toContain("it had already been superseded");
 
       const oldRow = (await db
         .prepare(`SELECT status, superseded_by FROM facts WHERE id = ?`)

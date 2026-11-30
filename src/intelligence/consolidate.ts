@@ -70,7 +70,6 @@ import {
   claimForConsolidation,
   countClaimedFacts,
   getClaimedFacts,
-  getUnconsolidatedFacts,
   insertSessionFact,
   linkFactSource,
   releaseStrandedClaims,
@@ -266,9 +265,9 @@ export interface ConsolidationResult {
   /** User Ctrl+C / abort. Integrate did not claim, or was unclaimed. */
   aborted?: boolean;
   /**
-   * Session facts released from a run that claimed them and never committed
-   * (it was killed or lost the lock). They were integrated by this run unless
-   * it stopped first. Absent when none.
+   * Session facts a run claimed and never committed (it was killed or lost
+   * the lock), released and integrated by this run. Absent when none, and on
+   * a skipped run (the facts are pending again, not integrated).
    */
   recoveredClaims?: number;
   /**
@@ -441,7 +440,8 @@ export async function consolidate(
   let quarantineRun: Omit<ExtractQuarantineReport, "chunks" | "lines"> | null = null;
   let recoveredClaims = 0;
   const finish = async (result: ConsolidationResult) => {
-    if (recoveredClaims > 0) result.recoveredClaims = recoveredClaims;
+    // A skipped run integrated nothing; its recovered facts are simply pending.
+    if (recoveredClaims > 0 && !result.skipped) result.recoveredClaims = recoveredClaims;
     if (quarantineRun) {
       const held = await quarantineCounts(db);
       if (
@@ -690,11 +690,16 @@ export async function consolidate(
     if (integrateNow) {
       throwIfAborted(caller.abort);
       // Last check before integrate. Once integrate starts it is not split.
-      if (!(await refreshLock(db, consolidationId))) return await skipLost();
-      // Before counting: a crashed run's claims are pending work again.
-      recoveredClaims = await releaseStrandedClaims(db, consolidationId);
-      caller.onIntegrateStart?.((await getUnconsolidatedFacts(db)).length);
-      await claimForConsolidation(db, consolidationId);
+      // Ownership, recovery and claim in one transaction: a run that slept
+      // between them must not release a live run's claims and take them.
+      // Recovery first, so a crashed run's claims are this run's work.
+      const claimed = await withTransaction(db, async () => {
+        if (!(await refreshLock(db, consolidationId))) return null;
+        recoveredClaims = await releaseStrandedClaims(db, consolidationId);
+        return await claimForConsolidation(db, consolidationId);
+      });
+      if (claimed === null) return await skipLost();
+      caller.onIntegrateStart?.(claimed);
     }
     const sessionFacts = integrateNow
       ? await getClaimedFacts(db, consolidationId)
@@ -1524,7 +1529,7 @@ export async function consolidate(
       ),
       ...staleSupersessions.map(
         (d) =>
-          `Conflict: "${d.newContent}" targeted "${d.targetedContent}" for supersession but it had already been replaced. Integrated as an independent fact — review manually.`,
+          `Conflict: "${d.newContent}" targeted "${d.targetedContent}" for supersession but it had already been superseded. Integrated as an independent fact — review manually.`,
       ),
     ];
 
