@@ -443,6 +443,14 @@ export interface ServerConfig {
   inferences: InferencesConfig;
 
   /**
+   * The session-start briefing (`memory://briefing`, `get_session_context`).
+   * `max_tokens` is its approximate size budget (characters / 4): 0 turns it
+   * off, otherwise a whole number from 200 to 16,000. `memory://profile` gets
+   * twice the budget. See src/tools/briefing.ts.
+   */
+  briefing: { max_tokens: number };
+
+  /**
    * Named capture sources to copy into `session_events`. Default `[]` — copy
    * is off until the user names a source. Replaced (not merged) like every
    * other config array: a user-supplied list is the whole list.
@@ -509,6 +517,10 @@ export const DEFAULT_CONFIG: Omit<ServerConfig, "storage" | "temporal"> = {
   },
   inferences: {
     enabled: false,
+  },
+  briefing: {
+    // One definition: DEFAULT_BRIEFING_TOKENS in src/tools/briefing.ts.
+    max_tokens: 1200,
   },
   sources: [],
 };

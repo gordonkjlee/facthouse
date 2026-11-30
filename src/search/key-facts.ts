@@ -41,7 +41,7 @@ export async function keyFacts(db: Db, limit: number = 200): Promise<Fact[]> {
     .prepare(
       `SELECT * FROM facts
        WHERE ${CURRENT}
-       ORDER BY importance DESC, created_at DESC
+       ORDER BY importance DESC, created_at DESC, id DESC
        LIMIT ?`,
     )
     .all(limit)) as Array<Omit<Fact, "is_latest"> & { is_latest: number }>;

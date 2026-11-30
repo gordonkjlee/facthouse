@@ -7,6 +7,7 @@
  * consolidate; moments) is defined once in src/intelligence/steps.ts.
  */
 
+import { resolveBriefingTokens } from "../tools/briefing.js";
 import { parseArgs } from "node:util";
 import { createInterface } from "node:readline/promises";
 import { existsSync } from "node:fs";
@@ -720,8 +721,13 @@ async function runStatsCmd() {
   });
 
   const dataDir = resolveUserPath(values.data as string);
+  const config = loadConfig(dataDir);
   const stats = await withDb(dataDir, (db) =>
-    getStats(db, semanticIntentOf(loadConfig(dataDir).embedding)),
+    getStats(
+      db,
+      semanticIntentOf(config.embedding),
+      resolveBriefingTokens(config.briefing?.max_tokens),
+    ),
   );
   stats.listener = await isServerListening(dataDir);
   const payload = { ...stats, package_version: packageVersion() };

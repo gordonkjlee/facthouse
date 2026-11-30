@@ -28,7 +28,8 @@ import { createHeuristicProvider } from "./intelligence/heuristic.js";
 import { createIntelligenceProvider } from "./intelligence/provider.js";
 import { registerReadTools } from "./tools/read-tools.js";
 import { registerInferenceTools } from "./tools/inferences.js";
-import { registerResources, SESSION_BOOTSTRAP_INSTRUCTIONS } from "./tools/resources.js";
+import { registerResources, sessionInstructions } from "./tools/resources.js";
+import { resolveBriefingTokens } from "./tools/briefing.js";
 import { startScheduler, type Scheduler } from "./scheduler.js";
 import { loadShippedStoreConfig, ensureBitemporalSince } from "./config.js";
 import { startNotifyListener, type NotifyListener } from "./ipc/scheduler-ipc.js";
@@ -111,6 +112,10 @@ async function main() {
   // MCP Server
   // ---------------------------------------------------------------------------
 
+  // The session-start briefing's size budget. 0 turns it off, and then the
+  // initialize instructions stop asking for a session-start call.
+  const briefingTokens = resolveBriefingTokens(loadedConfig.briefing?.max_tokens);
+
   // `subscribe` must be declared here: registering a resource auto-registers
   // `resources: { listChanged: true }`, but not subscribe, and capabilities are
   // frozen once a transport is attached. Without it, clients can't ask to be told
@@ -124,7 +129,7 @@ async function main() {
       capabilities: { resources: { subscribe: true, listChanged: true } },
       // Tools-only clients never fetch memory://briefing. This is the session-start
       // result that tells them to call get_session_context instead — same briefing.
-      instructions: SESSION_BOOTSTRAP_INSTRUCTIONS,
+      instructions: sessionInstructions(briefingTokens),
     },
   );
 
@@ -188,7 +193,7 @@ async function main() {
   // Resources are automatically-loaded context (memory://briefing, memory://profile).
   // Registered before connect(), because registering one registers the resources
   // capability and capabilities are frozen once the transport attaches.
-  const resources = registerResources(server, database, beforeRead);
+  const resources = registerResources(server, database, beforeRead, briefingTokens);
 
   const factManager = createFactManager(database, sessionManager, {
     intelligence,
@@ -202,6 +207,7 @@ async function main() {
     // reads it, so the hardcoded default always won whatever a store set.
     autoLinkEvents: config.consolidation.auto_link_events,
     sources: config.sources,
+    briefingTokens,
     beforeRead,
     // The copy step of consolidate is this same heartbeat.
     copy: () => heartbeat.copyIfGrown({ force: true }),
@@ -230,6 +236,7 @@ async function main() {
     config.interlocutor,
     beforeRead,
     semanticIntent,
+    briefingTokens,
   );
 
   const sched = startScheduler({

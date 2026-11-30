@@ -5,6 +5,7 @@
  * can never disagree about what the store contains.
  */
 
+import { composeBriefing, DEFAULT_BRIEFING_TOKENS, estimateTokens } from "../tools/briefing.js";
 import { checkCounts } from "./fact-checks.js";
 import type { Db } from "./connection.js";
 import { prunableEvents } from "./prune.js";
@@ -42,6 +43,17 @@ export interface KnowledgeStats {
    * when any exist.
    */
   checks?: { confirmed: number; denied: number; corrections: number };
+  /**
+   * The session-start briefing: its approximate size (characters / 4) against
+   * `briefing.max_tokens` (0 = off), and how many key facts it shows of the
+   * current facts stored.
+   */
+  briefing?: {
+    max_tokens: number;
+    tokens_estimate: number;
+    key_facts_shown: number;
+    key_facts_total: number;
+  };
   entities: number;
   domains: number;
   consolidations: number;
@@ -155,6 +167,7 @@ async function quarantineField(
 export async function getStats(
   db: Db,
   intent?: SemanticIntent | null,
+  briefingTokens: number = DEFAULT_BRIEFING_TOKENS,
 ): Promise<KnowledgeStats> {
   const domainDistribution = (await db
     .prepare(
@@ -236,6 +249,21 @@ export async function getStats(
     ),
     intelligence: rollupRuns(await listIntelligenceRuns(db)),
     ...(await tokenBudgetStats(db)),
+    briefing: await briefingStats(db, briefingTokens),
+  };
+}
+
+/** The session-start briefing's size against its budget. */
+async function briefingStats(
+  db: Db,
+  maxTokens: number,
+): Promise<NonNullable<KnowledgeStats["briefing"]>> {
+  const composed = await composeBriefing(db, maxTokens, async () => "");
+  return {
+    max_tokens: maxTokens,
+    tokens_estimate: maxTokens === 0 ? 0 : estimateTokens(composed.text),
+    key_facts_shown: composed.keyShown,
+    key_facts_total: composed.keyTotal,
   };
 }
 
