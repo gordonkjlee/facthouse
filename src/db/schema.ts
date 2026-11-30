@@ -102,6 +102,9 @@ export async function applySchema(db: Db): Promise<void> {
   if (version < 26) {
     await applyV26(db);
   }
+  if (version < 27) {
+    await applyV27(db);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1111,4 +1114,28 @@ async function applyV26(db: Db): Promise<void> {
     );
   }
   await pragmaWrite(db, "user_version = 26");
+}
+
+/**
+ * v27: extract quarantine. A chunk that fails in two consecutive runs that
+ * otherwise reached the provider is skipped (its conversation continues) and
+ * kept here, so its lines are not pruned and an explicit retry can read them.
+ * Rows with `quarantined_at` NULL are a failure streak still being counted.
+ */
+async function applyV27(db: Db): Promise<void> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS extract_quarantine (
+      kind TEXT NOT NULL CHECK (kind IN ('client', 'mcp')),
+      conversation_id TEXT NOT NULL,
+      start_sequence INTEGER NOT NULL,
+      end_sequence INTEGER NOT NULL,
+      consecutive_runs INTEGER NOT NULL,
+      last_kind TEXT NOT NULL,
+      first_failed_at TEXT NOT NULL,
+      last_failed_at TEXT NOT NULL,
+      quarantined_at TEXT,
+      PRIMARY KEY (kind, conversation_id, start_sequence)
+    );
+  `);
+  await pragmaWrite(db, "user_version = 27");
 }

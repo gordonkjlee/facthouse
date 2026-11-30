@@ -416,7 +416,12 @@ export function createFactManager(
             `When meaning search is on, integrate also embeds currently-true facts ` +
             `that have no vector for the working model. A result with ` +
             `facts_integrated: 0 can still have written vectors — read embedding ` +
-            `(embedded, missing, error). Call get_stats for store-wide coverage.`,
+            `(embedded, missing, error). Call get_stats for store-wide coverage.\n\n` +
+            `quarantine, when present, counts chunks extract skipped after they ` +
+            `failed in two consecutive runs that otherwise reached the model; their ` +
+            `lines are kept. Re-reading them is the user's choice on the command ` +
+            `line, not this tool: tell the user rather than calling consolidate ` +
+            `again for them.`,
           {
             all: z
               .boolean()
@@ -493,6 +498,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
   extraction_degraded: boolean;
   examined_through: number;
   embedding: ReturnType<typeof mcpEmbeddingField>;
+  quarantine: { quarantined: number; cleared: number; chunks: number; lines: number } | null;
   budget_stop: {
     stopped: true;
     provider: string;
@@ -530,6 +536,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     extraction_degraded: result.extractionDegraded === true,
     examined_through: result.examinedThrough,
     embedding: mcpEmbeddingField(result),
+    quarantine: result.quarantine ?? null,
     budget_stop: result.budgetStop
       ? {
           stopped: true,

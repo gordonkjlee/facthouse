@@ -175,6 +175,16 @@ function formatEpisodeSlices(episodes: EpisodeSlice[]): string[] {
  * Human summary of one consolidate run. `--json` prints the result object
  * instead; this is what a person reads at the terminal.
  */
+/**
+ * One wording for held chunks on every CLI surface. A chunk is quarantined
+ * after it failed in two consecutive runs that otherwise reached the
+ * provider; its lines are kept, and the retry is the only thing that reads
+ * them again.
+ */
+export function quarantineLine(chunks: number, lines: number): string {
+  return `Quarantined        ${chunks} chunk(s), ${lines} line(s) kept — retry: facthouse consolidate --retry-quarantine`;
+}
+
 export function formatConsolidate(r: ConsolidationResult): string {
   const lines: string[] = ["", "Facthouse consolidate", ""];
   if (r.skipped) {
@@ -200,6 +210,12 @@ export function formatConsolidate(r: ConsolidationResult): string {
   }
   if (r.extractionDegraded) {
     lines.push(`  Extraction         degraded — see the message above`);
+  }
+  if (r.quarantine) {
+    const q = r.quarantine;
+    if (q.quarantined > 0) lines.push(`  Newly quarantined  ${q.quarantined} chunk(s)`);
+    if (q.cleared > 0) lines.push(`  Retried and read   ${q.cleared} chunk(s)`);
+    if (q.chunks > 0) lines.push(`  ${quarantineLine(q.chunks, q.lines)}`);
   }
   if (r.embedding) {
     const e = r.embedding;
@@ -327,6 +343,9 @@ export function formatStats(stats: KnowledgeStats): string {
   lines.push("", "  Extract");
   lines.push(`    watermark           ${stats.extract.watermark}`);
   lines.push(`    unextracted events  ${stats.extract.unextracted_events}`);
+  if (stats.extract.quarantined) {
+    lines.push(`    ${quarantineLine(stats.extract.quarantined.chunks, stats.extract.quarantined.lines)}`);
+  }
   lines.push(`    pending facts (I)   ${stats.pending_facts}`);
   if (typeof stats.listener === "boolean") {
     lines.push(

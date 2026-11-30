@@ -213,6 +213,7 @@ function usageText(): string {
     `  consolidate     Copy, extract, and integrate (spends model calls)`,
     `                  -c --copy  -e --extract  -i --integrate   run only these steps`,
     `                  -a --all   extract every remaining line   -l --limit N  oldest N`,
+    `                  --retry-quarantine  re-read chunks skipped after failing twice`,
     ``,
     `Read`,
     `  search <q>      Search integrated knowledge (--domain, --limit, --json)`,
@@ -835,11 +836,18 @@ async function runConsolidate() {
       integrate: { type: "boolean", default: false, short: "i" },
       all: { type: "boolean", default: false, short: "a" },
       limit: { type: "string", short: "l" },
+      "retry-quarantine": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     strict: true,
   });
   const dataDir = resolveUserPath(values.data as string);
+  const retryQuarantine = Boolean(values["retry-quarantine"]);
+  const steps = stepsFromFlags(values);
+  if (retryQuarantine && !steps.extract) {
+    console.error("--retry-quarantine re-extracts held lines, so it needs the extract step (drop -c / -i, or add -e).");
+    process.exit(1);
+  }
 
   // undefined → the default cap; null → no cap; a number → that many.
   let extractLimit: number | null | undefined = undefined;
@@ -868,8 +876,9 @@ async function runConsolidate() {
   process.on("SIGINT", onUserAbort);
   const progress = createTtyProgress({ json });
   try {
-    const result = await consolidateStore(dataDir, stepsFromFlags(values), {
+    const result = await consolidateStore(dataDir, steps, {
       extractLimit,
+      retryQuarantine,
       json,
       abort: abort.signal,
       fatal: false,
@@ -893,6 +902,8 @@ interface ConsolidateStoreOpts {
   extractLimit?: number | null;
   /** Init historic window. See ConsolidateCaller.extractSince. */
   extractSince?: Date;
+  /** Re-extract quarantined chunks first. See ConsolidateCaller.retryQuarantine. */
+  retryQuarantine?: boolean;
   progressTotal?: number;
   abort?: AbortSignal;
   /** Print the result object instead of the human summary. */
@@ -995,6 +1006,7 @@ export async function consolidateInProcess(
       copy: () => copySources(db, config.sources),
       extractLimit: opts.extractLimit,
       extractSince: opts.extractSince,
+      retryQuarantine: opts.retryQuarantine,
       abort: opts.abort,
       progressTotal: opts.progressTotal,
       onExtractProgress: opts.onExtractProgress,

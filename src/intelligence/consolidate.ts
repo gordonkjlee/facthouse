@@ -79,6 +79,16 @@ import {
 } from "../db/session-facts.js";
 import { type ConversationRef } from "../db/sessions.js";
 import {
+  clearPassedStreaks,
+  deleteQuarantineRow,
+  listQuarantined,
+  markQuarantined,
+  quarantineCounts,
+  recordExtractFailure,
+  streaksDue,
+  type QuarantineRef,
+} from "../db/extract-quarantine.js";
+import {
   insertFact,
   getFactsByDomain,
   supersedeFact,
@@ -181,6 +191,12 @@ export interface ConsolidateCaller {
    * Automatic consolidate does not set this.
    */
   extractSince?: Date;
+  /**
+   * Re-extract quarantined chunks before the normal walk (`consolidate
+   * --retry-quarantine`). A chunk that succeeds is written to I and its row
+   * cleared; one that fails again stays quarantined.
+   */
+  retryQuarantine?: boolean;
   abort?: AbortSignal;
   /** Override progress denominator (historic chosenCount). */
   progressTotal?: number;
@@ -265,6 +281,23 @@ export interface ConsolidationResult {
    * provider threw — facts are still committed; the missing rows are the queue.
    */
   embedding?: EmbedRunReport;
+  /**
+   * Set when extract ran and a chunk is, or was this run, quarantined: a
+   * chunk that failed in two consecutive runs that otherwise reached the
+   * provider. Its lines are kept in D (not pruned) for `--retry-quarantine`.
+   */
+  quarantine?: ExtractQuarantineReport;
+}
+
+export interface ExtractQuarantineReport {
+  /** Chunks skipped for the first time this run. */
+  quarantined: number;
+  /** Quarantined chunks a retry extracted and cleared this run. */
+  cleared: number;
+  /** Chunks quarantined after this run. */
+  chunks: number;
+  /** Lines those chunks hold. */
+  lines: number;
 }
 
 /** What the embed step did. Not a second coverage table — stats remains that. */
@@ -392,7 +425,14 @@ export async function consolidate(
   let prefixCommitted = false;
 
   let phaseDCommitted = false;
+  let quarantineRun: { quarantined: number; cleared: number } | null = null;
   const finish = async (result: ConsolidationResult) => {
+    if (quarantineRun) {
+      const held = await quarantineCounts(db);
+      if (held.chunks > 0 || quarantineRun.quarantined > 0 || quarantineRun.cleared > 0) {
+        result.quarantine = { ...quarantineRun, chunks: held.chunks, lines: held.lines };
+      }
+    }
     const usage = await persistIntelligenceUsage(
       db,
       intelligence,
@@ -581,7 +621,9 @@ export async function consolidate(
             }
           : undefined,
         () => refreshLock(db, consolidationId),
+        caller.retryQuarantine ?? false,
       );
+      quarantineRun = { quarantined: extracted.quarantined, cleared: extracted.cleared };
       extractionDegraded = extracted.degraded;
       extractPending = extracted.pending;
       prefixCommitted = extracted.prefixCommitted;
@@ -1703,6 +1745,25 @@ async function loadConversationEventsAfter(
   return rows.map(parseEventRow);
 }
 
+/** One conversation's lines in `[from, to]`, for a quarantine retry. */
+async function loadConversationEventsBetween(
+  db: Db,
+  ref: ConversationRef,
+  from: number,
+  to: number,
+): Promise<SessionEvent[]> {
+  const sql =
+    ref.kind === "client"
+      ? `SELECT * FROM session_events
+         WHERE sequence BETWEEN ? AND ? AND client_session_id = ?
+         ORDER BY sequence ASC`
+      : `SELECT * FROM session_events
+         WHERE sequence BETWEEN ? AND ? AND client_session_id IS NULL AND mcp_session_id = ?
+         ORDER BY sequence ASC`;
+  const rows = (await db.prepare(sql).all(from, to, ref.id)) as SessionEventRow[];
+  return rows.map(parseEventRow);
+}
+
 async function linkExtractedFactToEvents(
   db: Db,
   sessionFactId: string,
@@ -1892,6 +1953,10 @@ type ExtractResult = {
   extractStopped: boolean;
   /** The lease was lost. Pending holds only batches already committed. */
   lockLost: boolean;
+  /** Chunks quarantined (skipped) at the start of this run. */
+  quarantined: number;
+  /** Quarantined chunks a retry cleared this run. */
+  cleared: number;
 };
 
 function truncateForPrompt(
@@ -2000,6 +2065,7 @@ async function extractFactsFromEvents(
   onModelChunk?: (lines: number, durationMs: number) => void,
   onTokenBudget?: () => Promise<TokenBudgetBreach | null>,
   ownsLock?: () => Promise<boolean>,
+  retryQuarantine = false,
 ): Promise<ExtractResult> {
   const empty: ExtractResult = {
     degraded: false,
@@ -2008,6 +2074,8 @@ async function extractFactsFromEvents(
     tokenBreach: null,
     extractStopped: false,
     lockLost: false,
+    quarantined: 0,
+    cleared: 0,
   };
   const workingMemorySize =
     config?.extraction?.working_memory_size ??
@@ -2025,8 +2093,113 @@ async function extractFactsFromEvents(
   const evidenceLimit = Math.min(EXTRACT_EVIDENCE_SLICE, workingMemorySize);
   const rereadLimit = Math.min(EXTRACT_REREAD_WINDOW, workingMemorySize);
 
+  const quarantineLeaseLost = async (): Promise<boolean> =>
+    !!ownsLock && !(await ownsLock());
+  // True once any extract call this run came back clean: the provider works,
+  // so a failure elsewhere in the run is about that chunk, not an outage.
+  let runSucceeded = false;
+  const retried: ExtractPending[] = [];
+  let cleared = 0;
+
+  if (retryQuarantine) {
+    const rows = await listQuarantined(db);
+    if (rows.length > 0) {
+      const retryVocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
+      const retryTypes = await listEntityTypes(db);
+      for (const row of rows) {
+        throwIfAborted(abort);
+        if (await quarantineLeaseLost()) {
+          return { ...empty, pending: retried, lockLost: true, cleared };
+        }
+        const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
+        const lines = await loadConversationEventsBetween(
+          db,
+          ref,
+          row.start_sequence,
+          row.end_sequence,
+        );
+        const eligible = lines.filter((e) =>
+          isEligibleEvent(e, eventTypes, roles, minContentLength),
+        );
+        const work = packEventsForExtract(
+          truncateForPrompt(eligible, maxContentLength),
+          batchSize,
+          maxContentLength,
+        );
+        const got: ExtractPending[] = [];
+        let ok = true;
+        while (work.length > 0) {
+          const chunk = work.shift()!;
+          const relatedFacts = await relatedFactsForExtract(db, chunk);
+          const outcome = await intelligence.extractFactsFromEvents(
+            chunk,
+            [],
+            null,
+            relatedFacts,
+            {
+              now: null,
+              referents: [],
+              segments: [],
+              relatedFacts,
+              vocabulary: retryVocabulary,
+              entityTypes: retryTypes,
+              abort,
+            },
+          );
+          throwIfAborted(abort);
+          if (outcome.aborted) throw new ConsolidateAbortError();
+          if (outcome.degraded && outcome.degradedKind === "overflow" && chunk.length > 1) {
+            const mid = Math.ceil(chunk.length / 2);
+            work.unshift(chunk.slice(0, mid), chunk.slice(mid));
+            continue;
+          }
+          if (outcome.degraded) {
+            ok = false;
+            break;
+          }
+          runSucceeded = true;
+          mergeChunk(got, {
+            group: { ref, events: [...chunk] },
+            facts: outcome.facts,
+            situation: null,
+            closedGist: null,
+          });
+        }
+        if (ok) {
+          await persistPending(db, got);
+          await deleteQuarantineRow(db, row);
+          retried.push(...got);
+          cleared += 1;
+        }
+      }
+    }
+  }
+
+  // A streak that reached the threshold in an earlier run is skipped now
+  // (never in the run that counted it): the conversation's mark moves past the
+  // chunk and the walk below carries on after it. A streak the conversation
+  // has already passed is stale and dropped.
+  let quarantined = 0;
+  for (const row of await streaksDue(db)) {
+    if (await quarantineLeaseLost()) {
+      return { ...empty, pending: retried, lockLost: true, cleared };
+    }
+    const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
+    const markNow = await conversationExtractThrough(db, ref);
+    if (markNow < row.start_sequence) {
+      await markQuarantined(db, row);
+      await setConversationExtractThrough(db, ref, row.end_sequence);
+      quarantined += 1;
+    } else {
+      await deleteQuarantineRow(db, row);
+    }
+  }
+  const failures: Array<{ ref: QuarantineRef; start: number; end: number; kind: string }> = [];
+
   const conversations = await listUnexaminedConversations(db);
-  if (conversations.length === 0) return empty;
+  if (conversations.length === 0) {
+    return { ...empty, pending: retried, quarantined, cleared };
+  }
   const counted = await unexaminedEventCount(db);
   const total =
     progressTotal ??
@@ -2037,7 +2210,7 @@ async function extractFactsFromEvents(
   const vocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
   const entityTypes = await listEntityTypes(db);
 
-  const pending: ExtractPending[] = [];
+  const pending: ExtractPending[] = [...retried];
   let degraded = false;
   let advanced = false;
   let tokenBreach: TokenBudgetBreach | null = null;
@@ -2054,6 +2227,8 @@ async function extractFactsFromEvents(
     tokenBreach: extractStopped ? tokenBreach : null,
     extractStopped,
     lockLost: true,
+    quarantined,
+    cleared,
   });
 
   // Oldest conversations first, bounded by `limit` events across the run. A
@@ -2117,6 +2292,19 @@ async function extractFactsFromEvents(
     const earlierThisRun: SessionEvent[] = [];
     let conversationDegraded = false;
     const work = [...chunks];
+    // The chunk that ended this conversation's walk, for the quarantine count.
+    // Recorded at the end of the run, once the run shows the provider works.
+    const noteFailure = (chunk: SessionEvent[], kind: string | undefined): void => {
+      const start = chunk[0]?.sequence;
+      const end = lastSeq(chunk);
+      if (start == null || end == null) return;
+      failures.push({
+        ref: { kind: ref.kind as QuarantineRef["kind"], id: ref.id },
+        start,
+        end,
+        kind: kind ?? "other",
+      });
+    };
     // True when this conversation still has chunks the cap said not to start.
     // The mark must stay on the last finished batch, not the loaded tail.
     let budgetCut = false;
@@ -2173,6 +2361,7 @@ async function extractFactsFromEvents(
       throwIfAborted(abort);
       if (outcome.aborted) throw new ConsolidateAbortError();
       if (await leaseLost()) return lostExtract();
+      if (!outcome.degraded) runSucceeded = true;
       if (
         outcome.degraded &&
         outcome.degradedKind === "overflow" &&
@@ -2194,6 +2383,7 @@ async function extractFactsFromEvents(
           }
           pending.push(...thisPending);
         }
+        noteFailure(chunk, outcome.degradedKind);
         conversationDegraded = true;
         degraded = true;
         if (outcome.degradedKind === "timeout") onTimeout?.();
@@ -2227,6 +2417,7 @@ async function extractFactsFromEvents(
         throwIfAborted(abort);
         if (outcome.aborted) throw new ConsolidateAbortError();
         if (await leaseLost()) return lostExtract();
+        if (!outcome.degraded) runSucceeded = true;
         if (
           outcome.degraded &&
           outcome.degradedKind === "overflow" &&
@@ -2248,6 +2439,7 @@ async function extractFactsFromEvents(
             }
             pending.push(...thisPending);
           }
+          noteFailure(chunk, outcome.degradedKind);
           conversationDegraded = true;
           degraded = true;
           if (outcome.degradedKind === "timeout") onTimeout?.();
@@ -2314,6 +2506,7 @@ async function extractFactsFromEvents(
       const maxLoaded = lastSeq(loaded);
       if (maxLoaded != null) {
         await setConversationExtractThrough(db, ref, maxLoaded);
+        await clearPassedStreaks(db, ref, maxLoaded);
         advanced = true;
       }
       const chosen = inWindow;
@@ -2335,6 +2528,31 @@ async function extractFactsFromEvents(
     if (tokenBreach && !extractStopped) tokenBreach = null;
   }
 
+  if (failures.length > 0) {
+    // A run where nothing succeeded may be an outage, not a bad chunk. One
+    // small fixed call decides; it is skipped when the budget already stopped
+    // the run. Its output is discarded.
+    let providerWorks = runSucceeded;
+    if (!providerWorks && !extractStopped && !(onTokenBudget && (await onTokenBudget()))) {
+      const probe = await intelligence.extractFactsFromEvents(
+        [providerCheckEvent()],
+        [],
+        null,
+        [],
+        { now: null, referents: [], segments: [], relatedFacts: [], vocabulary, entityTypes, abort },
+      );
+      throwIfAborted(abort);
+      if (probe.aborted) throw new ConsolidateAbortError();
+      providerWorks = !probe.degraded;
+    }
+    if (providerWorks) {
+      if (await leaseLost()) return lostExtract();
+      for (const f of failures) {
+        await recordExtractFailure(db, f.ref, f.start, f.end, f.kind);
+      }
+    }
+  }
+
   return {
     degraded,
     pending,
@@ -2342,6 +2560,30 @@ async function extractFactsFromEvents(
     tokenBreach: extractStopped ? tokenBreach : null,
     extractStopped,
     lockLost: false,
+    quarantined,
+    cleared,
+  };
+}
+
+/** The provider check's one synthetic line. Never stored. */
+export const PROVIDER_CHECK_LINE = "I take my coffee black.";
+
+/** A fixed synthetic line for the provider check. Never stored. */
+function providerCheckEvent(): SessionEvent {
+  return {
+    id: "facthouse-provider-check",
+    mcp_session_id: null,
+    client_session_id: null,
+    sequence: 0,
+    event_type: "message",
+    role: "user",
+    content_type: "text",
+    content: PROVIDER_CHECK_LINE,
+    content_ref: null,
+    speaker: null,
+    metadata: null,
+    created_at: new Date(0).toISOString(),
+    occurred_at: null,
   };
 }
 

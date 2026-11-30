@@ -19,7 +19,7 @@ const { openDatabase, closeDatabase } = await import("../../src/db/connection.js
 const { applySchema } = await import("../../src/db/schema.js");
 const { insertEvent } = await import("../../src/db/sessions.js");
 const { insertFact } = await import("../../src/db/facts.js");
-const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { consolidate, PROVIDER_CHECK_LINE } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { latestConversationSituation } = await import(
   "../../src/db/consolidations.js"
@@ -359,8 +359,9 @@ describe("forgetfulness reread", () => {
       content: "Alex prefers oat milk at Acme.",
     });
     let calls = 0;
-    const { provider } = recording(() => {
-      calls += 1;
+    const { provider } = recording((events) => {
+      // The provider check (one synthetic line) is not a walk call.
+      if (events[0]?.content !== PROVIDER_CHECK_LINE) calls += 1;
       return { facts: [], degraded: true };
     });
     const result = await consolidate(db, provider as never, {

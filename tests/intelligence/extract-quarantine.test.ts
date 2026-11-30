@@ -1,0 +1,213 @@
+/**
+ * Extract quarantine: a chunk that always fails cannot stall its conversation.
+ *
+ * Synthetic fixtures only. The provider fails on any chunk containing POISON,
+ * or on every call when `down` is set (an outage, including the provider
+ * check).
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import type { Db } from "../../src/db/connection.js";
+import type { SessionEvent } from "../../src/types/data.js";
+
+const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+const { applySchema } = await import("../../src/db/schema.js");
+const { insertEvent } = await import("../../src/db/sessions.js");
+const { consolidate, PROVIDER_CHECK_LINE } = await import("../../src/intelligence/consolidate.js");
+const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+const { prunableEvents, pruneEvents } = await import("../../src/db/prune.js");
+const { getStats } = await import("../../src/db/stats.js");
+const { formatConsolidate } = await import("../../src/cli/query.js");
+const { QUARANTINE_AFTER_RUNS } = await import("../../src/db/extract-quarantine.js");
+const { PERSONAL_VOCABULARY } = await import("../fixtures/vocabulary.js");
+
+const POISON = "POISON: this line always breaks the extractor.";
+// One line per chunk: chunks are packed by text size (batch_size x
+// max_content_length), so a 20-character budget isolates each line.
+const CONFIG = { extraction: { enabled: true, batch_size: 1, max_content_length: 20 } } as never;
+
+let db: Db;
+
+beforeEach(async () => {
+  db = openDatabase(":memory:");
+  await applySchema(db);
+});
+
+afterEach(async () => {
+  await closeDatabase(db);
+});
+
+function provider(state: { down?: boolean; poisonFails?: boolean } = {}) {
+  const calls: string[][] = [];
+  const p = {
+    ...createHeuristicProvider(PERSONAL_VOCABULARY),
+    async extractFactsFromEvents(events: SessionEvent[]) {
+      const contents = events.map((e) => e.content ?? "");
+      calls.push(contents);
+      const poisoned = (state.poisonFails ?? true) && contents.some((c) => c.startsWith("POISON"));
+      if (state.down || poisoned) {
+        return { facts: [], degraded: true, degradedKind: "other" as const };
+      }
+      return {
+        facts: events
+          .filter((e) => e.content)
+          .map((e) => ({ content: e.content as string, domain_hint: "preferences" })),
+        degraded: false,
+      };
+    },
+  };
+  return { provider: p as never, calls, state };
+}
+
+async function line(session: string, content: string): Promise<number> {
+  const e = await insertEvent(db, {
+    client_session_id: session,
+    event_type: "message",
+    role: "user",
+    content,
+  });
+  return e.sequence;
+}
+
+async function rows() {
+  return (await db
+    .prepare(`SELECT * FROM extract_quarantine ORDER BY start_sequence`)
+    .all()) as Array<{
+    conversation_id: string;
+    start_sequence: number;
+    end_sequence: number;
+    consecutive_runs: number;
+    quarantined_at: string | null;
+  }>;
+}
+
+async function sessionFactContents(): Promise<string[]> {
+  const r = (await db.prepare(`SELECT content FROM session_facts`).all()) as Array<{
+    content: string;
+  }>;
+  return r.map((x) => x.content);
+}
+
+const run = (p: never, caller = {}) =>
+  consolidate(db, p, CONFIG, null, { copy: false, extract: true, integrate: false }, caller);
+
+describe("extract quarantine", () => {
+  it("skips a chunk after it fails in two consecutive runs, and the conversation continues", async () => {
+    expect(QUARANTINE_AFTER_RUNS).toBe(2);
+    await line("sess-aaa", "Alex prefers green tea.");
+    const poisonSeq = await line("sess-aaa", POISON);
+    await line("sess-bbb", "Robin is allergic to shellfish.");
+    await line("sess-aaa", "Alex works at Acme.");
+    const f = provider();
+
+    const r1 = await run(f.provider);
+    expect(r1.extractionDegraded).toBe(true);
+    expect((await rows())[0]).toMatchObject({ start_sequence: poisonSeq, consecutive_runs: 1, quarantined_at: null });
+
+    const before2 = f.calls.length;
+    await run(f.provider);
+    // The run that reaches the threshold still tries the chunk: no skip in-run.
+    expect(f.calls.slice(before2).some((c) => c.some((x) => x.startsWith("POISON")))).toBe(true);
+    expect((await rows())[0]).toMatchObject({ consecutive_runs: 2, quarantined_at: null });
+
+    const before3 = f.calls.length;
+    const r3 = await run(f.provider);
+    expect(f.calls.slice(before3).some((c) => c.some((x) => x.startsWith("POISON")))).toBe(false);
+    expect((await rows())[0]?.quarantined_at).not.toBeNull();
+    expect(await sessionFactContents()).toContain("Alex works at Acme.");
+    expect((await sessionFactContents()).some((c) => c.startsWith("POISON"))).toBe(false);
+    expect(r3.quarantine).toEqual({ quarantined: 1, cleared: 0, chunks: 1, lines: 1 });
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBeGreaterThan(poisonSeq);
+  });
+
+  it("a conversation that gets past the chunk ends the streak", async () => {
+    await line("sess-aaa", POISON);
+    await line("sess-bbb", "Robin is allergic to shellfish.");
+    const f = provider();
+    await run(f.provider);
+    expect(await rows()).toHaveLength(1);
+    f.state.poisonFails = false;
+    await run(f.provider);
+    expect(await rows()).toHaveLength(0);
+  });
+
+  it("an outage counts nothing, even over many runs", async () => {
+    await line("sess-aaa", POISON);
+    await line("sess-bbb", "Robin is allergic to shellfish.");
+    const f = provider({ down: true });
+    for (let i = 0; i < 3; i++) await run(f.provider);
+    expect(await rows()).toHaveLength(0);
+    // Each run made its walk plus exactly one provider check.
+    expect(f.calls.filter((c) => c[0] === PROVIDER_CHECK_LINE).length).toBe(3);
+  });
+
+  it("counts when nothing else succeeded but the provider check does", async () => {
+    // Only the poison is pending: no other call can prove the provider works.
+    const poisonSeq = await line("sess-aaa", POISON);
+    const f = provider();
+    await run(f.provider);
+    await run(f.provider);
+    expect((await rows())[0]).toMatchObject({ start_sequence: poisonSeq, consecutive_runs: 2 });
+    const r3 = await run(f.provider);
+    expect(r3.quarantine?.quarantined).toBe(1);
+  });
+
+  it("prune keeps quarantined lines", async () => {
+    await line("sess-aaa", POISON);
+    await line("sess-bbb", "Robin is allergic to shellfish.");
+    const f = provider();
+    for (let i = 0; i < 3; i++) await run(f.provider);
+    expect((await rows())[0]?.quarantined_at).not.toBeNull();
+
+    // Precondition: without the quarantine row the line would be prunable.
+    const held = await rows();
+    await db.prepare(`UPDATE extract_quarantine SET quarantined_at = NULL`).run();
+    const withoutRow = await prunableEvents(db, 0);
+    await db.prepare(`UPDATE extract_quarantine SET quarantined_at = ?`).run(held[0]!.quarantined_at);
+    const withRow = await prunableEvents(db, 0);
+    expect(withoutRow.events).toBe(withRow.events + 1);
+
+    await pruneEvents(db, 0);
+    const left = (await db.prepare(`SELECT content FROM session_events`).all()) as Array<{ content: string }>;
+    expect(left.map((x) => x.content)).toContain(POISON);
+  });
+
+  it("--retry-quarantine reads the chunk once it works, and keeps it while it still fails", async () => {
+    await line("sess-aaa", POISON);
+    await line("sess-bbb", "Robin is allergic to shellfish.");
+    const f = provider();
+    for (let i = 0; i < 3; i++) await run(f.provider);
+
+    const still = await run(f.provider, { retryQuarantine: true });
+    expect(still.quarantine).toMatchObject({ cleared: 0, chunks: 1 });
+    expect((await rows())[0]?.quarantined_at).not.toBeNull();
+
+    f.state.poisonFails = false;
+    const fixed = await run(f.provider, { retryQuarantine: true });
+    expect(fixed.quarantine).toMatchObject({ cleared: 1, chunks: 0, lines: 0 });
+    expect(await rows()).toHaveLength(0);
+    expect((await sessionFactContents()).some((c) => c.startsWith("POISON"))).toBe(true);
+  });
+
+  it("reports on stats and the CLI summary, in lines", async () => {
+    await line("sess-aaa", POISON);
+    await line("sess-bbb", "Robin is allergic to shellfish.");
+    const f = provider();
+    let last;
+    for (let i = 0; i < 3; i++) last = await run(f.provider);
+
+    const stats = await getStats(db);
+    expect(stats.extract.quarantined).toEqual({ chunks: 1, lines: 1 });
+    const text = formatConsolidate(last!);
+    expect(text).toContain("1 chunk(s), 1 line(s) kept");
+    expect(text).toContain("facthouse consolidate --retry-quarantine");
+    expect(text).not.toMatch(/\bevents?\b/i);
+  });
+
+  it("stats carry no quarantine key when nothing is held", async () => {
+    await line("sess-aaa", "Alex prefers green tea.");
+    await run(provider().provider);
+    expect((await getStats(db)).extract.quarantined).toBeUndefined();
+  });
+});

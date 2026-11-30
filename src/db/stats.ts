@@ -9,6 +9,15 @@ import type { Db } from "./connection.js";
 import { prunableEvents } from "./prune.js";
 import { getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.js";
 import { extractWatermark, unexaminedEventCount } from "./extract-watermarks.js";
+import { quarantineCounts } from "./extract-quarantine.js";
+
+/** `extract.quarantined`, only when something is held. */
+async function quarantineField(
+  db: Db,
+): Promise<{ quarantined?: { chunks: number; lines: number } }> {
+  const held = await quarantineCounts(db);
+  return held.chunks > 0 ? { quarantined: held } : {};
+}
 import { currencyClause } from "./facts.js";
 import { listIntelligenceRuns, listIntelligenceRunsSince } from "./intelligence-runs.js";
 import type { SemanticIntent } from "../embedding/provider.js";
@@ -81,7 +90,16 @@ export interface KnowledgeStats {
    * covered by `extract_watermarks`, not `max(sequence) − watermark` — that
    * subtraction treats a neighbour’s high mark as a drained backlog.
    */
-  extract: { watermark: number; unextracted_events: number };
+  extract: {
+    watermark: number;
+    unextracted_events: number;
+    /**
+     * Present only when a chunk is quarantined: it failed in two consecutive
+     * runs that otherwise reached the provider, so extract skipped it and its
+     * conversation carried on. `lines` are kept in D, not pruned.
+     */
+    quarantined?: { chunks: number; lines: number };
+  };
   /** session_facts not yet claimed by a integrate (`consolidation_id` is null). */
   pending_facts: number;
   /**
@@ -183,6 +201,7 @@ export async function getStats(
     extract: {
       watermark: await extractWatermark(db),
       unextracted_events: await unexaminedEventCount(db),
+      ...(await quarantineField(db)),
     },
     pending_facts: await count(
       db,

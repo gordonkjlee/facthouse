@@ -1,0 +1,186 @@
+/**
+ * Extract quarantine: a chunk that keeps failing cannot stall its conversation.
+ *
+ * A row is a failure streak for one conversation at one start sequence (the
+ * first line after that conversation's extract mark — the one place a failing
+ * chunk can begin). `consecutive_runs` counts runs, never retries inside a run.
+ * At `QUARANTINE_AFTER_RUNS` the next run sets `quarantined_at`, moves the mark
+ * past `end_sequence` and carries on; the lines stay in D (prune skips them)
+ * until `consolidate --retry-quarantine` reads them again.
+ */
+
+import type { Db } from "./connection.js";
+import type { ExtractConversationRef } from "./extract-watermarks.js";
+
+/** Consecutive failing runs before a chunk is skipped. A constant, not a knob. */
+export const QUARANTINE_AFTER_RUNS = 2;
+
+export type QuarantineRef = { kind: "client" | "mcp"; id: string };
+
+export interface QuarantineRow {
+  kind: QuarantineRef["kind"];
+  conversation_id: string;
+  start_sequence: number;
+  end_sequence: number;
+  consecutive_runs: number;
+  last_kind: string;
+  quarantined_at: string | null;
+}
+
+/** Conversation key of event alias `e`, in the order every extract path uses. */
+const EVENT_KIND = `CASE
+         WHEN NULLIF(e.client_session_id, '') IS NOT NULL THEN 'client'
+         WHEN NULLIF(e.mcp_session_id, '') IS NOT NULL THEN 'mcp'
+         ELSE 'unkeyed'
+       END`;
+const EVENT_CONVERSATION = `CASE
+         WHEN NULLIF(e.client_session_id, '') IS NOT NULL THEN e.client_session_id
+         WHEN NULLIF(e.mcp_session_id, '') IS NOT NULL THEN e.mcp_session_id
+         ELSE e.id
+       END`;
+
+/**
+ * True for event alias `e` inside a quarantined interval of its own
+ * conversation. Sequences are global and conversations interleave, so the
+ * conversation must match as well as the range.
+ */
+export const QUARANTINED_EVENT_SQL = `EXISTS (
+    SELECT 1 FROM extract_quarantine q
+     WHERE q.quarantined_at IS NOT NULL
+       AND q.kind = ${EVENT_KIND}
+       AND q.conversation_id = ${EVENT_CONVERSATION}
+       AND e.sequence BETWEEN q.start_sequence AND q.end_sequence)`;
+
+function toRow(r: Record<string, unknown>): QuarantineRow {
+  return {
+    kind: r.kind as QuarantineRef["kind"],
+    conversation_id: String(r.conversation_id),
+    start_sequence: Number(r.start_sequence),
+    end_sequence: Number(r.end_sequence),
+    consecutive_runs: Number(r.consecutive_runs),
+    last_kind: String(r.last_kind),
+    quarantined_at: r.quarantined_at == null ? null : String(r.quarantined_at),
+  };
+}
+
+/**
+ * Count one run's failure of the chunk `[start, end]`. Same start as the
+ * conversation's open streak → one more run; a different start → a new
+ * streak of one (the conversation got further, or failed somewhere else).
+ */
+export async function recordExtractFailure(
+  db: Db,
+  ref: QuarantineRef,
+  start: number,
+  end: number,
+  kind: string,
+  now: string = new Date().toISOString(),
+): Promise<number> {
+  const open = (await db
+    .prepare(
+      `SELECT start_sequence, consecutive_runs FROM extract_quarantine
+        WHERE kind = ? AND conversation_id = ? AND quarantined_at IS NULL`,
+    )
+    .all(ref.kind, ref.id)) as Array<Record<string, unknown>>;
+  const same = open.find((r) => Number(r.start_sequence) === start);
+  if (same) {
+    const runs = Number(same.consecutive_runs) + 1;
+    await db
+      .prepare(
+        `UPDATE extract_quarantine
+            SET consecutive_runs = ?, end_sequence = ?, last_kind = ?, last_failed_at = ?
+          WHERE kind = ? AND conversation_id = ? AND start_sequence = ?`,
+      )
+      .run(runs, end, kind, now, ref.kind, ref.id, start);
+    return runs;
+  }
+  await db
+    .prepare(
+      `DELETE FROM extract_quarantine
+        WHERE kind = ? AND conversation_id = ? AND quarantined_at IS NULL`,
+    )
+    .run(ref.kind, ref.id);
+  await db
+    .prepare(
+      `INSERT INTO extract_quarantine
+         (kind, conversation_id, start_sequence, end_sequence, consecutive_runs,
+          last_kind, first_failed_at, last_failed_at, quarantined_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?, ?, NULL)`,
+    )
+    .run(ref.kind, ref.id, start, end, kind, now, now);
+  return 1;
+}
+
+/** A conversation read past `through` cleanly: its open streaks up to there are over. */
+export async function clearPassedStreaks(
+  db: Db,
+  ref: ExtractConversationRef,
+  through: number,
+): Promise<void> {
+  if (ref.kind === "unkeyed") return;
+  await db
+    .prepare(
+      `DELETE FROM extract_quarantine
+        WHERE kind = ? AND conversation_id = ? AND quarantined_at IS NULL
+          AND start_sequence <= ?`,
+    )
+    .run(ref.kind, ref.id, through);
+}
+
+/** Streaks that have reached the threshold and are not yet quarantined. */
+export async function streaksDue(db: Db): Promise<QuarantineRow[]> {
+  const rows = (await db
+    .prepare(
+      `SELECT * FROM extract_quarantine
+        WHERE quarantined_at IS NULL AND consecutive_runs >= ?
+        ORDER BY start_sequence`,
+    )
+    .all(QUARANTINE_AFTER_RUNS)) as Array<Record<string, unknown>>;
+  return rows.map(toRow);
+}
+
+export async function markQuarantined(
+  db: Db,
+  row: QuarantineRow,
+  now: string = new Date().toISOString(),
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE extract_quarantine SET quarantined_at = ?
+        WHERE kind = ? AND conversation_id = ? AND start_sequence = ?`,
+    )
+    .run(now, row.kind, row.conversation_id, row.start_sequence);
+}
+
+export async function deleteQuarantineRow(db: Db, row: QuarantineRow): Promise<void> {
+  await db
+    .prepare(
+      `DELETE FROM extract_quarantine
+        WHERE kind = ? AND conversation_id = ? AND start_sequence = ?`,
+    )
+    .run(row.kind, row.conversation_id, row.start_sequence);
+}
+
+export async function listQuarantined(db: Db): Promise<QuarantineRow[]> {
+  const rows = (await db
+    .prepare(
+      `SELECT * FROM extract_quarantine
+        WHERE quarantined_at IS NOT NULL
+        ORDER BY start_sequence`,
+    )
+    .all()) as Array<Record<string, unknown>>;
+  return rows.map(toRow);
+}
+
+/** Quarantined chunks and the lines they hold (lines still in D). */
+export async function quarantineCounts(
+  db: Db,
+): Promise<{ chunks: number; lines: number }> {
+  const chunks = (await db
+    .prepare(`SELECT COUNT(*) AS n FROM extract_quarantine WHERE quarantined_at IS NOT NULL`)
+    .get()) as { n: number | string } | undefined;
+  const lines = (await db
+    .prepare(`SELECT COUNT(*) AS n FROM session_events e WHERE ${QUARANTINED_EVENT_SQL}`)
+    .get()) as { n: number | string } | undefined;
+  return { chunks: Number(chunks?.n ?? 0), lines: Number(lines?.n ?? 0) };
+}
