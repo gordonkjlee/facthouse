@@ -19,7 +19,7 @@
 
 import type { Db } from "../db/connection.js";
 import { isAboutTheUser } from "./subject.js";
-import { DEFAULT_CONFIDENCE } from "../types/config.js";
+import { withTransaction } from "../db/connection.js";
 import type { AssertAs } from "../types/data.js";
 
 export { ASSERT_AS, type AssertAs } from "../types/data.js";
@@ -42,25 +42,28 @@ export type ClaimRoute = keyof typeof ROUTE_PRIOR;
 
 /**
  * Log-odds added by each kind of evidence, counted once per kind.
- * Order matters more than the decimals: a local read beats a different
- * person in another conversation, beats a confirmation in the thread, beats
- * the same speaker in another project. Echoes, repetition and paraphrase add
- * nothing (hearing it again is not new evidence).
+ * Order matters more than the decimals: a local read, then a different
+ * person in another conversation, then the user restating a claim someone
+ * else made, then a different person in the same thread, then the same
+ * speaker in another project, then a bare "yes". Echoes, repetition and
+ * paraphrase add nothing (hearing it again is not new evidence).
  */
 export const EVIDENCE_WEIGHT = {
   local_observation: 1.5,
   other_person_elsewhere: 1.0,
   user_restates: 0.6,
   other_person_same_thread: 0.4,
-  assent: 0.3,
   same_speaker_other_project: 0.25,
+  assent: 0.2,
 } as const;
 export type EvidenceKind = keyof typeof EVIDENCE_WEIGHT;
 
 /**
  * Tools whose output is a deterministic local read. Anything else, including
  * an unknown name, a shell and every fetch, earns no observation weight: its
- * output can contain text a third party wrote.
+ * output can contain text a third party wrote. A local read is not proof of
+ * first-party content either (a downloaded file can be read locally); it is
+ * the strongest evidence the store can see, not a guarantee.
  */
 export const LOCAL_READ_TOOLS: ReadonlySet<string> = new Set([
   "Read",
@@ -150,14 +153,13 @@ function sessionFactIdOf(metadata: string | null): string | null {
 }
 
 /**
- * A value an explicit capture carried. Captures written before this change
- * stored the shipped default when the caller gave none, so that exact value
- * on an explicit row is read as "not given".
+ * A value a caller or extract gave. (Explicit captures written before schema
+ * 28 stored the shipped default when the caller gave none; that upgrade
+ * clears those, so a value here was given.)
  */
 function givenValue(sf: SessionFactRow | null): number | null {
   if (!sf) return null;
   if (sf.confidence !== null && sf.confidence !== undefined) {
-    if (sf.source_origin === "explicit" && sf.confidence === DEFAULT_CONFIDENCE) return null;
     return Number(sf.confidence);
   }
   return sf.confidence_signal === null || sf.confidence_signal === undefined
@@ -165,26 +167,34 @@ function givenValue(sf: SessionFactRow | null): number | null {
     : Number(sf.confidence_signal);
 }
 
-/** The tool named by the call just before a tool result, if any. */
-async function toolNameBefore(db: Db, row: BackingRow): Promise<string | null> {
+/**
+ * True only when the tool result is known to come from a local read.
+ *
+ * A transcript can list several calls before their results (parallel tool
+ * use), so the nearest call is not necessarily this result's. Fail safe:
+ * every call in the run of calls and results before this result must be a
+ * local read, and there must be at least one.
+ */
+async function isLocalReadResult(db: Db, row: BackingRow): Promise<boolean> {
   const conv = row.client_session_id ?? row.mcp_session_id;
-  if (!conv) return null;
+  if (!conv) return false;
   const column = row.client_session_id ? "client_session_id" : "mcp_session_id";
   const prior = (await db
     .prepare(
       `SELECT role, event_type, content FROM session_events
        WHERE ${column} = ? AND sequence < ?
-       ORDER BY sequence DESC LIMIT 4`,
+       ORDER BY sequence DESC LIMIT 16`,
     )
     .all(conv, row.sequence)) as Array<{ role: string; event_type: string; content: string | null }>;
+  let calls = 0;
   for (const e of prior) {
-    if (e.event_type === "tool_call") {
-      const m = (e.content ?? "").match(/"name"\s*:\s*"([^"]+)"/);
-      return m ? m[1]! : null;
-    }
-    if (e.role === "user") break;
+    if (e.event_type === "tool_result") continue;
+    if (e.event_type !== "tool_call") break;
+    const m = (e.content ?? "").match(/"name"\s*:\s*"([^"]+)"/);
+    if (!m || !LOCAL_READ_TOOLS.has(m[1]!)) return false;
+    calls += 1;
   }
-  return null;
+  return calls > 0;
 }
 
 function isHuman(role: string | null): boolean {
@@ -215,7 +225,11 @@ export async function credenceInputFor(db: Db, factId: string): Promise<Credence
 
   const role = sf?.speaker_role ?? fact.speaker_role;
   const aboutUser = isAboutTheUser(fact.content);
-  // Owner-validated inferences are the owner's own word on themselves.
+  // An inference the owner confirmed (as the client reports it) starts where
+  // the owner's own statements do. An explicit capture about the user with no
+  // source line also starts there: capture_fact is how a client records what
+  // the user said, and requiring a source line would hedge every fact an
+  // MCP-only store holds.
   const route: ClaimRoute =
     fact.source_type === "inference"
       ? "self"
@@ -237,8 +251,7 @@ export async function credenceInputFor(db: Db, factId: string): Promise<Credence
     for (const b of backing) {
       if (b.extraction_type === "assent") evidence.add("assent");
       else if (b.extraction_type === "observation") {
-        const name = await toolNameBefore(db, b);
-        if (name && LOCAL_READ_TOOLS.has(name)) evidence.add("local_observation");
+        if (await isLocalReadResult(db, b)) evidence.add("local_observation");
       } else if (b.extraction_type === "restatement") {
         // The assistant repeating someone is an echo: nothing.
         if (b.role === "assistant" || b.role === "tool") continue;
@@ -267,9 +280,13 @@ export async function credenceInputFor(db: Db, factId: string): Promise<Credence
   for (const c of corroborations) {
     if (c.session_id === ownSession) continue;
     if (c.speaker_role === "assistant" || c.speaker_role === "tool") continue;
-    const samePerson =
-      (c.speaker ?? null) === (ownSpeaker ?? null) && (c.speaker_role ?? null) === (role ?? null);
-    if (!samePerson) evidence.add("other_person_elsewhere");
+    // A different person only when both sides say who spoke and they differ.
+    // Unknown is not "someone else": the same remark captured once by a
+    // client and once by extract would otherwise count as a second witness.
+    const differentPerson =
+      (c.speaker != null && ownSpeaker != null && c.speaker !== ownSpeaker) ||
+      (c.speaker_role != null && role != null && c.speaker_role !== role);
+    if (differentPerson) evidence.add("other_person_elsewhere");
     else if (c.context_verdict === "different") evidence.add("same_speaker_other_project");
   }
 
@@ -286,12 +303,28 @@ export async function recomputeConfidence(db: Db, factIds: Iterable<string>): Pr
   }
 }
 
-/** Recompute every fact in the store. Used once when a store upgrades. */
+/** What capture stored before schema 28 when the caller gave no value. */
+const LEGACY_CAPTURE_DEFAULT = 0.7;
+
+/**
+ * Recompute every fact in the store, in one transaction. Used once when a
+ * store upgrades. Explicit captures from before this rule stored the shipped
+ * default when the caller gave none; those are cleared first so they are not
+ * read as a hedge.
+ */
 export async function recomputeAllConfidence(db: Db): Promise<number> {
-  const rows = (await db.prepare(`SELECT id FROM facts`).all()) as Array<{ id: string }>;
-  await recomputeConfidence(
-    db,
-    rows.map((r) => r.id),
-  );
-  return rows.length;
+  return withTransaction(db, async () => {
+    await db
+      .prepare(
+        `UPDATE session_facts SET confidence = NULL
+         WHERE source_origin = 'explicit' AND confidence = ?`,
+      )
+      .run(LEGACY_CAPTURE_DEFAULT);
+    const rows = (await db.prepare(`SELECT id FROM facts`).all()) as Array<{ id: string }>;
+    await recomputeConfidence(
+      db,
+      rows.map((r) => r.id),
+    );
+    return rows.length;
+  });
 }

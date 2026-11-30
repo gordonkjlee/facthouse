@@ -284,7 +284,11 @@ export function createFactManager(
             .min(0)
             .max(1)
             .optional()
-            .describe("How confident (0.0–1.0)"),
+            .describe(
+              "Optional. Leave it out unless you doubt the fact. A value can only " +
+                "lower how firmly the fact is held, never raise it: use it for a " +
+                "hedge such as \"the user might be…\" (0.0–1.0).",
+            ),
           importance: z
             .number()
             .min(0)

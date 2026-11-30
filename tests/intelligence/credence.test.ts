@@ -18,9 +18,11 @@ const { insertSessionFact, linkFactSource } = await import("../../src/db/session
 const { insertFact, getFact } = await import("../../src/db/facts.js");
 const { createSource } = await import("../../src/db/sources.js");
 const { insertInference, validateInference } = await import("../../src/db/inferences.js");
+const { insertFactRelation } = await import("../../src/db/fact-relations.js");
 const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { hybridSearch } = await import("../../src/search/index.js");
+const { lookupNamedSubject } = await import("../../src/search/entity.js");
 const { isAssentLine } = await import("../../src/intelligence/backing.js");
 const {
   evidenceScore,
@@ -40,14 +42,14 @@ describe("evidence score (pure)", () => {
   const one = (kind: keyof typeof EVIDENCE_WEIGHT) =>
     evidenceScore({ route: "relayed", given: null, evidence: new Set([kind]) });
 
-  it("orders the evidence: local read > other person elsewhere > user restates > same thread > assent > other project", () => {
+  it("orders the evidence: local read > other person elsewhere > user restates > same thread > other project > assent", () => {
     const order = [
       one("local_observation"),
       one("other_person_elsewhere"),
       one("user_restates"),
       one("other_person_same_thread"),
-      one("assent"),
       one("same_speaker_other_project"),
+      one("assent"),
       evidenceScore({ route: "relayed", given: null, evidence: new Set() }),
     ];
     for (let i = 1; i < order.length; i++) expect(order[i - 1]).toBeGreaterThan(order[i]!);
@@ -125,7 +127,13 @@ function suite(name: string, open: () => Promise<Db>) {
     async function backed(opts: {
       content: string;
       role: "user" | "assistant";
-      backing?: { kind: "assent" | "observation" | "restatement"; role: "user" | "assistant" | "tool"; tool?: string; speaker?: string };
+      backing?: {
+        kind: "assent" | "observation" | "restatement";
+        role: "user" | "assistant" | "tool";
+        /** Calls listed before the result, in order (parallel tool use lists several). */
+        tools?: string[];
+        speaker?: string;
+      };
     }): Promise<string> {
       const session = await createSession(db, { source_tool: "test", project: null });
       const said = await insertEvent(db, {
@@ -142,12 +150,12 @@ function suite(name: string, open: () => Promise<Db>) {
       });
       await linkFactSource(db, { session_fact_id: sf!.id, event_id: said.id, extraction_type: "primary" });
       if (opts.backing) {
-        if (opts.backing.tool) {
+        for (const tool of opts.backing.tools ?? []) {
           await insertEvent(db, {
             mcp_session_id: session.id,
             event_type: "tool_call",
             role: "assistant",
-            content: JSON.stringify({ name: opts.backing.tool, input: {} }),
+            content: JSON.stringify({ name: tool, input: {} }),
           });
         }
         const line = await insertEvent(db, {
@@ -194,6 +202,15 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(dbt.results[0]?.assert_as).toBe("hedge");
     });
 
+    it("tells a named-subject read how to use each fact", async () => {
+      await capture("Alex's sister Robin lives in Leeds");
+      await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY), undefined, null, integrateOnly);
+      const lookup = await lookupNamedSubject(db, "Robin");
+      expect(lookup.facts.length).toBeGreaterThan(0);
+      for (const fact of lookup.facts) expect(fact.assert_as).toBe(assertAs(fact.confidence));
+      expect(lookup.facts.some((f) => f.content.includes("Robin"))).toBe(true);
+    });
+
     it("asks about a fact the caller hedged", async () => {
       await capture("The user might be vegetarian", 0.4);
       await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY), undefined, null, integrateOnly);
@@ -206,17 +223,72 @@ function suite(name: string, open: () => Promise<Db>) {
       const local = await backed({
         content: "Acme's warehouse is Snowflake",
         role: "assistant",
-        backing: { kind: "observation", role: "tool", tool: "Read" },
+        backing: { kind: "observation", role: "tool", tools: ["Read"] },
       });
       const fetched = await backed({
         content: "Acme's warehouse is BigQuery",
         role: "assistant",
-        backing: { kind: "observation", role: "tool", tool: "WebFetch" },
+        backing: { kind: "observation", role: "tool", tools: ["WebFetch"] },
       });
       expect((await getFact(db, local))!.confidence).toBeCloseTo(
         evidenceScore({ route: "relayed", given: null, evidence: new Set(["local_observation"]) }),
       );
       expect((await getFact(db, fetched))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
+    });
+
+    it("gives no local-read credit when a fetch ran alongside the read", async () => {
+      // Parallel calls: fetch, read, then the fetch's result. The nearest call
+      // is the read, but this result is the fetch's.
+      const id = await backed({
+        content: "Acme's warehouse is Redshift",
+        role: "assistant",
+        backing: { kind: "observation", role: "tool", tools: ["WebFetch", "Read"] },
+      });
+      expect((await getFact(db, id))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
+    });
+
+    it("does not count one remark captured by a client and by extract as a second person", async () => {
+      // The client captured it with no source line; extract later read the
+      // same remark from the transcript, with the speaker known.
+      const mcp = await createSession(db, { source_tool: "test", project: null });
+      const client = await createSession(db, { source_tool: "test", project: null });
+      const captured = await insertSessionFact(db, {
+        session_id: mcp.id,
+        content: "Alex's sister is Robin",
+        source_origin: "explicit",
+      });
+      const extracted = await insertSessionFact(db, {
+        session_id: client.id,
+        content: "Alex's sister is Robin",
+        source_origin: "inferred",
+        speaker_role: "user",
+      });
+      const source = await createSource(db, {
+        type: "session-fact",
+        metadata: { session_fact_id: captured!.id, session_id: mcp.id },
+      });
+      const fact = await insertFact(db, {
+        content: "Alex's sister is Robin",
+        domain: "people",
+        source_type: "conversation",
+        source_id: source.id,
+        session_id: mcp.id,
+      });
+      await insertFactRelation(db, {
+        consolidationId: "run-1",
+        factId: fact.id,
+        relatedFactId: null,
+        sessionFactId: extracted!.id,
+        kind: "corroborated_by",
+        contextVerdict: "not_comparable",
+        factProject: null,
+        candidateProject: null,
+        basis: null,
+        reason: "restatement",
+        decidedBy: null,
+      });
+      await recomputeConfidence(db, [fact.id]);
+      expect((await getFact(db, fact.id))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
     });
 
     it("counts the user confirming and not the assistant echoing", async () => {
@@ -278,6 +350,39 @@ describe("upgrading a store", () => {
   afterEach(async () => {
     if (db) await closeDatabase(db);
   });
+
+  it("clears the old capture default so it is not read as a hedge", async () => {
+    db = openDatabase(":memory:");
+    await applySchema(db);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: session.id,
+      content: "The user is allergic to shellfish",
+      source_origin: "explicit",
+      confidence: 0.7,
+    });
+    await pragmaWrite(db, "user_version = 27");
+    await applySchema(db);
+    const row = (await db.prepare(`SELECT confidence FROM session_facts`).get()) as {
+      confidence: number | null;
+    };
+    expect(row.confidence).toBeNull();
+  });
+
+  it("rescores on Postgres too", async () => {
+    db = await openPgliteDatabase();
+    const inflated = await insertFact(db, {
+      content: "Alex prefers terse replies",
+      domain: "preferences",
+      source_type: "conversation",
+      confidence: 1.0,
+    });
+    // A store last opened at schema 27.
+    await db.prepare(`DELETE FROM schema_migrations`).run();
+    await db.prepare(`INSERT INTO schema_migrations (version) VALUES (27)`).run();
+    await applySchema(db);
+    expect((await getFact(db, inflated.id))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
+  }, 60_000);
 
   it("rescores facts the old +0.1 had inflated, with no model calls", async () => {
     db = openDatabase(":memory:");

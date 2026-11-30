@@ -97,6 +97,16 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
     expect(tools.length).toBeGreaterThanOrEqual(10);
   });
 
+  it("every tool that returns facts says how to use assert_as", () => {
+    if (!runnable) return;
+    for (const name of ["search_knowledge", "get_entity", "get_context"]) {
+      const description = tools.find((t) => t.name === name)?.description ?? "";
+      expect(description, name).toContain("assert_as");
+      expect(description, name).toMatch(/state means say it plainly/);
+      expect(description, name).toMatch(/ask means check with the user/);
+    }
+  });
+
   it("every tool has a description", () => {
     const bare = tools.filter((t) => !t.description?.trim()).map((t) => t.name);
     expect(bare).toEqual([]);

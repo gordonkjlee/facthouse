@@ -42,21 +42,27 @@ export function registerReadTools(
   // -----------------------------------------------------------------
   // search_knowledge
   // -----------------------------------------------------------------
+  // One definition of how to use assert_as, shared by every tool that
+  // returns facts.
+  const ASSERT_AS_RULE =
+    `state means say it plainly; hedge means present it as something you were ` +
+    `told or believe ("I think…"); ask means check with the user before relying ` +
+    `on it, once per conversation.`;
+  const ASSERT_AS_GUIDE =
+    `Each result also carries assert_as: ${ASSERT_AS_RULE} fact.confidence scores ` +
+    `the evidence behind the fact; it is not a probability that it is true, and ` +
+    `result_confidence is about the match, not the fact.`;
   const searchDescription =
     `Search the knowledge base. Call this BEFORE answering ` +
     `questions that might benefit from what this store knows. If you have not ` +
     `called get_session_context (or loaded memory://briefing) this conversation, ` +
     `do that first — otherwise you start without this store's context. Returns facts ` +
     `ranked by relevance with source attribution and confidence scores.\n\n` +
-    `Each result carries assert_as, how to use it: state means say it plainly; ` +
-    `hedge means present it as something you were told or believe ("I think…"); ` +
-    `ask means check with the user once before relying on it. Confidence is ` +
-    `the evidence behind the fact, not a probability it is true.\n\n` +
     `Three fields come back. \`results\` is integrated knowledge: deduplicated, ` +
     `reconciled against everything else known, entities resolved. Each result ` +
     `carries speaker_role when the primary event is known (user, assistant, ` +
     `system, or tool) and speaker when the transcript named the person — ` +
-    `who uttered it, not who it is about. \`pending\` ` +
+    `who uttered it, not who it is about. ${ASSERT_AS_GUIDE} \`pending\` ` +
     `is what was captured recently and not yet consolidated — real, and ` +
     `usually the most recent thing you were told, but not yet checked against ` +
     `existing knowledge, so it may duplicate or contradict a fact in results. ` +
@@ -183,7 +189,7 @@ export function registerReadTools(
       `separate rows. If this store has no entity by that name, facts that ` +
       `mention the wording still come back (is_subject false) rather than an ` +
       `empty miss. found is whether an entity row exists, not whether ` +
-      `anything is known.`,
+      `anything is known. Each fact carries assert_as: ${ASSERT_AS_RULE}`,
     {
       name: z
         .string()
@@ -242,7 +248,8 @@ export function registerReadTools(
       `person, project or system, catching up on a subject, or answering an ` +
       `open-ended question about any of them.\n\n` +
       `Prefer search_knowledge when you want one fact fast; prefer this when ` +
-      `missing a connection would make your answer wrong.`,
+      `missing a connection would make your answer wrong. Every fact carries ` +
+      `assert_as: ${ASSERT_AS_RULE}`,
     {
       topic: z
         .string()

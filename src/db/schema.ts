@@ -1150,9 +1150,14 @@ async function applyV27(db: Db): Promise<void> {
  * old facts and new ones mean the same thing. No model calls.
  */
 async function applyV28(db: Db, from: number): Promise<void> {
-  const hasFacts = await db
-    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'facts'`)
-    .get();
-  if (from > 0 && hasFacts) await recomputeAllConfidence(db);
+  // The score reads these tables. A partial store (a test fixture, a store
+  // cut down by hand) has nothing to rescore.
+  const needed = ["facts", "session_facts", "sources", "fact_relations", "session_fact_sources"];
+  const present = (await db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${needed.map(() => "?").join(",")})`,
+    )
+    .all(...needed)) as Array<{ name: string }>;
+  if (from > 0 && present.length === needed.length) await recomputeAllConfidence(db);
   await pragmaWrite(db, "user_version = 28");
 }
