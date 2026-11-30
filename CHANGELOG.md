@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.1](https://github.com/gordonkjlee/facthouse/compare/v0.41.0...v0.41.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cli:** say corrections are the provider's reading; test a dispute ending by supersession ([#358](https://github.com/gordonkjlee/facthouse/issues/358)) ([8bc788a](https://github.com/gordonkjlee/facthouse/commit/8bc788a25ef69368bfe53c889a5f1782fd786804))
+
 ## [0.41.0](https://github.com/gordonkjlee/facthouse/compare/v0.40.0...v0.41.0) (2026-11-30)
 
 
