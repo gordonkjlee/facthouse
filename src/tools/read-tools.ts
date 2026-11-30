@@ -48,6 +48,10 @@ export function registerReadTools(
     `called get_session_context (or loaded memory://briefing) this conversation, ` +
     `do that first — otherwise you start without this store's context. Returns facts ` +
     `ranked by relevance with source attribution and confidence scores.\n\n` +
+    `Each result carries assert_as, how to use it: state means say it plainly; ` +
+    `hedge means present it as something you were told or believe ("I think…"); ` +
+    `ask means check with the user once before relying on it. Confidence is ` +
+    `the evidence behind the fact, not a probability it is true.\n\n` +
     `Three fields come back. \`results\` is integrated knowledge: deduplicated, ` +
     `reconciled against everything else known, entities resolved. Each result ` +
     `carries speaker_role when the primary event is known (user, assistant, ` +

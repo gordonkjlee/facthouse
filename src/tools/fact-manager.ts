@@ -8,7 +8,7 @@ import type { Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SessionFact } from "../types/data.js";
-import { type CaptureConfig, type ServerConfig } from "../types/config.js";
+import { type ServerConfig } from "../types/config.js";
 import type { SessionManager } from "./session-manager.js";
 import type { IntelligenceProvider } from "../intelligence/types.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
@@ -67,7 +67,6 @@ export interface FactManager {
 // ---------------------------------------------------------------------------
 
 export interface FactManagerOpts {
-  captureConfig?: Partial<CaptureConfig>;
   autoLinkEvents?: number;
   intelligence?: IntelligenceProvider;
   /** Null when semantic search is off — the shipped default. */
@@ -107,7 +106,6 @@ export function createFactManager(
   sessionManager: SessionManager,
   opts?: FactManagerOpts,
 ): FactManager {
-  const defaultConfidence = opts?.captureConfig?.default_confidence ?? 0.7;
   const linkCount = opts?.autoLinkEvents ?? 5;
   const intelligence = opts?.intelligence;
   const embedding = opts?.embedding ?? null;
@@ -176,7 +174,9 @@ export function createFactManager(
         speaker_role: speakerRoleOf(sourceEvent?.role),
         speaker: sourceEvent?.speaker ?? null,
         domain_hint: input.domain_hint ?? null,
-        confidence: input.confidence ?? defaultConfidence,
+        // Null when the caller gave none. A given value is a hedge: the
+        // fact's score is derived from evidence, and this can only lower it.
+        confidence: input.confidence ?? null,
         // Left null when nothing knows yet — deliberately, and this is the
         // whole point. Stamping DEFAULT_IMPORTANCE here made the column
         // non-null forever, and integration resolves

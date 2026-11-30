@@ -4,6 +4,7 @@
  * Postgres: schema_migrations, current version in one shot.
  */
 
+import { recomputeAllConfidence } from "../intelligence/credence.js";
 import { pragmaRead, pragmaWrite } from "./connection.js";
 import type { Db } from "./connection.js";
 import { applyPostgresSchema, postgresSchemaVersion } from "./postgres-schema.js";
@@ -104,6 +105,9 @@ export async function applySchema(db: Db): Promise<void> {
   }
   if (version < 27) {
     await applyV27(db);
+  }
+  if (version < 28) {
+    await applyV28(db, version);
   }
 }
 
@@ -1138,4 +1142,17 @@ async function applyV27(db: Db): Promise<void> {
     );
   `);
   await pragmaWrite(db, "user_version = 27");
+}
+
+/**
+ * v28: confidence is derived from evidence. No table changes; an existing
+ * store's facts are scored once by the same function integrate now uses, so
+ * old facts and new ones mean the same thing. No model calls.
+ */
+async function applyV28(db: Db, from: number): Promise<void> {
+  const hasFacts = await db
+    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'facts'`)
+    .get();
+  if (from > 0 && hasFacts) await recomputeAllConfidence(db);
+  await pragmaWrite(db, "user_version = 28");
 }

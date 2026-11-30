@@ -7,6 +7,7 @@
  * curve. Importance rescales the effective time constant.
  */
 
+import { assertAs } from "../intelligence/credence.js";
 import type { Db, SqlParam } from "../db/connection.js";
 import type {
   Fact,
@@ -536,6 +537,7 @@ export async function hybridSearch(
     return {
       fact,
       score: Math.round(score * 10000) / 10000,
+      assert_as: assertAs(fact.confidence),
       entities: entitiesByFact.get(fact.id) ?? [],
       source: null,
       ...(backing && backing.length > 0 ? { backing } : {}),

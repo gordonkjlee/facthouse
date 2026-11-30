@@ -111,6 +111,7 @@ import {
   listEntityTypes,
 } from "../db/entities.js";
 import { isAboutTheUser } from "./subject.js";
+import { recomputeConfidence } from "./credence.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
 import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
@@ -881,10 +882,9 @@ export async function consolidate(
       importance: number;
     }> = [];
     let rejected = 0;
-    /** Confidence boosts to apply to existing facts via Mem0's "enrich"
-     *  reconcile decision — candidate is a paraphrase / corroboration of an
-     *  existing fact, so instead of integrating we strengthen the existing one. */
-    const enrichments: Array<{ existingFactId: string; confidenceDelta: number }> = [];
+    /** Existing facts a candidate paraphrased ("enrich"). Not integrated as
+     *  new facts; their scores are recomputed from the corroboration rows. */
+    const enrichments: Array<{ existingFactId: string }> = [];
     // Intra-batch dedup. The value is the session fact that will receive the
     // one K. A later twin recorded in a different project does not get a
     // second K; the winner is explicit-first, then earliest created_at.
@@ -981,7 +981,6 @@ export async function consolidate(
           if (displacedId) seenBatchContent.set(normalised, displacedId);
           enrichments.push({
             existingFactId: decision.existingFactId,
-            confidenceDelta: 0.1,
           });
           absorbedTwins.push({
             factId: target.id,
@@ -1463,14 +1462,14 @@ export async function consolidate(
       }
       for (const twin of absorbedTwins) await writeCorroboration(twin);
 
-      // Apply enrich decisions — boost existing facts' confidence (capped at 1.0)
-      // for each paraphrase/corroboration the LLM identified.
-      const enrichStmt = db.prepare(
-        `UPDATE facts SET confidence = MIN(1.0, confidence + ?) WHERE id = ?`,
-      );
-      for (const e of enrichments) {
-        await enrichStmt.run(e.confidenceDelta, e.existingFactId);
-      }
+      // Confidence is derived from the evidence rows, never accumulated: a
+      // paraphrase (enrich) adds a corroboration row, and the score is
+      // recomputed from all rows, so a rerun cannot inflate it.
+      await recomputeConfidence(db, [
+        ...integratedFacts.map((f) => f.id),
+        ...enrichments.map((e) => e.existingFactId),
+        ...relations.filter((r) => r.kind === "corroborated_by").map((r) => r.fact_id),
+      ]);
 
       // Insert consolidation record
       await db.prepare(

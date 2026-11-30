@@ -11,6 +11,7 @@ import { withTransaction } from "./connection.js";
 import type { Db } from "./connection.js";
 import { getFact, insertFact } from "./facts.js";
 import { createSource } from "./sources.js";
+import { recomputeConfidence } from "../intelligence/credence.js";
 import { getEntityById, recordSameAs } from "./entities.js";
 import type { Fact, Inference, InferenceStatus } from "../types/data.js";
 
@@ -282,6 +283,8 @@ export async function validateInference(
       confidence: 0.5,
       valid_from: null,
     });
+    // The owner confirmed it: score it from evidence like any other fact.
+    await recomputeConfidence(db, [fact.id]);
 
     const result = await db
       .prepare(
@@ -306,7 +309,7 @@ export async function validateInference(
         fact_id: fact.id,
         validated_at: now,
       },
-      fact,
+      fact: (await getFact(db, fact.id)) ?? fact,
     };
   });
 }

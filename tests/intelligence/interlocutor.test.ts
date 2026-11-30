@@ -2,6 +2,7 @@
  * Owner speech, backing records, and refuse-to-invent people.
  */
 
+import { evidenceScore, ROUTE_PRIOR } from "../../src/intelligence/credence.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { Db } from "../../src/db/connection.js";
 import { openDatabase, closeDatabase } from "../../src/db/connection.js";
@@ -131,7 +132,7 @@ describe("owner speech (E)", () => {
 });
 
 describe("backing records (C)", () => {
-  it("records assent after a proposal without changing confidence", async () => {
+  it("records assent after a proposal and scores it as weak evidence", async () => {
     const session = await createSession(db, { source_tool: "test", project: null });
     await insertEvent(db, {
       mcp_session_id: session.id,
@@ -170,7 +171,12 @@ describe("backing records (C)", () => {
     const without = (await twin
       .prepare(`SELECT confidence FROM facts WHERE content = ?`)
       .get(GRAIN)) as { confidence: number };
-    expect(fact.confidence).toBe(without.confidence);
+    // Assent is evidence, weakly: the same proposal without the "yes" scores lower.
+    expect(fact.confidence).toBeGreaterThan(without.confidence);
+    expect(fact.confidence).toBeCloseTo(
+      evidenceScore({ route: "relayed", given: null, evidence: new Set(["assent"]) }),
+    );
+    expect(without.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
     await closeDatabase(twin);
   });
 
