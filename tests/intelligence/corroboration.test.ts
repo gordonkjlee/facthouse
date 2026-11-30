@@ -22,11 +22,16 @@ const { copySources } = await import("../../src/sources/copy.js");
 const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
 
 const LINE = "Alex prefers terse replies.";
-/** The same speaker saying it again in another project: a consistency check. */
+/**
+ * These twins record no speaker on either side, so the repeat cannot be told
+ * from one remark captured twice: it is recorded as a corroboration row and
+ * earns nothing. (A known speaker in another project earns a small
+ * consistency weight; see credence.test.ts.)
+ */
 const OTHER_PROJECT = evidenceScore({
   route: "relayed",
   given: null,
-  evidence: new Set(["same_speaker_other_project"]),
+  evidence: new Set(),
 });
 
 let db: Db;

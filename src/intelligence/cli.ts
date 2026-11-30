@@ -27,6 +27,7 @@
  * belt-and-braces insurance for edge cases.
  */
 
+import { PROVIDER_SUPERSESSION_BASES } from "../types/data.js";
 import { spawn, spawnSync } from "node:child_process";
 import { subprocessGuardEnv } from "../identity.js";
 import { existsSync } from "node:fs";
@@ -709,7 +710,7 @@ const STAGE_3_SCHEMA = {
           new_id: { type: "string" },
           existing_id: { type: "string" },
           reason: { type: "string" },
-          basis: { type: "string", enum: ["update", "coexists", "uncertain"] },
+          basis: { type: "string", enum: [...PROVIDER_SUPERSESSION_BASES] },
         },
         required: ["new_id", "existing_id", "reason", "basis"],
       },

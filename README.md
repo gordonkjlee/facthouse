@@ -123,6 +123,7 @@ Both are read-only views over the same database the tools query. Clients that ne
 **Writing**
 
 - `capture_fact` — Store a fact. On a copy store this is a correction for something extraction missed; on a store with empty `sources` it is how facts get in. The description the assistant sees is generated from that same rule.
+- `check_fact` — Report the user's answer after checking a fact with them. Confirmed makes it firm; denied retires it (kept in history, no longer returned).
 - `consolidate` — Integrate pending facts into long-term knowledge. Extracts entities, resolves duplicates, detects contradictions, builds the knowledge graph.
 - Inference tools — Opt-in, off by default (`inferences.enabled` in config.json). A hypothesis cites existing fact ids and stays pending until confirmed. Those tools are not registered until you turn the gate on. Consolidate never invents a sentence nobody said.
 

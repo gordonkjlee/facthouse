@@ -248,8 +248,8 @@ export function registerReadTools(
       `person, project or system, catching up on a subject, or answering an ` +
       `open-ended question about any of them.\n\n` +
       `Prefer search_knowledge when you want one fact fast; prefer this when ` +
-      `missing a connection would make your answer wrong. Every fact carries ` +
-      `assert_as: ${ASSERT_AS_RULE}`,
+      `missing a connection would make your answer wrong. Every search result ` +
+      `and every connected fact carries assert_as: ${ASSERT_AS_RULE}`,
     {
       topic: z
         .string()
@@ -337,6 +337,9 @@ export function registerReadTools(
       `same chunks consolidate's quarantine reports. Mention it to the user: ` +
       `those lines are kept but not in memory yet, and re-reading them is ` +
       `their choice on the command line.\n\n` +
+      `\`checks\` (confirmed, denied, corrections) and \`facts.rejected\` appear ` +
+      `once the user has checked facts through check_fact or a supersession was ` +
+      `recorded as a correction: what the user has said was right or wrong.\n\n` +
       `\`intelligence\` is billed consolidation spend (calls, tokens, elapsed), ` +
       `broken down by stage and provider for the last 24 hours, all time, and ` +
       `the last few runs. Embeddings are not this number — they are a separate ` +

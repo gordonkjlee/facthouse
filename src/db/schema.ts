@@ -109,6 +109,9 @@ export async function applySchema(db: Db): Promise<void> {
   if (version < 28) {
     await applyV28(db, version);
   }
+  if (version < 29) {
+    await applyV29(db);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,4 +1163,22 @@ async function applyV28(db: Db, from: number): Promise<void> {
     .all(...needed)) as Array<{ name: string }>;
   if (from > 0 && present.length === needed.length) await recomputeAllConfidence(db);
   await pragmaWrite(db, "user_version = 28");
+}
+
+/**
+ * v29: the user's answer when a client checked a fact with them. A label,
+ * kept even after the fact is retired; the latest answer for a fact counts.
+ */
+async function applyV29(db: Db): Promise<void> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS fact_checks (
+      id TEXT PRIMARY KEY,
+      fact_id TEXT NOT NULL,
+      answer TEXT NOT NULL CHECK (answer IN ('confirmed', 'denied', 'unsure')),
+      session_id TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_fact_checks_fact ON fact_checks(fact_id, created_at);
+  `);
+  await pragmaWrite(db, "user_version = 29");
 }

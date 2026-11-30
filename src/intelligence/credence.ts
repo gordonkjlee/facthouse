@@ -50,11 +50,15 @@ export type ClaimRoute = keyof typeof ROUTE_PRIOR;
  */
 export const EVIDENCE_WEIGHT = {
   local_observation: 1.5,
+  /** The user said "yes, that's right" when a client checked it (check_fact). */
+  user_confirmed: 1.0,
   other_person_elsewhere: 1.0,
   user_restates: 0.6,
   other_person_same_thread: 0.4,
   same_speaker_other_project: 0.25,
   assent: 0.2,
+  /** A supersession was proposed and the provider could not settle it. */
+  disputed: -0.3,
 } as const;
 export type EvidenceKind = keyof typeof EVIDENCE_WEIGHT;
 
@@ -183,19 +187,27 @@ async function isLocalReadResult(db: Db, row: BackingRow): Promise<boolean> {
     .prepare(
       `SELECT role, event_type, content FROM session_events
        WHERE ${column} = ? AND sequence < ?
-       ORDER BY sequence DESC LIMIT 16`,
+       ORDER BY sequence DESC LIMIT ${LOOK_BACK}`,
     )
     .all(conv, row.sequence)) as Array<{ role: string; event_type: string; content: string | null }>;
   let calls = 0;
+  let ended = prior.length < LOOK_BACK;
   for (const e of prior) {
     if (e.event_type === "tool_result") continue;
-    if (e.event_type !== "tool_call") break;
+    if (e.event_type !== "tool_call") {
+      ended = true;
+      break;
+    }
     const m = (e.content ?? "").match(/"name"\s*:\s*"([^"]+)"/);
     if (!m || !LOCAL_READ_TOOLS.has(m[1]!)) return false;
     calls += 1;
   }
-  return calls > 0;
+  // A run longer than the window may hide this result's own call: no credit.
+  return ended && calls > 0;
 }
+
+/** Lines read back when pairing a tool result with its calls. */
+const LOOK_BACK = 16;
 
 function isHuman(role: string | null): boolean {
   return role === "user";
@@ -287,8 +299,34 @@ export async function credenceInputFor(db: Db, factId: string): Promise<Credence
       (c.speaker != null && ownSpeaker != null && c.speaker !== ownSpeaker) ||
       (c.speaker_role != null && role != null && c.speaker_role !== role);
     if (differentPerson) evidence.add("other_person_elsewhere");
-    else if (c.context_verdict === "different") evidence.add("same_speaker_other_project");
+    // The same person, known on both sides, saying it in another project.
+    // Unknown on either side earns nothing: it may be one remark captured twice.
+    else if (
+      c.context_verdict === "different" &&
+      c.speaker_role != null &&
+      role != null
+    ) {
+      evidence.add("same_speaker_other_project");
+    }
   }
+
+  const checked = (await db
+    .prepare(
+      `SELECT answer FROM fact_checks WHERE fact_id = ?
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+    )
+    .get(factId)) as { answer: string } | undefined;
+  if (checked?.answer === "confirmed") evidence.add("user_confirmed");
+
+  const disputes = (await db
+    .prepare(
+      `SELECT 1 FROM fact_relations
+       WHERE kind = 'kept_alongside' AND basis = 'uncertain'
+         AND (fact_id = ? OR related_fact_id = ?)
+       LIMIT 1`,
+    )
+    .get(factId, factId)) as unknown;
+  if (disputes) evidence.add("disputed");
 
   return { route, given: givenValue(sf), evidence };
 }

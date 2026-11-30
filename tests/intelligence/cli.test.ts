@@ -915,7 +915,8 @@ describe("createCliProvider — detectSupersession", () => {
     expect(result?.source_quality).toBe("cli");
     expect(lastStdin).toContain("named artefact");
     expect(lastStdin).toContain("a state that cannot hold twice");
-    expect(lastStdin).toContain('"update"');
+    expect(lastStdin).toContain('"correction"');
+    expect(lastStdin).toContain('"change"');
     expect(lastStdin).toContain('"coexists"');
     expect(lastStdin).toContain('"uncertain"');
   });
