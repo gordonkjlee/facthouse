@@ -50,7 +50,9 @@ describe("supersession bases", () => {
 
   it("tells the client when to report a check and what a denial does", () => {
     expect(CHECK_FACT_DESCRIPTION).toMatch(/assert_as ask/);
-    expect(CHECK_FACT_DESCRIPTION).toMatch(/denied retires it/);
+    expect(CHECK_FACT_DESCRIPTION).toMatch(/denied means the user says it was never right/);
+    // A change is not a denial: it goes through capture_fact and supersession.
+    expect(CHECK_FACT_DESCRIPTION).toMatch(/has changed[^.]*is not denied/);
     expect(CHECK_FACT_DESCRIPTION).toMatch(/capture_fact/);
   });
 });
@@ -92,7 +94,8 @@ function suite(name: string, open: () => Promise<Db>) {
       const row = await getFact(db, id);
       expect(row).toBeTruthy();
       expect(row!.status).toBe("rejected");
-      expect(row!.valid_until).toBeTruthy();
+      // Retracted, not ended: a denial says it was never true.
+      expect(row!.valid_until).toBeNull();
       expect((await hybridSearch(db, "Looker")).results).toHaveLength(0);
       await expect(recordFactCheck(db, { factId: id, answer: "confirmed" })).rejects.toBeInstanceOf(
         FactNotCheckableError,
@@ -102,7 +105,47 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(stats.checks).toEqual({ confirmed: 0, denied: 1, corrections: 0 });
       const text = formatStats(stats);
       expect(text).toContain("1 rejected by you");
-      expect(text).toContain("Checked         0 confirmed, 1 denied by you; 0 correction(s)");
+      expect(text).toContain("Checked         0 confirmed, 1 denied by you");
+      expect(text).not.toContain("Corrected");
+    });
+
+    it("settles a fact the client hedged once the user confirms it", async () => {
+      const session = await createSession(db, { source_tool: "test", project: null });
+      const sf = await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Acme's office moved to Leeds",
+        source_origin: "explicit",
+        confidence: 0.3,
+      });
+      const source = await createSource(db, {
+        type: "session-fact",
+        metadata: { session_fact_id: sf!.id, session_id: session.id },
+      });
+      const fact = await insertFact(db, {
+        content: "Acme's office moved to Leeds",
+        domain: "work",
+        source_type: "conversation",
+        source_id: source.id,
+        session_id: session.id,
+      });
+      await recomputeConfidence(db, [fact.id]);
+      expect(assertAs((await getFact(db, fact.id))!.confidence)).toBe("ask");
+      const result = await recordFactCheck(db, { factId: fact.id, answer: "confirmed" });
+      // The user's word outranks the client's guess: never asked again.
+      expect(assertAs(result.fact.confidence)).toBe("state");
+    });
+
+    it("counts one answer per fact even when two land at the same instant", async () => {
+      const id = await relayedFact("Acme's standup is at nine");
+      const at = "2026-11-30T12:00:00.000Z";
+      await db
+        .prepare(`INSERT INTO fact_checks (id, fact_id, answer, session_id, created_at) VALUES (?, ?, ?, ?, ?)`)
+        .run("a-check", id, "confirmed", null, at);
+      await db
+        .prepare(`INSERT INTO fact_checks (id, fact_id, answer, session_id, created_at) VALUES (?, ?, ?, ?, ?)`)
+        .run("b-check", id, "unsure", null, at);
+      const counts = await checkCounts(db);
+      expect(counts.confirmed + counts.denied).toBe(0);
     });
 
     it("changes nothing for unsure, and refuses an unknown fact", async () => {
@@ -142,6 +185,40 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(disputed).toBeLessThan(ROUTE_PRIOR.relayed);
       expect((await getFact(db, a))!.confidence).toBeCloseTo(disputed);
       expect((await getFact(db, b))!.confidence).toBeCloseTo(disputed);
+
+      // The user confirms one side: its dispute is settled.
+      const confirmed = await recordFactCheck(db, { factId: a, answer: "confirmed" });
+      expect(confirmed.fact.confidence).toBeCloseTo(
+        evidenceScore({ route: "relayed", given: null, evidence: new Set(["user_confirmed"]) }),
+      );
+      // The user denies the other side: it is retired, and the dispute ends
+      // for the fact that remains.
+      await recordFactCheck(db, { factId: b, answer: "denied" });
+      expect((await getFact(db, a))!.confidence).toBeCloseTo(confirmed.fact.confidence);
+    });
+
+    it("ends a dispute when one side is retired, for the side that remains", async () => {
+      const a = await relayedFact("Robin works from Leeds");
+      const b = await relayedFact("Robin works from York");
+      const session = await createSession(db, { source_tool: "test", project: null });
+      const candidate = await insertSessionFact(db, { session_id: session.id, content: "Robin works from York" });
+      await insertFactRelation(db, {
+        consolidationId: "run-1",
+        factId: b,
+        relatedFactId: a,
+        sessionFactId: candidate!.id,
+        kind: "kept_alongside",
+        contextVerdict: "not_comparable",
+        factProject: null,
+        candidateProject: null,
+        basis: "uncertain",
+        reason: "could not tell",
+        decidedBy: null,
+      });
+      await recomputeConfidence(db, [a, b]);
+      expect((await getFact(db, a))!.confidence).toBeLessThan(ROUTE_PRIOR.relayed);
+      await recordFactCheck(db, { factId: b, answer: "denied" });
+      expect((await getFact(db, a))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
     });
 
     it("records a correction from the provider and counts it", async () => {
@@ -173,6 +250,9 @@ function suite(name: string, open: () => Promise<Db>) {
         .get()) as { basis: string };
       expect(row.basis).toBe("correction");
       expect((await checkCounts(db)).corrections).toBe(1);
+      const text = formatStats(await getStats(db));
+      expect(text).toContain("Corrected       1 fact replaced because it was wrong");
+      expect(text).not.toContain("Checked");
     });
 
     it("credits the same known speaker in another project, and nothing when unknown", async () => {

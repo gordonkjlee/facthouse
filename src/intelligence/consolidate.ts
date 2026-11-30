@@ -112,7 +112,7 @@ import {
   listEntityTypes,
 } from "../db/entities.js";
 import { isAboutTheUser } from "./subject.js";
-import { recomputeConfidence } from "./credence.js";
+import { recomputeAfterRetire, recomputeConfidence } from "./credence.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
 import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
@@ -1466,6 +1466,7 @@ export async function consolidate(
       // Confidence is derived from the evidence rows, never accumulated: a
       // paraphrase (enrich) adds a corroboration row, and the score is
       // recomputed from all rows, so a rerun cannot inflate it.
+      await recomputeAfterRetire(db, [...supersessionMap.values()]);
       await recomputeConfidence(db, [
         ...integratedFacts.map((f) => f.id),
         ...enrichments.map((e) => e.existingFactId),

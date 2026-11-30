@@ -3,7 +3,7 @@
  *
  * A check is a label: it records what the user said about a fact, and it is
  * kept even after the fact is retired. The latest answer for a fact is the
- * one that counts. `denied` retires the fact (status `rejected`): it is kept
+ * one that counts: latest by time, then by id, in every query here. `denied` retires the fact (status `rejected`): it is kept
  * for history and never deleted, and current reads stop returning it.
  */
 
@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "./connection.js";
 import { withTransaction } from "./connection.js";
 import { getFact } from "./facts.js";
-import { recomputeConfidence } from "../intelligence/credence.js";
+import { recomputeAfterRetire, recomputeConfidence } from "../intelligence/credence.js";
 import type { Fact } from "../types/data.js";
 
 export const CHECK_ANSWERS = ["confirmed", "denied", "unsure"] as const;
@@ -29,8 +29,8 @@ export class FactNotCheckableError extends Error {
   constructor(readonly factId: string, readonly why: "not_found" | "not_active") {
     super(
       why === "not_found"
-        ? `No fact with id '${factId}'.`
-        : `Fact '${factId}' is no longer current (superseded or already rejected).`,
+        ? `No fact with id '${factId}'. Nothing was recorded; use fact.id from a search or context result.`
+        : `Fact '${factId}' is no longer current (superseded or already rejected). Nothing was recorded; search again for the current version.`,
     );
     this.name = "FactNotCheckableError";
   }
@@ -67,21 +67,24 @@ export async function recordFactCheck(
 
     let retired = false;
     if (input.answer === "denied") {
+      // Retracted in system time, not valid time: a denial says it was never
+      // true, not that it stopped being true now (that is a change, and goes
+      // through supersession). valid_until is left alone.
       const result = input.retireSystemTime
         ? await db
             .prepare(
-              `UPDATE facts SET status = 'rejected', is_latest = 0, valid_until = ?,
-                      system_retired_at = ?
+              `UPDATE facts SET status = 'rejected', is_latest = 0, system_retired_at = ?
                WHERE id = ? AND status = 'active'`,
             )
-            .run(now, now, input.factId)
+            .run(now, input.factId)
         : await db
             .prepare(
-              `UPDATE facts SET status = 'rejected', is_latest = 0, valid_until = ?
+              `UPDATE facts SET status = 'rejected', is_latest = 0
                WHERE id = ? AND status = 'active'`,
             )
-            .run(now, input.factId);
+            .run(input.factId);
       retired = Number(result.changes) > 0;
+      if (retired) await recomputeAfterRetire(db, [input.factId]);
     } else {
       await recomputeConfidence(db, [input.factId]);
     }
@@ -102,15 +105,20 @@ export async function latestCheck(db: Db, factId: string): Promise<CheckAnswer |
   return row?.answer ?? null;
 }
 
-/** How many facts the user confirmed or denied, and how many corrections were recorded. */
+/**
+ * How many facts the user confirmed or denied (latest answer per fact), and
+ * how many supersessions the provider recorded as corrections. Corrections
+ * are the provider's reading of a replacement, not the user's answer.
+ */
 export async function checkCounts(
   db: Db,
 ): Promise<{ confirmed: number; denied: number; corrections: number }> {
   const rows = (await db
     .prepare(
       `SELECT c.answer, COUNT(*) AS n FROM fact_checks c
-       WHERE c.created_at = (
-         SELECT MAX(l.created_at) FROM fact_checks l WHERE l.fact_id = c.fact_id
+       WHERE c.id = (
+         SELECT l.id FROM fact_checks l WHERE l.fact_id = c.fact_id
+         ORDER BY l.created_at DESC, l.id DESC LIMIT 1
        )
        GROUP BY c.answer`,
     )

@@ -166,7 +166,7 @@ describe("formatSearch", () => {
     expect(out).toContain("Pending (not yet consolidated)");
     expect(out).toContain("The user prefers dark roast coffee");
     expect(out).toContain("preferences");
-    expect(out).toContain("hedged 0.70");
+    expect(out).toContain("hedge 0.70");
     expect(out).not.toContain("No knowledge found");
   });
 

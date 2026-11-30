@@ -35,7 +35,7 @@ Copy from Claude Code, Cursor or Grok Build logs, or record from any MCP client:
 - **Entity graph.** People, organisations, projects, places, products — extracted, typed and linked.
 - **Hybrid search.** BM25 + structured domain + entity-graph paths, merged via Reciprocal Rank Fusion. An embedding provider adds meaning as a fourth list; off by default.
 - **In-session memory.** `get_session_context` is the same briefing as `memory://briefing`. Tools-only clients should call it at session start.
-- **Immutable history.** Facts are never deleted, only superseded.
+- **Immutable history.** Facts are never deleted, only superseded, or retired when the user says one was never right.
 
 ## How it works
 
@@ -123,7 +123,7 @@ Both are read-only views over the same database the tools query. Clients that ne
 **Writing**
 
 - `capture_fact` — Store a fact. On a copy store this is a correction for something extraction missed; on a store with empty `sources` it is how facts get in. The description the assistant sees is generated from that same rule.
-- `check_fact` — Report the user's answer after checking a fact with them. Confirmed makes it firm; denied retires it (kept in history, no longer returned).
+- `check_fact` — Report the user's answer after checking a fact with them. Confirmed raises its confidence; denied (never right, not merely changed) retires it, kept in history and no longer returned.
 - `consolidate` — Integrate pending facts into long-term knowledge. Extracts entities, resolves duplicates, detects contradictions, builds the knowledge graph.
 - Inference tools — Opt-in, off by default (`inferences.enabled` in config.json). A hypothesis cites existing fact ids and stays pending until confirmed. Those tools are not registered until you turn the gate on. Consolidate never invents a sentence nobody said.
 
@@ -274,7 +274,7 @@ facthouse stats
 facthouse stats --json
 ```
 
-Facts are immutable — superseded facts are kept — so the current count and the total legitimately differ once anything has been superseded. `--json` includes the answering binary's package version. Intelligence spend is calls, tokens, and elapsed time for extract / classify / entities / reconcile / supersede / summarise, with provider and model per stage. Embeddings are not that number.
+Facts are immutable — superseded facts, and facts the user said were never right, are kept — so the current count and the total legitimately differ once anything has been superseded or rejected. `--json` includes the answering binary's package version. Intelligence spend is calls, tokens, and elapsed time for extract / classify / entities / reconcile / supersede / summarise, with provider and model per stage. Embeddings are not that number.
 
 #### `facthouse inspect`
 

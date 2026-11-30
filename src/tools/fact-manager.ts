@@ -109,15 +109,18 @@ export interface FactManagerOpts {
  */
 export const CHECK_FACT_DESCRIPTION =
   `Report the user's answer after you checked a fact with them. Call this ` +
-  `whenever a fact came back with assert_as ask (or hedge) and you asked the ` +
-  `user whether it is still right, and whenever the user tells you unprompted ` +
-  `that something you recalled is wrong.
+  `when a fact came back with assert_as ask, or any fact you checked with the ` +
+  `user, and when the user tells you unprompted that something you recalled ` +
+  `was never right.
 
 ` +
-  `confirmed makes the fact firm. denied retires it: it is kept in history but ` +
-  `no longer returned. If the user gave the right version, also call ` +
-  `capture_fact with it. unsure records the answer and changes nothing. ` +
-  `Report each check once.`;
+  `confirmed raises its confidence, usually to assert_as state. denied means ` +
+  `the user says it was never right: it is retired, kept in history but no ` +
+  `longer returned; if they gave the right version, also call capture_fact ` +
+  `with it. A fact that was right but has changed (they moved, changed job, ` +
+  `renamed something) is not denied: call capture_fact with the new version ` +
+  `and the old one is superseded with its history. unsure records the answer ` +
+  `and changes nothing. Report each check once.`;
 
 export function createFactManager(
   db: Db,
@@ -386,8 +389,9 @@ export function createFactManager(
           answer: z
             .enum(CHECK_ANSWERS)
             .describe(
-              "confirmed: the user said it is right. denied: the user said it is " +
-                "wrong. unsure: the user did not know.",
+              "confirmed: the user said it is right. denied: the user said it " +
+                "was never right (not that it has changed). unsure: the user did " +
+                "not know.",
             ),
         },
         async (args) => {
