@@ -73,7 +73,13 @@ let invalidBudgetNoticeShown = false;
  */
 export function resolveBriefingTokens(value: unknown): number {
   if (value === undefined || value === null) return DEFAULT_BRIEFING_TOKENS;
-  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  // A blank string is not 0: it must not turn the briefing off unannounced.
+  const n =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value)
+        : NaN;
   if (!Number.isFinite(n) || n < 0) {
     noticeOnce(`is not a number of tokens; using ${DEFAULT_BRIEFING_TOKENS}`);
     return DEFAULT_BRIEFING_TOKENS;
@@ -237,9 +243,11 @@ export async function composeBriefing(
   const keyLimit = Math.floor(limit * KEY_FACTS_SHARE);
   let keyChars = 0;
   for (const fact of pool) {
-    const line = bullet(fact);
+    const line = factBullet(fact);
     if (shown.size === 0) out.force(line);
     else if (keyChars + line.length + 1 > keyLimit || !out.add(line)) break;
+    // Count the mark only once the line is actually shown.
+    bullet(fact);
     keyChars += line.length + 1;
     shown.add(fact.id);
   }

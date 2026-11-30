@@ -167,6 +167,25 @@ describe("legend", () => {
   });
 });
 
+describe("legend when the marked fact is the one that did not fit", () => {
+  it("leaves the legend out", async () => {
+    // The marked fact is next by importance after four firm ones, too long
+    // to fit, and the oldest, so it is not recent knowledge either.
+    await fact(
+      "The user might be vegetarian " + "and avoids most meat at Acme dinners with Robin ".repeat(6),
+      0.85,
+      0.4,
+    );
+    for (let i = 0; i < 4; i++) {
+      await fact(`Firm note ${i}: the Acme ledger closes at six`, 0.9, 0.9);
+    }
+    const md = (await composeBriefing(db, 200, async () => "")).text;
+    expect(md).toContain("Firm note 0");
+    expect(md).not.toContain("vegetarian");
+    expect(md).not.toContain("marked (hedge) or (ask)");
+  });
+});
+
 describe("off and settings", () => {
   it("is off at 0: a plain note, no facts", async () => {
     await fact("The user is allergic to shellfish", 0.95);
@@ -187,7 +206,7 @@ describe("off and settings", () => {
     expect(resolveBriefingTokens(16001)).toBe(16000);
     expect(resolveBriefingTokens(1500.4)).toBe(1500);
     expect(resolveBriefingTokens("800")).toBe(800);
-    for (const bad of [-1, "lots", Number.NaN]) {
+    for (const bad of [-1, "lots", Number.NaN, "", "  "]) {
       expect(resolveBriefingTokens(bad)).toBe(DEFAULT_BRIEFING_TOKENS);
     }
   });
