@@ -374,6 +374,19 @@ CREATE TABLE IF NOT EXISTS extract_watermarks (
   PRIMARY KEY (kind, conversation_id)
 );
 
+CREATE TABLE IF NOT EXISTS extract_quarantine (
+  kind TEXT NOT NULL CHECK (kind IN ('client', 'mcp')),
+  conversation_id TEXT NOT NULL,
+  start_sequence INTEGER NOT NULL,
+  end_sequence INTEGER NOT NULL,
+  consecutive_runs INTEGER NOT NULL,
+  last_kind TEXT NOT NULL,
+  first_failed_at TIMESTAMPTZ NOT NULL,
+  last_failed_at TIMESTAMPTZ NOT NULL,
+  quarantined_at TIMESTAMPTZ,
+  PRIMARY KEY (kind, conversation_id, start_sequence)
+);
+
 CREATE TABLE IF NOT EXISTS inferences (
   id TEXT PRIMARY KEY,
   hypothesis TEXT NOT NULL,

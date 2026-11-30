@@ -15,7 +15,7 @@ import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
 const { insertEvent } = await import("../../src/db/sessions.js");
-const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { consolidate, PROVIDER_CHECK_LINE } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { latestConversationSituation } = await import("../../src/db/consolidations.js");
 const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
@@ -394,7 +394,11 @@ describe("overflow split", () => {
     await consolidate(db, provider as never, {
       extraction: { enabled: true, batch_size: 4 } as never,
     });
-    expect(calls.map((c) => c.contents.length)).toEqual([4]);
+    // Not split. The second call is the provider check a run with no clean
+    // call makes (quarantine guard); it carries one synthetic line.
+    expect(
+      calls.filter((c) => c.contents[0] !== PROVIDER_CHECK_LINE).map((c) => c.contents.length),
+    ).toEqual([4]);
   });
 });
 

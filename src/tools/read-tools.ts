@@ -321,7 +321,11 @@ export function registerReadTools(
       `\`extract.unextracted_events\` is how many transcript lines extract has ` +
       `not examined. \`pending_facts\` is I not yet integrated. ` +
       `A large unextracted count with a healthy fact count means capture is ` +
-      `writing D that extract has not examined.\n\n` +
+      `writing D that extract has not examined. \`extract.quarantined\` ` +
+      `(chunks, lines) is present only when extract holds skipped chunks — the ` +
+      `same chunks consolidate's quarantine reports. Mention it to the user: ` +
+      `those lines are kept but not in memory yet, and re-reading them is ` +
+      `their choice on the command line.\n\n` +
       `\`intelligence\` is billed consolidation spend (calls, tokens, elapsed), ` +
       `broken down by stage and provider for the last 24 hours, all time, and ` +
       `the last few runs. Embeddings are not this number — they are a separate ` +

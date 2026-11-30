@@ -35,6 +35,7 @@
 
 import { withTransaction, type Db, type SqlParam } from "./connection.js";
 import { EXTRACT_WATERMARK_SQL } from "./extract-watermarks.js";
+import { QUARANTINED_EVENT_SQL } from "./extract-quarantine.js";
 
 export interface PruneStats {
   /** Number of events matching the rule. */
@@ -53,7 +54,10 @@ export interface PruneStats {
 const UNREACHABLE = `
       r.sequence <= (${EXTRACT_WATERMARK_SQL})
   AND r.rn > ?
-  AND NOT EXISTS (SELECT 1 FROM session_fact_sources s WHERE s.event_id = r.id)`;
+  AND NOT EXISTS (SELECT 1 FROM session_fact_sources s WHERE s.event_id = r.id)
+  AND NOT EXISTS (
+    SELECT 1 FROM session_events e
+     WHERE e.id = r.id AND ${QUARANTINED_EVENT_SQL})`;
 
 /**
  * Rank each event within its own session, newest first.
