@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.38.0](https://github.com/gordonkjlee/facthouse/compare/v0.37.0...v0.38.0) (2026-11-30)
+
+
+### Features
+
+* **intelligence:** quarantine an extract chunk that keeps failing ([#349](https://github.com/gordonkjlee/facthouse/issues/349)) ([8e41ff7](https://github.com/gordonkjlee/facthouse/commit/8e41ff715b890b2eea2d4575da05543e83acfaff))
+
 ## [0.37.0](https://github.com/gordonkjlee/facthouse/compare/v0.36.1...v0.37.0) (2026-11-29)
 
 
