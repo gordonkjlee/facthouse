@@ -106,14 +106,16 @@ async function emptyStoreNextStep(db: Db): Promise<string> {
     return "Nothing captured yet. Copied lines are waiting — call the `consolidate` tool." + capNote;
   }
   if ((await consolidationRunCount(db)) > 0) {
-    // Heuristic extraction marks lines examined, so they are not read again:
-    // promise facts only from lines copied after a model is available.
+    // Reached when examined lines produced nothing: the store chose heuristic
+    // extraction, or a model found nothing to keep. (A model that could not
+    // run holds the lines back instead, so they show as waiting above.)
+    // Examined lines are not read again: promise nothing for them.
     return (
-      "Nothing captured yet. Lines were examined but produced no facts — " +
-      "heuristic extraction does not read transcripts, which usually means " +
-      "the language-model provider (the claude CLI by default) is not " +
-      "available. Lines copied once it is available will yield facts; lines " +
-      "already examined are not read again."
+      "Nothing captured yet. Lines were examined but produced no facts: " +
+      "either this store uses heuristic extraction, which does not read " +
+      "transcripts (a language-model provider, the claude CLI by default, " +
+      "can extract facts from lines copied after it is set), or the model " +
+      "found nothing worth keeping. Lines already examined are not read again."
     );
   }
   return (

@@ -156,7 +156,7 @@ describe("memory://profile", () => {
     expect(md).not.toMatch(/facthouse \w/);
     // Examined lines are not read again: the copy must not promise that a
     // later run recovers them.
-    expect(md).toContain("lines already examined are not read again");
+    expect(md).toContain("Lines already examined are not read again");
     expect(md).not.toMatch(/runs again/);
   });
 
