@@ -102,15 +102,18 @@ async function emptyStoreNextStep(db: Db): Promise<string> {
     const capNote =
       pending <= EXTRACT_CAP_EVENTS
         ? " A later MCP session start will take this leftover."
-        : ` More than ${EXTRACT_CAP_EVENTS} lines wait; each run extracts that many oldest first, or call \`consolidate\` with \`all: true\`.`;
+        : ` More than ${EXTRACT_CAP_EVENTS} lines wait; each run extracts that many oldest first. To take them all at once, ask the user first (it spends model calls), then call \`consolidate\` with \`all: true\`.`;
     return "Nothing captured yet. Copied lines are waiting — call the `consolidate` tool." + capNote;
   }
   if ((await consolidationRunCount(db)) > 0) {
+    // Heuristic extraction marks lines examined, so they are not read again:
+    // promise facts only from lines copied after a model is available.
     return (
-      "Nothing captured yet. Lines were processed but produced no facts — " +
-      "heuristic extraction does not read transcripts. Facts appear once a " +
-      "language-model provider is set (the claude CLI by default) and " +
-      "`consolidate` runs again."
+      "Nothing captured yet. Lines were examined but produced no facts — " +
+      "heuristic extraction does not read transcripts, which usually means " +
+      "the language-model provider (the claude CLI by default) is not " +
+      "available. Lines copied once it is available will yield facts; lines " +
+      "already examined are not read again."
     );
   }
   return (

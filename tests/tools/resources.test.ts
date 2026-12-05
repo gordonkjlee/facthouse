@@ -131,6 +131,8 @@ describe("memory://profile", () => {
     }
     const md = await buildProfile(db);
     expect(md).toMatch(/`consolidate` with `all: true`/);
+    // A whole backlog spends model calls: the user is asked first.
+    expect(md).toMatch(/ask the user first/);
     expect(md).not.toMatch(/facthouse \w/);
     expect(md).not.toMatch(/session start will take/);
   });
@@ -151,7 +153,11 @@ describe("memory://profile", () => {
     ).run(new Date().toISOString());
     const md = await buildProfile(db);
     expect(md).toMatch(/heuristic/);
-    expect(md).not.toMatch(/facthouse pull/);
+    expect(md).not.toMatch(/facthouse \w/);
+    // Examined lines are not read again: the copy must not promise that a
+    // later run recovers them.
+    expect(md).toContain("lines already examined are not read again");
+    expect(md).not.toMatch(/runs again/);
   });
 
   it("renders key facts as markdown bullets", async () => {
