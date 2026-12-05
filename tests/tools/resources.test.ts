@@ -102,8 +102,10 @@ describe("consolidation read helpers", () => {
 describe("memory://profile", () => {
   it("says so plainly when nothing is known", async () => {
     expect(await buildProfile(db)).toContain("Nothing captured yet");
-    expect(await buildProfile(db)).toMatch(/facthouse consolidate/);
-    expect(await buildProfile(db)).not.toMatch(/facthouse pull/);
+    expect(await buildProfile(db)).toMatch(/`consolidate`/);
+    expect(await buildProfile(db)).toMatch(/`capture_fact`/);
+    // The reader is the assistant: tool output names no CLI command.
+    expect(await buildProfile(db)).not.toMatch(/facthouse \w/);
   });
 
   it("tells you to consolidate when events are waiting", async () => {
@@ -115,9 +117,8 @@ describe("memory://profile", () => {
     const md = await buildProfile(db);
     expect(md).toContain("Nothing captured yet");
     expect(md).toMatch(/`consolidate`/);
-    expect(md).toMatch(/facthouse consolidate/);
+    expect(md).not.toMatch(/facthouse \w/);
     expect(md).toMatch(/session start will take/);
-    expect(md).not.toMatch(/facthouse pull/);
   });
 
   it("names the cap and --all after a large backfill", async () => {
@@ -129,7 +130,10 @@ describe("memory://profile", () => {
       });
     }
     const md = await buildProfile(db);
-    expect(md).toMatch(/consolidate --all/);
+    expect(md).toMatch(/`consolidate` with `all: true`/);
+    // A whole backlog spends model calls: the user is asked first.
+    expect(md).toMatch(/ask the user first/);
+    expect(md).not.toMatch(/facthouse \w/);
     expect(md).not.toMatch(/session start will take/);
   });
 
@@ -149,7 +153,11 @@ describe("memory://profile", () => {
     ).run(new Date().toISOString());
     const md = await buildProfile(db);
     expect(md).toMatch(/heuristic/);
-    expect(md).not.toMatch(/facthouse pull/);
+    expect(md).not.toMatch(/facthouse \w/);
+    // Examined lines are not read again: the copy must not promise that a
+    // later run recovers them.
+    expect(md).toContain("Lines already examined are not read again");
+    expect(md).not.toMatch(/runs again/);
   });
 
   it("renders key facts as markdown bullets", async () => {

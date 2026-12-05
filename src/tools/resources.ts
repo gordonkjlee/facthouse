@@ -90,10 +90,11 @@ async function consolidationRunCount(db: Db): Promise<number> {
 }
 
 /**
- * Next step when the store has no integrated facts. The profile is loaded by
- * the MCP client for the assistant — name the `consolidate` tool, not only
- * the CLI. Pending count is since the last watermark; extract is capped per
- * run, so a 5_000-event backfill is told it takes several runs or `--all`.
+ * Next step when the store has no integrated facts. The reader is the
+ * assistant, through MCP, so this names MCP tools and their arguments, never
+ * a CLI command (tool output names no CLI command). Pending count is since
+ * the last watermark; extract is capped per run, so a large backfill is told
+ * it takes several runs, or `consolidate` with `all: true`.
  */
 async function emptyStoreNextStep(db: Db): Promise<string> {
   const pending = await pendingEventCount(db);
@@ -101,23 +102,25 @@ async function emptyStoreNextStep(db: Db): Promise<string> {
     const capNote =
       pending <= EXTRACT_CAP_EVENTS
         ? " A later MCP session start will take this leftover."
-        : ` More than ${EXTRACT_CAP_EVENTS} lines wait; each run extracts that many oldest first, or run \`facthouse consolidate --all\`.`;
-    return (
-      "Nothing captured yet. Copied lines are waiting — call the " +
-      "`consolidate` tool, or run `facthouse consolidate` from the CLI." +
-      capNote
-    );
+        : ` More than ${EXTRACT_CAP_EVENTS} lines wait; each run extracts that many oldest first. To take them all at once, ask the user first (it spends model calls), then call \`consolidate\` with \`all: true\`.`;
+    return "Nothing captured yet. Copied lines are waiting — call the `consolidate` tool." + capNote;
   }
   if ((await consolidationRunCount(db)) > 0) {
+    // Reached when examined lines produced nothing: the store chose heuristic
+    // extraction, or a model found nothing to keep. (A model that could not
+    // run holds the lines back instead, so they show as waiting above.)
+    // Examined lines are not read again: promise nothing for them.
     return (
-      "Nothing captured yet. Lines were processed but produced no facts — " +
-      "heuristic extraction does not read transcripts. Use the claude CLI, then " +
-      "call `consolidate` (or `facthouse consolidate`)."
+      "Nothing captured yet. Lines were examined but produced no facts: " +
+      "either this store uses heuristic extraction, which does not read " +
+      "transcripts (a language-model provider, the claude CLI by default, " +
+      "can extract facts from lines copied after it is set), or the model " +
+      "found nothing worth keeping. Lines already examined are not read again."
     );
   }
   return (
-    "Nothing captured yet. If this store has a named source, run " +
-    "`facthouse consolidate` from the CLI, or call `consolidate`."
+    "Nothing captured yet. If this store copies conversations, call " +
+    "`consolidate`; otherwise save facts with `capture_fact` as they come up."
   );
 }
 

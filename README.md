@@ -582,7 +582,7 @@ On [Cursor Directory](https://cursor.directory/plugins/facthouse), **Add to Curs
 Add to `.cursorrules` (Cursor) or `.windsurfrules` (Windsurf) in your project root:
 
 ```
-Facthouse memory is available. Follow the server's instructions (call `get_session_context` at the start). Use the facthouse skills to save and search; without them, call `search_knowledge` before answering questions about past work, `get_entity` for a named person or project, and `capture_fact` only to correct or add what was missed.
+Facthouse memory is available. Follow the server's instructions: they say whether to call `get_session_context` at the start. Use the facthouse skills to save and search; without them, call `search_knowledge` before answering questions about past work, `get_entity` for a named person or project, and `capture_fact` only to correct or add what was missed.
 ```
 
 The installable Cursor and Claude Code plugin is `plugins/facthouse`. It ships this same rule.
