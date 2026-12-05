@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.42.1](https://github.com/gordonkjlee/facthouse/compare/v0.42.0...v0.42.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **mcp:** rule text defers to the server; empty-store briefing names no CLI command ([#362](https://github.com/gordonkjlee/facthouse/issues/362)) ([c162700](https://github.com/gordonkjlee/facthouse/commit/c162700cd84d817694e25134542ed3cc9f0beb3c))
+
 ## [0.42.0](https://github.com/gordonkjlee/facthouse/compare/v0.41.1...v0.42.0) (2026-11-30)
 
 
