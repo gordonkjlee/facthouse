@@ -173,6 +173,45 @@ export async function getLatestSummarised(
 }
 
 /**
+ * Open threads for the session briefing: conflicts recorded by runs newer than
+ * the latest summary (a run whose summary failed still records its conflicts,
+ * with no summary), newest first, then that summary's own threads. Duplicates
+ * are dropped. Once a summary lands again, older rows drop out, so the list
+ * keeps "the latest run wins" and does not grow without bound.
+ */
+export async function briefingOpenThreads(
+  db: Db,
+  latest: Consolidation | null,
+): Promise<string[]> {
+  const rows = (latest
+    ? await db
+        .prepare(
+          `SELECT * FROM consolidations
+           WHERE summary IS NULL AND open_threads IS NOT NULL AND created_at > ?
+           ORDER BY ${NEWEST_CONSOLIDATION}`,
+        )
+        .all(latest.created_at)
+    : await db
+        .prepare(
+          `SELECT * FROM consolidations
+           WHERE summary IS NULL AND open_threads IS NOT NULL
+           ORDER BY ${NEWEST_CONSOLIDATION}`,
+        )
+        .all()) as unknown as ConsolidationRow[];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const t of [
+    ...rows.flatMap((r) => hydrate(r).open_threads ?? []),
+    ...(latest?.open_threads ?? []),
+  ]) {
+    if (seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
+/**
  * Latest now / referents / segments for one conversation.
  *
  * Same "newest row for this session_id" pattern as the rolling summary.

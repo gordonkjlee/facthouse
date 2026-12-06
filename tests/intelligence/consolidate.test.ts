@@ -646,6 +646,39 @@ describe("consolidation pipeline", () => {
     expect(oldState!.status).toBe("superseded");
   });
 
+  it("a conflict from a run that spans two sessions reaches the session briefing", async () => {
+    const s1 = await createSession(db, { source_tool: "test", project: null });
+    const s2 = await createSession(db, { source_tool: "test", project: null });
+    await ensureDomain(db, "preferences");
+    await insertFact(db, {
+      content: "I prefer dark roast coffee",
+      domain: "preferences",
+      source_type: "conversation",
+    });
+    await insertSessionFact(db, {
+      session_id: s1.id,
+      content: "I no longer prefer dark roast coffee I prefer tea",
+      domain_hint: "preferences",
+    });
+    await insertSessionFact(db, {
+      session_id: s2.id,
+      content: "I stopped drinking dark roast coffee entirely",
+      domain_hint: "preferences",
+    });
+
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));
+    expect(result.supersessions).toBe(1);
+    // Every session summary row leads with the run's conflict.
+    const rows = (await db
+      .prepare("SELECT open_threads FROM consolidations WHERE summary IS NOT NULL")
+      .all()) as Array<{ open_threads: string }>;
+    expect(rows.length).toBe(2);
+    for (const r of rows) expect(JSON.parse(r.open_threads)[0]).toMatch(/^Conflict: /);
+
+    const { buildBriefing } = await import("../../src/tools/resources.js");
+    expect(await buildBriefing(db)).toMatch(/## Open threads\n\n- Conflict: .*dark roast coffee/);
+  });
+
   it("serialises concurrent consolidate calls via advisory lock", async () => {
     const sessionId = await setupSession();
 

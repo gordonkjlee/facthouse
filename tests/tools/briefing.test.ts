@@ -123,6 +123,48 @@ describe("budget", () => {
   });
 });
 
+describe("open threads", () => {
+  /** A run whose summary failed: its conflicts are stored with no summary. */
+  async function conflictsOnly(threads: string[], at: string): Promise<void> {
+    await db
+      .prepare(
+        `INSERT INTO consolidations (id, session_id, facts_in, facts_integrated, facts_rejected,
+           entities_created, entities_linked, supersessions, summary, open_threads,
+           last_event_sequence, created_at)
+         VALUES (?, NULL, 1, 1, 0, 0, 0, 0, NULL, ?, 0, ?)`,
+      )
+      .run(`r-${at}`, JSON.stringify(threads), at);
+  }
+  const threadsOf = (md: string): string[] =>
+    (md.split("## Open threads\n\n")[1] ?? "").split("\n\n")[0]!.split("\n").filter((l) => l.startsWith("- "));
+
+  it("shows conflicts from a later run whose summary failed, before the summary's threads", async () => {
+    await fact("Alex leads the data team", 0.9);
+    await summary("Worked on dashboards.", ["Ask Alex about the Q3 targets"], "2026-12-01T09:00:00.000Z");
+    await conflictsOnly(["Conflict: stg_orders moved to SQLMesh"], "2026-12-02T09:00:00.000Z");
+    await conflictsOnly(["Conflict: Robin owns the ledger close"], "2026-12-03T09:00:00.000Z");
+    expect(threadsOf(await buildBriefing(db))).toEqual([
+      "- Conflict: Robin owns the ledger close",
+      "- Conflict: stg_orders moved to SQLMesh",
+      "- Ask Alex about the Q3 targets",
+    ]);
+  });
+
+  it("drops conflicts from before the latest summary, and repeats nothing", async () => {
+    await fact("Alex leads the data team", 0.9);
+    await conflictsOnly(["Conflict: an old one"], "2026-12-01T09:00:00.000Z");
+    await summary("Worked on dashboards.", ["Conflict: kept", "Ask Alex"], "2026-12-02T09:00:00.000Z");
+    await conflictsOnly(["Conflict: kept"], "2026-12-03T09:00:00.000Z");
+    expect(threadsOf(await buildBriefing(db))).toEqual(["- Conflict: kept", "- Ask Alex"]);
+  });
+
+  it("shows conflicts when no summary has ever been written", async () => {
+    await fact("Alex leads the data team", 0.9);
+    await conflictsOnly(["Conflict: stg_orders moved to SQLMesh"], "2026-12-02T09:00:00.000Z");
+    expect(threadsOf(await buildBriefing(db))).toEqual(["- Conflict: stg_orders moved to SQLMesh"]);
+  });
+});
+
 describe("how to use each fact", () => {
   it("marks facts to hedge or check, explains the marks once, and leaves firm facts bare", async () => {
     await fact("The user is allergic to shellfish", 0.95, 0.85);

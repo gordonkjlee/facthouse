@@ -1631,13 +1631,17 @@ export async function consolidate(
             prior,
             closed,
           );
+          // The run's conflicts lead every session summary, as on the
+          // single-session path: the run row is older than these rows, so a
+          // reader of the latest summary would otherwise never see them.
+          const sessionThreads = [...conflictMessages, ...summaryResult.openThreads];
           const existingId = situationRows.get(sessionId);
           if (existingId) {
             await db.prepare(
               `UPDATE consolidations SET summary = ?, open_threads = ? WHERE id = ?`,
             ).run(
               summaryResult.summary,
-              JSON.stringify(summaryResult.openThreads),
+              JSON.stringify(sessionThreads),
               existingId,
             );
           } else {
@@ -1651,7 +1655,7 @@ export async function consolidate(
               randomUUID(),
               sessionId,
               summaryResult.summary,
-              JSON.stringify(summaryResult.openThreads),
+              JSON.stringify(sessionThreads),
               effectiveWatermark,
               new Date().toISOString(),
             );
