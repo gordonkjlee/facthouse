@@ -57,6 +57,39 @@ async function fact(content: string, extra: Partial<Parameters<typeof insertFact
   });
 }
 
+describe("inspect shows facts the user denied", () => {
+  it("lists a denied fact with when it was denied, and flags a current repeat", async () => {
+    const { recordFactCheck } = await import("../../src/db/fact-checks.js");
+    const denied = await fact("Alex's team uses dbt");
+    await recordFactCheck(db, { factId: denied.id, answer: "denied" });
+    const repeat = await fact("alex's team uses dbt.");
+    const other = await fact("Alex's team uses SQLMesh");
+    const payload = await loadGraphPayload(db, { cap: 50 });
+    const byId = new Map(payload.facts.map((f) => [f.id, f]));
+    expect(byId.get(denied.id)?.status).toBe("rejected");
+    expect(byId.get(denied.id)?.denied_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(byId.get(repeat.id)?.repeats_denial).toBe(true);
+    expect(byId.get(other.id)?.repeats_denial).toBe(false);
+    expect(byId.get(other.id)?.denied_at).toBeNull();
+    // The CLI's current-knowledge list still leaves it out.
+    const k = await runInspect(db, { dataDir, layer: "k", limit: 10 });
+    expect(k.stdout).not.toMatch(/Alex's team uses dbt(?!\.)/);
+  });
+
+  it("files a denied fact under No longer current, dated by the denial", () => {
+    const html = renderInspectHtml({
+      nodes: [], edges: [], facts: [], links: [], info: [], events: [], sources: [],
+      iToD: [], dByEntity: {}, eventCount: 0, eventShown: 0, dCap: 36, cap: 50,
+      sessions: {}, fact_relations: [],
+    } as never);
+    expect(html).toContain('f.status==="rejected"');
+    expect(html).toContain('if(f.status==="rejected")return day(f.denied_at);');
+    // The status line stays at full strength; only the statement fades.
+    expect(html).toContain(".fact.denied > div:not(.fact-head) { opacity: 0.62; }");
+    expect(html).toContain('"denied"');
+  });
+});
+
 describe("inspect layers", () => {
   it("omits superseded facts from --layer k", async () => {
     const old = await fact("Alex preferred instant coffee");
@@ -348,6 +381,8 @@ describe("inspect graph HTML", () => {
           is_latest: 1,
           session_id: "s1",
           recorded_in: "c-dev-home",
+          denied_at: null,
+          repeats_denial: true,
         },
       ],
       links: [{ fact_id: "f1", entity_id: "e1", relationship: "subject_of" }],
@@ -384,6 +419,8 @@ describe("inspect graph HTML", () => {
     expect(html).toContain("kept alongside ");
     expect(html).toContain("corroborated ×");
     expect(html).toContain("you have said both");
+    expect(html).toContain("denied before");
+    expect(html).toContain("you said never right");
     expect(html).toContain("recorded in ");
     expect(html).toContain("superseded ← ");
     expect(html).toContain("c-dev-home");
