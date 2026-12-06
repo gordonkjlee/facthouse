@@ -83,7 +83,9 @@ describe("inspect shows facts the user denied", () => {
       sessions: {}, fact_relations: [],
     } as never);
     expect(html).toContain('f.status==="rejected"');
-    expect(html).toContain("\"denied \"+(day(f.denied_at)");
+    expect(html).toContain('if(f.status==="rejected")return day(f.denied_at);');
+    // The status line stays at full strength; only the statement fades.
+    expect(html).toContain(".fact.denied > div:not(.fact-head) { opacity: 0.62; }");
     expect(html).toContain('"denied"');
   });
 });
@@ -417,8 +419,8 @@ describe("inspect graph HTML", () => {
     expect(html).toContain("kept alongside ");
     expect(html).toContain("corroborated ×");
     expect(html).toContain("you have said both");
-    expect(html).toContain("you denied this wording before");
-    expect(html).toContain("you said this was never right");
+    expect(html).toContain("denied before");
+    expect(html).toContain("you said never right");
     expect(html).toContain("recorded in ");
     expect(html).toContain("superseded ← ");
     expect(html).toContain("c-dev-home");

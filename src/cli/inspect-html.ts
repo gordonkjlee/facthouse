@@ -128,6 +128,9 @@ ${ledgerInspectCss()}
   .body { overflow: auto; padding: 14px 18px 28px; flex: 1; min-height: 0; }
   .fact { padding: 12px 0; border-bottom: 1px solid var(--line); }
   .fact.expired, .fact.superseded { opacity: 0.62; }
+  /* A denied fact fades its statement only: the status line carries the news. */
+  .fact.denied > div:not(.fact-head) { opacity: 0.62; }
+  .fact.denied .flag { color: var(--muted); }
   .fact.hi { background: var(--elev); margin: 0 -8px; padding-left: 8px; padding-right: 8px;
     border-radius: 8px; box-shadow: inset 3px 0 0 var(--accent); }
   .fact-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; }
@@ -157,6 +160,7 @@ ${ledgerInspectCss()}
   .meter.quiet { opacity: 0.4; }
   .chip { display: inline-block; max-width: 100%; padding: 1px 7px; border-radius: 999px;
     background: var(--chip); font-size: 11px; overflow-wrap: anywhere; }
+  .chip.keep { white-space: nowrap; }
   #panelTools { position: absolute; top: 10px; right: 12px; z-index: 4; display: flex; gap: 4px; }
   #dockWrap { position: relative; }
   #dockBtn { width: 28px; height: 24px; padding: 2px; display: flex; align-items: center; justify-content: center; }
@@ -381,7 +385,7 @@ function clock(iso){if(!iso)return "";const s=String(iso);if(/T00:00:00/.test(s)
 function eventWhen(e){return e.occurred_at||e.created_at||"";}
 function toolLabel(e){if(e.tool_name)return "Tool "+e.tool_name;if(e.event_type==="tool_call"||e.event_type==="tool_result"||e.role==="tool")return "Tool";if(e.role==="user")return "User";if(e.role==="assistant")return "Assistant";return e.role||"event";}
 function pct(n){if(n==null||n==="")return "";const x=Number(n);if(Number.isNaN(x))return esc(n);return Math.round(x*100)+"%";}
-function validityLabel(f){const from=day(f.valid_from);if(f.status==="rejected")return "denied "+(day(f.denied_at)||"");if(f.status==="superseded"||f.valid_until)return (from||day(f.created_at))+" – "+(day(f.valid_until)||"ended");if(from)return from+" – present";return day(f.created_at)||"";}
+function validityLabel(f){const from=day(f.valid_from);if(f.status==="rejected")return day(f.denied_at);if(f.status==="superseded"||f.valid_until)return (from||day(f.created_at))+" – "+(day(f.valid_until)||"ended");if(from)return from+" – present";return day(f.created_at)||"";}
 function meterHtml(kind,value){if(value==null||value==="")return "";const x=Number(value);if(!Number.isFinite(x))return "";const def=kind==="imp"?0.5:0.7;const quiet=Math.abs(x-def)<0.051?" quiet":"";
   return "<div class='meter"+(kind==="imp"?" imp":"")+quiet+"' title='"+(kind==="imp"?"importance ":"confidence ")+pct(x)+"'><span>"+(kind==="imp"?"imp":"conf")+"</span><i><b style='width:"+Math.round(x*100)+"%'></b></i></div>";}
 function iIdForFact(factId){const fact=factById.get(factId);const src=fact&&sourceById.get(fact.source_id);return (src&&src.session_fact_id)||null;}
@@ -402,7 +406,7 @@ function factCard(f,flag,kind){
   if(kind==="i"&&f.id){const n=dataIdsForI(f.id).length;drill=n?" <a class='link jump-d' data-iid='"+esc(f.id)+"'>Show Data ("+n+")</a>":" <span class='dom'>No Data in this snapshot</span>";}
   const rels=relationsFor(f);
   const sup=rels.find(r=>r.kind==="supersedes"&&(r.related_fact_id===f.id||r.fact_id===f.superseded_by));
-  const ended=denied?"<span class='chip'>you said this was never right</span>":sup?"<span class='chip'>superseded ← "+esc(sup.reason)+" ("+esc(sup.context_verdict)+")</span>":superseded?"<span class='chip'>superseded</span>":expired?"<span class='chip'>no longer valid</span>":"";
+  const ended=denied?"<span class='chip keep'>you said never right</span>":sup?"<span class='chip'>superseded ← "+esc(sup.reason)+" ("+esc(sup.context_verdict)+")</span>":superseded?"<span class='chip'>superseded</span>":expired?"<span class='chip'>no longer valid</span>":"";
   const kept=rels.filter(r=>r.kind==="kept_alongside");
   const corroborated=rels.filter(r=>r.kind==="corroborated_by"&&r.fact_id===f.id);
   const uncertain=rels.some(r=>r.basis==="uncertain");
@@ -411,9 +415,9 @@ function factCard(f,flag,kind){
   if(kept.length)chips+="<span class='chip'>kept alongside "+kept.length+"</span>";
   if(corroborated.length)chips+="<span class='chip'>corroborated ×"+corroborated.length+"</span>";
   if(uncertain)chips+="<span class='chip'>you have said both</span>";
-  if(f.repeats_denial)chips+="<span class='chip'>you denied this wording before</span>";
+  if(f.repeats_denial)chips+="<span class='chip keep'>denied before</span>";
   if(f.recorded_in)chips+="<span class='chip' title='"+esc(raw==null?"":raw)+"'>recorded in "+esc(f.recorded_in)+"</span>";
-  const klass=superseded||denied?" superseded":expired?" expired":"";
+  const klass=denied?" denied":superseded?" superseded":expired?" expired":"";
   return "<div class='fact"+klass+"'><div class='fact-head'><div class='fact-left'><span class='flag"+(flag==="mention"?" mention":"")+"'>"+flag+"</span>"+ended+chips+(f.domain||f.domain_hint?"<span class='dom'>"+esc(f.domain||f.domain_hint)+"</span>":"")+"</div>"+(when?"<span class='when'>"+esc(when)+"</span>":"")+"</div><div>"+esc(f.content)+"</div>"+meters+(drill?"<div class='fact-actions'>"+drill+"</div>":"")+"</div>";
 }
 function eventBlock(e,extra){if(!e)return "";const more=e.full?" <a class='link more' data-id='"+esc(e.id)+"'>Expand</a>":"";const chip=extra?"<span class='chip'>"+esc(extra)+"</span>":"";const time=clock(eventWhen(e));
