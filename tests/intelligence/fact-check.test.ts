@@ -27,9 +27,8 @@ const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { hybridSearch } = await import("../../src/search/index.js");
 const { getTopicContext } = await import("../../src/search/entity.js");
-const { evidenceScore, assertAs, recomputeConfidence, ROUTE_PRIOR } = await import(
-  "../../src/intelligence/credence.js"
-);
+const { evidenceScore, assertAs, recomputeConfidence, ROUTE_PRIOR, DENIED_REPEAT_CAP, HEDGE_AT } =
+  await import("../../src/intelligence/credence.js");
 const { CHECK_FACT_DESCRIPTION } = await import("../../src/tools/fact-manager.js");
 const { SUPERSESSION_BASES, PROVIDER_SUPERSESSION_BASES, isReplacementBasis } = await import(
   "../../src/types/data.js"
@@ -422,8 +421,99 @@ function suite(name: string, open: () => Promise<Db>) {
       for (const r of context.search.results) expect(r.assert_as).toBe(assertAs(r.fact.confidence));
       expect(context.search.results.length + connected.length).toBeGreaterThan(0);
     });
+
+    it("asks before using a statement the user denied, when it comes back", async () => {
+      const denied = await relayedFact("Alex's team uses dbt");
+      await recordFactCheck(db, { factId: denied, answer: "denied" });
+
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "alex's team uses  dbt.",
+        source_origin: "explicit",
+      });
+      // The opposite is not a repeat: same words, different claim.
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Alex's team doesn't use dbt",
+        source_origin: "explicit",
+      });
+      await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY), undefined, null, integrateOnly);
+
+      const rows = (await db
+        .prepare(`SELECT id, content FROM facts WHERE status = 'active'`)
+        .all()) as Array<{ id: string; content: string }>;
+      const repeat = rows.find((r) => /uses\s+dbt/i.test(r.content));
+      const opposite = rows.find((r) => /doesn't use dbt/.test(r.content));
+      expect(repeat).toBeDefined();
+      expect(opposite).toBeDefined();
+      expect((await getFact(db, repeat!.id))!.confidence).toBeLessThanOrEqual(DENIED_REPEAT_CAP);
+      expect(assertAs((await getFact(db, repeat!.id))!.confidence)).toBe("ask");
+      expect(assertAs((await getFact(db, opposite!.id))!.confidence)).not.toBe("ask");
+
+      // The user's confirmation is what lifts it.
+      await recordFactCheck(db, { factId: repeat!.id, answer: "confirmed" });
+      expect(assertAs((await getFact(db, repeat!.id))!.confidence)).toBe("state");
+    });
+
+    it("makes a current twin ask as soon as the user denies the other", async () => {
+      const a = await relayedFact("Robin works from Leeds");
+      const b = await relayedFact("Robin works from Leeds.");
+      expect(assertAs((await getFact(db, b))!.confidence)).toBe("hedge");
+      await recordFactCheck(db, { factId: a, answer: "denied" });
+      expect(assertAs((await getFact(db, b))!.confidence)).toBe("ask");
+    });
+
+    it("catches a repeat stored before this rule at the next consolidation", async () => {
+      const a = await relayedFact("Robin works from Leeds");
+      await recordFactCheck(db, { factId: a, answer: "denied" });
+      // Stored with its old score, as a store from before this rule holds it.
+      const old = await insertFact(db, {
+        content: "Robin works from Leeds",
+        domain: "work",
+        source_type: "conversation",
+        confidence: 0.7,
+      });
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Acme's office is in Bath",
+        source_origin: "explicit",
+      });
+      await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY), undefined, null, integrateOnly);
+      expect(assertAs((await getFact(db, old.id))!.confidence)).toBe("ask");
+    });
+
+    it("does not cap a fact whose denial the user later took back", async () => {
+      const a = await relayedFact("Robin works from Leeds");
+      await recordFactCheck(db, { factId: a, answer: "denied" });
+      // A later answer on the retired fact is the latest: no longer a denial.
+      await db
+        .prepare(
+          `INSERT INTO fact_checks (id, fact_id, answer, session_id, created_at)
+           VALUES ('later', ?, 'unsure', NULL, '2999-01-01T00:00:00.000Z')`,
+        )
+        .run(a);
+      const b = await relayedFact("Robin works from Leeds");
+      expect(assertAs((await getFact(db, b))!.confidence)).toBe("hedge");
+    });
   });
 }
+
+describe("a repeat of a denied statement", () => {
+  it("caps the score below hedge unless the user confirmed it", () => {
+    expect(DENIED_REPEAT_CAP).toBeLessThan(HEDGE_AT);
+    const strong = new Set(["local_observation", "other_person_elsewhere"] as const);
+    expect(evidenceScore({ route: "self", given: null, evidence: strong })).toBeGreaterThan(0.9);
+    expect(
+      evidenceScore({ route: "self", given: null, evidence: strong, deniedBefore: true }),
+    ).toBe(DENIED_REPEAT_CAP);
+    const confirmed = new Set(["user_confirmed"] as const);
+    expect(
+      assertAs(evidenceScore({ route: "relayed", given: null, evidence: confirmed, deniedBefore: true })),
+    ).toBe("state");
+  });
+});
 
 suite("fact checks (SQLite)", async () => {
   const db = openDatabase(":memory:");

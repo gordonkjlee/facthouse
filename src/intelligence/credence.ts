@@ -19,6 +19,7 @@
 
 import type { Db } from "../db/connection.js";
 import { isAboutTheUser } from "./subject.js";
+import { normaliseForDedup } from "./heuristic.js";
 import { withTransaction } from "../db/connection.js";
 import type { AssertAs } from "../types/data.js";
 
@@ -30,6 +31,14 @@ export const HEDGE_AT = 0.55;
 
 /** Never certainty. */
 export const MAX_SCORE = 0.99;
+
+/**
+ * Ceiling for a fact worded like one the user denied (same wording after
+ * normaliseForDedup). Below HEDGE_AT, so the client asks before relying on
+ * it, however much other evidence it has. Only the user confirming this fact
+ * lifts it.
+ */
+export const DENIED_REPEAT_CAP = 0.5;
 
 /**
  * Starting score by how the claim could be known.
@@ -90,6 +99,8 @@ export interface CredenceInput {
   /** A value a caller or extract gave. It can only lower the start. */
   given: number | null;
   evidence: ReadonlySet<EvidenceKind>;
+  /** The user denied a fact with the same wording. */
+  deniedBefore?: boolean;
 }
 
 const logit = (p: number) => Math.log(p / (1 - p));
@@ -109,7 +120,10 @@ export function evidenceScore(input: CredenceInput): number {
   }
   let x = logit(start);
   for (const kind of input.evidence) x += EVIDENCE_WEIGHT[kind];
-  const score = Math.min(MAX_SCORE, sigmoid(x));
+  let score = Math.min(MAX_SCORE, sigmoid(x));
+  if (input.deniedBefore && !input.evidence.has("user_confirmed")) {
+    score = Math.min(score, DENIED_REPEAT_CAP);
+  }
   return Math.round(score * 1000) / 1000;
 }
 
@@ -333,7 +347,44 @@ export async function credenceInputFor(db: Db, factId: string): Promise<Credence
     evidence.add("disputed");
   }
 
-  return { route, given: givenValue(sf), evidence };
+  const deniedBefore = (await deniedWordings(db, factId)).has(normaliseForDedup(fact.content));
+
+  return { route, given: givenValue(sf), evidence, deniedBefore };
+}
+
+/**
+ * Normalised wordings of facts the user denied: retired facts whose latest
+ * check is `denied`. `exceptId` leaves one fact out (a fact is not a repeat
+ * of itself).
+ */
+export async function deniedWordings(db: Db, exceptId?: string): Promise<Set<string>> {
+  const rows = (await db
+    .prepare(
+      `SELECT f.id, f.content FROM facts f
+       WHERE f.status = 'rejected'
+         AND (SELECT c.answer FROM fact_checks c WHERE c.fact_id = f.id
+              ORDER BY c.created_at DESC, c.id DESC LIMIT 1) = 'denied'`,
+    )
+    .all()) as Array<{ id: string; content: string }>;
+  return new Set(rows.filter((r) => r.id !== exceptId).map((r) => normaliseForDedup(r.content)));
+}
+
+/**
+ * Rescore current facts worded like a denied one. Idempotent; returns early
+ * when the store has no denials. A denial calls it so a current twin starts
+ * asking at once; integrate calls it so repeats stored before this rule (or
+ * before the denial) are caught.
+ */
+export async function recomputeDeniedRepeats(db: Db): Promise<void> {
+  const denied = await deniedWordings(db);
+  if (denied.size === 0) return;
+  const rows = (await db
+    .prepare(`SELECT id, content FROM facts WHERE status = 'active'`)
+    .all()) as Array<{ id: string; content: string }>;
+  await recomputeConfidence(
+    db,
+    rows.filter((r) => denied.has(normaliseForDedup(r.content))).map((r) => r.id),
+  );
 }
 
 /**

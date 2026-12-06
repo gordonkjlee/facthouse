@@ -112,7 +112,7 @@ import {
   listEntityTypes,
 } from "../db/entities.js";
 import { isAboutTheUser } from "./subject.js";
-import { recomputeAfterRetire, recomputeConfidence } from "./credence.js";
+import { recomputeAfterRetire, recomputeConfidence, recomputeDeniedRepeats } from "./credence.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
 import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
@@ -1476,6 +1476,9 @@ export async function consolidate(
           r.related_fact_id ? [r.fact_id, r.related_fact_id] : [r.fact_id],
         ),
       ]);
+      // Repeats of a denied statement ask first (cheap: returns at once when
+      // the store holds no denials).
+      await recomputeDeniedRepeats(db);
 
       // Insert consolidation record
       await db.prepare(

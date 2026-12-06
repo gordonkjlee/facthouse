@@ -11,7 +11,11 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "./connection.js";
 import { withTransaction } from "./connection.js";
 import { getFact } from "./facts.js";
-import { recomputeAfterRetire, recomputeConfidence } from "../intelligence/credence.js";
+import {
+  recomputeAfterRetire,
+  recomputeConfidence,
+  recomputeDeniedRepeats,
+} from "../intelligence/credence.js";
 import type { Fact } from "../types/data.js";
 
 export const CHECK_ANSWERS = ["confirmed", "denied", "unsure"] as const;
@@ -84,7 +88,11 @@ export async function recordFactCheck(
             )
             .run(input.factId);
       retired = Number(result.changes) > 0;
-      if (retired) await recomputeAfterRetire(db, [input.factId]);
+      if (retired) {
+        await recomputeAfterRetire(db, [input.factId]);
+        // A current fact with the same wording now asks before it is used.
+        await recomputeDeniedRepeats(db);
+      }
     } else {
       await recomputeConfidence(db, [input.factId]);
     }
