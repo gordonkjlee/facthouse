@@ -112,7 +112,13 @@ import {
   listEntityTypes,
 } from "../db/entities.js";
 import { isAboutTheUser } from "./subject.js";
-import { recomputeAfterRetire, recomputeConfidence } from "./credence.js";
+import {
+  HELD_FOR_DENIAL,
+  deniedWordings,
+  recomputeAfterRetire,
+  recomputeConfidence,
+  recomputeDeniedRepeats,
+} from "./credence.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
 import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
@@ -743,6 +749,9 @@ export async function consolidate(
       const embedding = integrateNow
         ? await embedIntegratedFacts(db, embeddingProvider, config, caller)
         : undefined;
+      // Same reason: repeats of a denied statement stored before that rule
+      // must be caught on a quiet store too.
+      if (integrateNow) await recomputeDeniedRepeats(db);
 
       await releaseLock(db, consolidationId);
       const extractedCount = extractPending.reduce(
@@ -1058,6 +1067,10 @@ export async function consolidate(
     // toIntegrate before the write transaction.
     const supersessionMap = new Map<string, string>(); // sessionFactId → existingFactId to supersede
     const alreadySuperseded = new Set<string>(); // existingFactId already claimed by another candidate
+    // Wordings the user denied. A repeat of one may not retire another fact:
+    // it is kept alongside as uncertain, so both stay current until the user
+    // settles it.
+    const denied = await deniedWordings(db);
     // Track supersession intents that were dropped because another candidate
     // in the same batch claimed the target first. Surfaced via openThreads so
     // the user knows their contradiction signal was partially lost.
@@ -1115,15 +1128,26 @@ export async function consolidate(
       const proposedId = result?.existingFactId;
       const proposedVerdict = proposedId ? verdicts.get(proposedId) : undefined;
       if (result && proposedId) {
-        const basis = result.basis;
-        const accept =
-          basis === "coexists" ? false
-          : basis === "uncertain" ? false
+        const repeatsDenial = denied.has(normaliseForDedup(item.content));
+        // What integrate would decide for this proposal on its own.
+        const wouldAccept =
+          result.basis === "coexists" ? false
+          : result.basis === "uncertain" ? false
           : proposedVerdict !== "different" ? true
-          : isReplacementBasis(basis) ? true
+          : isReplacementBasis(result.basis) ? true
           : NEGATION_WORDS.test(item.content);
+        const basis = repeatsDenial ? "uncertain" : result.basis;
+        const accept = repeatsDenial ? false : wouldAccept;
         const related = candidates.find((c) => c.id === proposedId);
-        const reason = result.reason.trim() !== "" ? result.reason : "no reason returned";
+        const given = result.reason.trim() !== "" ? result.reason : "no reason returned";
+        // A replacement integrate would have made, held back because the
+        // candidate repeats a denied statement. The provider's basis is kept
+        // as given ("none" when it gave none), so the user confirming the
+        // repeat can apply exactly that (fact-checks.ts).
+        const reason =
+          repeatsDenial && wouldAccept
+            ? `${HELD_FOR_DENIAL}${result.basis ?? "none"}: ${given}`
+            : given;
         if (accept) {
           if (!alreadySuperseded.has(proposedId)) {
             supersessionMap.set(item.sessionFactId, proposedId);
@@ -1476,6 +1500,9 @@ export async function consolidate(
           r.related_fact_id ? [r.fact_id, r.related_fact_id] : [r.fact_id],
         ),
       ]);
+      // Repeats of a denied statement ask first. Returns at once when the
+      // store holds no denials; otherwise one scan of current facts.
+      await recomputeDeniedRepeats(db);
 
       // Insert consolidation record
       await db.prepare(

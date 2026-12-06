@@ -11,8 +11,16 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "./connection.js";
 import { withTransaction } from "./connection.js";
 import { getFact } from "./facts.js";
-import { recomputeAfterRetire, recomputeConfidence } from "../intelligence/credence.js";
-import type { Fact } from "../types/data.js";
+import {
+  HELD_FOR_DENIAL,
+  recomputeAfterRetire,
+  recomputeConfidence,
+  recomputeDeniedRepeats,
+} from "../intelligence/credence.js";
+import type { ContextVerdict, Fact, SupersessionBasis } from "../types/data.js";
+import { isReplacementBasis } from "../types/data.js";
+import { insertFactRelation } from "./fact-relations.js";
+
 
 export const CHECK_ANSWERS = ["confirmed", "denied", "unsure"] as const;
 export type CheckAnswer = (typeof CHECK_ANSWERS)[number];
@@ -84,14 +92,95 @@ export async function recordFactCheck(
             )
             .run(input.factId);
       retired = Number(result.changes) > 0;
-      if (retired) await recomputeAfterRetire(db, [input.factId]);
+      if (retired) {
+        await recomputeAfterRetire(db, [input.factId]);
+        // A current fact with the same wording now asks before it is used.
+        await recomputeDeniedRepeats(db);
+      }
     } else {
+      if (input.answer === "confirmed") {
+        await applyHeldSupersessions(db, input.factId, now, input.retireSystemTime === true);
+      }
       await recomputeConfidence(db, [input.factId]);
     }
 
     const fact = (await getFact(db, input.factId)) ?? current;
     return { fact, answer: input.answer, retired };
   });
+}
+
+/**
+ * A repeat of a denied statement is not allowed to replace another fact when
+ * it is integrated: the replacement is held (kept alongside, uncertain, the
+ * provider's proposed basis in the reason). The user confirming the repeat
+ * settles that, so a held replacement is applied now: the other fact is
+ * superseded by this one, as integrate would have done.
+ */
+async function applyHeldSupersessions(
+  db: Db,
+  factId: string,
+  now: string,
+  retireSystemTime: boolean,
+): Promise<void> {
+  const held = (await db
+    .prepare(
+      `SELECT r.consolidation_id, r.related_fact_id, r.session_fact_id, r.context_verdict,
+              r.fact_project, r.candidate_project, r.reason
+       FROM fact_relations r JOIN facts o ON o.id = r.related_fact_id
+       WHERE r.fact_id = ? AND r.kind = 'kept_alongside' AND r.basis = 'uncertain'
+         AND o.status = 'active'
+       ORDER BY r.created_at, r.id`,
+    )
+    .all(factId)) as Array<{
+    consolidation_id: string;
+    related_fact_id: string;
+    session_fact_id: string;
+    context_verdict: string;
+    fact_project: string | null;
+    candidate_project: string | null;
+    reason: string;
+  }>;
+  const retired: string[] = [];
+  for (const h of held) {
+    if (!h.reason.startsWith(HELD_FOR_DENIAL)) continue;
+    // Only replacements integrate would have made are held; "none" is a
+    // provider that gave no basis (recorded as null, as integrate would).
+    const given = h.reason.slice(HELD_FOR_DENIAL.length).split(":")[0];
+    const proposed: SupersessionBasis | null =
+      given === "none" ? null : (given as SupersessionBasis);
+    if (proposed !== null && !isReplacementBasis(proposed)) continue;
+    const result = retireSystemTime
+      ? await db
+          .prepare(
+            `UPDATE facts SET status = 'superseded', superseded_by = ?, is_latest = 0,
+               valid_until = ?, system_retired_at = ?
+             WHERE id = ? AND status = 'active'`,
+          )
+          .run(factId, now, now, h.related_fact_id)
+      : await db
+          .prepare(
+            `UPDATE facts SET status = 'superseded', superseded_by = ?, is_latest = 0,
+               valid_until = ?
+             WHERE id = ? AND status = 'active'`,
+          )
+          .run(factId, now, h.related_fact_id);
+    if (Number(result.changes) === 0) continue;
+    await insertFactRelation(db, {
+      consolidationId: h.consolidation_id,
+      factId,
+      relatedFactId: h.related_fact_id,
+      sessionFactId: h.session_fact_id,
+      kind: "supersedes",
+      contextVerdict: h.context_verdict as ContextVerdict,
+      factProject: h.fact_project,
+      candidateProject: h.candidate_project,
+      basis: proposed,
+      reason: "the user confirmed the repeat, settling a held replacement",
+      decidedBy: "user",
+    });
+    retired.push(h.related_fact_id);
+  }
+  if (retired.length > 0) await recomputeAfterRetire(db, retired);
 }
 
 /** The latest answer recorded for a fact, if any. */
