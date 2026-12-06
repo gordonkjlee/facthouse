@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.1](https://github.com/gordonkjlee/facthouse/compare/v0.44.0...v0.44.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **briefing:** conflicts from runs without a summary reach the briefing ([#370](https://github.com/gordonkjlee/facthouse/issues/370)) ([ad57ae1](https://github.com/gordonkjlee/facthouse/commit/ad57ae14cfcdf4ed2eb1f64bf0db95bfe71834a1))
+
 ## [0.44.0](https://github.com/gordonkjlee/facthouse/compare/v0.43.0...v0.44.0) (2026-12-06)
 
 
