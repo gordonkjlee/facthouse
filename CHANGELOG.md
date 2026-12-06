@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.0](https://github.com/gordonkjlee/facthouse/compare/v0.43.0...v0.44.0) (2026-12-06)
+
+
+### Features
+
+* **inspect:** show facts the user denied ([#368](https://github.com/gordonkjlee/facthouse/issues/368)) ([8ff2bc6](https://github.com/gordonkjlee/facthouse/commit/8ff2bc6c4b1b64d86a3f9b25403e23a9fbe1da7c))
+
 ## [0.43.0](https://github.com/gordonkjlee/facthouse/compare/v0.42.1...v0.43.0) (2026-12-06)
 
 
