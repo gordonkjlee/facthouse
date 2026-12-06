@@ -172,12 +172,19 @@ export async function getLatestSummarised(
   return row ? hydrate(row) : null;
 }
 
+/** Rows read for briefing conflicts; the briefing shows at most a few. */
+const BRIEFING_CONFLICT_ROWS = 50;
+
 /**
- * Open threads for the session briefing: conflicts recorded by runs newer than
- * the latest summary (a run whose summary failed still records its conflicts,
+ * Open threads for the session briefing: conflicts recorded by runs after the
+ * latest summary (a run whose summary failed still records its conflicts,
  * with no summary), newest first, then that summary's own threads. Duplicates
- * are dropped. Once a summary lands again, older rows drop out, so the list
- * keeps "the latest run wins" and does not grow without bound.
+ * are dropped. Once a summary lands again, older rows drop out ("the latest
+ * run wins"). Until one does, the rows read are capped.
+ *
+ * "After" is a later created_at or a later watermark: summaries are written
+ * after the lock is released, so a run that took the lock meanwhile can be
+ * stamped before an older run's summary row while having read further.
  */
 export async function briefingOpenThreads(
   db: Db,
@@ -186,28 +193,39 @@ export async function briefingOpenThreads(
   const rows = (latest
     ? await db
         .prepare(
-          `SELECT * FROM consolidations
-           WHERE summary IS NULL AND open_threads IS NOT NULL AND created_at > ?
-           ORDER BY ${NEWEST_CONSOLIDATION}`,
+          `SELECT open_threads FROM consolidations
+           WHERE summary IS NULL AND open_threads IS NOT NULL
+             AND (created_at > ?
+                  OR last_event_sequence >
+                     (SELECT last_event_sequence FROM consolidations WHERE id = ?))
+           ORDER BY ${NEWEST_CONSOLIDATION}
+           LIMIT ${BRIEFING_CONFLICT_ROWS}`,
         )
-        .all(latest.created_at)
+        .all(latest.created_at, latest.id)
     : await db
         .prepare(
-          `SELECT * FROM consolidations
+          `SELECT open_threads FROM consolidations
            WHERE summary IS NULL AND open_threads IS NOT NULL
-           ORDER BY ${NEWEST_CONSOLIDATION}`,
+           ORDER BY ${NEWEST_CONSOLIDATION}
+           LIMIT ${BRIEFING_CONFLICT_ROWS}`,
         )
-        .all()) as unknown as ConsolidationRow[];
+        .all()) as Array<{ open_threads: string }>;
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const t of [
-    ...rows.flatMap((r) => hydrate(r).open_threads ?? []),
-    ...(latest?.open_threads ?? []),
-  ]) {
-    if (seen.has(t)) continue;
+  const add = (t: unknown) => {
+    if (typeof t !== "string" || seen.has(t)) return;
     seen.add(t);
     out.push(t);
+  };
+  for (const r of rows) {
+    try {
+      const parsed: unknown = JSON.parse(r.open_threads);
+      if (Array.isArray(parsed)) parsed.forEach(add);
+    } catch {
+      // A malformed row contributes nothing.
+    }
   }
+  (latest?.open_threads ?? []).forEach(add);
   return out;
 }
 

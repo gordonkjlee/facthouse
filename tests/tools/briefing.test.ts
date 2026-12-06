@@ -125,15 +125,15 @@ describe("budget", () => {
 
 describe("open threads", () => {
   /** A run whose summary failed: its conflicts are stored with no summary. */
-  async function conflictsOnly(threads: string[], at: string): Promise<void> {
+  async function conflictsOnly(threads: string[], at: string, seq = 0): Promise<void> {
     await db
       .prepare(
         `INSERT INTO consolidations (id, session_id, facts_in, facts_integrated, facts_rejected,
            entities_created, entities_linked, supersessions, summary, open_threads,
            last_event_sequence, created_at)
-         VALUES (?, NULL, 1, 1, 0, 0, 0, 0, NULL, ?, 0, ?)`,
+         VALUES (?, NULL, 1, 1, 0, 0, 0, 0, NULL, ?, ?, ?)`,
       )
-      .run(`r-${at}`, JSON.stringify(threads), at);
+      .run(`r-${at}`, JSON.stringify(threads), seq, at);
   }
   const threadsOf = (md: string): string[] =>
     (md.split("## Open threads\n\n")[1] ?? "").split("\n\n")[0]!.split("\n").filter((l) => l.startsWith("- "));
@@ -156,6 +156,15 @@ describe("open threads", () => {
     await summary("Worked on dashboards.", ["Conflict: kept", "Ask Alex"], "2026-12-02T09:00:00.000Z");
     await conflictsOnly(["Conflict: kept"], "2026-12-03T09:00:00.000Z");
     expect(threadsOf(await buildBriefing(db))).toEqual(["- Conflict: kept", "- Ask Alex"]);
+  });
+
+  it("shows a run that read further even if it is stamped before the latest summary", async () => {
+    // Summaries are written after the lock is released: a later run can be
+    // stamped before an older run's summary row while having read further.
+    await fact("Alex leads the data team", 0.9);
+    await summary("Worked on dashboards.", ["Ask Alex"], "2026-12-02T09:00:00.000Z");
+    await conflictsOnly(["Conflict: read further"], "2026-12-01T09:00:00.000Z", 5);
+    expect(threadsOf(await buildBriefing(db))).toEqual(["- Conflict: read further", "- Ask Alex"]);
   });
 
   it("shows conflicts when no summary has ever been written", async () => {
