@@ -237,7 +237,14 @@ function isHuman(role: string | null): boolean {
 }
 
 /** Gather the route, given value and evidence kinds for one fact. */
-export async function credenceInputFor(db: Db, factId: string): Promise<CredenceInput | null> {
+/** Normalised wording → when the user last denied a fact worded so. */
+export type DeniedWordings = Map<string, string>;
+
+export async function credenceInputFor(
+  db: Db,
+  factId: string,
+  denied?: DeniedWordings,
+): Promise<CredenceInput | null> {
   const fact = (await db
     .prepare(
       `SELECT f.id, f.content, f.source_type, f.speaker_role, f.speaker, f.session_id,
@@ -335,11 +342,21 @@ export async function credenceInputFor(db: Db, factId: string): Promise<Credence
 
   const checked = (await db
     .prepare(
-      `SELECT answer FROM fact_checks WHERE fact_id = ?
+      `SELECT answer, created_at FROM fact_checks WHERE fact_id = ?
        ORDER BY created_at DESC, id DESC LIMIT 1`,
     )
-    .get(factId)) as { answer: string } | undefined;
-  if (checked?.answer === "confirmed") evidence.add("user_confirmed");
+    .get(factId)) as { answer: string; created_at: string } | undefined;
+  // The user's latest word on this wording counts: a denial of a same-worded
+  // fact after this one was confirmed outweighs the confirmation.
+  const wording = normaliseForDedup(fact.content);
+  const deniedAt = (denied ?? (await deniedWordings(db, factId))).get(wording);
+  const deniedBefore = deniedAt !== undefined;
+  if (
+    checked?.answer === "confirmed" &&
+    !(deniedAt !== undefined && new Date(deniedAt).getTime() > new Date(checked.created_at).getTime())
+  ) {
+    evidence.add("user_confirmed");
+  }
 
   // Open only while both facts are still current, and settled by the user
   // confirming this one.
@@ -347,26 +364,37 @@ export async function credenceInputFor(db: Db, factId: string): Promise<Credence
     evidence.add("disputed");
   }
 
-  const deniedBefore = (await deniedWordings(db, factId)).has(normaliseForDedup(fact.content));
-
   return { route, given: givenValue(sf), evidence, deniedBefore };
 }
 
 /**
- * Normalised wordings of facts the user denied: retired facts whose latest
- * check is `denied`. `exceptId` leaves one fact out (a fact is not a repeat
- * of itself).
+ * Wordings of facts the user denied (retired facts whose latest check is
+ * `denied`), each with its latest denial time. `exceptId` leaves one fact out
+ * (a fact is not a repeat of itself). A denial cannot be withdrawn through
+ * check_fact (it refuses retired facts); if a way is ever added, it must
+ * rescore the facts that matched the wording.
  */
-export async function deniedWordings(db: Db, exceptId?: string): Promise<Set<string>> {
+export async function deniedWordings(db: Db, exceptId?: string): Promise<DeniedWordings> {
   const rows = (await db
     .prepare(
-      `SELECT f.id, f.content FROM facts f
+      `SELECT f.id, f.content,
+              (SELECT c.created_at FROM fact_checks c WHERE c.fact_id = f.id
+               ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS checked_at
+       FROM facts f
        WHERE f.status = 'rejected'
          AND (SELECT c.answer FROM fact_checks c WHERE c.fact_id = f.id
               ORDER BY c.created_at DESC, c.id DESC LIMIT 1) = 'denied'`,
     )
-    .all()) as Array<{ id: string; content: string }>;
-  return new Set(rows.filter((r) => r.id !== exceptId).map((r) => normaliseForDedup(r.content)));
+    .all()) as Array<{ id: string; content: string; checked_at: string | Date }>;
+  const out: DeniedWordings = new Map();
+  for (const r of rows) {
+    if (r.id === exceptId) continue;
+    const at = r.checked_at instanceof Date ? r.checked_at.toISOString() : String(r.checked_at);
+    const key = normaliseForDedup(r.content);
+    const prev = out.get(key);
+    if (!prev || new Date(at).getTime() > new Date(prev).getTime()) out.set(key, at);
+  }
+  return out;
 }
 
 /**
@@ -441,8 +469,14 @@ export async function recomputeAfterRetire(db: Db, retiredIds: string[]): Promis
 /** Recompute and store the score for these facts. Idempotent. */
 export async function recomputeConfidence(db: Db, factIds: Iterable<string>): Promise<void> {
   const stmt = db.prepare(`UPDATE facts SET confidence = ? WHERE id = ?`);
-  for (const id of new Set(factIds)) {
-    const input = await credenceInputFor(db, id);
+  const ids = new Set(factIds);
+  if (ids.size === 0) return;
+  // Loaded once per batch. Only current facts are scored here in practice;
+  // a retired fact in the batch would match its own wording, which is
+  // harmless because retired facts are never returned.
+  const denied = await deniedWordings(db);
+  for (const id of ids) {
+    const input = await credenceInputFor(db, id, denied);
     if (!input) continue;
     await stmt.run(evidenceScore(input), id);
   }

@@ -474,17 +474,55 @@ function suite(name: string, open: () => Promise<Db>) {
         source_type: "conversation",
         confidence: 0.7,
       });
-      const session = await createSession(db, { source_tool: "test", project: null });
-      await insertSessionFact(db, {
-        session_id: session.id,
-        content: "Acme's office is in Bath",
-        source_origin: "explicit",
-      });
+      // A quiet store: the run has nothing new to integrate.
       await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY), undefined, null, integrateOnly);
       expect(assertAs((await getFact(db, old.id))!.confidence)).toBe("ask");
     });
 
-    it("does not cap a fact whose denial the user later took back", async () => {
+    it("does not let a repeat of a denied statement retire another fact", async () => {
+      const denied = await relayedFact("Robin works from Leeds");
+      await recordFactCheck(db, { factId: denied, answer: "denied" });
+      const current = await relayedFact("Robin works from York");
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Robin works from Leeds",
+        source_origin: "explicit",
+      });
+      const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+      const provider = {
+        ...base,
+        detectSupersession: async () => ({
+          existingFactId: current,
+          reason: "moved",
+          basis: "change" as const,
+          source_quality: "heuristic" as const,
+        }),
+      };
+      const run = await consolidate(db, provider, undefined, null, integrateOnly);
+      expect(run.supersessions).toBe(0);
+      expect((await getFact(db, current))!.status).toBe("active");
+      const rel = (await db
+        .prepare(`SELECT kind, basis FROM fact_relations WHERE related_fact_id = ?`)
+        .get(current)) as { kind: string; basis: string } | undefined;
+      expect(rel).toEqual({ kind: "kept_alongside", basis: "uncertain" });
+    });
+
+    it("lets a later denial of the same wording outweigh an earlier confirmation", async () => {
+      const a = await relayedFact("Robin works from Leeds");
+      const b = await relayedFact("Robin works from Leeds.");
+      await recordFactCheck(db, { factId: b, answer: "confirmed" });
+      expect(assertAs((await getFact(db, b))!.confidence)).toBe("state");
+      await new Promise((r) => setTimeout(r, 5));
+      await recordFactCheck(db, { factId: a, answer: "denied" });
+      expect(assertAs((await getFact(db, b))!.confidence)).toBe("ask");
+      // Confirming it again, after the denial, settles it.
+      await new Promise((r) => setTimeout(r, 5));
+      await recordFactCheck(db, { factId: b, answer: "confirmed" });
+      expect(assertAs((await getFact(db, b))!.confidence)).toBe("state");
+    });
+
+    it("does not cap a fact worded like a rejected fact whose latest check is not a denial", async () => {
       const a = await relayedFact("Robin works from Leeds");
       await recordFactCheck(db, { factId: a, answer: "denied" });
       // A later answer on the retired fact is the latest: no longer a denial.
