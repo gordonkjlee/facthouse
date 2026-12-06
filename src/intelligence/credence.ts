@@ -236,10 +236,17 @@ function isHuman(role: string | null): boolean {
   return role === "user";
 }
 
-/** Gather the route, given value and evidence kinds for one fact. */
+/**
+ * Reason prefix on a kept-alongside relation written because the candidate
+ * repeats a denied statement. The provider's proposed basis follows it, so
+ * the user confirming the repeat can apply the held supersession.
+ */
+export const HELD_FOR_DENIAL = "held, repeats a denied statement; proposed ";
+
 /** Normalised wording → when the user last denied a fact worded so. */
 export type DeniedWordings = Map<string, string>;
 
+/** Gather the route, given value and evidence kinds for one fact. */
 export async function credenceInputFor(
   db: Db,
   factId: string,
@@ -374,6 +381,13 @@ export async function credenceInputFor(
  * check_fact (it refuses retired facts); if a way is ever added, it must
  * rescore the facts that matched the wording.
  */
+async function deniedFactIds(db: Db): Promise<Set<string>> {
+  const rows = (await db
+    .prepare(`SELECT id FROM facts WHERE status = 'rejected'`)
+    .all()) as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
+}
+
 export async function deniedWordings(db: Db, exceptId?: string): Promise<DeniedWordings> {
   const rows = (await db
     .prepare(
@@ -471,12 +485,14 @@ export async function recomputeConfidence(db: Db, factIds: Iterable<string>): Pr
   const stmt = db.prepare(`UPDATE facts SET confidence = ? WHERE id = ?`);
   const ids = new Set(factIds);
   if (ids.size === 0) return;
-  // Loaded once per batch. Only current facts are scored here in practice;
-  // a retired fact in the batch would match its own wording, which is
-  // harmless because retired facts are never returned.
+  // Loaded once per batch. A denied fact is left out of its own wording, so
+  // a bitemporal as_of read of it keeps the score it was believed at.
   const denied = await deniedWordings(db);
+  const deniedIds = await deniedFactIds(db);
   for (const id of ids) {
-    const input = await credenceInputFor(db, id, denied);
+    const input = deniedIds.has(id)
+      ? await credenceInputFor(db, id)
+      : await credenceInputFor(db, id, denied);
     if (!input) continue;
     await stmt.run(evidenceScore(input), id);
   }

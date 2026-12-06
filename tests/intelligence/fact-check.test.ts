@@ -508,6 +508,80 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(rel).toEqual({ kind: "kept_alongside", basis: "uncertain" });
     });
 
+    it("applies a held replacement when the user confirms the repeat", async () => {
+      const denied = await relayedFact("Alex lives in Paris");
+      await recordFactCheck(db, { factId: denied, answer: "denied" });
+      const london = await relayedFact("Alex lives in London");
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Alex lives in Paris",
+        source_origin: "explicit",
+      });
+      const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+      const provider = {
+        ...base,
+        detectSupersession: async () => ({
+          existingFactId: london,
+          reason: "moved",
+          basis: "change" as const,
+          source_quality: "heuristic" as const,
+        }),
+      };
+      await consolidate(db, provider, undefined, null, integrateOnly);
+      const repeat = (await db
+        .prepare(`SELECT id FROM facts WHERE status = 'active' AND content = 'Alex lives in Paris'`)
+        .get()) as { id: string };
+      expect((await getFact(db, london))!.status).toBe("active");
+      expect(assertAs((await getFact(db, repeat.id))!.confidence)).toBe("ask");
+
+      await recordFactCheck(db, { factId: repeat.id, answer: "confirmed" });
+      const old = (await getFact(db, london))!;
+      expect(old.status).toBe("superseded");
+      expect(old.superseded_by).toBe(repeat.id);
+      expect(assertAs((await getFact(db, repeat.id))!.confidence)).toBe("state");
+      const rel = (await db
+        .prepare(`SELECT basis, decided_by FROM fact_relations WHERE kind = 'supersedes' AND related_fact_id = ?`)
+        .get(london)) as { basis: string; decided_by: string };
+      expect(rel).toEqual({ basis: "change", decided_by: "user" });
+    });
+
+    it("does not retire the other fact when the held proposal was that both stand", async () => {
+      const denied = await relayedFact("Alex lives in Paris");
+      await recordFactCheck(db, { factId: denied, answer: "denied" });
+      const london = await relayedFact("Alex lives in London");
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Alex lives in Paris",
+        source_origin: "explicit",
+      });
+      const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+      const provider = {
+        ...base,
+        detectSupersession: async () => ({
+          existingFactId: london,
+          reason: "two homes",
+          basis: "coexists" as const,
+          source_quality: "heuristic" as const,
+        }),
+      };
+      await consolidate(db, provider, undefined, null, integrateOnly);
+      const repeat = (await db
+        .prepare(`SELECT id FROM facts WHERE status = 'active' AND content = 'Alex lives in Paris'`)
+        .get()) as { id: string };
+      await recordFactCheck(db, { factId: repeat.id, answer: "confirmed" });
+      expect((await getFact(db, london))!.status).toBe("active");
+    });
+
+    it("keeps a denied fact's own stored score when it is rescored", async () => {
+      const a = await relayedFact("Robin works from Leeds");
+      const before = (await getFact(db, a))!.confidence;
+      await recordFactCheck(db, { factId: a, answer: "denied" });
+      await recomputeConfidence(db, [a]);
+      expect((await getFact(db, a))!.confidence).toBe(before);
+    });
+
     it("lets a later denial of the same wording outweigh an earlier confirmation", async () => {
       const a = await relayedFact("Robin works from Leeds");
       const b = await relayedFact("Robin works from Leeds.");

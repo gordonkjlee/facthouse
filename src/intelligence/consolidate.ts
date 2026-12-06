@@ -113,6 +113,7 @@ import {
 } from "../db/entities.js";
 import { isAboutTheUser } from "./subject.js";
 import {
+  HELD_FOR_DENIAL,
   deniedWordings,
   recomputeAfterRetire,
   recomputeConfidence,
@@ -1137,7 +1138,12 @@ export async function consolidate(
           : isReplacementBasis(basis) ? true
           : NEGATION_WORDS.test(item.content);
         const related = candidates.find((c) => c.id === proposedId);
-        const reason = result.reason.trim() !== "" ? result.reason : "no reason returned";
+        const given = result.reason.trim() !== "" ? result.reason : "no reason returned";
+        // A held supersession keeps what the provider proposed, so the user
+        // confirming the repeat can apply it (fact-checks.ts).
+        const reason = repeatsDenial
+          ? `${HELD_FOR_DENIAL}${result.basis ?? "update"}: ${given}`
+          : given;
         if (accept) {
           if (!alreadySuperseded.has(proposedId)) {
             supersessionMap.set(item.sessionFactId, proposedId);
