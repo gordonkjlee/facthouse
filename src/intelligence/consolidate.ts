@@ -1129,21 +1129,25 @@ export async function consolidate(
       const proposedVerdict = proposedId ? verdicts.get(proposedId) : undefined;
       if (result && proposedId) {
         const repeatsDenial = denied.has(normaliseForDedup(item.content));
-        const basis = repeatsDenial ? "uncertain" : result.basis;
-        const accept =
-          repeatsDenial ? false
-          : basis === "coexists" ? false
-          : basis === "uncertain" ? false
+        // What integrate would decide for this proposal on its own.
+        const wouldAccept =
+          result.basis === "coexists" ? false
+          : result.basis === "uncertain" ? false
           : proposedVerdict !== "different" ? true
-          : isReplacementBasis(basis) ? true
+          : isReplacementBasis(result.basis) ? true
           : NEGATION_WORDS.test(item.content);
+        const basis = repeatsDenial ? "uncertain" : result.basis;
+        const accept = repeatsDenial ? false : wouldAccept;
         const related = candidates.find((c) => c.id === proposedId);
         const given = result.reason.trim() !== "" ? result.reason : "no reason returned";
-        // A held supersession keeps what the provider proposed, so the user
-        // confirming the repeat can apply it (fact-checks.ts).
-        const reason = repeatsDenial
-          ? `${HELD_FOR_DENIAL}${result.basis ?? "update"}: ${given}`
-          : given;
+        // A replacement integrate would have made, held back because the
+        // candidate repeats a denied statement. The provider's basis is kept
+        // as given ("none" when it gave none), so the user confirming the
+        // repeat can apply exactly that (fact-checks.ts).
+        const reason =
+          repeatsDenial && wouldAccept
+            ? `${HELD_FOR_DENIAL}${result.basis ?? "none"}: ${given}`
+            : given;
         if (accept) {
           if (!alreadySuperseded.has(proposedId)) {
             supersessionMap.set(item.sessionFactId, proposedId);

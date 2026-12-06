@@ -374,13 +374,7 @@ export async function credenceInputFor(
   return { route, given: givenValue(sf), evidence, deniedBefore };
 }
 
-/**
- * Wordings of facts the user denied (retired facts whose latest check is
- * `denied`), each with its latest denial time. `exceptId` leaves one fact out
- * (a fact is not a repeat of itself). A denial cannot be withdrawn through
- * check_fact (it refuses retired facts); if a way is ever added, it must
- * rescore the facts that matched the wording.
- */
+/** Ids of facts the user denied (the only way a fact becomes rejected). */
 async function deniedFactIds(db: Db): Promise<Set<string>> {
   const rows = (await db
     .prepare(`SELECT id FROM facts WHERE status = 'rejected'`)
@@ -388,6 +382,13 @@ async function deniedFactIds(db: Db): Promise<Set<string>> {
   return new Set(rows.map((r) => r.id));
 }
 
+/**
+ * Wordings of facts the user denied (retired facts whose latest check is
+ * `denied`), each with its latest denial time. `exceptId` leaves one fact out
+ * (a fact is not a repeat of itself). A denial cannot be withdrawn through
+ * check_fact (it refuses retired facts); if a way is ever added, it must
+ * rescore the facts that matched the wording.
+ */
 export async function deniedWordings(db: Db, exceptId?: string): Promise<DeniedWordings> {
   const rows = (await db
     .prepare(

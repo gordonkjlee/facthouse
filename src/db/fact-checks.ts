@@ -143,8 +143,12 @@ async function applyHeldSupersessions(
   const retired: string[] = [];
   for (const h of held) {
     if (!h.reason.startsWith(HELD_FOR_DENIAL)) continue;
-    const proposed = h.reason.slice(HELD_FOR_DENIAL.length).split(":")[0] as SupersessionBasis;
-    if (!isReplacementBasis(proposed)) continue;
+    // Only replacements integrate would have made are held; "none" is a
+    // provider that gave no basis (recorded as null, as integrate would).
+    const given = h.reason.slice(HELD_FOR_DENIAL.length).split(":")[0];
+    const proposed: SupersessionBasis | null =
+      given === "none" ? null : (given as SupersessionBasis);
+    if (proposed !== null && !isReplacementBasis(proposed)) continue;
     const result = retireSystemTime
       ? await db
           .prepare(

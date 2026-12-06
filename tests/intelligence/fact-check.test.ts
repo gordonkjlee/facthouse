@@ -574,6 +574,94 @@ function suite(name: string, open: () => Promise<Db>) {
       expect((await getFact(db, london))!.status).toBe("active");
     });
 
+    async function heldRepeat(opts: {
+      basis?: "change" | undefined;
+      projects?: [string, string];
+    }): Promise<{ london: string; repeat: string }> {
+      const denied = await relayedFact("Alex lives in Paris");
+      await recordFactCheck(db, { factId: denied, answer: "denied" });
+      const oldSession = await createSession(db, {
+        source_tool: "test",
+        project: opts.projects?.[0] ?? null,
+      });
+      // The same domain the heuristic files the repeat under, so the
+      // existing fact is a supersession candidate with a project verdict.
+      const london = await insertFact(db, {
+        content: "Alex lives in London",
+        domain: "general",
+        source_type: "conversation",
+        session_id: oldSession.id,
+      });
+      await recomputeConfidence(db, [london.id]);
+      const session = await createSession(db, {
+        source_tool: "test",
+        project: opts.projects?.[1] ?? null,
+      });
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Alex lives in Paris",
+        source_origin: "explicit",
+      });
+      const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+      const provider = {
+        ...base,
+        detectSupersession: async () => ({
+          existingFactId: london.id,
+          reason: "moved",
+          ...(opts.basis ? { basis: opts.basis } : {}),
+          source_quality: "heuristic" as const,
+        }),
+      };
+      await consolidate(db, provider, undefined, null, integrateOnly);
+      const repeat = (await db
+        .prepare(`SELECT id FROM facts WHERE status = 'active' AND content = 'Alex lives in Paris'`)
+        .get()) as { id: string };
+      return { london: london.id, repeat: repeat.id };
+    }
+
+    it("stamps valid time only when a held replacement is applied in a simple store", async () => {
+      const simple = await heldRepeat({ basis: "change" });
+      await recordFactCheck(db, { factId: simple.repeat, answer: "confirmed" });
+      const a = (await getFact(db, simple.london))!;
+      expect(a.valid_until).not.toBeNull();
+      expect(a.system_retired_at ?? null).toBeNull();
+    });
+
+    it("stamps system time too when the store is bitemporal", async () => {
+      const held = await heldRepeat({ basis: "change" });
+      await recordFactCheck(db, { factId: held.repeat, answer: "confirmed", retireSystemTime: true });
+      const a = (await getFact(db, held.london))!;
+      expect(a.valid_until).not.toBeNull();
+      expect(a.system_retired_at).not.toBeNull();
+    });
+
+    it("does nothing more when the repeat is confirmed twice", async () => {
+      const held = await heldRepeat({ basis: "change" });
+      await recordFactCheck(db, { factId: held.repeat, answer: "confirmed" });
+      await recordFactCheck(db, { factId: held.repeat, answer: "confirmed" });
+      const n = (await db
+        .prepare(`SELECT COUNT(*) AS n FROM fact_relations WHERE kind = 'supersedes' AND related_fact_id = ?`)
+        .get(held.london)) as { n: number };
+      expect(Number(n.n)).toBe(1);
+    });
+
+    it("applies a basis-less proposal only where integrate would have", async () => {
+      // Same project (or unknown): integrate replaces without a basis.
+      const same = await heldRepeat({});
+      await recordFactCheck(db, { factId: same.repeat, answer: "confirmed" });
+      expect((await getFact(db, same.london))!.status).toBe("superseded");
+      const rel = (await db
+        .prepare(`SELECT basis FROM fact_relations WHERE kind = 'supersedes' AND related_fact_id = ?`)
+        .get(same.london)) as { basis: string | null };
+      expect(rel.basis).toBeNull();
+    });
+
+    it("does not apply a basis-less proposal across projects with no negation", async () => {
+      const cross = await heldRepeat({ projects: ["acme", "home"] });
+      await recordFactCheck(db, { factId: cross.repeat, answer: "confirmed" });
+      expect((await getFact(db, cross.london))!.status).toBe("active");
+    });
+
     it("keeps a denied fact's own stored score when it is rescored", async () => {
       const a = await relayedFact("Robin works from Leeds");
       const before = (await getFact(db, a))!.confidence;
