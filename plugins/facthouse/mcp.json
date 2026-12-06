@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@facthouse/mcp@0.42.1"
+        "@facthouse/mcp@0.43.0"
       ]
     }
   }
