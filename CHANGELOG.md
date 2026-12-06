@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.43.0](https://github.com/gordonkjlee/facthouse/compare/v0.42.1...v0.43.0) (2026-12-06)
+
+
+### Features
+
+* **intelligence:** a denied statement that comes back asks before use ([#366](https://github.com/gordonkjlee/facthouse/issues/366)) ([162514a](https://github.com/gordonkjlee/facthouse/commit/162514adef77f27f83c00502ba2ec4eb5e879ea6))
+
 ## [0.42.1](https://github.com/gordonkjlee/facthouse/compare/v0.42.0...v0.42.1) (2026-12-05)
 
 
