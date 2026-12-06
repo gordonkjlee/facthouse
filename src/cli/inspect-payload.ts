@@ -9,6 +9,8 @@ import { getUnconsolidatedFacts } from "../db/session-facts.js";
 import { decisionsByFactId } from "../db/fact-relations.js";
 import { getProjectsForSessions } from "../db/sessions.js";
 import { projectKey } from "../sources/resolve.js";
+import { deniedWordings } from "../intelligence/credence.js";
+import { normaliseForDedup } from "../intelligence/heuristic.js";
 import { getStats, type KnowledgeStats } from "../db/stats.js";
 import type { SemanticIntent } from "../embedding/provider.js";
 import {
@@ -46,6 +48,10 @@ export interface InspectFactRow {
   session_id: string | null;
   /** Short key from projectKey of the session value. Null when it has no cwd. */
   recorded_in: string | null;
+  /** When the user denied this fact (check_fact), for a rejected fact. */
+  denied_at: string | null;
+  /** A current fact worded like one the user denied (it reads ask). */
+  repeats_denial: boolean;
 }
 
 export interface InspectInfoRow {
@@ -359,9 +365,29 @@ export async function loadGraphPayload(
               speaker_role, speaker, source_id, status, superseded_by, is_latest,
               session_id
          FROM facts
-        WHERE status IN ('active', 'superseded')`,
+        WHERE status IN ('active', 'superseded', 'rejected')`,
     )
-    .all()) as Array<Omit<InspectFactRow, "recorded_in">>;
+    .all()) as Array<Omit<InspectFactRow, "recorded_in" | "denied_at" | "repeats_denial">>;
+  // Facts the user denied: the time of the denial, and the wordings, so a
+  // current repeat can say so. One definition of "denied wording": credence.
+  const denied = await deniedWordings(db);
+  const deniedAtById = new Map<string, string>();
+  for (const row of (await db
+    .prepare(
+      `SELECT f.id,
+              (SELECT c.created_at FROM fact_checks c WHERE c.fact_id = f.id
+               ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS checked_at,
+              (SELECT c.answer FROM fact_checks c WHERE c.fact_id = f.id
+               ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS answer
+         FROM facts f WHERE f.status = 'rejected'`,
+    )
+    .all()) as Array<{ id: string; checked_at: string | Date | null; answer: string | null }>) {
+    if (row.answer !== "denied" || row.checked_at == null) continue;
+    deniedAtById.set(
+      row.id,
+      row.checked_at instanceof Date ? row.checked_at.toISOString() : String(row.checked_at),
+    );
+  }
   const sessionIds = [
     ...new Set(
       factRows
@@ -377,6 +403,8 @@ export async function loadGraphPayload(
   }
   const facts: InspectFactRow[] = factRows.map((row) => ({
     ...row,
+    denied_at: deniedAtById.get(row.id) ?? null,
+    repeats_denial: row.status === "active" && denied.has(normaliseForDedup(row.content)),
     session_id: row.session_id ?? null,
     recorded_in: projectKey(
       row.session_id ? (sessions[row.session_id] ?? null) : null,
