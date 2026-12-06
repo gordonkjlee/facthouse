@@ -28,7 +28,7 @@
 import type { Db } from "../db/connection.js";
 import type { Fact } from "../types/data.js";
 import { currencyClause } from "../db/facts.js";
-import { getLatestSummarised } from "../db/consolidations.js";
+import { briefingOpenThreads, getLatestSummarised } from "../db/consolidations.js";
 import { keyFacts } from "../search/key-facts.js";
 import { assertAs } from "../intelligence/credence.js";
 import { BRIEFING_HEADING } from "../identity.js";
@@ -252,8 +252,9 @@ export async function composeBriefing(
     shown.add(fact.id);
   }
 
-  // 2. Open threads (conflicts first, as consolidation stores them).
-  const allThreads = last?.open_threads ?? [];
+  // 2. Open threads: conflicts from runs since the last summary, then that
+  // summary's threads (conflicts first, as consolidation stores them).
+  const allThreads = await briefingOpenThreads(db, last);
   const threads = allThreads.slice(0, THREADS_MAX);
   if (threads.length) {
     const first = `- ${clip(threads[0]!, ITEM_MAX_CHARS)}`;

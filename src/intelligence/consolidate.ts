@@ -1577,6 +1577,12 @@ export async function consolidate(
         recordSessionId,
         consolidationId,
       );
+      // Conflicts first, so a crash or a failed summary cannot lose them.
+      if (conflictMessages.length > 0) {
+        await db.prepare(
+          `UPDATE consolidations SET open_threads = ? WHERE id = ?`,
+        ).run(JSON.stringify(conflictMessages), consolidationId);
+      }
       try {
         await persistSituations(
           db,
@@ -1598,11 +1604,7 @@ export async function consolidate(
           `UPDATE consolidations SET summary = ?, open_threads = ? WHERE id = ?`,
         ).run(summaryText, JSON.stringify(threads), consolidationId);
       } catch {
-        if (conflictMessages.length > 0) {
-          await db.prepare(
-            `UPDATE consolidations SET open_threads = ? WHERE id = ?`,
-          ).run(JSON.stringify(conflictMessages), consolidationId);
-        }
+        // The conflicts are already on the row; the briefing reads them.
       }
     } else {
       if (conflictMessages.length > 0) {
@@ -1631,13 +1633,17 @@ export async function consolidate(
             prior,
             closed,
           );
+          // The run's conflicts lead every session summary, as on the
+          // single-session path: the run row is older than these rows, so a
+          // reader of the latest summary would otherwise never see them.
+          const sessionThreads = [...conflictMessages, ...summaryResult.openThreads];
           const existingId = situationRows.get(sessionId);
           if (existingId) {
             await db.prepare(
               `UPDATE consolidations SET summary = ?, open_threads = ? WHERE id = ?`,
             ).run(
               summaryResult.summary,
-              JSON.stringify(summaryResult.openThreads),
+              JSON.stringify(sessionThreads),
               existingId,
             );
           } else {
@@ -1651,7 +1657,7 @@ export async function consolidate(
               randomUUID(),
               sessionId,
               summaryResult.summary,
-              JSON.stringify(summaryResult.openThreads),
+              JSON.stringify(sessionThreads),
               effectiveWatermark,
               new Date().toISOString(),
             );

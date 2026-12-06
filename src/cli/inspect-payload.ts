@@ -714,7 +714,8 @@ async function loadFactRelations(
 
 export async function loadHealth(
   db: Db,
-  intent?: SemanticIntent | null,
+  intent: SemanticIntent | null,
+  briefingTokens: number,
 ): Promise<KnowledgeStats> {
-  return getStats(db, intent);
+  return getStats(db, intent, briefingTokens);
 }

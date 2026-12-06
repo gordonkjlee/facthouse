@@ -9,7 +9,7 @@ import {
   latestUserInSequenceWindow,
   loadGraphPayload,
 } from "../../src/cli/inspect-payload.js";
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -336,6 +336,13 @@ describe("inspect graph HTML", () => {
     });
     const text = await runInspect(db, { dataDir, layer: "k", limit: 10 });
     expect(text.stdout).toContain("kept_alongside: both can hold");
+  });
+
+  it("reports the briefing size against the store's own budget", async () => {
+    await fact("Alex prefers terse replies.");
+    writeFileSync(path.join(dataDir, "config.json"), JSON.stringify({ briefing: { max_tokens: 600 } }));
+    const json = await runInspect(db, { dataDir, layer: "health", json: true });
+    expect(JSON.parse(json.stdout!).health.briefing.max_tokens).toBe(600);
   });
 
   it("returns an empty decision list when the table is missing", async () => {

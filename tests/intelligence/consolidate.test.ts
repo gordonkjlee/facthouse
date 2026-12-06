@@ -646,6 +646,107 @@ describe("consolidation pipeline", () => {
     expect(oldState!.status).toBe("superseded");
   });
 
+  it("a conflict from a run that spans two sessions reaches the session briefing", async () => {
+    const s1 = await createSession(db, { source_tool: "test", project: null });
+    const s2 = await createSession(db, { source_tool: "test", project: null });
+    await ensureDomain(db, "preferences");
+    await insertFact(db, {
+      content: "I prefer dark roast coffee",
+      domain: "preferences",
+      source_type: "conversation",
+    });
+    await insertSessionFact(db, {
+      session_id: s1.id,
+      content: "I no longer prefer dark roast coffee I prefer tea",
+      domain_hint: "preferences",
+    });
+    await insertSessionFact(db, {
+      session_id: s2.id,
+      content: "I stopped drinking dark roast coffee entirely",
+      domain_hint: "preferences",
+    });
+
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));
+    expect(result.supersessions).toBe(1);
+    // Every session summary row leads with the run's conflict.
+    const rows = (await db
+      .prepare("SELECT open_threads FROM consolidations WHERE summary IS NOT NULL")
+      .all()) as Array<{ open_threads: string }>;
+    expect(rows.length).toBe(2);
+    for (const r of rows) expect(JSON.parse(r.open_threads)[0]).toMatch(/^Conflict: /);
+
+    const { buildBriefing } = await import("../../src/tools/resources.js");
+    expect(await buildBriefing(db)).toMatch(/## Open threads\n\n- Conflict: .*dark roast coffee/);
+  });
+
+  describe("conflicts survive a summary that fails", () => {
+    /** Two new facts contend for one old fact, in the given sessions. */
+    async function contend(sessionA: string, sessionB: string): Promise<void> {
+      await ensureDomain(db, "preferences");
+      await insertFact(db, {
+        content: "I prefer dark roast coffee",
+        domain: "preferences",
+        source_type: "conversation",
+      });
+      await insertSessionFact(db, {
+        session_id: sessionA,
+        content: "I no longer prefer dark roast coffee I prefer tea",
+        domain_hint: "preferences",
+      });
+      await insertSessionFact(db, {
+        session_id: sessionB,
+        content: "I stopped drinking dark roast coffee entirely",
+        domain_hint: "preferences",
+      });
+    }
+    /** Heuristic provider whose summarise throws for the given sessions (all when empty). */
+    function failingSummaries(failFor: string[] = []) {
+      const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+      return {
+        ...base,
+        async summarise(...args: Parameters<typeof base.summarise>) {
+          const sid = args[0][0]?.session_id;
+          if (failFor.length === 0 || (sid && failFor.includes(sid))) throw new Error("summary down");
+          return base.summarise(...args);
+        },
+      };
+    }
+    async function briefingThreads(): Promise<string[]> {
+      const { buildBriefing } = await import("../../src/tools/resources.js");
+      const md = await buildBriefing(db);
+      return (md.split("## Open threads\n\n")[1] ?? "").split("\n\n")[0]!.split("\n").filter((l) => l.startsWith("- "));
+    }
+
+    it("one conversation", async () => {
+      const s = await createSession(db, { source_tool: "test", project: null });
+      await contend(s.id, s.id);
+      const result = await consolidate(db, failingSummaries());
+      expect(result.supersessions).toBe(1);
+      const threads = await briefingThreads();
+      expect(threads.length).toBe(1);
+      expect(threads[0]).toMatch(/^- Conflict: .*dark roast coffee/);
+    });
+
+    it("two conversations, every summary fails", async () => {
+      const s1 = await createSession(db, { source_tool: "test", project: null });
+      const s2 = await createSession(db, { source_tool: "test", project: null });
+      await contend(s1.id, s2.id);
+      await consolidate(db, failingSummaries());
+      const threads = await briefingThreads();
+      expect(threads.length).toBe(1);
+      expect(threads[0]).toMatch(/^- Conflict: /);
+    });
+
+    it("two conversations, one summary fails", async () => {
+      const s1 = await createSession(db, { source_tool: "test", project: null });
+      const s2 = await createSession(db, { source_tool: "test", project: null });
+      await contend(s1.id, s2.id);
+      await consolidate(db, failingSummaries([s1.id]));
+      const threads = await briefingThreads();
+      expect(threads.filter((t) => t.startsWith("- Conflict: ")).length).toBe(1);
+    });
+  });
+
   it("serialises concurrent consolidate calls via advisory lock", async () => {
     const sessionId = await setupSession();
 

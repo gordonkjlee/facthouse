@@ -22,6 +22,7 @@ import {
 import { loadConfig } from "../config.js";
 import { semanticIntentOf } from "../embedding/provider.js";
 import { intelligenceRoutingView } from "../intelligence/routing-view.js";
+import { resolveBriefingTokens } from "../tools/briefing.js";
 import { createInspectProgress } from "./inspect-progress.js";
 
 export const INSPECT_LAYERS = [
@@ -140,9 +141,11 @@ export async function runInspect(db: Db, opts: InspectOpts): Promise<InspectResu
     : null;
   try {
     if (wantHtml) progress!.phase("Reading store health…");
+    const storeConfig = loadConfig(opts.dataDir);
     const health = await loadHealth(
       db,
-      semanticIntentOf(loadConfig(opts.dataDir).embedding),
+      semanticIntentOf(storeConfig.embedding),
+      resolveBriefingTokens(storeConfig.briefing?.max_tokens),
     );
     const version = opts.packageVersion ?? null;
 
@@ -212,7 +215,7 @@ export async function runInspect(db: Db, opts: InspectOpts): Promise<InspectResu
         SPEND_DASHBOARD_DAYS,
         health,
       );
-      const routing = intelligenceRoutingView(loadConfig(opts.dataDir).intelligence);
+      const routing = intelligenceRoutingView(storeConfig.intelligence);
       progress.phase("Writing inspect.html…");
       const html = renderInspectHtml({
         ...graph,
