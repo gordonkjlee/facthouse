@@ -66,7 +66,7 @@ export function registerReadTools(
     `result_confidence is at most ${PARTIAL_MATCH_CONFIDENCE} and suggested_refinement says so; read ` +
     `suggested_refinement whenever it is not null. Judge such a result against ` +
     `the question: sharing a word with it is not answering it.\n\n` +
-    `Three lists come back.\`results\` is integrated knowledge: deduplicated, ` +
+    `Three lists come back. \`results\` is integrated knowledge: deduplicated, ` +
     `reconciled against everything else known, entities resolved. Each result ` +
     `carries speaker_role when the primary event is known (user, assistant, ` +
     `system, or tool) and speaker when the transcript named the person — ` +

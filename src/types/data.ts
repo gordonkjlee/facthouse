@@ -436,7 +436,8 @@ export interface SearchResponse {
   /**
    * Short raw-log windows around a keyword hit in `session_events`. Filled
    * only when `results` holds no firm match: it is empty, or its facts share
-   * only some of the query's words. Not a second retrieval product. Not extracted, not reconciled; never mixed
+   * only some of the query's words and a raw line has all of them. Not a
+   * second retrieval product. Not extracted, not reconciled; never mixed
    * into `results` or `pending`.
    */
   episodes: EpisodeSlice[];
