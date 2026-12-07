@@ -4,7 +4,13 @@
  * get_session_context (retrieves facts captured in the current session).
  */
 
-import { CHECK_ANSWERS, recordFactCheck, type FactCheckResult } from "../db/fact-checks.js";
+import {
+  CHECK_ANSWERS,
+  CONDITION_MAX_CHARS,
+  recordFactCheck,
+  withCondition,
+  type FactCheckResult,
+} from "../db/fact-checks.js";
 import { assertAs } from "../intelligence/credence.js";
 import { openConflictsFor } from "../db/open-conflicts.js";
 import type { Db } from "../db/connection.js";
@@ -130,7 +136,27 @@ export const CHECK_FACT_DESCRIPTION =
   `For a fact that carries conflict_with, report each side the user answers ` +
   `for: confirmed for a side that holds, denied for one that was never right, ` +
   `confirmed for both when the user says both hold. The result repeats ` +
-  `conflict_with while the other side still needs an answer.`;
+  `conflict_with while the other side still needs an answer.
+
+` +
+  `conditional means the user said the fact is right only in a stated ` +
+  `situation (a purpose, a place, a time of year): pass when, a short phrase ` +
+  `in the user's words such as "for tax purposes" or "in winter". The fact ` +
+  `is kept as it is and returned from then on with "(applies: …)" after it, ` +
+  `and its conflict is settled. The condition stays through a later ` +
+  `confirmed or unsure for that fact; to change the phrase, send conditional ` +
+  `again. A condition cannot be removed, only rephrased. The result carries applies_when and content as the fact now ` +
+  `reads; no conflict_with in it means nothing is left to ask. When each of ` +
+  `two conflicting facts holds in ` +
+  `its own situation, call once per fact; when the user gives a situation ` +
+  `for only one, report that one and do not invent a condition for the ` +
+  `other. conditional is only for a fact that carries, or carried, ` +
+  `conflict_with. It is not for a change over time: capture the new version ` +
+  `instead. It is not for something the user says to others without holding ` +
+  `it: report that fact as denied and capture what the user says as their ` +
+  `statement, for example "The user tells clients they are based in Leeds". ` +
+  `Record what the user said, not a judgement of it. A condition is text: ` +
+  `every connected client can read every fact.`;
 
 /**
  * What check_fact returns: the fact after the answer, and, while it is still
@@ -152,6 +178,12 @@ export async function checkFactPayload(
     status: result.fact.status,
     confidence: result.fact.confidence,
     assert_as: assertAs(result.fact.confidence, conflict?.floor ?? false),
+    ...(result.applies_when
+      ? {
+          applies_when: result.applies_when,
+          content: withCondition(result.fact.content, result.applies_when),
+        }
+      : {}),
     ...(conflict ? { conflict_with: conflict.with } : {}),
   };
 }
@@ -424,8 +456,19 @@ export function createFactManager(
             .enum(CHECK_ANSWERS)
             .describe(
               "confirmed: the user said it is right. denied: the user said it " +
-                "was never right (not that it has changed). unsure: the user did " +
-                "not know.",
+                "was never right (not that it has changed). conditional: the user " +
+                "said it is right only in a stated situation; pass when. unsure: " +
+                "the user did not know.",
+            ),
+          when: z
+            .string()
+            .optional()
+            .describe(
+              `Required with conditional; otherwise omit. The situation in the ` +
+                `user's words, a short phrase of at most ${CONDITION_MAX_CHARS} ` +
+                `characters, for example "for tax purposes" or "in winter". Not ` +
+                `a sentence, not a change over time, and not who the user says ` +
+                `it to.`,
             ),
         },
         async (args) => {
@@ -434,6 +477,7 @@ export function createFactManager(
             const result = await recordFactCheck(db, {
               factId: args.fact_id,
               answer: args.answer,
+              when: args.when ?? null,
               sessionId: sessionManager.getActiveSession()?.id ?? null,
               retireSystemTime: serverConfig?.temporal?.mode === "bitemporal",
             });

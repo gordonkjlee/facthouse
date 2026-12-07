@@ -40,6 +40,16 @@ function response(over: Partial<SearchResponse> = {}): SearchResponse {
 }
 
 describe("formatSearch", () => {
+  it("prints a fact with the situation the user said it holds in", () => {
+    // Search returns the condition rendered into the content, with the phrase beside it.
+    const row = {
+      ...result("The user lives in Bath (applies: for tax purposes)", "profile", null),
+      applies_when: "for tax purposes",
+    };
+    const out = formatSearch(response({ results: [row] } as Partial<SearchResponse>), "Bath");
+    expect(out).toContain("The user lives in Bath (applies: for tax purposes)");
+  });
+
   it("says so plainly when nothing matches", () => {
     const out = formatSearch(response(), "coffee");
     expect(out).toContain('No knowledge found for "coffee"');

@@ -2,7 +2,7 @@
  * Read tools — search and retrieve integrated knowledge.
  */
 
-import { ASSERT_AS_RULE, CONFLICT_WITH_RULE } from "./assert-rule.js";
+import { APPLIES_WHEN_RULE, ASSERT_AS_RULE, CONFLICT_WITH_RULE } from "./assert-rule.js";
 import type { Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -50,7 +50,8 @@ export function registerReadTools(
   const ASSERT_AS_GUIDE =
     `Each result also carries assert_as: ${ASSERT_AS_RULE} fact.confidence scores ` +
     `the evidence behind the fact; it is not a probability that it is true, and ` +
-    `result_confidence is about the match, not the fact. ${CONFLICT_WITH_RULE}`;
+    `result_confidence is about the match, not the fact. ${CONFLICT_WITH_RULE} ` +
+    `${APPLIES_WHEN_RULE}`;
   const searchDescription =
     `Search the knowledge base. Call this BEFORE answering ` +
     `questions that might benefit from what this store knows. If you have not ` +
@@ -189,7 +190,7 @@ export function registerReadTools(
       `mention the wording still come back (is_subject false) rather than an ` +
       `empty miss. found is whether an entity row exists, not whether ` +
       `anything is known. Each fact carries assert_as: ${ASSERT_AS_RULE} ` +
-      `${CONFLICT_WITH_RULE}`,
+      `${CONFLICT_WITH_RULE} ${APPLIES_WHEN_RULE}`,
     {
       name: z
         .string()
@@ -250,7 +251,7 @@ export function registerReadTools(
       `Prefer search_knowledge when you want one fact fast; prefer this when ` +
       `missing a connection would make your answer wrong. Every search result ` +
       `and every connected fact carries assert_as: ${ASSERT_AS_RULE} ` +
-      `${CONFLICT_WITH_RULE}`,
+      `${CONFLICT_WITH_RULE} ${APPLIES_WHEN_RULE}`,
     {
       topic: z
         .string()
@@ -339,7 +340,7 @@ export function registerReadTools(
       `those lines are kept but not in memory yet, and re-reading them is ` +
       `their choice on the command line.\n\n` +
       `\`checks\` counts the user's latest answer per fact through check_fact ` +
-      `(confirmed, denied), plus supersessions the provider recorded as ` +
+      `(confirmed, denied; a conditional answer counts as confirmed), plus supersessions the provider recorded as ` +
       `corrections (its reading of a replacement, not the user's answer); ` +
       `\`facts.rejected\` counts facts the user denied. \`open_conflicts\` ` +
       `counts pairs of current facts held side by side that await the user's ` +

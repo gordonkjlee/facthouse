@@ -119,6 +119,7 @@ import {
   recomputeDeniedRepeats,
 } from "./credence.js";
 import { REPLACEMENT_CLASH, currentHeadOf } from "../db/open-conflicts.js";
+import { conditionsFor, withCondition } from "../db/fact-checks.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
 import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
@@ -1105,6 +1106,7 @@ export async function consolidate(
     // First candidate to claim an existing fact wins — temporal priority.
     // The candidate pool is the domain scan. The project each fact was
     // recorded in is evidence on the decision, not a filter on that pool.
+    const conditionsByDomain = new Map<string, Map<string, string>>();
     for (const item of toIntegrate) {
       const sessionFact = sessionFactMap.get(item.sessionFactId);
       const candidates = await getDomainFacts(item.domain);
@@ -1127,7 +1129,27 @@ export async function consolidate(
         domain: item.domain,
         subdomain: item.subdomain,
       };
-      const result = await intelligence.detectSupersession(candidate, candidates, context);
+      // The provider judges the candidate against what a reader would see:
+      // an existing fact the user said holds only in a stated situation is
+      // shown with that situation, so "lives in Leeds" is not read as
+      // replacing "lives in Bath (applies: for tax purposes)".
+      let conditions = conditionsByDomain.get(item.domain);
+      if (!conditions) {
+        conditions = await conditionsFor(
+          db,
+          candidates.map((c) => c.id),
+        );
+        conditionsByDomain.set(item.domain, conditions);
+      }
+      const shown =
+        conditions.size === 0
+          ? candidates
+          : candidates.map((c) =>
+              conditions!.has(c.id)
+                ? { ...c, content: withCondition(c.content, conditions!.get(c.id)) }
+                : c,
+            );
+      const result = await intelligence.detectSupersession(candidate, shown, context);
       // Intentional: confidence is NOT compared here. A low-confidence new fact
       // with a clear negation marker ("I no longer prefer X") can supersede a
       // high-confidence prior. The negation signal is itself strong evidence

@@ -9,6 +9,7 @@
 
 import { assertAs } from "../intelligence/credence.js";
 import { openConflictsFor, type FactConflicts } from "../db/open-conflicts.js";
+import { conditionsFor, withCondition } from "../db/fact-checks.js";
 import type { Db, SqlParam } from "../db/connection.js";
 import type {
   Fact,
@@ -540,12 +541,24 @@ export async function hybridSearch(
         pageFacts.map((fact) => fact.id),
       );
 
+  // A condition the user had stated by that instant is still shown: the
+  // fact's score reflects their answer, so the answer's terms go with it.
+  // The stored content is what keys every lookup above; the condition is
+  // rendered into what is returned.
+  const conditionByFact = await conditionsFor(
+    db,
+    pageFacts.map((fact) => fact.id),
+    asOf,
+  );
+
   const results: SearchResult[] = topResults.map(({ fact, score }) => {
     const backing = backingByContent.get(fact.content);
     const relations = decisionsByFact.get(fact.id) ?? [];
     const conflict = conflictsByFact.get(fact.id);
+    const when = conditionByFact.get(fact.id);
     return {
-      fact,
+      fact: when ? { ...fact, content: withCondition(fact.content, when) } : fact,
+      ...(when ? { applies_when: when } : {}),
       score: Math.round(score * 10000) / 10000,
       assert_as: assertAs(fact.confidence, conflict?.floor ?? false),
       ...(conflict ? { conflict_with: conflict.with } : {}),

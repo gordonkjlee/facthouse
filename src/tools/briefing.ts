@@ -31,6 +31,7 @@ import { currencyClause } from "../db/facts.js";
 import { briefingOpenThreads, getLatestSummarised } from "../db/consolidations.js";
 import { keyFacts } from "../search/key-facts.js";
 import { assertAs } from "../intelligence/credence.js";
+import { conditionsFor, withCondition } from "../db/fact-checks.js";
 import {
   briefingConflictPairs,
   openConflictsFor,
@@ -247,7 +248,13 @@ export async function composeBriefing(
   );
   const floored = (f: Pick<Fact, "id">): boolean => conflicts.get(f.id)?.floor ?? false;
   const band = (f: Fact) => assertAs(f.confidence, floored(f));
-  const line = (f: Fact): string => factBullet(f, floored(f));
+  // A fact the user said holds only in a stated situation is shown with it.
+  const conditions = await conditionsFor(
+    db,
+    [...pool, ...recent].map((f) => f.id),
+  );
+  const line = (f: Fact): string =>
+    factBullet({ ...f, content: withCondition(f.content, conditions.get(f.id)) }, floored(f));
   const mayMark = [...pool, ...recent].some((f) => band(f) !== "state");
   const legendText = `\n${LEGEND}`;
   const footerFor = (n: number) =>
@@ -361,8 +368,15 @@ export async function composeProfile(
     db,
     pool.map((f) => f.id),
   );
+  const conditions = await conditionsFor(
+    db,
+    pool.map((f) => f.id),
+  );
   for (const fact of pool) {
-    const line = factBullet(fact, conflicts.get(fact.id)?.floor ?? false);
+    const line = factBullet(
+      { ...fact, content: withCondition(fact.content, conditions.get(fact.id)) },
+      conflicts.get(fact.id)?.floor ?? false,
+    );
     if (shown === 0) out.force(line);
     else if (!out.add(line)) break;
     shown += 1;

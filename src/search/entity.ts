@@ -17,6 +17,7 @@ import { hybridSearch } from "./index.js";
 import { decisionsByFactId, type FactDecisionView } from "../db/fact-relations.js";
 import { assertAs } from "../intelligence/credence.js";
 import { openConflictsFor, type ConflictWith } from "../db/open-conflicts.js";
+import { conditionsFor, withCondition } from "../db/fact-checks.js";
 import type { AssertAs } from "../types/data.js";
 
 /** A fact as the named-subject tools return it: decisions and how to use it. */
@@ -80,7 +81,9 @@ export interface TopicContext {
   connected: Array<{
     entity_name: string;
     relationship: string;
-    facts: Array<EntityFact & { assert_as: AssertAs; conflict_with?: ConflictWith[] }>;
+    facts: Array<
+      EntityFact & { assert_as: AssertAs; conflict_with?: ConflictWith[]; applies_when?: string }
+    >;
   }>;
 }
 
@@ -198,11 +201,18 @@ async function packNamedSubject(
 }
 
 /** Attach the decisions that name each fact, and how a client should use it. */
-async function withDecisions<T extends { id: string; confidence: number }>(
+async function withDecisions<T extends { id: string; content: string; confidence: number }>(
   db: Db,
   facts: T[],
 ): Promise<
-  Array<T & { relations: FactDecisionView[]; assert_as: AssertAs; conflict_with?: ConflictWith[] }>
+  Array<
+    T & {
+      relations: FactDecisionView[];
+      assert_as: AssertAs;
+      conflict_with?: ConflictWith[];
+      applies_when?: string;
+    }
+  >
 > {
   const byFact = await decisionsByFactId(
     db,
@@ -214,19 +224,25 @@ async function withDecisions<T extends { id: string; confidence: number }>(
   }));
 }
 
-/** How a client should use each fact, and any open conflict it is in. */
-async function withConflicts<T extends { id: string; confidence: number }>(
+/**
+ * How a client should use each fact: any open conflict it is in, and the
+ * situation the user said it holds in, rendered into its content.
+ */
+async function withConflicts<T extends { id: string; content: string; confidence: number }>(
   db: Db,
   facts: T[],
-): Promise<Array<T & { assert_as: AssertAs; conflict_with?: ConflictWith[] }>> {
-  const conflicts = await openConflictsFor(
-    db,
-    facts.map((fact) => fact.id),
-  );
+): Promise<
+  Array<T & { assert_as: AssertAs; conflict_with?: ConflictWith[]; applies_when?: string }>
+> {
+  const ids = facts.map((fact) => fact.id);
+  const conflicts = await openConflictsFor(db, ids);
+  const conditions = await conditionsFor(db, ids);
   return facts.map((fact) => {
     const conflict = conflicts.get(fact.id);
+    const when = conditions.get(fact.id);
     return {
       ...fact,
+      ...(when ? { content: withCondition(fact.content, when), applies_when: when } : {}),
       assert_as: assertAs(fact.confidence, conflict?.floor ?? false),
       ...(conflict ? { conflict_with: conflict.with } : {}),
     };
