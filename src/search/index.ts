@@ -20,7 +20,8 @@ import type {
 } from "../types/data.js";
 import {
   keywordSearch as fts5Search,
-  sanitiseFtsQuery,
+  keywordSearchAny,
+  keywordQuery,
   getFactsByDomain,
   getFactsByEntity,
   type FactReadOpts,
@@ -35,8 +36,11 @@ import {
 import { vectorSearch, type VectorSearchOpts } from "./vector.js";
 import { interlocutorRankMultiplier } from "./interlocutor-rank.js";
 import type { InterlocutorConfig } from "../types/config.js";
-import { EPISODE_REFINEMENT, searchEpisodes } from "./episodes.js";
+import { EPISODE_NOTE, EPISODE_REFINEMENT, searchEpisodes } from "./episodes.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
+
+/** The any-word keyword list's name in the rank merge. */
+const ANY_WORD_LIST = "fts5_any";
 
 // ---------------------------------------------------------------------------
 // Structured search
@@ -212,6 +216,16 @@ export function temporalScore(fact: Fact, lastHeard?: string): number {
 // Retrieval quality heuristics
 // ---------------------------------------------------------------------------
 
+/**
+ * Said when nothing matched the whole query and the results are facts that
+ * share only some of its words. Such a result is a lead, not an answer.
+ */
+export const PARTIAL_MATCH_REFINEMENT =
+  "No fact matched every word of the query; these match some of the words. Check they are about what was asked before relying on them.";
+
+/** `result_confidence` never exceeds this when the match is partial. */
+export const PARTIAL_MATCH_CONFIDENCE = 0.5;
+
 interface RetrievalQualitySignals {
   coverage_estimate: number;
   result_confidence: number;
@@ -220,10 +234,13 @@ interface RetrievalQualitySignals {
 
 /** Compute retrieval quality signals from a scored result set.
  *  @precondition results must be sorted by score descending (results[0] is the
- *  top hit). The caller (hybridSearch) is responsible for sorting. */
+ *  top hit). The caller (hybridSearch) is responsible for sorting.
+ *  @param partial nothing matched the whole query; the results share only
+ *  some of its words. Confidence is capped and the refinement says so. */
 export function computeRetrievalQuality(
   results: Array<{ score: number }>,
   limit: number,
+  partial = false,
 ): RetrievalQualitySignals {
   if (results.length === 0) {
     return {
@@ -261,10 +278,12 @@ export function computeRetrievalQuality(
       result_confidence = 0.5;
     }
   }
+  if (partial) result_confidence = Math.min(result_confidence, PARTIAL_MATCH_CONFIDENCE);
   result_confidence = Math.round(result_confidence * 100) / 100;
 
-  const suggested_refinement =
-    result_confidence <= 0.5
+  const suggested_refinement = partial
+    ? PARTIAL_MATCH_REFINEMENT
+    : result_confidence <= 0.5
       ? "Results are loosely matched. Try more specific terms, or name a domain to prioritise."
       : null;
 
@@ -405,12 +424,22 @@ export async function hybridSearch(
   // standard for rank-fusion retrieval: merge from a wide pool, then cut.
   const candidatePool = Math.max(limit * 5, 50);
 
-  // 1. FTS5 keyword search (sanitise to prevent FTS5 syntax errors)
-  const sanitised = sanitiseFtsQuery(query);
+  // 1. Keyword search, in two forms from one builder (which also keeps the
+  //    caller's text out of the query syntax).
+  //
+  //    Every word: precise, and empty as soon as the caller adds a word the
+  //    fact lacks. Any word: finds the fact anyway. Both join the merge, so a
+  //    fact matching every word sits in two lists and outranks one matching
+  //    some, by the same mechanism that makes a named domain a ranking signal.
+  const keywords = keywordQuery(query);
+  const sanitised = keywords.every;
   const ftsResults = sanitised
     ? await fts5Search(db, sanitised, candidatePool, readOpts)
     : [];
   const ftsFacts = ftsResults.map((r) => r.fact);
+  const anyWordFacts = (await keywordSearchAny(db, keywords, candidatePool, readOpts)).map(
+    (r) => r.fact,
+  );
 
   // 2. Structured domain path (if a domain was named). This is what makes the
   //    domain a ranking signal: its facts join the merge, so a fact in both this
@@ -418,6 +447,7 @@ export async function hybridSearch(
   const searchLists: Array<{ name: string; facts: Fact[] }> = [
     { name: "fts5", facts: ftsFacts },
   ];
+  if (anyWordFacts.length > 0) searchLists.push({ name: ANY_WORD_LIST, facts: anyWordFacts });
 
   if (domain) {
     // getFactsByDomain already orders by created_at DESC
@@ -486,6 +516,13 @@ export async function hybridSearch(
       searchLists.push({ name: "semantic", facts: semanticFacts });
     }
   }
+
+  // Nothing but the any-word list found anything: before that list existed
+  // this search would have come back empty. What it returns now is a partial
+  // match, and is reported as one.
+  const partialOnly =
+    anyWordFacts.length > 0 &&
+    searchLists.every((list) => list.name === ANY_WORD_LIST || list.facts.length === 0);
 
   // 4. RRF merge
   const merged = rrfMerge(searchLists);
@@ -608,7 +645,7 @@ export async function hybridSearch(
   const pending: PendingFact[] = asOf
     ? []
     : (
-        sanitised ? await keywordSearchPending(db, sanitised, limit) : []
+        sanitised ? await keywordSearchPending(db, keywords, limit) : []
       ).map((sf) => ({
         id: sf.id,
         content: sf.content,
@@ -627,15 +664,20 @@ export async function hybridSearch(
   const quality = computeRetrievalQuality(
     topResults.map(({ score }) => ({ score })),
     limit,
+    partialOnly,
   );
 
-  // D only when K is empty. Always-on event search would be a second
-  // retrieval product; a pulled line that never integrated is the named gap.
+  // D only when K has no real match: nothing at all, or nothing but partial
+  // matches. Always-on event search would be a second retrieval product; a
+  // pulled line that never integrated is the named gap, and any-word fact
+  // results must not close it.
   let episodes: EpisodeSlice[] = [];
-  if (!asOf && results.length === 0 && sanitised) {
-    episodes = await searchEpisodes(db, sanitised);
+  if (!asOf && (results.length === 0 || partialOnly) && sanitised) {
+    episodes = await searchEpisodes(db, keywords);
     if (episodes.length > 0) {
-      quality.suggested_refinement = EPISODE_REFINEMENT;
+      quality.suggested_refinement = partialOnly
+        ? `${PARTIAL_MATCH_REFINEMENT} ${EPISODE_NOTE}`
+        : EPISODE_REFINEMENT;
     }
   }
 

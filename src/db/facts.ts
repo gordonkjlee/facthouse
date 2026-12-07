@@ -10,6 +10,7 @@ import type { Fact, EntityFact, SpeakerRole, SourceQuality } from "../types/data
 // second copy of a magic string is a second definition with its own future.
 import { SUBJECT_OF } from "./entities.js";
 import { speakerNameOf } from "./session-facts.js";
+import { ftsQueryText, pgAnyWord, type KeywordQuery } from "./keyword-query.js";
 import { saidNoLaterThan } from "../intelligence/line-time.js";
 
 // ---------------------------------------------------------------------------
@@ -450,24 +451,7 @@ export async function supersedeFact(
   return result;
 }
 
-/**
- * Strip FTS5 operators from a query string so it can be safely passed to MATCH.
- * Wraps each whitespace-delimited term in double quotes to force literal matching.
- * Note: this is per-term matching, not phrase matching. "hiking in mountains"
- * becomes three separate term matches, not a phrase.
- * Returns empty string if input is empty/whitespace-only.
- */
-export function sanitiseFtsQuery(query: string): string {
-  const terms = query.trim().split(/\s+/).filter(Boolean);
-  if (terms.length === 0) return "";
-  return terms.map((t) => `"${t.replace(/"/g, "")}"`).join(" ");
-}
-
-/** User text for `plainto_tsquery`. Accepts raw or FTS5-quoted sanitiseFtsQuery output. */
-export function ftsQueryText(query: string): string | null {
-  const text = query.replace(/"/g, " ").replace(/\s+/g, " ").trim();
-  return text === "" ? null : text;
-}
+export { sanitiseFtsQuery, ftsQueryText, keywordQuery } from "./keyword-query.js";
 
 /** Keyword search via FTS5. Returns facts with BM25 rank.
  *  @throws {SqliteError} on malformed FTS5 syntax. Use sanitiseFtsQuery for untrusted input. */
@@ -517,6 +501,87 @@ export async function keywordSearch(
     const { rank, ...rest } = row;
     return { fact: mapFact(rest), rank };
   });
+}
+
+/**
+ * Keyword search accepting any of the query's words, ranked. Finds a fact
+ * from a query that carries a word the fact does not. Empty when the query
+ * has fewer than two words: one word is the every-word search.
+ *
+ * SQLite ranks by BM25, which already favours rows with more of the words and
+ * rarer ones. Postgres orders by how many of the words a row has, then
+ * `ts_rank` (see `pgAnyWord`).
+ */
+export async function keywordSearchAny(
+  db: Db,
+  query: KeywordQuery,
+  limit?: number,
+  opts?: FactReadOpts,
+): Promise<Array<{ fact: Fact; rank: number }>> {
+  if (query.any === null) return [];
+  const effectiveLimit = limit ?? 20;
+  const currency = currencyClause("f", opts?.asOfSystemTime);
+
+  if (db.dialect === "postgres") {
+    const any = pgAnyWord("f.content_tsv", query.words);
+    const rows = (await db
+      .prepare(
+        `SELECT f.*, ts_rank(f.content_tsv, q.q) AS rank, (${any.matched}) AS matched_words
+         FROM facts f, (SELECT ${any.tsquery} AS q) q
+         WHERE f.content_tsv @@ q.q AND ${currency.sql}
+         ORDER BY matched_words DESC, rank DESC
+         LIMIT ?`,
+      )
+      .all(...any.params, ...any.params, ...currency.params, effectiveLimit)) as Array<
+      FactRow & { rank: number; matched_words: number }
+    >;
+    return rows.map((row) => {
+      const { rank, matched_words: _matched, ...rest } = row;
+      return { fact: mapFact(rest), rank };
+    });
+  }
+
+  const rows = (await db
+    .prepare(
+      `SELECT f.*, fts.rank
+       FROM facts_fts fts
+       JOIN facts f ON f.rowid = fts.rowid
+       WHERE facts_fts MATCH ? AND ${currency.sql}
+       ORDER BY fts.rank
+       LIMIT ?`,
+    )
+    .all(query.any, ...currency.params, effectiveLimit)) as Array<FactRow & { rank: number }>;
+
+  // BM25 weighs a word by how rare it is, and in a small store nothing is
+  // rare: a row repeating one of the words can outrank a row with two of
+  // them. So, as on Postgres, rows with more of the caller's words come
+  // first, and BM25 orders within that. The sort is stable.
+  const found = rows.map((row) => {
+    const { rank, ...rest } = row;
+    return { fact: mapFact(rest), rank, words: wordsMatched(rest.content, query.words) };
+  });
+  found.sort((x, y) => y.words - x.words);
+  return found.map(({ fact, rank }) => ({ fact, rank }));
+}
+
+/** Letters-and-digits pieces of a text, lower-cased: close to how the index splits it. */
+function wordPieces(text: string): string[] {
+  return text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+/**
+ * How many of the query's words a sentence contains. A query word that the
+ * index would split ("user's") counts when all of its pieces are present.
+ * Used only to order rows the index has already matched.
+ */
+export function wordsMatched(content: string, words: readonly string[]): number {
+  const present = new Set(wordPieces(content));
+  let matched = 0;
+  for (const word of words) {
+    const pieces = wordPieces(word);
+    if (pieces.length > 0 && pieces.every((piece) => present.has(piece))) matched += 1;
+  }
+  return matched;
 }
 
 /** Increment access_count for a fact. */

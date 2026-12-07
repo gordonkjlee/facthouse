@@ -15,7 +15,7 @@ import {
 const dbMod = await import("../../src/db/index.js");
 const searchMod = await import("../../src/search/index.js");
 const { insertEvent } = await import("../../src/db/sessions.js");
-const { sanitiseFtsQuery } = await import("../../src/db/facts.js");
+const { keywordQuery } = await import("../../src/db/facts.js");
 const { pruneEvents } = await import("../../src/db/prune.js");
 
 let db: Db;
@@ -47,14 +47,14 @@ describe("searchEpisodes", () => {
       content: null,
     });
     await user("sess-aaa", "Alex keeps a brass kaleidoscope on the desk at Acme.");
-    expect(await searchEpisodes(db, sanitiseFtsQuery("kaleidoscope"))).toHaveLength(1);
+    expect(await searchEpisodes(db, keywordQuery("kaleidoscope"))).toHaveLength(1);
   });
 
   it("returns a window around the hit, not only the matching line", async () => {
     await user("sess-aaa", "lead-in about the weather");
     const hit = await user("sess-aaa", "Alex keeps a brass kaleidoscope on the desk at Acme.");
     await user("sess-aaa", "and then we moved on");
-    const q = sanitiseFtsQuery("kaleidoscope");
+    const q = keywordQuery("kaleidoscope");
     const slices = await searchEpisodes(db, q);
     expect(slices).toHaveLength(1);
     expect(slices[0].conversation_id).toBe("sess-aaa");
@@ -70,7 +70,7 @@ describe("searchEpisodes", () => {
   it("keeps two conversations in separate slices", async () => {
     await user("sess-aaa", "Alex keeps a brass kaleidoscope at Acme.");
     await user("sess-bbb", "Robin mentioned a kaleidoscope too.");
-    const slices = await searchEpisodes(db, sanitiseFtsQuery("kaleidoscope"));
+    const slices = await searchEpisodes(db, keywordQuery("kaleidoscope"));
     expect(slices).toHaveLength(2);
     const ids = slices.map((s) => s.conversation_id).sort();
     expect(ids).toEqual(["sess-aaa", "sess-bbb"]);
@@ -78,19 +78,19 @@ describe("searchEpisodes", () => {
 
   it("truncates a long event rather than returning the whole dump", async () => {
     await user("sess-aaa", `${"kaleidoscope ".repeat(80)}end`);
-    const slices = await searchEpisodes(db, sanitiseFtsQuery("kaleidoscope"));
+    const slices = await searchEpisodes(db, keywordQuery("kaleidoscope"));
     expect(slices[0].events[0].content!.length).toBe(EPISODE_CONTENT_CHARS);
     expect(slices[0].events[0].content).not.toContain("end");
   });
 
   it("does not hit a pruned event", async () => {
     const hit = await user("sess-aaa", "Alex keeps a brass kaleidoscope on the desk at Acme.");
-    expect((await searchEpisodes(db, sanitiseFtsQuery("kaleidoscope"))).length).toBe(1);
+    expect((await searchEpisodes(db, keywordQuery("kaleidoscope"))).length).toBe(1);
     // Watermark past the event so prune's "already extracted" condition holds,
     // and no fact cites it.
     await dbMod.advanceExtractMarksToCurrentMax(db);
     await pruneEvents(db, 0);
-    expect(await searchEpisodes(db, sanitiseFtsQuery("kaleidoscope"))).toEqual([]);
+    expect(await searchEpisodes(db, keywordQuery("kaleidoscope"))).toEqual([]);
   });
 });
 

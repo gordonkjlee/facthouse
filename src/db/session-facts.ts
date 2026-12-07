@@ -15,6 +15,7 @@ import type {
   SourceQuality,
 } from "../types/data.js";
 import { BACKING_TYPES } from "../types/data.js";
+import { pgAnyWord, type KeywordQuery } from "./keyword-query.js";
 import { saidNoLaterThan } from "../intelligence/line-time.js";
 
 const SPEAKER_ROLES: readonly SpeakerRole[] = [
@@ -395,27 +396,31 @@ export async function getBackingKindsByContent(
  *
  * Keyword only: FTS5 is the sole signal that means anything before entities are
  * resolved and domains are routed.
+ *
+ * Any of the query's words may match, ranked: these are the most recent
+ * things said, and a caller's extra word must not hide them.
  */
 export async function keywordSearchPending(
   db: Db,
-  query: string,
+  query: KeywordQuery,
   limit?: number,
 ): Promise<SessionFact[]> {
   const effectiveLimit = limit ?? 20;
+  if (query.words.length === 0) return [];
 
   if (db.dialect === "postgres") {
-    const text = query.replace(/"/g, " ").replace(/\s+/g, " ").trim();
-    if (!text) return [];
+    // One word has one form; `pgAnyWord` over a single word is that form.
+    const any = pgAnyWord("sf.content_tsv", query.words);
     return (await db
       .prepare(
         `SELECT sf.*
-         FROM session_facts sf, plainto_tsquery('simple', ?) q
-         WHERE sf.content_tsv @@ q
+         FROM session_facts sf, (SELECT ${any.tsquery} AS q) q
+         WHERE sf.content_tsv @@ q.q
            AND sf.consolidation_id IS NULL
-         ORDER BY ts_rank(sf.content_tsv, q) DESC
+         ORDER BY (${any.matched}) DESC, ts_rank(sf.content_tsv, q.q) DESC
          LIMIT ?`,
       )
-      .all(text, effectiveLimit)) as unknown as SessionFact[];
+      .all(...any.params, ...any.params, effectiveLimit)) as unknown as SessionFact[];
   }
 
   const rows = (await db
@@ -428,7 +433,7 @@ export async function keywordSearchPending(
        ORDER BY fts.rank
        LIMIT ?`,
     )
-    .all(query, effectiveLimit)) as unknown as SessionFact[];
+    .all(query.any ?? query.every, effectiveLimit)) as unknown as SessionFact[];
 
   return rows;
 }

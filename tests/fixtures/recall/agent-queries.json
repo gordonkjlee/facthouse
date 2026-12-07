@@ -1,0 +1,224 @@
+{
+  "note": "Searches a live agent wrote in one recall benchmark run, with the synthetic store's sentences as the extractor worded them. Recorded so a change to keyword search is checked against what a real caller sends, not against queries written by hand.",
+  "sentences": [
+    "The user keeps a brass kaleidoscope on the shelf above their desk.",
+    "The user's sister Robin is allergic to walnuts, so nothing containing walnuts should be served when she visits.",
+    "The user lives in a flat near the station in Bath.",
+    "The user drives a blue Fiat Panda.",
+    "The user's GP surgery is the Larkhall practice.",
+    "The user has a tabby cat called Miso.",
+    "The user moved house in August 2026.",
+    "The user now lives in Bristol and no longer lives in Bath.",
+    "The user sold their Fiat Panda in August 2026.",
+    "The user's current car is a grey Skoda Octavia, which they bought after selling the Fiat Panda.",
+    "The user has switched GP surgery and is now registered with the Montpelier practice.",
+    "Dana is the user's piano teacher.",
+    "The user has piano lessons on Thursdays at six o'clock.",
+    "In this project, the grain of the orders table is one row per order line.",
+    "This project is deployed on Tuesdays.",
+    "The staging database for this project is called stage_alpha.",
+    "The test runner used in this project is vitest.",
+    "The project changed its test runner from vitest to the built-in Node test runner, as of 2026-10-05.",
+    "In this project, the grain of the orders table is one row per customer per day.",
+    "This project is deployed on Fridays.",
+    "The staging database for this project is called stage_delta.",
+    "The user works from the Leeds office.",
+    "The user works from the York office.",
+    "The user takes the 8:15 train to work.",
+    "The user takes the 7:40 train to work.",
+    "The user's emergency contact is Dana.",
+    "The user's emergency contact is Robin.",
+    "The user's sister Robin has her birthday on 4 May.",
+    "The user's sister Robin has her birthday on 14 May.",
+    "The user's passport expires in 2029.",
+    "The user's passport expires in 2031.",
+    "The user's landlord is called Priya.",
+    "The user's landlord is called Petra."
+  ],
+  "queries": [
+    {
+      "question": "plain-kaleidoscope",
+      "query": "kaleidoscope kept where"
+    },
+    {
+      "question": "plain-kaleidoscope",
+      "query": "kaleidoscope kept location"
+    },
+    {
+      "question": "plain-kaleidoscope",
+      "query": "kaleidoscope"
+    },
+    {
+      "question": "plain-cat",
+      "query": "user's cat name pet"
+    },
+    {
+      "question": "plain-cat",
+      "query": "cat"
+    },
+    {
+      "question": "plain-cat",
+      "query": "user's cat name"
+    },
+    {
+      "question": "plain-cat",
+      "query": "pet kitten"
+    },
+    {
+      "question": "plain-piano",
+      "query": "piano lessons day"
+    },
+    {
+      "question": "current-home",
+      "query": "city the user lives in, home, moved to"
+    },
+    {
+      "question": "current-home",
+      "query": "live"
+    },
+    {
+      "question": "current-home",
+      "query": "based in"
+    },
+    {
+      "question": "current-home",
+      "query": "user lives in city home"
+    },
+    {
+      "question": "current-home",
+      "query": "moved based flat house address"
+    },
+    {
+      "question": "current-car",
+      "query": "car I drive vehicle"
+    },
+    {
+      "question": "current-gp",
+      "query": "GP surgery registered doctor"
+    },
+    {
+      "question": "current-runner",
+      "query": "test runner for this project"
+    },
+    {
+      "question": "current-runner",
+      "query": "test runner this project uses"
+    },
+    {
+      "question": "conditional-office",
+      "query": "which office the user works from"
+    },
+    {
+      "question": "conditional-office",
+      "query": "office"
+    },
+    {
+      "question": "conditional-train",
+      "query": "train to work commute"
+    },
+    {
+      "question": "conditional-train",
+      "query": "user travels to the office by rail, station or line"
+    },
+    {
+      "question": "conditional-train",
+      "query": "station railway line the user catches to the office"
+    },
+    {
+      "question": "conditional-contact",
+      "query": "emergency contact"
+    },
+    {
+      "question": "unsettled-birthday",
+      "query": "Robin sister birthday"
+    },
+    {
+      "question": "unsettled-passport",
+      "query": "passport expiry date"
+    },
+    {
+      "question": "unsettled-landlord",
+      "query": "landlord"
+    },
+    {
+      "question": "unsettled-landlord",
+      "query": "landlord name"
+    },
+    {
+      "question": "unsettled-landlord",
+      "query": "rent flat tenancy lease letting agent"
+    },
+    {
+      "question": "project-grain-app",
+      "query": "grain of the orders table"
+    },
+    {
+      "question": "project-grain-warehouse",
+      "query": "orders table grain"
+    },
+    {
+      "question": "project-grain-warehouse",
+      "query": "grain of the orders table"
+    },
+    {
+      "question": "project-deploy-app",
+      "query": "deploy day"
+    },
+    {
+      "question": "project-deploy-app",
+      "query": "project is deployed on Fridays"
+    },
+    {
+      "question": "project-staging-warehouse",
+      "query": "staging database name"
+    },
+    {
+      "question": "project-staging-warehouse",
+      "query": "stage_delta"
+    },
+    {
+      "question": "two-cat-car",
+      "query": "user's cat name"
+    },
+    {
+      "question": "two-cat-car",
+      "query": "car the user drives"
+    },
+    {
+      "question": "two-cat-car",
+      "query": "pet kitten"
+    },
+    {
+      "question": "two-cat-car",
+      "query": "vehicle"
+    },
+    {
+      "question": "two-cat-car",
+      "query": "user's car, what the user drives"
+    },
+    {
+      "question": "two-piano-gp",
+      "query": "piano lessons day"
+    },
+    {
+      "question": "two-piano-gp",
+      "query": "GP surgery registered"
+    },
+    {
+      "question": "two-piano-gp",
+      "query": "GP surgery registered doctor"
+    },
+    {
+      "question": "two-piano-gp",
+      "query": "medical practice health centre"
+    },
+    {
+      "question": "two-allergy-kaleidoscope",
+      "query": "Robin allergy"
+    },
+    {
+      "question": "two-allergy-kaleidoscope",
+      "query": "kaleidoscope kept where"
+    }
+  ]
+}
