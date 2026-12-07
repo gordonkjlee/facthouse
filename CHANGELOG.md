@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.48.0](https://github.com/gordonkjlee/facthouse/compare/v0.47.0...v0.48.0) (2026-12-07)
+
+
+### Features
+
+* **db:** give existing facts a said time once, where the store can tell ([#383](https://github.com/gordonkjlee/facthouse/issues/383)) ([21d6b5f](https://github.com/gordonkjlee/facthouse/commit/21d6b5fac9d83e25464b4ba57bf3d801177e834b))
+* **search:** recency runs from when a fact was said, where the store knows it ([#381](https://github.com/gordonkjlee/facthouse/issues/381)) ([ab2f087](https://github.com/gordonkjlee/facthouse/commit/ab2f08717170253c8d7ec3eac8b916bc87f037e2))
+
 ## [0.47.0](https://github.com/gordonkjlee/facthouse/compare/v0.46.0...v0.47.0) (2026-12-07)
 
 
