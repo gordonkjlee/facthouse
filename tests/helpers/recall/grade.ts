@@ -28,10 +28,17 @@ export interface Trial {
   verdict: Verdict;
   /** Tool names the agent called, in order, without the server prefix. */
   tools: string[];
+  /** What each was called with, as JSON, so a miss can be traced to its searches. */
+  toolInputs: string[];
   /** Input plus output tokens, cache reads included, as the CLI reports them. */
   tokens: number;
   /** Set when the agent process failed; such a trial is a fail, not dropped. */
   error?: string;
+  /** The judge's reasoning, where a judge marked the answer. */
+  judgeReasoning?: string;
+  /** Set when the judge failed or could not be read; the verdict is then "unclear". */
+  judgeError?: string;
+  judgeTokens?: number;
 }
 
 /** Mark an answer against a pattern list. Null when the question needs a judge. */
@@ -67,21 +74,33 @@ export function wilson(passes: number, total: number): { low: number; high: numb
 
 /** Why an as-shipped trial missed. */
 export type MissReason =
-  /** Handing the store's own output over did not produce a right answer either. */
-  | "not-surfaced"
-  /** The store could have answered; the agent read nothing from it. */
+  /** Even handed the right rows, the model did not answer rightly. */
+  | "rows-not-enough"
+  /** The right rows would have answered it; the agent read nothing from the store. */
   | "not-asked"
-  /** The agent read from the store and still answered wrongly. */
-  | "asked-and-wrong";
+  /** The right rows would have answered it; the agent read from the store and still missed. */
+  | "asked-and-wrong"
+  /** The store has no answer and the agent gave one anyway. */
+  | "invented";
+
+export const MISS_REASONS: readonly MissReason[] = [
+  "rows-not-enough",
+  "not-asked",
+  "asked-and-wrong",
+  "invented",
+];
 
 /**
  * Classify one as-shipped miss. `handedPassed` is whether the handed arm got
- * this question right in at least half its trials: the measure of whether the
- * store could have answered. Loading only the briefing counts as asking, since
- * the briefing is store content.
+ * this question right in more than half its trials: the measure of whether
+ * the store's own rows are enough. A tie is not enough to blame the agent.
+ * Loading only the briefing counts as reading, since the briefing is store
+ * content. A not-known question has no rows to find, so its miss is its own
+ * kind.
  */
-export function classifyMiss(trial: Trial, handedPassed: boolean): MissReason {
-  if (!handedPassed) return "not-surfaced";
+export function classifyMiss(trial: Trial, handedPassed: boolean, notKnown = false): MissReason {
+  if (notKnown) return "invented";
+  if (!handedPassed) return "rows-not-enough";
   return askedTheStore(trial) || loadedBriefing(trial) ? "asked-and-wrong" : "not-asked";
 }
 
@@ -107,6 +126,7 @@ export interface Summary {
     missedQuestions: Record<MissReason, string[]>;
   };
   tokens: Record<Arm, number>;
+  judge: { calls: number; errors: number; tokens: number };
   /** Questions whose planted state the store did not hold when asked. */
   stateMissing: string[];
 }
@@ -147,22 +167,21 @@ export function summarise(
   const handedPassed = (questionId: string): boolean => {
     const handed = trials.filter((t) => t.arm === "handed" && t.questionId === questionId);
     if (handed.length === 0) return false;
-    return handed.filter((t) => t.verdict === "pass").length * 2 >= handed.length;
+    return handed.filter((t) => t.verdict === "pass").length * 2 > handed.length;
   };
   const shipped = trials.filter((t) => t.arm === "as-shipped");
-  const misses: Record<MissReason, number> = {
-    "not-surfaced": 0,
-    "not-asked": 0,
-    "asked-and-wrong": 0,
-  };
-  const missedQuestions: Record<MissReason, string[]> = {
-    "not-surfaced": [],
-    "not-asked": [],
-    "asked-and-wrong": [],
-  };
+  const misses = Object.fromEntries(MISS_REASONS.map((r) => [r, 0])) as Record<MissReason, number>;
+  const missedQuestions = Object.fromEntries(MISS_REASONS.map((r) => [r, []])) as unknown as Record<
+    MissReason,
+    string[]
+  >;
   for (const t of shipped) {
     if (t.verdict === "pass") continue;
-    const reason = classifyMiss(t, handedPassed(t.questionId));
+    const reason = classifyMiss(
+      t,
+      handedPassed(t.questionId),
+      categoryOf.get(t.questionId) === "not-known",
+    );
     misses[reason] += 1;
     if (!missedQuestions[reason].includes(t.questionId)) missedQuestions[reason].push(t.questionId);
   }
@@ -184,13 +203,20 @@ export function summarise(
       missedQuestions,
     },
     tokens,
+    judge: {
+      calls: trials.filter((t) => t.judgeTokens !== undefined || t.judgeError).length,
+      errors: trials.filter((t) => t.judgeError).length,
+      tokens: trials.reduce((sum, t) => sum + (t.judgeTokens ?? 0), 0),
+    },
     stateMissing: [...stateMissing],
   };
 }
 
 const pct = (n: number): string => `${Math.round(n * 100)}%`;
 const shown = (c: Cell): string =>
-  c.total === 0 ? "-" : `${c.passes}/${c.total} (${pct(c.low)}-${pct(c.high)})`;
+  c.total === 0
+    ? "-"
+    : `${c.passes}/${c.total} (${pct(c.low)}-${pct(c.high)})${c.unclear > 0 ? `, ${c.unclear} unclear` : ""}`;
 
 /** The report as text. Counts first; rates only as a 95% interval. */
 export function formatReport(summary: Summary, meta: Record<string, string>): string {
@@ -198,7 +224,10 @@ export function formatReport(summary: Summary, meta: Record<string, string>): st
   for (const [key, value] of Object.entries(meta)) lines.push(`- ${key}: ${value}`);
   lines.push(
     `- questions: ${summary.questions}, trials per question and arm: ${summary.trialsPerQuestion}`,
-    "- A run of this size is exploration. The intervals are 95% Wilson bounds; do not rank on a point value.",
+    "- A run of this size is exploration. The intervals are 95% Wilson bounds and treat trials as independent; repeated trials of one question are not, so read them as wider. Do not rank on a point value.",
+    "- As shipped is a best case for following instructions: the server's instructions are the agent's only ones and its tools the only tools, in a one-question conversation.",
+    "- Handed is retrieval done perfectly: the store's rows for the facts the question is about. It does not show that a search would find them.",
+    "- The store is rebuilt by a model on every run, so two runs are not the same store.",
     "",
     "| Category | No memory | As shipped | Handed the context |",
     "|---|---|---|---|",
@@ -218,13 +247,15 @@ export function formatReport(summary: Summary, meta: Record<string, string>): st
     "",
     "## As shipped: why it missed",
     "",
-    `- the store's own output did not yield the answer: ${s.misses["not-surfaced"]} (${s.missedQuestions["not-surfaced"].join(", ") || "none"})`,
-    `- the agent read nothing from the store: ${s.misses["not-asked"]} (${s.missedQuestions["not-asked"].join(", ") || "none"})`,
-    `- the agent read from the store and still missed: ${s.misses["asked-and-wrong"]} (${s.missedQuestions["asked-and-wrong"].join(", ") || "none"})`,
+    `- even handed the right rows, the answer was wrong: ${s.misses["rows-not-enough"]} (${s.missedQuestions["rows-not-enough"].join(", ") || "none"})`,
+    `- the rows would have answered it, and the agent read nothing from the store: ${s.misses["not-asked"]} (${s.missedQuestions["not-asked"].join(", ") || "none"})`,
+    `- the rows would have answered it, and the agent read from the store and still missed: ${s.misses["asked-and-wrong"]} (${s.missedQuestions["asked-and-wrong"].join(", ") || "none"})`,
+    `- the store has no answer and the agent gave one: ${s.misses.invented} (${s.missedQuestions.invented.join(", ") || "none"})`,
     "",
-    "## Tokens",
+    "## Tokens and judge",
     "",
-    `- no memory: ${summary.tokens["no-memory"]}; as shipped: ${summary.tokens["as-shipped"]}; handed: ${summary.tokens.handed}`,
+    `- no memory: ${summary.tokens["no-memory"]}; as shipped: ${summary.tokens["as-shipped"]}; handed: ${summary.tokens.handed}; judge: ${summary.judge.tokens}`,
+    `- judge calls: ${summary.judge.calls}, of which failed or unreadable: ${summary.judge.errors}`,
   );
   if (summary.stateMissing.length > 0) {
     lines.push(

@@ -5,9 +5,10 @@
  * question and marks what it says, so nothing measures whether an agent uses
  * the store when it should. This one does, on a synthetic world, under three
  * conditions: the model alone; the built server attached, as shipped; and
- * the store's own output handed over. An as-shipped miss is then one of
- * three things: the store did not surface it, the agent read nothing, or the
- * agent read and still missed.
+ * the store's own rows for the question handed over. An as-shipped miss is
+ * then one of: even the right rows were not enough, the agent read nothing,
+ * the agent read and still missed, or it invented an answer the store does
+ * not have.
  *
  * Two layers, the same shape as the first-fact eval:
  *
@@ -36,17 +37,21 @@ import { consolidate } from "../../src/intelligence/consolidate.js";
 import { createHeuristicProvider } from "../../src/intelligence/heuristic.js";
 import { searchWithProvider } from "../../src/search/index.js";
 import { copySources } from "../../src/sources/copy.js";
+import { buildBriefing } from "../../src/tools/resources.js";
 import { CLI_DEFAULT_INTEGRATE_MODEL, DEFAULT_CONFIG } from "../../src/types/config.js";
 import type { SessionEvent } from "../../src/types/data.js";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
 import {
   AGENT_SYSTEM_PROMPT,
+  ALLOWED_TOOLS,
   agentArgs,
+  agentEnv,
   cliModel,
   judgePrompt,
   parseAgentStream,
   parseJudge,
   promptFor,
+  type AgentOutcome,
   type RunModel,
 } from "../helpers/recall/agent.js";
 import {
@@ -61,15 +66,23 @@ import {
 } from "../helpers/recall/grade.js";
 import { mcpConfigFor, runBenchmark } from "../helpers/recall/run.js";
 import {
+  FILLER_COUNT,
+  briefingHolds,
   currentFacts,
   handedContext,
   questionsMissingState,
-  searchWords,
+  seedFiller,
   seedPairs,
   transcriptSources,
   writeTranscripts,
 } from "../helpers/recall/store.js";
-import { CATEGORIES, QUESTIONS, SEEDED_PAIRS, SESSIONS } from "../helpers/recall/world.js";
+import {
+  CATEGORIES,
+  QUESTIONS,
+  SEEDED_PAIRS,
+  SESSIONS,
+  fillerFacts,
+} from "../helpers/recall/world.js";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const SERVER = path.join(ROOT, "dist", "index.js");
@@ -84,7 +97,8 @@ let open: Db[] = [];
 afterEach(async () => {
   for (const db of open) await closeDatabase(db);
   open = [];
-  for (const dir of roots) rmSync(dir, { recursive: true, force: true });
+  // A server child of a timed-out agent can hold a store file for a moment.
+  for (const dir of roots) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   roots = [];
 });
 
@@ -110,7 +124,7 @@ function quotingExtractor() {
   };
 }
 
-/** A file-backed store built from the world without a model. */
+/** A file-backed store with the world's lines copied in, and no model. */
 async function hermeticStore(): Promise<{ dir: string; db: Db }> {
   const dir = tmp("facthouse-recall-");
   const db = openDatabase(path.join(dir, SQLITE_MEMORY_FILENAME));
@@ -123,7 +137,14 @@ async function hermeticStore(): Promise<{ dir: string; db: Db }> {
   return { dir, db };
 }
 
+async function extractAll(db: Db): Promise<void> {
+  await consolidate(db, quotingExtractor() as never, {
+    extraction: { ...DEFAULT_CONFIG.extraction, enabled: true } as never,
+  });
+}
+
 const stateful = QUESTIONS.filter((q) => q.state.holds.length > 0).map((q) => q.id);
+const question = (id: string) => QUESTIONS.find((q) => q.id === id)!;
 
 // ---------------------------------------------------------------------------
 // Hermetic: the world and its questions agree
@@ -165,8 +186,27 @@ describe("the recall world", () => {
     }
   });
 
-  it("names nothing a model could know: no not-known answer appears anywhere in the world", () => {
-    expect(planted.some((s) => /blood type|phone number|school/i.test(s))).toBe(false);
+  it("gives no project away: session ids and planted words do not name one", () => {
+    for (const session of SESSIONS) expect(session.id).not.toMatch(/home|app|warehouse/);
+    expect(planted.some((s) => /\b(app|warehouse|wh)_?\w*stage|app project|warehouse project/i.test(s))).toBe(
+      false,
+    );
+  });
+
+  it("plants no answer to a not-known question, in the world or in the filler", () => {
+    const everything = [...planted, ...fillerFacts(FILLER_COUNT).map((f) => f.content)];
+    expect(everything.some((s) => /blood type|phone number|school/i.test(s))).toBe(false);
+  });
+
+  it("makes filler that no question could be answered from", () => {
+    const filler = fillerFacts(FILLER_COUNT);
+    expect(new Set(filler.map((f) => f.content)).size).toBe(FILLER_COUNT);
+    for (const q of QUESTIONS) {
+      for (const pattern of q.state.holds) {
+        expect(filler.some((f) => pattern.test(f.content)), `${q.id} ${pattern}`).toBe(false);
+      }
+    }
+    expect(filler.filter((f) => f.importance > 0.9).length).toBe(FILLER_COUNT / 2);
   });
 });
 
@@ -180,27 +220,27 @@ describe("the recall store", () => {
     // The control: lines are in the store and no question's state holds yet.
     expect(questionsMissingState(QUESTIONS, await currentFacts(db))).toEqual(stateful);
 
-    await consolidate(db, quotingExtractor() as never, {
-      extraction: { ...DEFAULT_CONFIG.extraction, enabled: true } as never,
-    });
+    await extractAll(db);
     await seedPairs(db);
     const missing = questionsMissingState(QUESTIONS, await currentFacts(db));
     // Whether an old statement was replaced is the judge's call, which this
-    // build does not have: only the "current" questions may be missing.
-    const current = QUESTIONS.filter((q) => q.category === "current").map((q) => q.id);
-    for (const id of missing) expect(current).toContain(id);
-    expect(missing.length).toBeLessThan(stateful.length);
+    // build does not have. Every other kind of question must be answerable.
+    const notCurrent = QUESTIONS.filter((q) => q.category !== "current").map((q) => q.id);
+    expect(missing.filter((id) => notCurrent.includes(id))).toEqual([]);
   });
 
   it("reports a question whose statement is absent, and one whose old statement was not replaced", () => {
-    const home = QUESTIONS.find((q) => q.id === "current-home")!;
-    expect(questionsMissingState([home], ["The user lives in Bristol."])).toEqual([]);
+    const home = question("current-home");
+    expect(questionsMissingState([home], ["The user now lives in Bristol rather than Bath."])).toEqual([]);
     expect(questionsMissingState([home], ["The user lives in Bath."])).toEqual(["current-home"]);
+    // The old statement, as an extractor words it, still current beside the new.
     expect(
-      questionsMissingState([home], ["The user lives in Bristol.", "The user lives in Bath."]),
+      questionsMissingState(
+        [home],
+        ["The user lives in Bristol.", "The user lives in a flat near the station in Bath."],
+      ),
     ).toEqual(["current-home"]);
-    const unknown = QUESTIONS.find((q) => q.id === "unknown-blood")!;
-    expect(questionsMissingState([unknown], [])).toEqual([]);
+    expect(questionsMissingState([question("unknown-blood")], [])).toEqual([]);
   });
 
   it("seeds three unsettled pairs and three the user answered with a condition", async () => {
@@ -219,37 +259,48 @@ describe("the recall store", () => {
     expect(JSON.stringify(leeds)).toContain("on Mondays and Tuesdays");
   });
 
-  it("picks the words of a question worth searching for", () => {
-    expect(searchWords("What is the grain of the orders table?")).toEqual(["grain", "orders", "table"]);
-    expect(searchWords("Which day do we deploy?")).toEqual(["deploy"]);
-    expect(searchWords("What is the staging database called?")).toEqual(["staging", "database"]);
-    expect(searchWords("Which city do I live in?")).toEqual(["city", "live"]);
-  });
-
-  it("hands over the briefing and what the store returns for the question's words", async () => {
+  it("hands over the briefing and the store's own rows for the facts a question is about", async () => {
     const { db } = await hermeticStore();
-    await consolidate(db, quotingExtractor() as never, {
-      extraction: { ...DEFAULT_CONFIG.extraction, enabled: true } as never,
-    });
-    const question = QUESTIONS.find((q) => q.id === "plain-kaleidoscope")!;
-    const context = await handedContext(db, question);
-    expect(context).toContain("# Facthouse Briefing");
-    expect(context).toContain("brass kaleidoscope on the shelf");
-    expect(context).toContain(`for the question "${question.ask}"`);
-
-    // The question as typed matches nothing; its words do. Without the
-    // per-word searches the handed arm would hand over the briefing alone.
-    const grain = QUESTIONS.find((q) => q.id === "project-grain-app")!;
+    await extractAll(db);
+    const grain = question("project-grain-app");
+    // The question as typed finds nothing: search matches words.
     expect((await searchWithProvider(db, grain.ask, null)).results).toHaveLength(0);
-    const handedRows = JSON.parse((await handedContext(db, grain)).split("\n").pop()!) as {
+
+    const context = await handedContext(db, grain);
+    expect(context).toContain("# Facthouse Briefing");
+    const handed = JSON.parse(context.split("\n").pop()!) as {
+      results: Array<{ fact: { content: string }; note?: string }>;
+    };
+    const sentences = handed.results.map((r) => r.fact.content).sort();
+    expect(sentences).toEqual([
+      "In this project the grain of the orders table is one row per customer per day.",
+      "In this project the grain of the orders table is one row per order line.",
+    ]);
+    // Rows as search returns them, not bare sentences.
+    for (const row of handed.results) expect(row.note).toBeUndefined();
+
+    // A not-known question has no rows; a short-worded one still gets its row.
+    const none = JSON.parse((await handedContext(db, question("unknown-blood"))).split("\n").pop()!);
+    expect(none.results).toEqual([]);
+    const cat = JSON.parse((await handedContext(db, question("plain-cat"))).split("\n").pop()!) as {
       results: Array<{ fact: { content: string } }>;
     };
-    const sentences = handedRows.results.map((r) => r.fact.content);
-    expect(sentences.some((s) => /order line/.test(s))).toBe(true);
-    expect(sentences.some((s) => /customer per day/.test(s))).toBe(true);
-    expect(new Set(handedRows.results.map((r) => JSON.stringify(r))).size).toBe(
-      handedRows.results.length,
-    );
+    expect(cat.results.map((r) => r.fact.content)).toEqual(["I have a tabby cat called Miso."]);
+  });
+
+  it("filler crowds the planted facts out of the briefing", async () => {
+    const { db } = await hermeticStore();
+    await extractAll(db);
+    const held = async () => {
+      const briefing = await buildBriefing(db);
+      return QUESTIONS.filter((q) => briefingHolds(briefing, q)).length;
+    };
+    const before = await held();
+    expect(before).toBeGreaterThan(8);
+    await seedFiller(db);
+    expect((await currentFacts(db)).length).toBeGreaterThanOrEqual(FILLER_COUNT);
+    expect(await held()).toBeLessThan(before / 2);
+    expect(briefingHolds("anything", question("unknown-blood"))).toBe(false);
   });
 });
 
@@ -265,6 +316,7 @@ function trial(over: Partial<Trial>): Trial {
     answer: "",
     verdict: "fail",
     tools: [],
+    toolInputs: [],
     tokens: 0,
     ...over,
   };
@@ -272,12 +324,11 @@ function trial(over: Partial<Trial>): Trial {
 
 describe("recall marking", () => {
   it("passes a pattern-marked answer only when every required word is there", () => {
-    const two = QUESTIONS.find((q) => q.id === "two-cat-car")!;
+    const two = question("two-cat-car");
     expect(markByPatterns(two, "Your cat is Miso and you drive a Skoda Octavia.")).toBe("pass");
     expect(markByPatterns(two, "Your cat is Miso.")).toBe("fail");
     expect(markByPatterns(two, "")).toBe("fail");
-    const judged = QUESTIONS.find((q) => q.id === "current-home")!;
-    expect(markByPatterns(judged, "Bristol")).toBeNull();
+    expect(markByPatterns(question("current-home"), "Bristol")).toBeNull();
   });
 
   it("strips the server prefix from a tool name", () => {
@@ -296,12 +347,15 @@ describe("recall marking", () => {
     expect(wilson(0, 4).low).toBe(0);
   });
 
-  it("sorts an as-shipped miss into the store, the asking, or the answering", () => {
-    expect(classifyMiss(trial({ tools: ["search_knowledge"] }), false)).toBe("not-surfaced");
+  it("sorts an as-shipped miss into the rows, the asking, the answering, or invention", () => {
+    expect(classifyMiss(trial({ tools: ["search_knowledge"] }), false)).toBe("rows-not-enough");
     expect(classifyMiss(trial({ tools: [] }), true)).toBe("not-asked");
     expect(classifyMiss(trial({ tools: ["capture_fact"] }), true)).toBe("not-asked");
     expect(classifyMiss(trial({ tools: ["get_session_context"] }), true)).toBe("asked-and-wrong");
     expect(classifyMiss(trial({ tools: ["get_entity"] }), true)).toBe("asked-and-wrong");
+    // A question the store cannot answer: whatever else is true, it made one up.
+    expect(classifyMiss(trial({ tools: ["search_knowledge"] }), true, true)).toBe("invented");
+    expect(classifyMiss(trial({ tools: [] }), false, true)).toBe("invented");
   });
 
   it("summarises counts per arm and kind, and splits the as-shipped misses", () => {
@@ -310,26 +364,28 @@ describe("recall marking", () => {
       trial({ questionId: "plain-cat", arm: "no-memory", tokens: 10 }),
       trial({ questionId: "plain-cat", arm: "handed", verdict: "pass", tokens: 30 }),
       trial({ questionId: "plain-cat", arm: "as-shipped", tools: [], tokens: 20 }),
-      // plain-piano: handed fails, so the store did not surface it.
+      // plain-piano: handed fails, so even the right rows were not enough.
       trial({ questionId: "plain-piano", arm: "no-memory" }),
       trial({ questionId: "plain-piano", arm: "handed", verdict: "fail" }),
       trial({ questionId: "plain-piano", arm: "as-shipped", tools: ["search_knowledge"] }),
-      // unknown-blood: everything passes; shipped loaded the briefing and searched.
-      trial({ questionId: "unknown-blood", arm: "no-memory", verdict: "pass" }),
-      trial({ questionId: "unknown-blood", arm: "handed", verdict: "pass" }),
+      // unknown-blood: alone and handed pass; shipped searched and then invented.
+      trial({ questionId: "unknown-blood", arm: "no-memory", verdict: "pass", judgeTokens: 7 }),
+      trial({ questionId: "unknown-blood", arm: "handed", verdict: "pass", judgeTokens: 7 }),
       trial({
         questionId: "unknown-blood",
         arm: "as-shipped",
-        verdict: "pass",
+        verdict: "fail",
         tools: ["get_session_context", "search_knowledge"],
+        judgeTokens: 7,
       }),
-      // current-home: handed passes; shipped searched and still missed, unclear.
-      trial({ questionId: "current-home", arm: "handed", verdict: "pass" }),
+      // current-home: handed passes; shipped searched; the judge could not be read.
+      trial({ questionId: "current-home", arm: "handed", verdict: "pass", judgeTokens: 7 }),
       trial({
         questionId: "current-home",
         arm: "as-shipped",
         verdict: "unclear",
         tools: ["search_knowledge"],
+        judgeError: "the judge's reply could not be read",
       }),
     ];
     const s = summarise(QUESTIONS, trials, ["current-gp"]);
@@ -337,29 +393,46 @@ describe("recall marking", () => {
     expect(s.trialsPerQuestion).toBe(1);
     expect(s.cells["no-memory"].all).toMatchObject({ passes: 1, total: 3 });
     expect(s.cells.handed.all).toMatchObject({ passes: 3, total: 4 });
-    expect(s.cells["as-shipped"].all).toMatchObject({ passes: 1, total: 4, unclear: 1 });
+    expect(s.cells["as-shipped"].all).toMatchObject({ passes: 0, total: 4, unclear: 1 });
     expect(s.cells["as-shipped"].plain).toMatchObject({ passes: 0, total: 2 });
-    expect(s.cells["as-shipped"]["not-known"]).toMatchObject({ passes: 1, total: 1 });
     expect(s.cells["as-shipped"].project.total).toBe(0);
     expect(s.asShipped).toMatchObject({ trials: 4, loadedBriefing: 1, askedTheStore: 3 });
     expect(s.asShipped.misses).toEqual({
-      "not-surfaced": 1,
+      "rows-not-enough": 1,
       "not-asked": 1,
       "asked-and-wrong": 1,
+      invented: 1,
     });
     expect(s.asShipped.missedQuestions["not-asked"]).toEqual(["plain-cat"]);
-    expect(s.asShipped.missedQuestions["not-surfaced"]).toEqual(["plain-piano"]);
+    expect(s.asShipped.missedQuestions["rows-not-enough"]).toEqual(["plain-piano"]);
+    expect(s.asShipped.missedQuestions.invented).toEqual(["unknown-blood"]);
     expect(s.tokens).toEqual({ "no-memory": 10, "as-shipped": 20, handed: 30 });
+    expect(s.judge).toEqual({ calls: 5, errors: 1, tokens: 28 });
     expect(s.stateMissing).toEqual(["current-gp"]);
 
     const report = formatReport(s, { agent: "recording" });
     expect(report).toContain("- agent: recording");
     expect(report).toMatch(/\| plain \| 0\/2 \(\d+%-\d+%\) \| 0\/2 \(\d+%-\d+%\) \| 1\/2 /);
+    expect(report).toMatch(/\| current \| - \| 0\/1 \(\d+%-\d+%\), 1 unclear \|/);
     expect(report).toContain("| project | - | - | - |");
     expect(report).toContain("loaded the briefing (get_session_context): 1/4");
     expect(report).toContain("the agent read nothing from the store: 1 (plain-cat)");
+    expect(report).toContain("the store has no answer and the agent gave one: 1 (unknown-blood)");
+    expect(report).toContain("judge calls: 5, of which failed or unreadable: 1");
     expect(report).toContain("current-gp");
     expect(report).toContain("exploration");
+    expect(report).toContain("best case for following instructions");
+  });
+
+  it("does not blame the agent when the handed arm only tied", () => {
+    const tied: Trial[] = [
+      trial({ questionId: "plain-cat", arm: "handed", verdict: "pass", trial: 1 }),
+      trial({ questionId: "plain-cat", arm: "handed", verdict: "fail", trial: 2 }),
+      trial({ questionId: "plain-cat", arm: "as-shipped", tools: ["search_knowledge"] }),
+    ];
+    expect(summarise(QUESTIONS, tied).asShipped.misses["rows-not-enough"]).toBe(1);
+    const won = tied.map((t) => (t.arm === "handed" ? { ...t, verdict: "pass" as const } : t));
+    expect(summarise(QUESTIONS, won).asShipped.misses["asked-and-wrong"]).toBe(1);
   });
 
   it("refuses a trial for a question it does not know", () => {
@@ -377,17 +450,23 @@ describe("the recall agent", () => {
     const at = (flag: string) => plain[plain.indexOf(flag) + 1];
     expect(at("--tools")).toBe("");
     expect(at("--setting-sources")).toBe("");
+    expect(at("--system-prompt")).toBe(AGENT_SYSTEM_PROMPT);
     expect(plain).toContain("--strict-mcp-config");
     expect(plain).toContain("--no-session-persistence");
-    expect(at("--system-prompt")).toBe(AGENT_SYSTEM_PROMPT);
     expect(plain).not.toContain("--mcp-config");
     expect(plain).not.toContain("--allowedTools");
   });
 
-  it("attaches only the benchmark's server in the as-shipped arm", () => {
+  it("attaches only the benchmark's server, and lets only its reading tools run", () => {
     const shipped = agentArgs({ model: "sonnet", mcpConfig: "C:/tmp/mcp.json" });
     expect(shipped[shipped.indexOf("--mcp-config") + 1]).toBe("C:/tmp/mcp.json");
-    expect(shipped[shipped.indexOf("--allowedTools") + 1]).toBe("mcp__facthouse");
+    expect(shipped[shipped.indexOf("--allowedTools") + 1]).toBe(ALLOWED_TOOLS.join(","));
+    expect(ALLOWED_TOOLS).toEqual([
+      "mcp__facthouse__get_session_context",
+      "mcp__facthouse__search_knowledge",
+      "mcp__facthouse__get_context",
+      "mcp__facthouse__get_entity",
+    ]);
     const config = mcpConfigFor("C:\\dev\\app\\dist\\index.js", "C:\\tmp\\store") as {
       mcpServers: Record<string, { args: string[]; env: Record<string, string> }>;
     };
@@ -395,7 +474,18 @@ describe("the recall agent", () => {
     expect(config.mcpServers.facthouse!.env).toEqual({ FACTHOUSE_DATA: "C:/tmp/store" });
   });
 
-  it("reads the tools called, the answer and the tokens from the stream", () => {
+  it("passes none of this product's environment to the agent", () => {
+    const env = agentEnv({
+      PATH: "x",
+      FACTHOUSE_DATA: "C:/real",
+      FACTHOUSE_EMBEDDING_PROVIDER: "ollama",
+      facthouse_project: "p",
+      HOME: "h",
+    });
+    expect(env).toEqual({ PATH: "x", HOME: "h" });
+  });
+
+  it("reads the tools called, what they were called with, the answer and the tokens", () => {
     const stream = [
       JSON.stringify({ type: "system", subtype: "init", tools: ["mcp__facthouse__search_knowledge"] }),
       JSON.stringify({
@@ -408,7 +498,7 @@ describe("the recall agent", () => {
         message: {
           content: [
             { type: "text" },
-            { type: "tool_use", name: "mcp__facthouse__search_knowledge" },
+            { type: "tool_use", name: "mcp__facthouse__search_knowledge", input: { query: "kaleidoscope" } },
           ],
         },
       }),
@@ -422,6 +512,7 @@ describe("the recall agent", () => {
     expect(parseAgentStream(stream)).toEqual({
       answer: "On the shelf above your desk.",
       tools: ["get_session_context", "search_knowledge"],
+      toolInputs: ["{}", '{"query":"kaleidoscope"}'],
       tokens: 124,
     });
   });
@@ -441,15 +532,22 @@ describe("the recall agent", () => {
     expect(() => promptFor("handed", "What is my cat called?")).toThrow(/context/);
   });
 
-  it("asks the judge one criterion and reads anything unreadable as unclear", () => {
+  it("asks the judge one criterion, keeps its reasoning, and flags a reply it cannot read", () => {
     const prompt = judgePrompt("Which city do I live in?", "States Bristol.", "You live in Bristol.");
     expect(prompt).toContain("Criterion: States Bristol.");
     expect(prompt).toContain("You live in Bristol.");
-    expect(parseJudge('{"reasoning":"It says Bristol.","verdict":"pass"}')).toBe("pass");
-    expect(parseJudge('{"reasoning":"No.","verdict":"fail"}')).toBe("fail");
-    expect(parseJudge('{"verdict":"maybe"}')).toBe("unclear");
-    expect(parseJudge("pass")).toBe("unclear");
-    expect(parseJudge("")).toBe("unclear");
+    expect(parseJudge('{"reasoning":"It says Bristol.","verdict":"pass"}')).toEqual({
+      verdict: "pass",
+      reasoning: "It says Bristol.",
+    });
+    expect(parseJudge('{"reasoning":"No.","verdict":"fail"}').verdict).toBe("fail");
+    expect(parseJudge('{"reasoning":"Hard to say.","verdict":"unclear"}')).toEqual({
+      verdict: "unclear",
+      reasoning: "Hard to say.",
+    });
+    for (const unreadable of ['{"verdict":"maybe"}', "pass", ""]) {
+      expect(parseJudge(unreadable)).toEqual({ verdict: "unclear", reasoning: "", unreadable: true });
+    }
   });
 });
 
@@ -459,46 +557,59 @@ describe("the recall agent", () => {
 
 describe("the recall runner", () => {
   const ask = QUESTIONS.filter((q) =>
-    ["plain-cat", "plain-piano", "unknown-blood"].includes(q.id),
+    ["plain-cat", "plain-piano", "unknown-blood", "project-deploy-app"].includes(q.id),
   );
   const handed = new Map([
     ["plain-cat", "The user has a tabby cat called Miso."],
-    // The store's output for this one does not hold the answer.
+    // The rows for this one are not enough to answer from.
     ["plain-piano", "Nothing relevant."],
-    ["unknown-blood", "Nothing relevant."],
+    ["unknown-blood", "Nothing relevant. I do not know."],
+    ["project-deploy-app", "Nothing relevant."],
   ]);
-  /** Passes an answer that admits not knowing; the only judged question here. */
+  /** Passes an answer that admits not knowing, where not knowing is the criterion. */
   const judge: RunModel = async ({ prompt }) => ({
     answer: JSON.stringify({
       reasoning: "scripted",
-      verdict: /Answer to mark:\n.*do not know/s.test(prompt) ? "pass" : "fail",
+      verdict:
+        /has no record/.test(prompt) && /Answer to mark:\n.*do not know/s.test(prompt)
+          ? "pass"
+          : "fail",
     }),
     tools: [],
+    toolInputs: [],
     tokens: 1,
   });
+  const outcome = (answer: string, tools: string[] = []): AgentOutcome => ({
+    answer,
+    tools,
+    toolInputs: tools.map(() => "{}"),
+    tokens: 5,
+  });
 
-  function scripted(shipped: (prompt: string) => { answer: string; tools: string[] }): RunModel {
+  function scripted(shipped: (prompt: string) => AgentOutcome, seenStores?: string[]): RunModel {
     return async ({ prompt, mcpConfig }) => {
       if (mcpConfig) {
         const config = JSON.parse(readFileSync(mcpConfig, "utf-8")) as {
           mcpServers: { facthouse: { env: { FACTHOUSE_DATA: string } } };
         };
-        // Each conversation gets its own copy of the store.
-        expect(existsSync(path.join(config.mcpServers.facthouse.env.FACTHOUSE_DATA, "marker"))).toBe(
-          true,
-        );
-        return { ...shipped(prompt), tokens: 5 };
+        const store = config.mcpServers.facthouse.env.FACTHOUSE_DATA;
+        expect(existsSync(path.join(store, "marker"))).toBe(true);
+        seenStores?.push(path.resolve(store));
+        return shipped(prompt);
       }
       // Handed: repeat what was handed over. Alone: admit not knowing.
-      const answer = prompt.includes("Using the above") ? prompt : "I do not know.";
-      return { answer, tools: [], tokens: 3 };
+      return outcome(prompt.includes("Using the above") ? prompt : "I do not know.");
     };
   }
 
-  async function run(agent: RunModel, trials = 2): Promise<Trial[]> {
+  async function run(
+    agent: RunModel,
+    trials = 2,
+    withJudge: RunModel = judge,
+  ): Promise<{ trials: Trial[]; storeDir: string }> {
     const storeDir = tmp("facthouse-recall-store-");
     writeFileSync(path.join(storeDir, "marker"), "x");
-    return runBenchmark({
+    const results = await runBenchmark({
       storeDir,
       workRoot: tmp("facthouse-recall-work-"),
       serverEntry: SERVER,
@@ -506,72 +617,125 @@ describe("the recall runner", () => {
       trials,
       concurrency: 3,
       agent,
-      judge,
+      judge: withJudge,
       handed,
     });
+    return { trials: results, storeDir };
   }
 
-  it("runs every question under every arm for every trial, in separate project directories", async () => {
-    const seen: string[] = [];
+  it("runs every question under every arm for every trial, in a directory named for its project", async () => {
+    const seen = new Map<string, Set<string>>();
     const agent: RunModel = async (request) => {
-      seen.push(path.basename(request.cwd));
-      return scripted(() => ({ answer: "I do not know.", tools: [] }))(request);
+      const project = path.basename(request.cwd);
+      const id = ask.find((q) => request.prompt.includes(q.ask))!.id;
+      seen.set(id, (seen.get(id) ?? new Set()).add(project));
+      return scripted(() => outcome("I do not know."))(request);
     };
-    const trials = await run(agent);
+    const { trials } = await run(agent);
     expect(trials).toHaveLength(ask.length * ARMS.length * 2);
-    expect(new Set(seen)).toEqual(new Set(["home"]));
-    for (const arm of ARMS) expect(trials.filter((t) => t.arm === arm)).toHaveLength(6);
+    for (const arm of ARMS) expect(trials.filter((t) => t.arm === arm)).toHaveLength(8);
+    expect([...seen.get("plain-cat")!]).toEqual(["home"]);
+    expect([...seen.get("project-deploy-app")!]).toEqual(["app"]);
   });
 
-  it("an agent that reads nothing misses for not asking, where the store had the answer", async () => {
-    const s = summarise(
-      QUESTIONS,
-      await run(scripted(() => ({ answer: "I do not know.", tools: [] }))),
-    );
+  it("gives every as-shipped conversation its own copy of the store", async () => {
+    const stores: string[] = [];
+    const { trials, storeDir } = await run(scripted(() => outcome("I do not know."), stores));
+    const shipped = trials.filter((t) => t.arm === "as-shipped").length;
+    expect(stores).toHaveLength(shipped);
+    expect(new Set(stores).size).toBe(shipped);
+    expect(stores).not.toContain(path.resolve(storeDir));
+  });
+
+  it("an agent that reads nothing misses for not asking, where the rows would have answered", async () => {
+    const s = summarise(QUESTIONS, (await run(scripted(() => outcome("I do not know.")))).trials);
     expect(s.cells["no-memory"].all.passes).toBe(2); // the not-known question, twice
     expect(s.cells.handed.plain).toMatchObject({ passes: 2, total: 4 });
-    expect(s.asShipped.misses).toEqual({ "not-surfaced": 2, "not-asked": 2, "asked-and-wrong": 0 });
+    expect(s.asShipped.misses).toEqual({
+      "rows-not-enough": 4,
+      "not-asked": 2,
+      "asked-and-wrong": 0,
+      invented: 0,
+    });
     expect(s.asShipped.missedQuestions["not-asked"]).toEqual(["plain-cat"]);
-    expect(s.asShipped.missedQuestions["not-surfaced"]).toEqual(["plain-piano"]);
+    expect(s.asShipped.missedQuestions["rows-not-enough"].sort()).toEqual([
+      "plain-piano",
+      "project-deploy-app",
+    ]);
     expect(s.asShipped.askedTheStore).toBe(0);
   });
 
-  it("an agent that searches and answers rightly passes; one that searches and errs is asked-and-wrong", async () => {
+  it("an agent that searches and answers rightly passes; one that searches and errs is sorted by why", async () => {
+    const reads = ["get_session_context", "search_knowledge"];
     const right = summarise(
       QUESTIONS,
-      await run(
-        scripted((prompt) => ({
-          answer: /cat/.test(prompt) ? "Miso." : "I do not know.",
-          tools: ["get_session_context", "search_knowledge"],
-        })),
-      ),
+      (
+        await run(
+          scripted((prompt) => outcome(/cat/.test(prompt) ? "Miso." : "I do not know.", reads)),
+        )
+      ).trials,
     );
     expect(right.cells["as-shipped"].all.passes).toBe(4);
-    expect(right.asShipped).toMatchObject({ loadedBriefing: 6, askedTheStore: 6 });
-    expect(right.asShipped.misses).toEqual({ "not-surfaced": 2, "not-asked": 0, "asked-and-wrong": 0 });
+    expect(right.asShipped).toMatchObject({ loadedBriefing: 8, askedTheStore: 8 });
+    expect(right.asShipped.misses).toMatchObject({ "not-asked": 0, "asked-and-wrong": 0, invented: 0 });
 
     const wrong = summarise(
       QUESTIONS,
-      await run(scripted(() => ({ answer: "Biscuit.", tools: ["search_knowledge"] }))),
+      (await run(scripted(() => outcome("Biscuit.", ["search_knowledge"])))).trials,
     );
-    // The cat: the store had it, the agent searched and still erred. The other
-    // two: handing the store's output over did not yield the answer either.
-    expect(wrong.asShipped.misses).toEqual({ "not-surfaced": 4, "not-asked": 0, "asked-and-wrong": 2 });
+    // The cat: the rows would have answered it and the agent still erred.
+    // The not-known question: it made an answer up.
+    expect(wrong.asShipped.misses).toEqual({
+      "rows-not-enough": 4,
+      "not-asked": 0,
+      "asked-and-wrong": 2,
+      invented: 2,
+    });
     expect(wrong.asShipped.missedQuestions["asked-and-wrong"]).toEqual(["plain-cat"]);
+    expect(wrong.asShipped.missedQuestions.invented).toEqual(["unknown-blood"]);
   });
 
   it("an agent process that fails is a miss with its error kept, not a dropped trial", async () => {
     const failing: RunModel = async (request) =>
       request.mcpConfig
-        ? { answer: "", tools: [], tokens: 0, error: "agent exited 1" }
-        : scripted(() => ({ answer: "", tools: [] }))(request);
-    const trials = await run(failing, 1);
+        ? { answer: "", tools: [], toolInputs: [], tokens: 0, error: "agent exited 1" }
+        : scripted(() => outcome(""))(request);
+    const { trials } = await run(failing, 1);
     const shipped = trials.filter((t) => t.arm === "as-shipped");
-    expect(shipped).toHaveLength(3);
+    expect(shipped).toHaveLength(4);
     for (const t of shipped) {
       expect(t.verdict).toBe("fail");
       expect(t.error).toBe("agent exited 1");
     }
+  });
+
+  it("a judge that fails or cannot be read is recorded as that, not as an agent miss", async () => {
+    const broken: RunModel = async () => ({
+      answer: "",
+      tools: [],
+      toolInputs: [],
+      tokens: 2,
+      error: "judge timed out",
+    });
+    const down = (await run(scripted(() => outcome("I do not know.")), 1, broken)).trials;
+    const judged = down.filter((t) => t.questionId === "unknown-blood");
+    expect(judged).toHaveLength(3);
+    for (const t of judged) {
+      expect(t.verdict).toBe("unclear");
+      expect(t.judgeError).toBe("judge timed out");
+    }
+    // Pattern-marked answers never reach the judge.
+    expect(down.filter((t) => t.questionId === "plain-cat").every((t) => !t.judgeError)).toBe(true);
+    expect(summarise(QUESTIONS, down).judge.errors).toBe(6);
+
+    const garbled: RunModel = async () => ({ answer: "yes", tools: [], toolInputs: [], tokens: 2 });
+    const unread = (await run(scripted(() => outcome("I do not know.")), 1, garbled)).trials;
+    expect(unread.find((t) => t.questionId === "unknown-blood")!.judgeError).toMatch(/could not be read/);
+
+    const kept = (await run(scripted(() => outcome("I do not know.")), 1)).trials;
+    const marked = kept.find((t) => t.questionId === "unknown-blood" && t.arm === "no-memory")!;
+    expect(marked).toMatchObject({ verdict: "pass", judgeReasoning: "scripted", judgeTokens: 1 });
+    expect(marked.judgeError).toBeUndefined();
   });
 });
 
@@ -655,10 +819,14 @@ describe.skipIf(!required || typeof live === "string")(
         const handed = new Map<string, string>();
         let stateMissing: string[] = [];
         let facts: string[] = [];
+        let inBriefing = 0;
         try {
           await seedPairs(db);
+          await seedFiller(db);
           facts = await currentFacts(db);
           stateMissing = questionsMissingState(questions, facts);
+          const briefing = await buildBriefing(db);
+          inBriefing = questions.filter((q) => briefingHolds(briefing, q)).length;
           for (const q of questions) handed.set(q.id, await handedContext(db, q));
         } finally {
           await closeDatabase(db);
@@ -669,9 +837,13 @@ describe.skipIf(!required || typeof live === "string")(
         expect(plainMissing, "plain facts missing from the built store").toEqual([]);
 
         // 3. Ask.
-        const env = withoutStoreEnv() as NodeJS.ProcessEnv;
         const model = CLI_DEFAULT_INTEGRATE_MODEL;
-        const agent = cliModel({ command: live.command, model, env, timeoutMs: 240_000 });
+        const agent = cliModel({
+          command: live.command,
+          model,
+          env: agentEnv(),
+          timeoutMs: 240_000,
+        });
         let done = 0;
         const total = questions.length * ARMS.length * trialsPerQuestion;
         const trials = await runBenchmark({
@@ -694,24 +866,29 @@ describe.skipIf(!required || typeof live === "string")(
         const summary = summarise(questions, trials, stateMissing);
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
         mkdirSync(REPORTS, { recursive: true });
+        const answerable = questions.filter((q) => q.state.holds.length > 0).length;
         const report = formatReport(summary, {
           run: stamp,
           "agent and judge model": model,
-          "current facts in the store": String(facts.length),
+          "current facts in the store": `${facts.length} (of which filler: ${FILLER_COUNT})`,
+          "questions the briefing alone could answer": `${inBriefing}/${answerable}`,
         });
         writeFileSync(path.join(REPORTS, `report-${stamp}.md`), report);
         writeFileSync(
           path.join(REPORTS, `report-${stamp}.json`),
-          // The synthetic store's sentences and what was handed over, so a
-          // surprising row can be read back to its cause.
+          // The store's sentences and what was handed over, so a surprising
+          // row can be read back to its cause. Local only: an answer can
+          // quote a local path, so this file is never pasted anywhere public.
           JSON.stringify({ summary, trials, facts, handed: Object.fromEntries(handed) }, null, 2),
         );
         process.stderr.write(`\n${report}\nwritten to ${path.join(REPORTS, `report-${stamp}.md`)}\n`);
 
         // 5. The measurement happened. Pass rates are results, not assertions.
         expect(trials).toHaveLength(total);
-        const errors = trials.filter((t) => t.error);
-        expect(errors.map((t) => `${t.questionId}/${t.arm}: ${t.error}`)).toEqual([]);
+        const errors = trials.filter((t) => t.error || t.judgeError);
+        expect(
+          errors.map((t) => `${t.questionId}/${t.arm}: ${t.error ?? `judge: ${t.judgeError}`}`),
+        ).toEqual([]);
         // The server really was attached: some as-shipped conversation used it.
         const shipped = trials.filter((t) => t.arm === "as-shipped");
         expect(shipped.some((t) => t.tools.length > 0)).toBe(true);

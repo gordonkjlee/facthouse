@@ -26,9 +26,23 @@ export const ANSWER_STYLE = "Answer the user in one or two sentences.";
 export interface AgentOutcome {
   answer: string;
   tools: string[];
+  /** What each tool was called with, as JSON, in the same order as `tools`. */
+  toolInputs: string[];
   tokens: number;
   error?: string;
 }
+
+/**
+ * The server's tools the agent may call. It sees every tool the server
+ * lists, as a user's client would; only the ones that read are allowed to
+ * run, so a conversation cannot write to the store or start a consolidation.
+ */
+export const ALLOWED_TOOLS = [
+  "get_session_context",
+  "search_knowledge",
+  "get_context",
+  "get_entity",
+].map((name) => `mcp__facthouse__${name}`);
 
 /** What the benchmark needs from a model process. A seam for the hermetic layer. */
 export type RunModel = (request: {
@@ -47,12 +61,13 @@ interface StreamLine {
   structured_output?: unknown;
   is_error?: boolean;
   usage?: Record<string, unknown>;
-  message?: { content?: Array<{ type?: string; name?: string }> };
+  message?: { content?: Array<{ type?: string; name?: string; input?: unknown }> };
 }
 
 /** Read the CLI's stream-json output: the tools it called and its final answer. */
 export function parseAgentStream(stdout: string): AgentOutcome {
   const tools: string[] = [];
+  const toolInputs: string[] = [];
   let answer = "";
   let tokens = 0;
   let error: string | undefined;
@@ -70,6 +85,7 @@ export function parseAgentStream(stdout: string): AgentOutcome {
       for (const part of parsed.message?.content ?? []) {
         if (part.type === "tool_use" && typeof part.name === "string") {
           tools.push(bareToolName(part.name));
+          toolInputs.push(JSON.stringify(part.input ?? {}).slice(0, 300));
         }
       }
     }
@@ -96,7 +112,7 @@ export function parseAgentStream(stdout: string): AgentOutcome {
     }
   }
   if (!sawResult) error = "agent produced no result line";
-  return { answer, tools, tokens, ...(error ? { error } : {}) };
+  return { answer, tools, toolInputs, tokens, ...(error ? { error } : {}) };
 }
 
 /** The CLI flags for one agent or judge call. */
@@ -126,7 +142,7 @@ export function agentArgs(request: {
     "",
   ];
   if (request.mcpConfig) {
-    args.push("--mcp-config", request.mcpConfig, "--allowedTools", "mcp__facthouse");
+    args.push("--mcp-config", request.mcpConfig, "--allowedTools", ALLOWED_TOOLS.join(","));
   }
   if (request.jsonSchema) args.push("--json-schema", JSON.stringify(request.jsonSchema));
   return args;
@@ -155,7 +171,13 @@ export function cliModel(opts: {
       child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf-8")));
       child.on("error", (err) => {
         clearTimeout(timer);
-        resolve({ answer: "", tools: [], tokens: 0, error: `spawn failed: ${err.message}` });
+        resolve({
+          answer: "",
+          tools: [],
+          toolInputs: [],
+          tokens: 0,
+          error: `spawn failed: ${err.message}`,
+        });
       });
       child.on("close", (code) => {
         clearTimeout(timer);
@@ -202,15 +224,40 @@ export function judgePrompt(ask: string, criterion: string, answer: string): str
   ].join("\n");
 }
 
-/** Read the judge's reply. Anything unreadable is "unclear", never a pass. */
-export function parseJudge(reply: string): Verdict {
+export interface JudgeReading {
+  verdict: Verdict;
+  reasoning: string;
+  /** Set when the reply could not be read as a verdict. */
+  unreadable?: true;
+}
+
+/**
+ * Read the judge's reply. Anything unreadable is "unclear", never a pass, and
+ * is flagged: a judge that cannot be read is a broken measurement, not an
+ * agent that missed.
+ */
+export function parseJudge(reply: string): JudgeReading {
   try {
-    const parsed = JSON.parse(reply) as { verdict?: unknown };
+    const parsed = JSON.parse(reply) as { verdict?: unknown; reasoning?: unknown };
     if (parsed.verdict === "pass" || parsed.verdict === "fail" || parsed.verdict === "unclear") {
-      return parsed.verdict;
+      return {
+        verdict: parsed.verdict,
+        reasoning: typeof parsed.reasoning === "string" ? parsed.reasoning : "",
+      };
     }
   } catch {
     /* fall through */
   }
-  return "unclear";
+  return { verdict: "unclear", reasoning: "", unreadable: true };
+}
+
+/** The environment for an agent or judge process: nothing of this product's. */
+export function agentEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    // Any FACTHOUSE_ variable in the shell (a store, a provider, embeddings,
+    // a project label) would reach the attached server and change one arm.
+    if (!key.toUpperCase().startsWith("FACTHOUSE_")) env[key] = value;
+  }
+  return env;
 }

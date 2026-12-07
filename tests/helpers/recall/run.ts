@@ -6,6 +6,13 @@ import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { judgePrompt, parseJudge, promptFor, JUDGE_SCHEMA, type RunModel } from "./agent.js";
 import { ARMS, markByPatterns, type Arm, type Trial, type Verdict } from "./grade.js";
+
+interface Marked {
+  verdict: Verdict;
+  judgeReasoning?: string;
+  judgeError?: string;
+  judgeTokens?: number;
+}
 import type { Question } from "./world.js";
 
 export interface BenchmarkOptions {
@@ -42,17 +49,26 @@ export function mcpConfigFor(serverEntry: string, storeDir: string): object {
   };
 }
 
-async function mark(question: Question, answer: string, judge: RunModel, cwd: string): Promise<Verdict> {
-  if (answer.trim() === "") return "fail";
+async function mark(question: Question, answer: string, judge: RunModel, cwd: string): Promise<Marked> {
+  if (answer.trim() === "") return { verdict: "fail" };
   const byPatterns = markByPatterns(question, answer);
-  if (byPatterns !== null) return byPatterns;
+  if (byPatterns !== null) return { verdict: byPatterns };
   if (question.marking.by !== "judge") throw new Error(`no marking for ${question.id}`);
   const reply = await judge({
     prompt: judgePrompt(question.ask, question.marking.criterion, answer),
     cwd,
     jsonSchema: JUDGE_SCHEMA,
   });
-  return reply.error ? "unclear" : parseJudge(reply.answer);
+  if (reply.error) {
+    return { verdict: "unclear", judgeError: reply.error, judgeTokens: reply.tokens };
+  }
+  const read = parseJudge(reply.answer);
+  return {
+    verdict: read.verdict,
+    judgeReasoning: read.reasoning,
+    judgeTokens: reply.tokens,
+    ...(read.unreadable ? { judgeError: "the judge's reply could not be read" } : {}),
+  };
 }
 
 export async function runBenchmark(opts: BenchmarkOptions): Promise<Trial[]> {
@@ -88,18 +104,19 @@ export async function runBenchmark(opts: BenchmarkOptions): Promise<Trial[]> {
       cwd,
       ...(mcpConfig ? { mcpConfig } : {}),
     });
-    const verdict: Verdict = outcome.error
-      ? "fail"
+    const marked: Marked = outcome.error
+      ? { verdict: "fail" }
       : await mark(question, outcome.answer, opts.judge, judgeDir);
     const result: Trial = {
       questionId: question.id,
       arm,
       trial,
       answer: outcome.answer,
-      verdict,
       tools: outcome.tools,
+      toolInputs: outcome.toolInputs,
       tokens: outcome.tokens,
       ...(outcome.error ? { error: outcome.error } : {}),
+      ...marked,
     };
     opts.onTrial?.(result);
     return result;

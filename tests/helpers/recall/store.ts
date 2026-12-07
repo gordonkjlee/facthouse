@@ -14,7 +14,7 @@ import { createSession } from "../../../src/db/sessions.js";
 import { searchWithProvider } from "../../../src/search/index.js";
 import { encodeProjectDir } from "../../../src/sources/resolve.js";
 import { buildBriefing } from "../../../src/tools/resources.js";
-import { PROJECTS, SEEDED_PAIRS, SESSIONS, type Question } from "./world.js";
+import { PROJECTS, SEEDED_PAIRS, SESSIONS, fillerFacts, type Question } from "./world.js";
 
 const MINUTE = 60_000;
 
@@ -133,51 +133,75 @@ export function questionsMissingState(
   return missing;
 }
 
-/** Words too common to search for. Only what the questions here use. */
-const FILLER = new Set([
-  "what", "which", "where", "when", "does", "this", "that", "have", "with", "called", "things",
-  "from", "work", "take", "keep",
-]);
-
-/** The words of a question worth searching for, in order, without repeats. */
-export function searchWords(ask: string): string[] {
-  const words = ask
-    .toLowerCase()
-    .split(/[^a-z0-9_]+/)
-    .filter((w) => w.length >= 4 && !FILLER.has(w));
-  return [...new Set(words)];
-}
-
-/** Most results handed over for one question. */
-const HANDED_LIMIT = 15;
+/** How many filler facts the live store gets: enough that the briefing cannot hold it all. */
+export const FILLER_COUNT = 300;
 
 /**
- * What the handed arm pastes into the prompt: the briefing, and what the
- * store returns for the question and for each of its words, each row exactly
- * as the search tool would return it.
+ * Add facts no question asks about, through the store's own writer, so the
+ * store is several times larger than its briefing.
+ */
+export async function seedFiller(db: Db, count: number = FILLER_COUNT): Promise<void> {
+  for (const filler of fillerFacts(count)) {
+    await insertFact(db, {
+      content: filler.content,
+      domain: "work",
+      source_type: "conversation",
+      importance: filler.importance,
+    });
+  }
+}
+
+/** Whether the briefing by itself states everything a question relies on. */
+export function briefingHolds(briefing: string, question: Question): boolean {
+  return (
+    question.state.holds.length > 0 && question.state.holds.every((r) => r.test(briefing))
+  );
+}
+
+/** Current facts a question is about: what it relies on, and what should have been replaced. */
+async function factsAbout(db: Db, question: Question): Promise<Array<{ id: string; content: string }>> {
+  const patterns = [...question.state.holds, ...(question.state.retired ?? [])];
+  const rows = (await db
+    .prepare(`SELECT id, content FROM facts WHERE status = 'active'`)
+    .all()) as Array<{ id: string; content: string }>;
+  return rows.filter((row) => patterns.some((r) => r.test(row.content)));
+}
+
+/** One fact as the search tool returns it, found by searching for its own words. */
+async function rowAsSearched(db: Db, fact: { id: string; content: string }): Promise<unknown> {
+  const words = fact.content
+    .split(/[^A-Za-z0-9_]+/)
+    .filter((w) => w.length >= 5)
+    .sort((x, y) => y.length - x.length);
+  for (const query of [fact.content, ...words]) {
+    const found = await searchWithProvider(db, query, null);
+    const row = found.results.find((r) => r.fact.id === fact.id);
+    if (row) return row;
+  }
+  // Search never returned it under any of its own words: hand the sentence
+  // over bare, and say so, rather than drop it.
+  return { fact: { id: fact.id, content: fact.content }, note: "not returned by search" };
+}
+
+/**
+ * What the handed arm pastes into the prompt: the briefing, and the store's
+ * own rows for the facts the question is about, each as the search tool
+ * returns it (with how to use it, any conflict, any condition, and where it
+ * was recorded).
  *
- * Per word, because the default search matches words: the question as typed
- * often matches nothing, and an agent that searches writes shorter queries.
- * So this is what a careful searcher could have been given, which is the
- * measure of whether the store could have answered.
+ * This is retrieval done perfectly: it answers "given the right rows, does
+ * the store's output lead to the right answer?". It says nothing about
+ * whether a search would have found those rows; the as-shipped arm does.
  */
 export async function handedContext(db: Db, question: Question): Promise<string> {
   const briefing = await buildBriefing(db);
-  const seen = new Set<string>();
   const rows: unknown[] = [];
-  for (const query of [question.ask, ...searchWords(question.ask)]) {
-    const found = await searchWithProvider(db, query, null);
-    for (const row of found.results) {
-      if (seen.has(row.fact.id) || rows.length >= HANDED_LIMIT) continue;
-      seen.add(row.fact.id);
-      rows.push(row);
-    }
-  }
+  for (const fact of await factsAbout(db, question)) rows.push(await rowAsSearched(db, fact));
   return [
     "Session briefing from the memory store:",
     briefing,
     "",
-    `Results of searching the memory store for the question "${question.ask}" and for each of its words:`,
+    "Rows the memory store holds on this question, as its search returns them:",
     JSON.stringify({ results: rows }),
   ].join("\n");
 }
