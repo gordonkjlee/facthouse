@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.47.0](https://github.com/gordonkjlee/facthouse/compare/v0.46.0...v0.47.0) (2026-12-07)
+
+
+### Features
+
+* **search:** recency runs from when a fact was last heard; a dated event is not replaced by a later one ([#380](https://github.com/gordonkjlee/facthouse/issues/380)) ([db53a33](https://github.com/gordonkjlee/facthouse/commit/db53a33f94cdfd6b0be0f90dacc1ae28392dda50))
+* **tools:** a condition on a fact can be dropped (check_fact unconditional) ([#378](https://github.com/gordonkjlee/facthouse/issues/378)) ([bbb602f](https://github.com/gordonkjlee/facthouse/commit/bbb602fbaa2c03e0d1c647410f4608e69feda8ce))
+
 ## [0.46.0](https://github.com/gordonkjlee/facthouse/compare/v0.45.0...v0.46.0) (2026-12-07)
 
 
