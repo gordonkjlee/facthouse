@@ -187,11 +187,9 @@ export async function recordFactCheck(
           `Fact '${input.factId}' carries no condition, so there is none to drop. Nothing was recorded. If the user confirmed it, send confirmed.`,
         );
       }
-      // Dropped already and still confirmed: the same report again records
-      // nothing new. After an unsure it is a fresh answer and is recorded.
-      if (previous?.answer === "confirmed") {
-        return { fact: current, answer: input.answer, retired: false, applies_when: null };
-      }
+      // Dropped already: said again, it is recorded as the user's answer now
+      // (confirmed, no condition). It may be what settles a pair whose other
+      // side dropped its own condition since.
     }
     // A condition stays on the fact through a later plain answer: "yes,
     // that's right" to a fact shown with its situation confirms it in that
@@ -200,11 +198,13 @@ export async function recordFactCheck(
       ? null
       : (condition ?? (stored === "denied" ? null : (previous?.applies_when ?? null)));
 
-    // The latest answer for a fact is the one that counts, so a later answer
-    // must sort after an earlier one even when both land in one millisecond.
-    const last = (await db
-      .prepare(`SELECT MAX(created_at) AS at FROM fact_checks WHERE fact_id = ?`)
-      .get(input.factId)) as { at: string | null } | undefined;
+    // The latest answer for a fact is the one that counts, and whether an
+    // answer came after the other side of a pair dropped its condition
+    // compares answers across facts. So a later answer sorts after every
+    // earlier one in the store, even when both land in one millisecond.
+    const last = (await db.prepare(`SELECT MAX(created_at) AS at FROM fact_checks`).get()) as
+      | { at: string | null }
+      | undefined;
     const clock = new Date().toISOString();
     const now =
       last?.at && String(last.at) >= clock

@@ -7,7 +7,9 @@
  * facts that are both active and latest, unless the user confirmed both or
  * said one holds only in a stated situation. It closes by state, never by
  * narrative: one side is denied or replaced, both are confirmed, or one
- * carries a condition (then the two no longer contradict).
+ * carries a condition (then the two no longer contradict). A confirmation
+ * counts towards "both confirmed" only if it was given after the other side
+ * last dropped a condition: before that it answered a different question.
  *
  * A conflict is not evidence about either fact, so it never changes
  * `confidence`. It sets a floor on how a fact is used instead: a side the
