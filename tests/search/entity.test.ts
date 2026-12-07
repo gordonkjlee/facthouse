@@ -59,6 +59,32 @@ describe("lookupNamedSubject", () => {
     expect(lookup.facts.every((f) => f.is_subject === false)).toBe(true);
   });
 
+  it("a name with no entity matches only facts with every word of it", async () => {
+    const whole = await dbMod.insertFact(db, {
+      content: "Robin Okafor leads the payments service",
+      domain: "work",
+      source_type: "conversation",
+    });
+    await dbMod.insertFact(db, {
+      content: "Robin Lindqvist plays the cello",
+      domain: "people",
+      source_type: "conversation",
+    });
+    await dbMod.insertFact(db, {
+      content: "The catering service arrives at noon",
+      domain: "work",
+      source_type: "conversation",
+    });
+
+    // Half of a name is another person, or another service.
+    const person = await lookupNamedSubject(db, "Robin Okafor");
+    expect(person.found).toBe(false);
+    expect(person.facts.map((f) => f.id)).toEqual([whole.id]);
+    const system = await lookupNamedSubject(db, "payments service");
+    expect(system.facts.map((f) => f.id)).toEqual([whole.id]);
+    expect((await lookupNamedSubject(db, "Robin Castellanos")).facts).toEqual([]);
+  });
+
   it("unions sibling types when a type filter misses but the name exists", async () => {
     const project = await dbMod.createEntity(db, { type: "project", name: "Mercury" });
     const fact = await dbMod.insertFact(db, {

@@ -11,7 +11,9 @@ describe("computeRetrievalQuality", () => {
     const result = computeRetrievalQuality([], 20);
     expect(result.coverage_estimate).toBe(0);
     expect(result.result_confidence).toBe(0);
-    expect(result.suggested_refinement).toMatch(/broader/);
+    expect(result.suggested_refinement).toBe(
+      "Nothing matched: no fact contains any of these words. Try other words for the same thing.",
+    );
   });
 
   it("gives a single result moderate-to-high confidence", () => {

@@ -245,6 +245,49 @@ describe("formatSearch", () => {
     expect(raw).toBeGreaterThan(pending);
     expect(out).not.toContain("No knowledge found");
   });
+
+  it("shows the raw log window beside results that match only part of the query", () => {
+    const refinement =
+      "No fact contains every word of the query. `episodes` is a short raw-log window around a keyword hit.";
+    const out = formatSearch(
+      response({
+        results: [result("The user has a blue bicycle")] as never,
+        result_confidence: 0.5,
+        suggested_refinement: refinement,
+        episodes: [
+          {
+            conversation_id: "sess-aaa",
+            events: [
+              {
+                id: "e1",
+                sequence: 1,
+                role: "user",
+                event_type: "message",
+                content: "I keep the spare key under the blue flowerpot",
+                matched: true,
+              },
+            ],
+          },
+        ],
+      }),
+      "blue flowerpot key",
+    );
+    // A sentence that names the window is only honest if the window is shown.
+    expect(out).toContain("The user has a blue bicycle");
+    expect(out).toContain("Raw log window");
+    expect(out).toContain("blue flowerpot");
+    expect(out).toContain(refinement);
+    expect(out.indexOf("Raw log window")).toBeGreaterThan(out.indexOf("blue bicycle"));
+    expect(out).toContain("confidence 50%");
+  });
+
+  it("shows no raw log window when the search returned none", () => {
+    const out = formatSearch(
+      response({ results: [result("The user has a blue bicycle")] as never }),
+      "blue bicycle",
+    );
+    expect(out).not.toContain("Raw log window");
+  });
 });
 
 describe("formatStats", () => {

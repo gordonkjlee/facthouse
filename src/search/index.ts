@@ -1,5 +1,6 @@
 /**
- * Search engine — hybrid BM25 + structured + temporal via RRF.
+ * Search engine — keyword (every-word and any-word), domain, entity and
+ * optional semantic lists merged by RRF, then a temporal multiplier.
  * Temporal ranking uses a rational decay 1/(1 + t/τ). Wixted & Ebbesen (1991)
  * showed forgetting follows a power function at^(-b) — the rational form used
  * here is a computationally convenient approximation (bounded in (0, 1], finite
@@ -20,7 +21,8 @@ import type {
 } from "../types/data.js";
 import {
   keywordSearch as fts5Search,
-  sanitiseFtsQuery,
+  keywordSearchAny,
+  keywordQuery,
   getFactsByDomain,
   getFactsByEntity,
   type FactReadOpts,
@@ -35,8 +37,11 @@ import {
 import { vectorSearch, type VectorSearchOpts } from "./vector.js";
 import { interlocutorRankMultiplier } from "./interlocutor-rank.js";
 import type { InterlocutorConfig } from "../types/config.js";
-import { EPISODE_REFINEMENT, searchEpisodes } from "./episodes.js";
+import { EPISODE_NOTE, EPISODE_REFINEMENT, searchEpisodes } from "./episodes.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
+
+/** The any-word keyword list's name in the rank merge. */
+const ANY_WORD_LIST = "fts5_any";
 
 // ---------------------------------------------------------------------------
 // Structured search
@@ -212,6 +217,17 @@ export function temporalScore(fact: Fact, lastHeard?: string): number {
 // Retrieval quality heuristics
 // ---------------------------------------------------------------------------
 
+/**
+ * Said when no fact has every word of the query and none was found by
+ * meaning: the results are facts that share only some of the words. Such a
+ * result may be the answer or only a neighbour of it.
+ */
+export const PARTIAL_MATCH_REFINEMENT =
+  "No fact contains every word of the query; `results` holds facts with some of them. That is usual when a question is phrased in full, so a result that answers the question is still the answer. One that only shares a word with it is not: if none answers it, treat it as not known here, or search again with fewer, more distinctive words.";
+
+/** `result_confidence` never exceeds this when the match is partial. */
+export const PARTIAL_MATCH_CONFIDENCE = 0.5;
+
 interface RetrievalQualitySignals {
   coverage_estimate: number;
   result_confidence: number;
@@ -220,16 +236,20 @@ interface RetrievalQualitySignals {
 
 /** Compute retrieval quality signals from a scored result set.
  *  @precondition results must be sorted by score descending (results[0] is the
- *  top hit). The caller (hybridSearch) is responsible for sorting. */
+ *  top hit). The caller (hybridSearch) is responsible for sorting.
+ *  @param partial no fact has every word of the query, and none was found
+ *  by meaning; the results share only some of its words. Confidence is
+ *  capped and the refinement says so. */
 export function computeRetrievalQuality(
   results: Array<{ score: number }>,
   limit: number,
+  partial = false,
 ): RetrievalQualitySignals {
   if (results.length === 0) {
     return {
       coverage_estimate: 0,
       result_confidence: 0,
-      suggested_refinement: "Nothing matched. Try broader or different terms.",
+      suggested_refinement: "Nothing matched: no fact contains any of these words. Try other words for the same thing.",
     };
   }
 
@@ -261,11 +281,13 @@ export function computeRetrievalQuality(
       result_confidence = 0.5;
     }
   }
+  if (partial) result_confidence = Math.min(result_confidence, PARTIAL_MATCH_CONFIDENCE);
   result_confidence = Math.round(result_confidence * 100) / 100;
 
-  const suggested_refinement =
-    result_confidence <= 0.5
-      ? "Results are loosely matched. Try more specific terms, or name a domain to prioritise."
+  const suggested_refinement = partial
+    ? PARTIAL_MATCH_REFINEMENT
+    : result_confidence <= 0.5
+      ? "Several facts match about equally well. Add a distinctive word the fact itself would contain, or name a domain to prioritise."
       : null;
 
   return { coverage_estimate, result_confidence, suggested_refinement };
@@ -332,6 +354,11 @@ export interface HybridSearchOpts {
   domain?: string;
   limit?: number;
   /**
+   * Match only facts that contain every word of the query. For a caller
+   * whose query is a name, not a question: half of a name is another thing.
+   */
+  everyWordOnly?: boolean;
+  /**
    * ISO 8601 instant. When set, search facts the system believed at that
    * instant rather than what is currently true. Already parsed.
    */
@@ -365,8 +392,8 @@ export interface HybridSearchOpts {
  * temporal decay boosting.
  *
  * Steps:
- * 1. FTS5 keyword search
- * 2. Structured domain search (if a domain is given)
+ * 1. Keyword search, twice: facts with every word, and facts with any word
+ * 2. Structured domain search (if a domain is given), entity and semantic lists
  * 3. RRF merge
  * 4. Temporal decay boost
  * 5. Sort by final score, take top limit (the domain ranks, never gates)
@@ -405,12 +432,31 @@ export async function hybridSearch(
   // standard for rank-fusion retrieval: merge from a wide pool, then cut.
   const candidatePool = Math.max(limit * 5, 50);
 
-  // 1. FTS5 keyword search (sanitise to prevent FTS5 syntax errors)
-  const sanitised = sanitiseFtsQuery(query);
+  // 1. Keyword search, in two forms from one builder (which also keeps the
+  //    caller's text out of the query syntax).
+  //
+  //    Every word: precise, and empty as soon as the caller adds a word the
+  //    fact lacks. Any word: finds the fact anyway. Both join the merge, so a
+  //    fact matching every word sits in two lists and outranks one matching
+  //    some, by the same mechanism that makes a named domain a ranking signal.
+  const keywords = keywordQuery(query);
+  const sanitised = keywords.every;
   const ftsResults = sanitised
     ? await fts5Search(db, sanitised, candidatePool, readOpts)
     : [];
   const ftsFacts = ftsResults.map((r) => r.fact);
+  // A fact with every word has, by definition, more of the words than any
+  // other, so those lead the any-word list. Put there explicitly: the
+  // any-word search is cut at the pool size, and in a store crowded with
+  // partial matches a full match can fall outside it.
+  const anyWordFacts: Fact[] = [];
+  if (opts?.everyWordOnly !== true) {
+    const anyWord = await keywordSearchAny(db, keywords, candidatePool, readOpts);
+    if (anyWord.length > 0) {
+      const leading = new Set(ftsFacts.map((f) => f.id));
+      anyWordFacts.push(...ftsFacts, ...anyWord.map((r) => r.fact).filter((f) => !leading.has(f.id)));
+    }
+  }
 
   // 2. Structured domain path (if a domain was named). This is what makes the
   //    domain a ranking signal: its facts join the merge, so a fact in both this
@@ -418,6 +464,7 @@ export async function hybridSearch(
   const searchLists: Array<{ name: string; facts: Fact[] }> = [
     { name: "fts5", facts: ftsFacts },
   ];
+  if (anyWordFacts.length > 0) searchLists.push({ name: ANY_WORD_LIST, facts: anyWordFacts });
 
   if (domain) {
     // getFactsByDomain already orders by created_at DESC
@@ -486,6 +533,18 @@ export async function hybridSearch(
       searchLists.push({ name: "semantic", facts: semanticFacts });
     }
   }
+
+  // No fact has every word of the query: what comes back shares only some of
+  // the caller's words, and is reported as a partial match. That holds
+  // whatever a named domain lists (its facts by recency, whatever the query
+  // says) and whatever one word of the query names in the entity graph (facts
+  // about "Robin" are not an answer to "Robin phone number"). A match on
+  // meaning is the exception: it is found without the words, so when the
+  // semantic list has anything the result is not called partial.
+  const partialOnly =
+    ftsFacts.length === 0 &&
+    anyWordFacts.length > 0 &&
+    !searchLists.some((list) => list.name === "semantic" && list.facts.length > 0);
 
   // 4. RRF merge
   const merged = rrfMerge(searchLists);
@@ -608,7 +667,7 @@ export async function hybridSearch(
   const pending: PendingFact[] = asOf
     ? []
     : (
-        sanitised ? await keywordSearchPending(db, sanitised, limit) : []
+        sanitised ? await keywordSearchPending(db, keywords, limit) : []
       ).map((sf) => ({
         id: sf.id,
         content: sf.content,
@@ -627,15 +686,27 @@ export async function hybridSearch(
   const quality = computeRetrievalQuality(
     topResults.map(({ score }) => ({ score })),
     limit,
+    partialOnly,
   );
 
-  // D only when K is empty. Always-on event search would be a second
-  // retrieval product; a pulled line that never integrated is the named gap.
+  // D only when K has no real match. An always-on search of raw lines would
+  // be a second retrieval product; a copied line that never integrated is the
+  // named gap. With no results at all, any raw line sharing a word is shown.
+  // Beside partial matches, which most full-sentence questions produce, a raw
+  // line is shown only when it holds every word of the query: the gap the
+  // partial facts did not fill, without a window on nearly every search.
   let episodes: EpisodeSlice[] = [];
-  if (!asOf && results.length === 0 && sanitised) {
-    episodes = await searchEpisodes(db, sanitised);
+  if (
+    !asOf &&
+    opts?.everyWordOnly !== true &&
+    (results.length === 0 || partialOnly) &&
+    sanitised
+  ) {
+    episodes = await searchEpisodes(db, keywords, results.length > 0);
     if (episodes.length > 0) {
-      quality.suggested_refinement = EPISODE_REFINEMENT;
+      quality.suggested_refinement = partialOnly
+        ? `${PARTIAL_MATCH_REFINEMENT} ${EPISODE_NOTE}`
+        : EPISODE_REFINEMENT;
     }
   }
 

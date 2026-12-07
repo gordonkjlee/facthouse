@@ -264,9 +264,6 @@ describe("the recall store", () => {
     const { db } = await hermeticStore();
     await extractAll(db);
     const grain = question("project-grain-app");
-    // The question as typed finds nothing: search matches words.
-    expect((await searchWithProvider(db, grain.ask, null)).results).toHaveLength(0);
-
     const context = await handedContext(db, grain);
     expect(context).toContain("# Facthouse Briefing");
     const handed = JSON.parse(context.split("\n").pop()!) as {

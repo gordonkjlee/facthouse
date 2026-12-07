@@ -129,7 +129,9 @@ export function formatSearch(response: SearchResponse, query: string): string {
     }
   }
 
-  if (response.results.length === 0 && episodes.length > 0) {
+  // Shown whenever the search returned one: with no results, or beside
+  // results that match only part of the query.
+  if (episodes.length > 0) {
     if (lines.length > 0) lines.push("");
     lines.push("Raw log window:", "");
     lines.push(...formatEpisodeSlices(episodes));
