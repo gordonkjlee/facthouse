@@ -200,6 +200,12 @@ export interface SessionFact {
   speaker_role: SpeakerRole | null;
   /** Named participant copied from the primary event. Null when unnamed. */
   speaker: string | null;
+  /**
+   * When this was said, as far as the store knows: the time of the line it
+   * came from, else the latest line time in the run of lines it was
+   * extracted from. Null when unknown. Never the time the line was copied.
+   */
+  said_at: string | null;
   created_at: string;
 }
 
@@ -268,6 +274,12 @@ export interface Fact {
   speaker_role: SpeakerRole | null;
   /** Named participant copied from staging. Null when unnamed. */
   speaker: string | null;
+  /**
+   * When this was said, copied from staging at integration. Null when
+   * unknown. `created_at` is when the store recorded it; `valid_from` is
+   * when the thing became true.
+   */
+  said_at: string | null;
 }
 
 export interface Entity {

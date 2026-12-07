@@ -56,7 +56,7 @@ import {
   capReferents,
   packEventsForExtract,
 } from "./extract-prompt.js";
-import { lineTimeMs } from "./line-time.js";
+import { lineTimeMs, saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
@@ -1343,6 +1343,7 @@ export async function consolidate(
               source_quality: sessionFact.source_quality,
               speaker_role: sessionFact.speaker_role,
               speaker: sessionFact.speaker,
+              said_at: sessionFact.said_at,
               valid_from: validFrom,
             }, {
               // Fourth clock is config-gated: simple mode (the default) never
@@ -1364,6 +1365,7 @@ export async function consolidate(
               source_quality: sessionFact.source_quality,
               speaker_role: sessionFact.speaker_role,
               speaker: sessionFact.speaker,
+              said_at: sessionFact.said_at,
               valid_from: validFrom,
             });
         integratedFacts.push(integratedFact);
@@ -2155,7 +2157,17 @@ function prefixIsHonest(examined: SessionEvent[], remaining: SessionEvent[]): bo
   return maxExamined < minRemaining;
 }
 
+/**
+ * The lines each extracted fact came from. Chunks of one conversation are
+ * merged below, so the merged group no longer says which lines a fact was
+ * read from; its said time needs exactly that.
+ */
+const chunkLinesOf = new WeakMap<ExtractedFact, SessionEvent[]>();
+
 function mergeChunk(pending: ExtractPending[], chunk: ExtractPending): void {
+  // A copy: the first chunk's own array becomes the merged group's and grows.
+  const lines = [...chunk.group.events];
+  for (const fact of chunk.facts) chunkLinesOf.set(fact, lines);
   const last = pending[pending.length - 1];
   const same =
     last &&
@@ -2190,6 +2202,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
         source_quality: item.source_quality ?? "heuristic",
         speaker_role: speakerRoleOf(primary?.role),
         speaker: speakerNameOf(primary?.speaker),
+        said_at: saidAtFor(primary, chunkLinesOf.get(item) ?? group.events),
         // Unclaimed: a later integrate-only run (shutdown) picks these up.
         consolidation_id: null,
       });

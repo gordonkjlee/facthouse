@@ -12,6 +12,7 @@ import {
   type FactCheckResult,
 } from "../db/fact-checks.js";
 import { assertAs } from "../intelligence/credence.js";
+import { saidAtFor } from "../intelligence/line-time.js";
 import { openConflictsFor } from "../db/open-conflicts.js";
 import type { Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -269,6 +270,9 @@ export function createFactManager(
         source_event_id: input.source_event_id ?? null,
         speaker_role: speakerRoleOf(sourceEvent?.role),
         speaker: sourceEvent?.speaker ?? null,
+        // The named line's time when it has one; otherwise now. This tool
+        // is called while the conversation is happening.
+        said_at: saidAtFor(sourceEvent, []) ?? new Date().toISOString(),
         domain_hint: input.domain_hint ?? null,
         // Null when the caller gave none. A given value is a hedge: the
         // fact's score is derived from evidence, and this can only lower it.

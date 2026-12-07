@@ -118,6 +118,9 @@ export async function applySchema(db: Db): Promise<void> {
   if (version < 31) {
     await applyV31(db);
   }
+  if (version < 32) {
+    await applyV32(db);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -706,8 +709,9 @@ async function applyV13(db: Db): Promise<void> {
 // hook/MCP call instant on live capture. A pulled line without a usable
 // timestamp stays null rather than copying copy time.
 //
-// Not a fact-layer clock. Sequence remains conversation order; this column
-// does not reorder extract.
+// Sequence remains conversation order; this column does not reorder
+// extract. Since schema 32 a fact carries its own `said_at`, taken from
+// these lines when it is extracted.
 // ---------------------------------------------------------------------------
 async function applyV14(db: Db): Promise<void> {
   await db.exec(`
@@ -1239,4 +1243,26 @@ async function applyV31(db: Db): Promise<void> {
     }
   }
   await pragmaWrite(db, "user_version = 31");
+}
+
+/**
+ * v32: when a fact was said, beside when the store recorded it. Written once
+ * at insert on the candidate and copied onto the fact; null on every existing
+ * row and wherever the store does not know. A partial store without a table
+ * has nothing to alter.
+ */
+async function applyV32(db: Db): Promise<void> {
+  for (const table of ["session_facts", "facts"]) {
+    const present = (await db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .all(table)) as Array<{ name: string }>;
+    if (present.length !== 1) continue;
+    const columns = (await db.prepare(`PRAGMA table_info(${table})`).all()) as Array<{
+      name: string;
+    }>;
+    if (!columns.some((c) => c.name === "said_at")) {
+      await db.exec(`ALTER TABLE ${table} ADD COLUMN said_at TEXT`);
+    }
+  }
+  await pragmaWrite(db, "user_version = 32");
 }

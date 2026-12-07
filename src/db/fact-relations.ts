@@ -118,9 +118,17 @@ export async function insertFactRelation(
  *
  * The assistant or a tool repeating a fact is an echo of the store, not the
  * store hearing it again: counting it would let a fact that is surfaced keep
- * itself fresh. The times are when the store processed the line, not when
- * it was said.
+ * itself fresh. A repeat counts from when it was said, where the store knows
+ * that, and otherwise from when the store processed it; never later than
+ * that. A confirmation counts from when it was given.
  */
+/** A repeat's time: when it was said if known, never later than its record. */
+function repeatSaidAt(saidAt: string | null, recordedAt: string): string {
+  if (!saidAt) return recordedAt;
+  // An unreadable time compares false and falls to the record.
+  return Date.parse(String(saidAt)) < Date.parse(recordedAt) ? String(saidAt) : recordedAt;
+}
+
 export async function lastHeardByFactId(
   db: Db,
   ids: readonly string[],
@@ -137,14 +145,13 @@ export async function lastHeardByFactId(
     // Postgres, and each comes back as an ISO string on its own.
     const said = (await db
       .prepare(
-        `SELECT r.fact_id AS fact_id, MAX(r.created_at) AS at
+        `SELECT r.fact_id AS fact_id, r.created_at AS at, sf.said_at AS said_at
          FROM fact_relations r
          JOIN session_facts sf ON sf.id = r.session_fact_id
          WHERE r.kind = 'corroborated_by' AND r.fact_id IN (${marks}) ${untilSaid}
-           AND (sf.speaker_role IS NULL OR sf.speaker_role NOT IN ('assistant', 'tool'))
-         GROUP BY r.fact_id`,
+           AND (sf.speaker_role IS NULL OR sf.speaker_role NOT IN ('assistant', 'tool'))`,
       )
-      .all(...chunk, ...extra)) as Array<{ fact_id: string; at: string }>;
+      .all(...chunk, ...extra)) as Array<{ fact_id: string; at: string; said_at: string | null }>;
     const confirmed = (await db
       .prepare(
         `SELECT fact_id, MAX(created_at) AS at FROM fact_checks
@@ -152,10 +159,13 @@ export async function lastHeardByFactId(
          GROUP BY fact_id`,
       )
       .all(...chunk, ...extra)) as Array<{ fact_id: string; at: string }>;
-    for (const r of [...said, ...confirmed]) {
-      const at = String(r.at);
+    const heard = [
+      ...said.map((r) => ({ fact_id: r.fact_id, at: repeatSaidAt(r.said_at, String(r.at)) })),
+      ...confirmed.map((r) => ({ fact_id: r.fact_id, at: String(r.at) })),
+    ];
+    for (const r of heard) {
       const seen = out.get(r.fact_id);
-      if (seen === undefined || at > seen) out.set(r.fact_id, at);
+      if (seen === undefined || Date.parse(r.at) > Date.parse(seen)) out.set(r.fact_id, r.at);
     }
   }
   return out;

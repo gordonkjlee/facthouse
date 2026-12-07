@@ -185,15 +185,20 @@ function rrfMerge(
  *
  *   temporal_score = 1 / (1 + days_since / (30 * importance))
  *
- * The clock runs from when the store last heard the fact: the day it was
- * recorded, or `lastHeard` when it was said again or confirmed since. It
- * does not run from `valid_from`. When a thing became true is not how stale
+ * The clock runs from when the store last heard the fact: when it was said
+ * (`said_at`), or the day it was recorded where that is unknown, or
+ * `lastHeard` when it was said again or confirmed since. It does not run
+ * from `valid_from`. When a thing became true is not how stale
  * the knowledge is: a date of birth learned today is fresh.
  */
 export function temporalScore(fact: Fact, lastHeard?: string): number {
   const recordedMs = new Date(fact.created_at).getTime();
+  // Said time when known, and never later than the record: a wrong clock on
+  // the machine that wrote a transcript cannot buy freshness.
+  const saidMs = fact.said_at ? new Date(fact.said_at).getTime() : NaN;
+  const firstMs = Number.isNaN(saidMs) ? recordedMs : Math.min(saidMs, recordedMs);
   const heardMs = lastHeard === undefined ? NaN : new Date(lastHeard).getTime();
-  const anchorMs = Number.isNaN(heardMs) ? recordedMs : Math.max(recordedMs, heardMs);
+  const anchorMs = Number.isNaN(heardMs) ? firstMs : Math.max(firstMs, heardMs);
   const nowMs = Date.now();
   const daysSince = Math.max(0, (nowMs - anchorMs) / (1000 * 60 * 60 * 24));
   // Floor at 0.1: importance=0 gives τ=0 → instant decay (score=0), meaning the
