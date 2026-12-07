@@ -6,7 +6,7 @@ import { APPLIES_WHEN_RULE, ASSERT_AS_RULE, CONFLICT_WITH_RULE } from "./assert-
 import type { Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { searchWithProvider } from "../search/index.js";
+import { PARTIAL_MATCH_CONFIDENCE, searchWithProvider } from "../search/index.js";
 import type { VectorSearchOpts } from "../search/vector.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
 import { parseSystemTime } from "../db/facts.js";
@@ -50,14 +50,24 @@ export function registerReadTools(
   const ASSERT_AS_GUIDE =
     `Each result also carries assert_as: ${ASSERT_AS_RULE} fact.confidence scores ` +
     `the evidence behind the fact; it is not a probability that it is true, and ` +
-    `result_confidence is about the match, not the fact. ${CONFLICT_WITH_RULE} ` +
+    `result_confidence is about the match, not the fact. assert_as says how ` +
+    `firmly to state a fact you have judged relevant, not that it is relevant. ` +
+    `${CONFLICT_WITH_RULE} ` +
     `${APPLIES_WHEN_RULE}`;
   const searchDescription =
     `Search the knowledge base. Call this BEFORE answering ` +
     `questions that might benefit from what this store knows. If you have not ` +
     `called get_session_context (or loaded memory://briefing) this conversation, ` +
     `do that first — otherwise you start without this store's context. Returns facts ` +
-    `ranked by relevance with source attribution and confidence scores.\n\n` +
+    `ranked by relevance with source attribution and confidence scores. A result ` +
+    `need not contain every word of the query: facts with all of the words rank ` +
+    `first and facts with only some follow. When no fact has all of them (and ` +
+    `none was found by meaning), ` +
+    `result_confidence is at most ${PARTIAL_MATCH_CONFIDENCE} and suggested_refinement says so; read ` +
+    `suggested_refinement whenever it is not null. Judge such a result against ` +
+    `the question: one that answers it is the answer, however the question was ` +
+    `worded; one that only shares a word with it is not, and if none answers it ` +
+    `this store does not hold the answer.\n\n` +
     `Three fields come back. \`results\` is integrated knowledge: deduplicated, ` +
     `reconciled against everything else known, entities resolved. Each result ` +
     `carries speaker_role when the primary event is known (user, assistant, ` +
@@ -67,7 +77,10 @@ export function registerReadTools(
     `usually the most recent thing you were told, but not yet checked against ` +
     `existing knowledge, so it may duplicate or contradict a fact in results. ` +
     `Trust results first; use pending to avoid forgetting something you were ` +
-    `told minutes ago. \`episodes\` is filled only when results are empty: a ` +
+    `told minutes ago. It is matched on any of the query's words, so check a ` +
+    `pending line is about what was asked. \`episodes\` is filled only when ` +
+    `results holds no firm match (it is empty, or suggested_refinement says its ` +
+    `facts share only some of the query's words): a ` +
     `short raw-log window around a keyword hit in the copied transcript, not ` +
     `yet extracted. It is not knowledge of the same standing — do not report ` +
     `it as an integrated fact.

@@ -27,14 +27,14 @@ export const EPISODE_EVENT_CAP = 8;
 /** Truncate a single event so a tool_result dump cannot drown the answer. */
 export const EPISODE_CONTENT_CHARS = 500;
 
-/**
- * What to tell the caller when K is empty but D hit.
- * One string, used by hybridSearch and asserted in tests.
- */
 /** What `episodes` is, appended to whichever sentence says why it is shown. */
 export const EPISODE_NOTE =
   "`episodes` is a short raw-log window around a keyword hit — not yet extracted.";
 
+/**
+ * What to tell the caller when K is empty but D hit.
+ * One string, used by hybridSearch and asserted in tests.
+ */
 export const EPISODE_REFINEMENT = `No integrated facts matched. ${EPISODE_NOTE}`;
 
 /** Same partition as prune: client chat, else MCP connection, else the row. */

@@ -24,6 +24,7 @@ import {
 import { ANY_WORD_CAP, keywordQuery, pgAnyWord } from "../../src/db/keyword-query.js";
 import { insertSessionFact } from "../../src/db/session-facts.js";
 import { createSession, insertEvent } from "../../src/db/sessions.js";
+import { createEntity, linkFactEntity } from "../../src/db/entities.js";
 import { EPISODE_NOTE, EPISODE_REFINEMENT } from "../../src/search/episodes.js";
 import {
   PARTIAL_MATCH_CONFIDENCE,
@@ -94,6 +95,8 @@ describe("wordsMatched", () => {
     expect(wordsMatched(sentence, ["Miso", "miso"])).toBe(2);
     expect(wordsMatched(sentence, ["user's"])).toBe(1);
     expect(wordsMatched(sentence, ["users"])).toBe(0);
+    // Accents are folded, as the index folds them.
+    expect(wordsMatched("The Café opens at nine.", ["cafe", "CAFÉ"])).toBe(2);
     // A word the index would split needs all of its pieces, not one.
     expect(wordsMatched(sentence, ["dog's"])).toBe(0);
     // Part of a word is not the word, and punctuation alone is nothing.
@@ -214,6 +217,11 @@ describe.each(engines)("any-word search on %s", (engine, open) => {
     // The others still surface, below it.
     expect(order).toHaveLength(3);
     expect(response.suggested_refinement).not.toBe(PARTIAL_MATCH_REFINEMENT);
+    // It leads by being in two lists, not by its place in one: a first place
+    // in a single list is worth 1/60, before the recency multiplier of at
+    // most 1.3.
+    expect(response.results[0]!.score).toBeGreaterThan((1 / 60) * 1.3);
+    expect(response.results[1]!.score).toBeLessThanOrEqual((1 / 60) * 1.3);
   });
 
   it("a row with two of the words comes before a row with one of them many times", async () => {
@@ -227,6 +235,78 @@ describe.each(engines)("any-word search on %s", (engine, open) => {
     await fact(both);
     const rows = await keywordSearchAny(db, keywordQuery("kaleidoscope shelf missing"), 5);
     expect(rows.map((r) => r.fact.content)).toEqual([both, repeated]);
+  });
+
+  it("naming a domain does not hide that the match is partial", async () => {
+    await insertFact(db, {
+      content: "The user keeps a brass kaleidoscope on the shelf above their desk.",
+      domain: "home",
+      source_type: "conversation",
+    });
+    await insertFact(db, {
+      content: "The user waters the ferns on Sundays.",
+      domain: "home",
+      source_type: "conversation",
+    });
+    // The domain list is the domain's facts whatever the query says, so it
+    // is not evidence that anything matched.
+    const response = await hybridSearch(db, "kaleidoscope kept where", { limit: 5, domain: "home" });
+    expect(response.results[0]!.fact.content).toMatch(/kaleidoscope/);
+    expect(response.result_confidence).toBeLessThanOrEqual(PARTIAL_MATCH_CONFIDENCE);
+    expect(response.suggested_refinement).toBe(PARTIAL_MATCH_REFINEMENT);
+    // With every word present, the same domain search is not partial.
+    const full = await hybridSearch(db, "kaleidoscope shelf", { limit: 5, domain: "home" });
+    expect(full.suggested_refinement).not.toBe(PARTIAL_MATCH_REFINEMENT);
+  });
+
+  it("a fact with every word leads even in a store crowded with partial matches", async () => {
+    // A long sentence: rank alone puts it far below short rows that repeat a word.
+    const padding = Array.from({ length: 120 }, (_, i) => `detail${i}`).join(" ");
+    const whole = `The garage holds a blue racing bicycle with a leather saddle. ${padding}`;
+    await fact(whole);
+    // The control: on its own, the any-word search does not reach it.
+    const alone = await keywordSearchAny(db, keywordQuery("blue bicycle"), 50);
+    // Many short rows, each repeating one of the two words: they fill the
+    // any-word search's own top rows on rank alone.
+    for (let i = 0; i < 80; i += 1) {
+      await fact(`bicycle bicycle bicycle ${i}`);
+      await fact(`blue blue blue ${i}`);
+    }
+    const reached = (await keywordSearchAny(db, keywordQuery("blue bicycle"), 50)).some(
+      (r) => r.fact.content === whole,
+    );
+    expect(alone).toHaveLength(1);
+    // On SQLite the search is cut by rank before rows are ordered by words
+    // matched, so the full match is out of reach; Postgres orders first.
+    expect(reached).toBe(engine !== "SQLite");
+    const response = await hybridSearch(db, "blue bicycle", { limit: 5 });
+    expect(response.results[0]!.fact.content).toBe(whole);
+    expect(response.results[0]!.score).toBeGreaterThan((1 / 60) * 1.3);
+    expect(response.suggested_refinement).not.toBe(PARTIAL_MATCH_REFINEMENT);
+  });
+
+  it("a query word that names a known entity does not hide that the match is partial", async () => {
+    const about = await fact("Robin plays the cello on Thursdays.");
+    const robin = await createEntity(db, { name: "Robin", type: "person" });
+    await linkFactEntity(db, about.id, robin.id, "plays");
+    // Facts about Robin come back through the entity graph; none of them is
+    // an answer to this question, and the response must not read as one.
+    const response = await hybridSearch(db, "Robin phone number", { limit: 5 });
+    expect(response.results.map((r) => r.fact.id)).toContain(about.id);
+    expect(response.result_confidence).toBeLessThanOrEqual(PARTIAL_MATCH_CONFIDENCE);
+    expect(response.suggested_refinement).toBe(PARTIAL_MATCH_REFINEMENT);
+    // The whole query present in a fact: not partial.
+    const full = await hybridSearch(db, "Robin cello", { limit: 5 });
+    expect(full.suggested_refinement).not.toBe(PARTIAL_MATCH_REFINEMENT);
+  });
+
+  it("can be asked for every-word matches only", async () => {
+    await fact("The user keeps a brass kaleidoscope on the shelf above their desk.");
+    const strict = await hybridSearch(db, "kaleidoscope kept where", { limit: 5, everyWordOnly: true });
+    expect(strict.results).toEqual([]);
+    expect(strict.suggested_refinement).toMatch(/Nothing matched/);
+    const whole = await hybridSearch(db, "kaleidoscope shelf", { limit: 5, everyWordOnly: true });
+    expect(whole.results).toHaveLength(1);
   });
 
   it("a one-word query behaves as before", async () => {

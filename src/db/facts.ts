@@ -508,9 +508,10 @@ export async function keywordSearch(
  * from a query that carries a word the fact does not. Empty when the query
  * has fewer than two words: one word is the every-word search.
  *
- * SQLite ranks by BM25, which already favours rows with more of the words and
- * rarer ones. Postgres orders by how many of the words a row has, then
- * `ts_rank` (see `pgAnyWord`).
+ * On both engines, rows with more of the caller's distinct words come first,
+ * and the engine's own rank (BM25 on SQLite, `ts_rank` on Postgres) orders
+ * within that. The returned `rank` is the engine's; the order is not rank
+ * alone.
  */
 export async function keywordSearchAny(
   db: Db,
@@ -555,18 +556,25 @@ export async function keywordSearchAny(
   // BM25 weighs a word by how rare it is, and in a small store nothing is
   // rare: a row repeating one of the words can outrank a row with two of
   // them. So, as on Postgres, rows with more of the caller's words come
-  // first, and BM25 orders within that. The sort is stable.
+  // first, and BM25 orders within that. The sort is stable, and it reorders
+  // the rows fetched: a row outside BM25's top `limit` is not brought in.
   const found = rows.map((row) => {
     const { rank, ...rest } = row;
-    return { fact: mapFact(rest), rank, words: wordsMatched(rest.content, query.words) };
+    // The index covers the domain and subdomain too, and Postgres counts them.
+    const indexed = `${rest.content} ${rest.domain} ${rest.subdomain ?? ""}`;
+    return { fact: mapFact(rest), rank, words: wordsMatched(indexed, query.words) };
   });
   found.sort((x, y) => y.words - x.words);
   return found.map(({ fact, rank }) => ({ fact, rank }));
 }
 
-/** Letters-and-digits pieces of a text, lower-cased: close to how the index splits it. */
+/**
+ * Letters-and-digits pieces of a text, lower-cased and without accents:
+ * close to how the index splits and folds it.
+ */
 function wordPieces(text: string): string[] {
-  return text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const folded = text.normalize("NFD").replace(/\p{M}+/gu, "");
+  return folded.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 }
 
 /**

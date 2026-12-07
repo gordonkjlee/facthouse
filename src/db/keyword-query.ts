@@ -10,8 +10,8 @@
  *   - any: at least one word is in the row, ranked. This is what finds a fact
  *     from an ordinary question.
  *
- * Words are matched as written. There is no stemming and no list of words to
- * ignore: both are a language's opinion, and the index ships none.
+ * Words are matched as written, apart from case. There is no stemming and no
+ * list of words to ignore: both are a language's opinion, and the index ships none.
  */
 
 /** Most words an any-word query carries; a longer text uses its first words. */

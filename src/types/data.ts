@@ -435,8 +435,8 @@ export interface SearchResponse {
   pending: PendingFact[];
   /**
    * Short raw-log windows around a keyword hit in `session_events`. Filled
-   * only when integrated `results` are empty — pattern completion from D, not
-   * a second retrieval product. Not extracted, not reconciled; never mixed
+   * only when `results` holds no firm match: it is empty, or its facts share
+   * only some of the query's words. Not a second retrieval product. Not extracted, not reconciled; never mixed
    * into `results` or `pending`.
    */
   episodes: EpisodeSlice[];
@@ -444,7 +444,11 @@ export interface SearchResponse {
   coverage_estimate: number;
   /** Confidence in result quality based on score distribution (0.0–1.0). */
   result_confidence: number;
-  /** Suggested query refinement when results look thin. */
+  /**
+   * How to read or improve the result: set when nothing matched, when the
+   * match is partial, when several facts match about equally, or when
+   * `episodes` is filled. Null otherwise.
+   */
   suggested_refinement: string | null;
   /**
    * Set when searching as-of system time and the requested instant is before

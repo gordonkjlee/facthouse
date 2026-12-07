@@ -58,7 +58,9 @@ export async function lookupNamedSubject(
     return packNamedSubject(db, name, siblings, false);
   }
 
-  const search = await hybridSearch(db, name, { limit: 20 });
+  // Every word of the name: a fact sharing one word of "Robin Smith" or "the
+  // payments service" does not mention that thing.
+  const search = await hybridSearch(db, name, { limit: 20, everyWordOnly: true });
   const facts: EntityFact[] = search.results.map((r) => ({
     ...r.fact,
     is_subject: false,
