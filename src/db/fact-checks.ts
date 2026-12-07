@@ -64,7 +64,16 @@ export async function recordFactCheck(
     if (!current) throw new FactNotCheckableError(input.factId, "not_found");
     if (current.status !== "active") throw new FactNotCheckableError(input.factId, "not_active");
 
-    const now = new Date().toISOString();
+    // The latest answer for a fact is the one that counts, so a later answer
+    // must sort after an earlier one even when both land in one millisecond.
+    const last = (await db
+      .prepare(`SELECT MAX(created_at) AS at FROM fact_checks WHERE fact_id = ?`)
+      .get(input.factId)) as { at: string | null } | undefined;
+    const clock = new Date().toISOString();
+    const now =
+      last?.at && String(last.at) >= clock
+        ? new Date(new Date(String(last.at)).getTime() + 1).toISOString()
+        : clock;
     await db
       .prepare(
         `INSERT INTO fact_checks (id, fact_id, answer, session_id, created_at)

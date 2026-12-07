@@ -283,17 +283,15 @@ export async function composeBriefing(
   const conflictLines = conflictPairs.slice(0, CONFLICTS_MAX).map(conflictLine);
   const narrative = await briefingOpenThreads(db, last);
   const allThreads = conflictPairs.length + narrative.length;
-  const threads = [
-    ...conflictLines,
-    ...narrative.map((t) => `- ${clip(t, ITEM_MAX_CHARS)}`),
-  ].slice(0, THREADS_MAX);
+  const narrativeLines = narrative.map((t) => `- ${clip(t, ITEM_MAX_CHARS)}`);
+  const threads = [...conflictLines, ...narrativeLines].slice(0, THREADS_MAX);
   if (threads.length) {
     // A conflict line is never shown without its legend: the legend is what
     // says not to open with it. If both do not fit, conflicts are left out.
     const withConflicts =
       conflictLines.length > 0 &&
       out.fits(`\n## Open threads\n\n${threads[0]!}\n${BRIEFING_CONFLICT_LEGEND}`);
-    const lines = withConflicts ? threads : threads.slice(conflictLines.length);
+    const lines = withConflicts ? threads : narrativeLines.slice(0, THREADS_MAX);
     if (lines.length && out.fits(`\n## Open threads\n\n${lines[0]!}`)) {
       out.add("\n## Open threads\n");
       const legendRoom = withConflicts ? BRIEFING_CONFLICT_LEGEND.length + 1 : 0;

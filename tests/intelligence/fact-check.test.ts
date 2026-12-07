@@ -321,6 +321,21 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(CONFLICT_WITH_RULE).toMatch(/recorded_on \(the day the store recorded it/);
     });
 
+    it("the later of two answers counts, even in the same millisecond", async () => {
+      const id = await relayedFact("Acme ships on Thursdays");
+      for (let i = 0; i < 40; i += 1) {
+        await recordFactCheck(db, { factId: id, answer: "unsure" });
+        const result = await recordFactCheck(db, { factId: id, answer: "confirmed" });
+        expect(assertAs(result.fact.confidence)).toBe("state");
+        const back = await recordFactCheck(db, { factId: id, answer: "unsure" });
+        expect(back.fact.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
+      }
+      const stamps = (await db
+        .prepare(`SELECT created_at FROM fact_checks WHERE fact_id = ? ORDER BY created_at`)
+        .all(id)) as Array<{ created_at: string }>;
+      expect(new Set(stamps.map((r) => String(r.created_at))).size).toBe(120);
+    });
+
     it("says where each side was recorded and who said it", async () => {
       const session = await createSession(db, { source_tool: "test", project: "C:/dev/payroll" });
       const sf = await insertSessionFact(db, {
