@@ -5,6 +5,7 @@
  */
 
 import { clearLegacyCaptureDefault, recomputeAllConfidence } from "../intelligence/credence.js";
+import { backfillSaidAt } from "../intelligence/said-at-backfill.js";
 import { pragmaRead, pragmaWrite } from "./connection.js";
 import type { Db } from "./connection.js";
 import { applyPostgresSchema, postgresSchemaVersion } from "./postgres-schema.js";
@@ -120,6 +121,9 @@ export async function applySchema(db: Db): Promise<void> {
   }
   if (version < 32) {
     await applyV32(db);
+  }
+  if (version < 33) {
+    await applyV33(db, version);
   }
 }
 
@@ -1265,4 +1269,20 @@ async function applyV32(db: Db): Promise<void> {
     }
   }
   await pragmaWrite(db, "user_version = 32");
+}
+
+/**
+ * v33: an existing store's facts are given a said time once, where the
+ * store can tell (data only; no model calls). A new store has nothing to
+ * fill, and a partial store without the tables is left alone.
+ */
+async function applyV33(db: Db, from: number): Promise<void> {
+  const needed = ["facts", "session_facts", "sources", "session_fact_sources", "session_events"];
+  const present = (await db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${needed.map(() => "?").join(",")})`,
+    )
+    .all(...needed)) as Array<{ name: string }>;
+  if (from > 0 && present.length === needed.length) await backfillSaidAt(db);
+  await pragmaWrite(db, "user_version = 33");
 }

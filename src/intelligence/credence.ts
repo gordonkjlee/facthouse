@@ -171,7 +171,8 @@ interface BackingRow {
   client_session_id: string | null;
 }
 
-function sessionFactIdOf(metadata: string | null): string | null {
+/** The candidate (`session_facts` id) a fact's provenance source names. */
+export function sessionFactIdOf(metadata: string | null): string | null {
   if (!metadata) return null;
   try {
     const parsed = JSON.parse(metadata) as { session_fact_id?: unknown };

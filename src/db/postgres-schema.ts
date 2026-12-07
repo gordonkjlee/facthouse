@@ -9,6 +9,7 @@
  */
 
 import { clearLegacyCaptureDefault, recomputeAllConfidence } from "../intelligence/credence.js";
+import { backfillSaidAt } from "../intelligence/said-at-backfill.js";
 import type { Db } from "./connection.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
@@ -77,6 +78,10 @@ export async function applyPostgresSchema(db: Db): Promise<void> {
     // 28: confidence is derived from evidence. 30: an open conflict no
     // longer lowers a score. Either way, score existing facts once.
     await recomputeAllConfidence(db);
+  }
+  if (version > 0 && version < 33) {
+    // Existing facts are given a said time once, where the store can tell.
+    await backfillSaidAt(db);
   }
   await db
     .prepare(`INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)`)

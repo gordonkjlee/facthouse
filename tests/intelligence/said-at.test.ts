@@ -306,7 +306,7 @@ describe("a fact carries when it was said", () => {
     expect((await getFact(db, unknown.id))!.said_at).toBeNull();
   });
 
-  it("a store from the schema before gains both columns, with existing rows unknown", async () => {
+  it("a store from the schema before gains both columns", async () => {
     const session = await createSession(db, { source_tool: "test", project: null });
     await db.exec(`ALTER TABLE facts DROP COLUMN said_at`);
     await db.exec(`ALTER TABLE session_facts DROP COLUMN said_at`);
@@ -325,10 +325,12 @@ describe("a fact carries when it was said", () => {
       .run(session.id, JUNE);
 
     await applySchema(db);
-    expect(SCHEMA_VERSION).toBe(32);
-    expect(await getSchemaVersion(db)).toBe(32);
+    expect(SCHEMA_VERSION).toBe(33);
+    expect(await getSchemaVersion(db)).toBe(33);
+    // The fact has no recorded origin, so nothing can date it. The candidate
+    // is a capture with no line: its own record time is when it was said.
     expect(await saidAtOf("facts", "Alex keeps bees")).toBeNull();
-    expect(await saidAtOf("session_facts", "Alex keeps bees")).toBeNull();
+    expect(await saidAtOf("session_facts", "Alex keeps bees")).toBe(JUNE);
     // Applying again changes nothing and does not fail on the existing columns.
     await applySchema(db);
     const written = await insertFact(db, {
@@ -351,7 +353,7 @@ describe("said time on Postgres", () => {
       await pg.prepare(`INSERT INTO schema_migrations (version) VALUES (?)`).run(31);
       expect(await getSchemaVersion(pg)).toBe(31);
       await applySchema(pg);
-      expect(await getSchemaVersion(pg)).toBe(32);
+      expect(await getSchemaVersion(pg)).toBe(33);
 
       const session = await createSession(pg, { source_tool: "test", project: null });
       const candidate = await insertSessionFact(pg, {
