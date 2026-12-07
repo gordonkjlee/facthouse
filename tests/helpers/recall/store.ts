@@ -167,6 +167,20 @@ async function factsAbout(db: Db, question: Question): Promise<Array<{ id: strin
   return rows.filter((row) => patterns.some((r) => r.test(row.content)));
 }
 
+/**
+ * For each thing a question relies on, the ids of the current facts that
+ * state it. A tool result that carries one of those ids returned what the
+ * question needed for that thing.
+ */
+export async function neededFactIds(db: Db, question: Question): Promise<string[][]> {
+  const rows = (await db
+    .prepare(`SELECT id, content FROM facts WHERE status = 'active'`)
+    .all()) as Array<{ id: string; content: string }>;
+  return question.state.holds.map((pattern) =>
+    rows.filter((row) => pattern.test(row.content)).map((row) => row.id),
+  );
+}
+
 /** One fact as the search tool returns it, found by searching for its own words. */
 async function rowAsSearched(db: Db, fact: { id: string; content: string }): Promise<unknown> {
   const words = fact.content

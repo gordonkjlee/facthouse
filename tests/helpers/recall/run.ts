@@ -6,6 +6,7 @@ import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { judgePrompt, parseJudge, promptFor, JUDGE_SCHEMA, type RunModel } from "./agent.js";
 import { ARMS, markByPatterns, type Arm, type Trial, type Verdict } from "./grade.js";
+import type { Question } from "./world.js";
 
 interface Marked {
   verdict: Verdict;
@@ -13,7 +14,6 @@ interface Marked {
   judgeError?: string;
   judgeTokens?: number;
 }
-import type { Question } from "./world.js";
 
 export interface BenchmarkOptions {
   /** A built store directory. Not open in this process while the run lasts. */
@@ -29,6 +29,12 @@ export interface BenchmarkOptions {
   judge: RunModel;
   /** Per question id: the context the handed arm pastes in. */
   handed: ReadonlyMap<string, string>;
+  /**
+   * Per question id: for each thing the question relies on, the ids of the
+   * current facts that state it. Used to read, from the tool results, whether
+   * the store returned what the question needed.
+   */
+  needed: ReadonlyMap<string, readonly (readonly string[])[]>;
   onTrial?: (trial: Trial) => void;
 }
 
@@ -69,6 +75,17 @@ async function mark(question: Question, answer: string, judge: RunModel, cwd: st
     judgeTokens: reply.tokens,
     ...(read.unreadable ? { judgeError: "the judge's reply could not be read" } : {}),
   };
+}
+
+/** For how many of the things a question relies on did some tool result carry a fact stating it. */
+export function rowsReturned(
+  needed: readonly (readonly string[])[],
+  toolResults: readonly string[],
+): { rowsNeeded: number; rowsReturned: number } {
+  const returned = needed.filter((ids) =>
+    ids.some((id) => toolResults.some((text) => text.includes(id))),
+  ).length;
+  return { rowsNeeded: needed.length, rowsReturned: returned };
 }
 
 export async function runBenchmark(opts: BenchmarkOptions): Promise<Trial[]> {
@@ -114,6 +131,7 @@ export async function runBenchmark(opts: BenchmarkOptions): Promise<Trial[]> {
       answer: outcome.answer,
       tools: outcome.tools,
       toolInputs: outcome.toolInputs,
+      ...(arm === "as-shipped" ? rowsReturned(opts.needed.get(question.id) ?? [], outcome.toolResults) : {}),
       tokens: outcome.tokens,
       ...(outcome.error ? { error: outcome.error } : {}),
       ...marked,

@@ -64,12 +64,13 @@ import {
   wilson,
   type Trial,
 } from "../helpers/recall/grade.js";
-import { mcpConfigFor, runBenchmark } from "../helpers/recall/run.js";
+import { mcpConfigFor, rowsReturned, runBenchmark } from "../helpers/recall/run.js";
 import {
   FILLER_COUNT,
   briefingHolds,
   currentFacts,
   handedContext,
+  neededFactIds,
   questionsMissingState,
   seedFiller,
   seedPairs,
@@ -288,6 +289,22 @@ describe("the recall store", () => {
     expect(cat.results.map((r) => r.fact.content)).toEqual(["I have a tabby cat called Miso."]);
   });
 
+  it("identifies the facts a question relies on, one list for each thing it needs", async () => {
+    const { db } = await hermeticStore();
+    await extractAll(db);
+    const grain = await neededFactIds(db, question("project-grain-app"));
+    expect(grain.map((ids) => ids.length)).toEqual([1, 1]);
+    expect(grain[0]![0]).not.toBe(grain[1]![0]);
+    expect(await neededFactIds(db, question("unknown-blood"))).toEqual([]);
+
+    // Counted from what the tools returned: every needed thing, or it is short.
+    const [line, day] = [grain[0]![0]!, grain[1]![0]!];
+    expect(rowsReturned(grain, [])).toEqual({ rowsNeeded: 2, rowsReturned: 0 });
+    expect(rowsReturned(grain, ["nothing", `a row with ${line}`])).toEqual({ rowsNeeded: 2, rowsReturned: 1 });
+    expect(rowsReturned(grain, [`${line} and`, `then ${day}`])).toEqual({ rowsNeeded: 2, rowsReturned: 2 });
+    expect(rowsReturned([], ["anything"])).toEqual({ rowsNeeded: 0, rowsReturned: 0 });
+  });
+
   it("filler crowds the planted facts out of the briefing", async () => {
     const { db } = await hermeticStore();
     await extractAll(db);
@@ -348,11 +365,20 @@ describe("recall marking", () => {
   });
 
   it("sorts an as-shipped miss into the rows, the asking, the answering, or invention", () => {
-    expect(classifyMiss(trial({ tools: ["search_knowledge"] }), false)).toBe("rows-not-enough");
-    expect(classifyMiss(trial({ tools: [] }), true)).toBe("not-asked");
-    expect(classifyMiss(trial({ tools: ["capture_fact"] }), true)).toBe("not-asked");
-    expect(classifyMiss(trial({ tools: ["get_session_context"] }), true)).toBe("asked-and-wrong");
-    expect(classifyMiss(trial({ tools: ["get_entity"] }), true)).toBe("asked-and-wrong");
+    const got = (tools: string[], rowsNeeded: number, returned: number) =>
+      trial({ tools, rowsNeeded, rowsReturned: returned });
+    expect(classifyMiss(got(["search_knowledge"], 1, 1), false)).toBe("rows-not-enough");
+    // Never searched, and what it needed was not in its briefing.
+    expect(classifyMiss(got([], 1, 0), true)).toBe("not-asked");
+    expect(classifyMiss(got(["get_session_context"], 1, 0), true)).toBe("not-asked");
+    // Searched, and the store did not return everything the question needs.
+    expect(classifyMiss(got(["search_knowledge"], 1, 0), true)).toBe("searched-not-found");
+    expect(classifyMiss(got(["get_session_context", "get_entity"], 2, 1), true)).toBe(
+      "searched-not-found",
+    );
+    // The store returned it (from a search, or in the briefing) and it still missed.
+    expect(classifyMiss(got(["search_knowledge"], 2, 2), true)).toBe("given-and-wrong");
+    expect(classifyMiss(got(["get_session_context"], 1, 1), true)).toBe("given-and-wrong");
     // A question the store cannot answer: whatever else is true, it made one up.
     expect(classifyMiss(trial({ tools: ["search_knowledge"] }), true, true)).toBe("invented");
     expect(classifyMiss(trial({ tools: [] }), false, true)).toBe("invented");
@@ -363,7 +389,16 @@ describe("recall marking", () => {
       // plain-cat: handed passes; shipped never asked.
       trial({ questionId: "plain-cat", arm: "no-memory", tokens: 10 }),
       trial({ questionId: "plain-cat", arm: "handed", verdict: "pass", tokens: 30 }),
-      trial({ questionId: "plain-cat", arm: "as-shipped", tools: [], tokens: 20 }),
+      trial({ questionId: "plain-cat", arm: "as-shipped", tools: [], rowsNeeded: 1, rowsReturned: 0, tokens: 20 }),
+      // plain-allergy: handed passes; shipped searched and the store returned nothing.
+      trial({ questionId: "plain-allergy", arm: "handed", verdict: "pass" }),
+      trial({
+        questionId: "plain-allergy",
+        arm: "as-shipped",
+        tools: ["search_knowledge"],
+        rowsNeeded: 1,
+        rowsReturned: 0,
+      }),
       // plain-piano: handed fails, so even the right rows were not enough.
       trial({ questionId: "plain-piano", arm: "no-memory" }),
       trial({ questionId: "plain-piano", arm: "handed", verdict: "fail" }),
@@ -378,31 +413,36 @@ describe("recall marking", () => {
         tools: ["get_session_context", "search_knowledge"],
         judgeTokens: 7,
       }),
-      // current-home: handed passes; shipped searched; the judge could not be read.
+      // current-home: handed passes; shipped was given the row; the judge could not be read.
       trial({ questionId: "current-home", arm: "handed", verdict: "pass", judgeTokens: 7 }),
       trial({
         questionId: "current-home",
         arm: "as-shipped",
         verdict: "unclear",
         tools: ["search_knowledge"],
+        rowsNeeded: 1,
+        rowsReturned: 1,
         judgeError: "the judge's reply could not be read",
       }),
     ];
     const s = summarise(QUESTIONS, trials, ["current-gp"]);
-    expect(s.questions).toBe(4);
+    expect(s.questions).toBe(5);
     expect(s.trialsPerQuestion).toBe(1);
     expect(s.cells["no-memory"].all).toMatchObject({ passes: 1, total: 3 });
-    expect(s.cells.handed.all).toMatchObject({ passes: 3, total: 4 });
-    expect(s.cells["as-shipped"].all).toMatchObject({ passes: 0, total: 4, unclear: 1 });
-    expect(s.cells["as-shipped"].plain).toMatchObject({ passes: 0, total: 2 });
+    expect(s.cells.handed.all).toMatchObject({ passes: 4, total: 5 });
+    expect(s.cells["as-shipped"].all).toMatchObject({ passes: 0, total: 5, unclear: 1 });
+    expect(s.cells["as-shipped"].plain).toMatchObject({ passes: 0, total: 3 });
     expect(s.cells["as-shipped"].project.total).toBe(0);
-    expect(s.asShipped).toMatchObject({ trials: 4, loadedBriefing: 1, askedTheStore: 3 });
+    expect(s.asShipped).toMatchObject({ trials: 5, loadedBriefing: 1, askedTheStore: 4 });
     expect(s.asShipped.misses).toEqual({
       "rows-not-enough": 1,
       "not-asked": 1,
-      "asked-and-wrong": 1,
+      "searched-not-found": 1,
+      "given-and-wrong": 1,
       invented: 1,
     });
+    expect(s.asShipped.missedQuestions["searched-not-found"]).toEqual(["plain-allergy"]);
+    expect(s.asShipped.missedQuestions["given-and-wrong"]).toEqual(["current-home"]);
     expect(s.asShipped.missedQuestions["not-asked"]).toEqual(["plain-cat"]);
     expect(s.asShipped.missedQuestions["rows-not-enough"]).toEqual(["plain-piano"]);
     expect(s.asShipped.missedQuestions.invented).toEqual(["unknown-blood"]);
@@ -412,11 +452,13 @@ describe("recall marking", () => {
 
     const report = formatReport(s, { agent: "recording" });
     expect(report).toContain("- agent: recording");
-    expect(report).toMatch(/\| plain \| 0\/2 \(\d+%-\d+%\) \| 0\/2 \(\d+%-\d+%\) \| 1\/2 /);
+    expect(report).toMatch(/\| plain \| 0\/2 \(\d+%-\d+%\) \| 0\/3 \(\d+%-\d+%\) \| 2\/3 /);
     expect(report).toMatch(/\| current \| - \| 0\/1 \(\d+%-\d+%\), 1 unclear \|/);
     expect(report).toContain("| project | - | - | - |");
-    expect(report).toContain("loaded the briefing (get_session_context): 1/4");
-    expect(report).toContain("the agent read nothing from the store: 1 (plain-cat)");
+    expect(report).toContain("loaded the briefing (get_session_context): 1/5");
+    expect(report).toContain("the agent never searched, and the rows were not in its briefing: 1 (plain-cat)");
+    expect(report).toContain("the agent searched and the store did not return the rows: 1 (plain-allergy)");
+    expect(report).toContain("the store returned the rows and the agent still missed: 1 (current-home)");
     expect(report).toContain("the store has no answer and the agent gave one: 1 (unknown-blood)");
     expect(report).toContain("judge calls: 5, of which failed or unreadable: 1");
     expect(report).toContain("current-gp");
@@ -432,7 +474,7 @@ describe("recall marking", () => {
     ];
     expect(summarise(QUESTIONS, tied).asShipped.misses["rows-not-enough"]).toBe(1);
     const won = tied.map((t) => (t.arm === "handed" ? { ...t, verdict: "pass" as const } : t));
-    expect(summarise(QUESTIONS, won).asShipped.misses["asked-and-wrong"]).toBe(1);
+    expect(summarise(QUESTIONS, won).asShipped.misses["given-and-wrong"]).toBe(1);
   });
 
   it("refuses a trial for a question it does not know", () => {
@@ -490,7 +532,13 @@ describe("the recall agent", () => {
       JSON.stringify({ type: "system", subtype: "init", tools: ["mcp__facthouse__search_knowledge"] }),
       JSON.stringify({
         type: "assistant",
-        message: { content: [{ type: "tool_use", name: "mcp__facthouse__get_session_context" }] },
+        message: {
+          content: [{ type: "tool_use", id: "call-1", name: "mcp__facthouse__get_session_context" }],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "call-1", content: "the briefing" }] },
       }),
       "not json",
       JSON.stringify({
@@ -498,7 +546,21 @@ describe("the recall agent", () => {
         message: {
           content: [
             { type: "text" },
-            { type: "tool_use", name: "mcp__facthouse__search_knowledge", input: { query: "kaleidoscope" } },
+            {
+              type: "tool_use",
+              id: "call-2",
+              name: "mcp__facthouse__search_knowledge",
+              input: { query: "kaleidoscope" },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          content: [
+            { type: "tool_result", tool_use_id: "call-2", content: [{ type: "text", text: "rows" }] },
+            { type: "tool_result", tool_use_id: "call-9", content: "for a call never made" },
           ],
         },
       }),
@@ -513,6 +575,7 @@ describe("the recall agent", () => {
       answer: "On the shelf above your desk.",
       tools: ["get_session_context", "search_knowledge"],
       toolInputs: ["{}", '{"query":"kaleidoscope"}'],
+      toolResults: ["the briefing", '[{"type":"text","text":"rows"}]'],
       tokens: 124,
     });
   });
@@ -577,12 +640,22 @@ describe("the recall runner", () => {
     }),
     tools: [],
     toolInputs: [],
+    toolResults: [],
     tokens: 1,
   });
-  const outcome = (answer: string, tools: string[] = []): AgentOutcome => ({
+  /** Which facts each question relies on, as the store would identify them. */
+  const needed = new Map<string, string[][]>([
+    ["plain-cat", [["fact-cat"]]],
+    ["plain-piano", [["fact-piano"]]],
+    ["unknown-blood", []],
+    ["project-deploy-app", [["fact-tuesday"], ["fact-friday"]]],
+  ]);
+  /** An agent's turn: its answer, the tools it called, and what the last one returned. */
+  const outcome = (answer: string, tools: string[] = [], returned = ""): AgentOutcome => ({
     answer,
     tools,
     toolInputs: tools.map(() => "{}"),
+    toolResults: tools.map((_, i) => (i === tools.length - 1 ? returned : "")),
     tokens: 5,
   });
 
@@ -619,6 +692,7 @@ describe("the recall runner", () => {
       agent,
       judge: withJudge,
       handed,
+      needed,
     });
     return { trials: results, storeDir };
   }
@@ -654,7 +728,8 @@ describe("the recall runner", () => {
     expect(s.asShipped.misses).toEqual({
       "rows-not-enough": 4,
       "not-asked": 2,
-      "asked-and-wrong": 0,
+      "searched-not-found": 0,
+      "given-and-wrong": 0,
       invented: 0,
     });
     expect(s.asShipped.missedQuestions["not-asked"]).toEqual(["plain-cat"]);
@@ -671,34 +746,51 @@ describe("the recall runner", () => {
       QUESTIONS,
       (
         await run(
-          scripted((prompt) => outcome(/cat/.test(prompt) ? "Miso." : "I do not know.", reads)),
+          scripted((prompt) =>
+            outcome(/cat/.test(prompt) ? "Miso." : "I do not know.", reads, "row fact-cat"),
+          ),
         )
       ).trials,
     );
     expect(right.cells["as-shipped"].all.passes).toBe(4);
     expect(right.asShipped).toMatchObject({ loadedBriefing: 8, askedTheStore: 8 });
-    expect(right.asShipped.misses).toMatchObject({ "not-asked": 0, "asked-and-wrong": 0, invented: 0 });
+    expect(right.asShipped.misses).toMatchObject({
+      "not-asked": 0,
+      "searched-not-found": 0,
+      "given-and-wrong": 0,
+      invented: 0,
+    });
 
-    const wrong = summarise(
+    // The store returned the cat's row and the agent still erred. The
+    // not-known question: it made an answer up.
+    const given = summarise(
       QUESTIONS,
-      (await run(scripted(() => outcome("Biscuit.", ["search_knowledge"])))).trials,
+      (await run(scripted(() => outcome("Biscuit.", ["search_knowledge"], "row fact-cat")))).trials,
     );
-    // The cat: the rows would have answered it and the agent still erred.
-    // The not-known question: it made an answer up.
-    expect(wrong.asShipped.misses).toEqual({
+    expect(given.asShipped.misses).toEqual({
       "rows-not-enough": 4,
       "not-asked": 0,
-      "asked-and-wrong": 2,
+      "searched-not-found": 0,
+      "given-and-wrong": 2,
       invented: 2,
     });
-    expect(wrong.asShipped.missedQuestions["asked-and-wrong"]).toEqual(["plain-cat"]);
-    expect(wrong.asShipped.missedQuestions.invented).toEqual(["unknown-blood"]);
+    expect(given.asShipped.missedQuestions["given-and-wrong"]).toEqual(["plain-cat"]);
+    expect(given.asShipped.missedQuestions.invented).toEqual(["unknown-blood"]);
+
+    // The same wrong answer after a search that returned nothing of the
+    // question's: the store's miss, whatever the agent says about it.
+    const empty = summarise(
+      QUESTIONS,
+      (await run(scripted(() => outcome("Biscuit.", ["search_knowledge"], "no rows")))).trials,
+    );
+    expect(empty.asShipped.misses).toMatchObject({ "searched-not-found": 2, "given-and-wrong": 0 });
+    expect(empty.asShipped.missedQuestions["searched-not-found"]).toEqual(["plain-cat"]);
   });
 
   it("an agent process that fails is a miss with its error kept, not a dropped trial", async () => {
     const failing: RunModel = async (request) =>
       request.mcpConfig
-        ? { answer: "", tools: [], toolInputs: [], tokens: 0, error: "agent exited 1" }
+        ? { answer: "", tools: [], toolInputs: [], toolResults: [], tokens: 0, error: "agent exited 1" }
         : scripted(() => outcome(""))(request);
     const { trials } = await run(failing, 1);
     const shipped = trials.filter((t) => t.arm === "as-shipped");
@@ -714,6 +806,7 @@ describe("the recall runner", () => {
       answer: "",
       tools: [],
       toolInputs: [],
+      toolResults: [],
       tokens: 2,
       error: "judge timed out",
     });
@@ -728,7 +821,13 @@ describe("the recall runner", () => {
     expect(down.filter((t) => t.questionId === "plain-cat").every((t) => !t.judgeError)).toBe(true);
     expect(summarise(QUESTIONS, down).judge.errors).toBe(6);
 
-    const garbled: RunModel = async () => ({ answer: "yes", tools: [], toolInputs: [], tokens: 2 });
+    const garbled: RunModel = async () => ({
+      answer: "yes",
+      tools: [],
+      toolInputs: [],
+      toolResults: [],
+      tokens: 2,
+    });
     const unread = (await run(scripted(() => outcome("I do not know.")), 1, garbled)).trials;
     expect(unread.find((t) => t.questionId === "unknown-blood")!.judgeError).toMatch(/could not be read/);
 
@@ -817,6 +916,7 @@ describe.skipIf(!required || typeof live === "string")(
         // 2. Seed, check what the store holds, and prepare what gets handed over.
         const db = openDatabase(path.join(dir, SQLITE_MEMORY_FILENAME));
         const handed = new Map<string, string>();
+        const needed = new Map<string, string[][]>();
         let stateMissing: string[] = [];
         let facts: string[] = [];
         let inBriefing = 0;
@@ -827,7 +927,10 @@ describe.skipIf(!required || typeof live === "string")(
           stateMissing = questionsMissingState(questions, facts);
           const briefing = await buildBriefing(db);
           inBriefing = questions.filter((q) => briefingHolds(briefing, q)).length;
-          for (const q of questions) handed.set(q.id, await handedContext(db, q));
+          for (const q of questions) {
+            handed.set(q.id, await handedContext(db, q));
+            needed.set(q.id, await neededFactIds(db, q));
+          }
         } finally {
           await closeDatabase(db);
         }
@@ -856,6 +959,7 @@ describe.skipIf(!required || typeof live === "string")(
           agent,
           judge: agent,
           handed,
+          needed,
           onTrial: () => {
             done += 1;
             if (done % 12 === 0 || done === total) process.stderr.write(`recall: ${done}/${total}\n`);

@@ -28,6 +28,8 @@ export interface AgentOutcome {
   tools: string[];
   /** What each tool was called with, as JSON, in the same order as `tools`. */
   toolInputs: string[];
+  /** What each tool returned, as text, in the same order; empty when nothing came back. */
+  toolResults: string[];
   tokens: number;
   error?: string;
 }
@@ -61,13 +63,24 @@ interface StreamLine {
   structured_output?: unknown;
   is_error?: boolean;
   usage?: Record<string, unknown>;
-  message?: { content?: Array<{ type?: string; name?: string; input?: unknown }> };
+  message?: {
+    content?: Array<{
+      type?: string;
+      name?: string;
+      input?: unknown;
+      id?: string;
+      tool_use_id?: string;
+      content?: unknown;
+    }>;
+  };
 }
 
-/** Read the CLI's stream-json output: the tools it called and its final answer. */
+/** Read the CLI's stream-json output: the tools it called, what came back, and its final answer. */
 export function parseAgentStream(stdout: string): AgentOutcome {
   const tools: string[] = [];
   const toolInputs: string[] = [];
+  const toolResults: string[] = [];
+  const callIds: string[] = [];
   let answer = "";
   let tokens = 0;
   let error: string | undefined;
@@ -86,7 +99,18 @@ export function parseAgentStream(stdout: string): AgentOutcome {
         if (part.type === "tool_use" && typeof part.name === "string") {
           tools.push(bareToolName(part.name));
           toolInputs.push(JSON.stringify(part.input ?? {}).slice(0, 300));
+          toolResults.push("");
+          callIds.push(typeof part.id === "string" ? part.id : "");
         }
+      }
+    }
+    if (parsed.type === "user") {
+      for (const part of parsed.message?.content ?? []) {
+        if (part.type !== "tool_result" || typeof part.tool_use_id !== "string") continue;
+        const at = callIds.indexOf(part.tool_use_id);
+        if (at < 0) continue;
+        toolResults[at] =
+          typeof part.content === "string" ? part.content : JSON.stringify(part.content ?? "");
       }
     }
     if (parsed.type === "result") {
@@ -112,7 +136,7 @@ export function parseAgentStream(stdout: string): AgentOutcome {
     }
   }
   if (!sawResult) error = "agent produced no result line";
-  return { answer, tools, toolInputs, tokens, ...(error ? { error } : {}) };
+  return { answer, tools, toolInputs, toolResults, tokens, ...(error ? { error } : {}) };
 }
 
 /** The CLI flags for one agent or judge call. */
@@ -175,6 +199,7 @@ export function cliModel(opts: {
           answer: "",
           tools: [],
           toolInputs: [],
+          toolResults: [],
           tokens: 0,
           error: `spawn failed: ${err.message}`,
         });

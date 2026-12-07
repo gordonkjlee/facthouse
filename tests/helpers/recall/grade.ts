@@ -30,6 +30,14 @@ export interface Trial {
   tools: string[];
   /** What each was called with, as JSON, so a miss can be traced to its searches. */
   toolInputs: string[];
+  /**
+   * As shipped only. `rowsNeeded`: how many things the question relies on.
+   * `rowsReturned`: for how many of them some tool result (the briefing
+   * included) carried a fact stating it. Measured from what the tools
+   * returned, not from what the agent said about it.
+   */
+  rowsNeeded?: number;
+  rowsReturned?: number;
   /** Input plus output tokens, cache reads included, as the CLI reports them. */
   tokens: number;
   /** Set when the agent process failed; such a trial is a fail, not dropped. */
@@ -76,17 +84,20 @@ export function wilson(passes: number, total: number): { low: number; high: numb
 export type MissReason =
   /** Even handed the right rows, the model did not answer rightly. */
   | "rows-not-enough"
-  /** The right rows would have answered it; the agent read nothing from the store. */
+  /** The rows would have answered it; the agent never searched, and they were not in its briefing. */
   | "not-asked"
-  /** The right rows would have answered it; the agent read from the store and still missed. */
-  | "asked-and-wrong"
+  /** The rows would have answered it; the agent searched and the store did not return them. */
+  | "searched-not-found"
+  /** The store returned the rows to the agent and it still missed. */
+  | "given-and-wrong"
   /** The store has no answer and the agent gave one anyway. */
   | "invented";
 
 export const MISS_REASONS: readonly MissReason[] = [
   "rows-not-enough",
   "not-asked",
-  "asked-and-wrong",
+  "searched-not-found",
+  "given-and-wrong",
   "invented",
 ];
 
@@ -94,14 +105,16 @@ export const MISS_REASONS: readonly MissReason[] = [
  * Classify one as-shipped miss. `handedPassed` is whether the handed arm got
  * this question right in more than half its trials: the measure of whether
  * the store's own rows are enough. A tie is not enough to blame the agent.
- * Loading only the briefing counts as reading, since the briefing is store
- * content. A not-known question has no rows to find, so its miss is its own
- * kind.
+ * Whether the store returned the rows is read from the tool results
+ * (`rowsReturned`), the briefing included, never from the agent's account of
+ * its search. A not-known question has no rows to find, so its miss is its
+ * own kind.
  */
 export function classifyMiss(trial: Trial, handedPassed: boolean, notKnown = false): MissReason {
   if (notKnown) return "invented";
   if (!handedPassed) return "rows-not-enough";
-  return askedTheStore(trial) || loadedBriefing(trial) ? "asked-and-wrong" : "not-asked";
+  if ((trial.rowsReturned ?? 0) >= (trial.rowsNeeded ?? 0)) return "given-and-wrong";
+  return askedTheStore(trial) ? "searched-not-found" : "not-asked";
 }
 
 export interface Cell {
@@ -228,6 +241,8 @@ export function formatReport(summary: Summary, meta: Record<string, string>): st
     "- As shipped is a best case for following instructions: the server's instructions are the agent's only ones and its tools the only tools, in a one-question conversation.",
     "- Handed is retrieval done perfectly: the store's rows for the facts the question is about. It does not show that a search would find them.",
     "- The store is rebuilt by a model on every run, so two runs are not the same store.",
+    "- The filler is built to push the planted facts out of the briefing (half of it is marked more important than they are, and it is the most recent), so this is close to a worst case for the briefing.",
+    "- The agent sees every tool but only the reading ones may run.",
     "",
     "| Category | No memory | As shipped | Handed the context |",
     "|---|---|---|---|",
@@ -248,8 +263,9 @@ export function formatReport(summary: Summary, meta: Record<string, string>): st
     "## As shipped: why it missed",
     "",
     `- even handed the right rows, the answer was wrong: ${s.misses["rows-not-enough"]} (${s.missedQuestions["rows-not-enough"].join(", ") || "none"})`,
-    `- the rows would have answered it, and the agent read nothing from the store: ${s.misses["not-asked"]} (${s.missedQuestions["not-asked"].join(", ") || "none"})`,
-    `- the rows would have answered it, and the agent read from the store and still missed: ${s.misses["asked-and-wrong"]} (${s.missedQuestions["asked-and-wrong"].join(", ") || "none"})`,
+    `- the agent never searched, and the rows were not in its briefing: ${s.misses["not-asked"]} (${s.missedQuestions["not-asked"].join(", ") || "none"})`,
+    `- the agent searched and the store did not return the rows: ${s.misses["searched-not-found"]} (${s.missedQuestions["searched-not-found"].join(", ") || "none"})`,
+    `- the store returned the rows and the agent still missed: ${s.misses["given-and-wrong"]} (${s.missedQuestions["given-and-wrong"].join(", ") || "none"})`,
     `- the store has no answer and the agent gave one: ${s.misses.invented} (${s.missedQuestions.invented.join(", ") || "none"})`,
     "",
     "## Tokens and judge",
