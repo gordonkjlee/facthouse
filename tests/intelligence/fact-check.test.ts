@@ -521,7 +521,11 @@ function suite(name: string, open: () => Promise<Db>) {
     it("never shows a conflict line without its legend, at any budget", async () => {
       const a = await firmFact("The user lives in Bath and commutes to the Acme office by train");
       const b = await firmFact("The user lives in Bristol and commutes to the Acme office by bike");
-      await conflictBetween(a, b);
+      await conflictBetween(a, b, "2026-01-01T00:00:00.000Z");
+      // A second conflict: a later line must not take the legend's room.
+      const c = await firmFact("Robin works from the Leeds office on most weekdays of the month");
+      const d = await firmFact("Robin works from the York office on most weekdays of the month");
+      await conflictBetween(c, d, "2026-01-02T00:00:00.000Z");
       let withConflict = 0;
       let without = 0;
       for (let tokens = 100; tokens <= 700; tokens += 10) {
