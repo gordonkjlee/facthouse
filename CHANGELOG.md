@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.0](https://github.com/gordonkjlee/facthouse/compare/v0.45.0...v0.46.0) (2026-12-07)
+
+
+### Features
+
+* **tools:** a fact can hold in a stated situation (check_fact conditional) ([#374](https://github.com/gordonkjlee/facthouse/issues/374)) ([3e93833](https://github.com/gordonkjlee/facthouse/commit/3e9383379efeba6f4ecfe53f16ffc84f12a13fc1))
+
 ## [0.45.0](https://github.com/gordonkjlee/facthouse/compare/v0.44.1...v0.45.0) (2026-12-07)
 
 
