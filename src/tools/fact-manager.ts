@@ -145,7 +145,7 @@ export const CHECK_FACT_DESCRIPTION =
   `is kept as it is and returned from then on with "(applies: …)" after it, ` +
   `and its conflict is settled. The condition stays through a later ` +
   `confirmed or unsure for that fact; to change the phrase, send conditional ` +
-  `again. The result carries applies_when and content as the fact now ` +
+  `again. A condition cannot be removed, only rephrased. The result carries applies_when and content as the fact now ` +
   `reads; no conflict_with in it means nothing is left to ask. When each of ` +
   `two conflicting facts holds in ` +
   `its own situation, call once per fact; when the user gives a situation ` +

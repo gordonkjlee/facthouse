@@ -709,6 +709,16 @@ function suite(name: string, open: () => Promise<Db>) {
         expect((await conditionsFor(db, [c])).get(c)).toBe("on site days");
       });
 
+      it("a later plain yes on a conditioned held repeat still replaces nothing", async () => {
+        const { london, repeat } = await heldRepeat({ basis: "change" });
+        await recordFactCheck(db, { factId: repeat, answer: "conditional", when: "during the week" });
+        const yes = await recordFactCheck(db, { factId: repeat, answer: "confirmed" });
+        expect(yes.applies_when).toBe("during the week");
+        expect((await getFact(db, london))!.status).toBe("active");
+        const found = (await hybridSearch(db, "London")).results.map((r) => r.fact.id);
+        expect(found).toContain(london);
+      });
+
       it("confirming a held repeat does not replace a fact the user gave a condition", async () => {
         const { london, repeat } = await heldRepeat({ basis: "change" });
         await recordFactCheck(db, { factId: london, answer: "conditional", when: TAX });
@@ -899,6 +909,8 @@ function suite(name: string, open: () => Promise<Db>) {
       it("tells the client when to use it, and how to record what the user tells others", () => {
         expect(CHECK_FACT_DESCRIPTION).toMatch(/conditional means the user said the fact is right only in a stated situation/);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/do not invent a condition for the other/);
+        expect(CHECK_FACT_DESCRIPTION).toMatch(/condition stays through a later confirmed or unsure/);
+        expect(CHECK_FACT_DESCRIPTION).toMatch(/A condition cannot be removed, only rephrased\./);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/not for a change over time: capture the new version/);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/report that fact as denied and capture what the user says/);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/every connected client can read every fact/);

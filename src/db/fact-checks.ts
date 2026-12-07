@@ -208,9 +208,10 @@ export async function recordFactCheck(
         await recomputeDeniedRepeats(db);
       }
     } else {
-      // A plain confirmation settles a held replacement. A condition does
-      // not: it says both hold, each in its own situation.
-      if (input.answer === "confirmed") {
+      // A plain confirmation settles a held replacement. Not when this fact
+      // carries a condition, stated now or kept from before: that says both
+      // hold, each in its own situation.
+      if (input.answer === "confirmed" && kept === null) {
         await applyHeldSupersessions(db, input.factId, now, input.retireSystemTime === true);
       }
       await recomputeConfidence(db, [input.factId]);
