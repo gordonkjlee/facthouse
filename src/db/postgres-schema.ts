@@ -8,7 +8,7 @@
  * FTS5 on SQLite.
  */
 
-import { recomputeAllConfidence } from "../intelligence/credence.js";
+import { clearLegacyCaptureDefault, recomputeAllConfidence } from "../intelligence/credence.js";
 import type { Db } from "./connection.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
@@ -70,7 +70,12 @@ export async function applyPostgresSchema(db: Db): Promise<void> {
     `);
   }
   if (version > 0 && version < 28) {
-    // Confidence is derived from evidence: score existing facts once.
+    // Captures from before 28 stored the shipped default; not a hedge.
+    await clearLegacyCaptureDefault(db);
+  }
+  if (version > 0 && version < 30) {
+    // 28: confidence is derived from evidence. 30: an open conflict no
+    // longer lowers a score. Either way, score existing facts once.
     await recomputeAllConfidence(db);
   }
   await db
@@ -450,6 +455,8 @@ CREATE INDEX IF NOT EXISTS idx_fact_relations_fact
   ON fact_relations(fact_id);
 CREATE INDEX IF NOT EXISTS idx_fact_relations_related
   ON fact_relations(related_fact_id);
+CREATE INDEX IF NOT EXISTS idx_fact_relations_kind_basis
+  ON fact_relations(kind, basis);
 CREATE INDEX IF NOT EXISTS idx_fact_relations_session_fact
   ON fact_relations(session_fact_id);
 `;

@@ -31,8 +31,13 @@ import { currencyClause } from "../db/facts.js";
 import { briefingOpenThreads, getLatestSummarised } from "../db/consolidations.js";
 import { keyFacts } from "../search/key-facts.js";
 import { assertAs } from "../intelligence/credence.js";
+import {
+  briefingConflictPairs,
+  openConflictsFor,
+  type OpenConflictPair,
+} from "../db/open-conflicts.js";
 import { BRIEFING_HEADING } from "../identity.js";
-import { ASSERT_AS_RULE } from "./assert-rule.js";
+import { ASSERT_AS_RULE, BRIEFING_CONFLICT_LEGEND } from "./assert-rule.js";
 
 /** Shipped default for `briefing.max_tokens`. */
 export const DEFAULT_BRIEFING_TOKENS = 1200;
@@ -48,6 +53,17 @@ const ITEM_MAX_CHARS = 280;
 const SUMMARY_MAX_CHARS = 600;
 /** Open threads shown at most. */
 const THREADS_MAX = 3;
+/** Of those, open conflicts at most: they last until settled. */
+const CONFLICTS_MAX = 2;
+/** Each side of a conflict line, so two sides and two ids fit one item. */
+const CONFLICT_SIDE_CHARS = 80;
+
+/** One open conflict: both statements and both ids, for check_fact. */
+function conflictLine(pair: OpenConflictPair): string {
+  const side = (s: { id: string; content: string }) =>
+    `"${clip(s.content, CONFLICT_SIDE_CHARS)}" (id ${s.id})`;
+  return `- ${side(pair.older)} vs ${side(pair.newer)}`;
+}
 /** Recent facts considered (before removing those already shown). */
 const RECENT_POOL = 40;
 /**
@@ -121,8 +137,11 @@ function clip(text: string, max: number): string {
  * and its id, so a client can check it and report the answer with
  * check_fact. Firm facts stay bare: the common case costs nothing.
  */
-export function factBullet(f: Pick<Fact, "id" | "content" | "confidence">): string {
-  const band = assertAs(f.confidence);
+export function factBullet(
+  f: Pick<Fact, "id" | "content" | "confidence">,
+  openConflict = false,
+): string {
+  const band = assertAs(f.confidence, openConflict);
   const marker = band === "state" ? "" : ` (${band}; id ${f.id})`;
   return `- ${clip(f.content, ITEM_MAX_CHARS)}${marker}`;
 }
@@ -221,7 +240,15 @@ export async function composeBriefing(
 
   // Room for the legend is reserved when any candidate could be marked; the
   // legend itself is printed only if a marked fact is actually shown.
-  const mayMark = [...pool, ...recent].some((f) => assertAs(f.confidence) !== "state");
+  // A fact in an open conflict the user has not settled is at most hedge.
+  const conflicts = await openConflictsFor(
+    db,
+    [...pool, ...recent].map((f) => f.id),
+  );
+  const floored = (f: Pick<Fact, "id">): boolean => conflicts.get(f.id)?.floor ?? false;
+  const band = (f: Fact) => assertAs(f.confidence, floored(f));
+  const line = (f: Fact): string => factBullet(f, floored(f));
+  const mayMark = [...pool, ...recent].some((f) => band(f) !== "state");
   const legendText = `\n${LEGEND}`;
   const footerFor = (n: number) =>
     `\n${n} more ${n === 1 ? "fact is" : "facts are"} stored; search for them when a topic comes up.`;
@@ -231,10 +258,8 @@ export async function composeBriefing(
   const out = new Budget(limit - reserve - (mayMark ? legendText.length + 1 : 0));
   out.force(BRIEFING_HEADING);
   let marked = false;
-  const bullet = (f: Fact): string => {
-    const line = factBullet(f);
-    if (assertAs(f.confidence) !== "state") marked = true;
-    return line;
+  const bullet = (f: Fact): void => {
+    if (band(f) !== "state") marked = true;
   };
 
   // 1. Key facts, up to their share. The first is always shown.
@@ -243,29 +268,40 @@ export async function composeBriefing(
   const keyLimit = Math.floor(limit * KEY_FACTS_SHARE);
   let keyChars = 0;
   for (const fact of pool) {
-    const line = factBullet(fact);
-    if (shown.size === 0) out.force(line);
-    else if (keyChars + line.length + 1 > keyLimit || !out.add(line)) break;
+    const text = line(fact);
+    if (shown.size === 0) out.force(text);
+    else if (keyChars + text.length + 1 > keyLimit || !out.add(text)) break;
     // Count the mark only once the line is actually shown.
     bullet(fact);
-    keyChars += line.length + 1;
+    keyChars += text.length + 1;
     shown.add(fact.id);
   }
 
-  // 2. Open threads: conflicts from runs since the last summary, then that
-  // summary's threads (conflicts first, as consolidation stores them).
-  const allThreads = await briefingOpenThreads(db, last);
-  const threads = allThreads.slice(0, THREADS_MAX);
+  // 2. Open threads: open conflicts first (state, oldest first, so none can
+  // starve), then the narrative threads of the latest summary.
+  const conflictPairs = await briefingConflictPairs(db);
+  const conflictLines = conflictPairs.slice(0, CONFLICTS_MAX).map(conflictLine);
+  const narrative = await briefingOpenThreads(db, last);
+  const allThreads = conflictPairs.length + narrative.length;
+  const narrativeLines = narrative.map((t) => `- ${clip(t, ITEM_MAX_CHARS)}`);
+  const threads = [...conflictLines, ...narrativeLines].slice(0, THREADS_MAX);
   if (threads.length) {
-    const first = `- ${clip(threads[0]!, ITEM_MAX_CHARS)}`;
-    if (out.fits(`\n## Open threads\n\n${first}`)) {
+    // A conflict line is never shown without its legend: the legend is what
+    // says not to open with it. If both do not fit, conflicts are left out.
+    const withConflicts =
+      conflictLines.length > 0 &&
+      out.fits(`\n## Open threads\n\n${threads[0]!}\n${BRIEFING_CONFLICT_LEGEND}`);
+    const lines = withConflicts ? threads : narrativeLines.slice(0, THREADS_MAX);
+    if (lines.length && out.fits(`\n## Open threads\n\n${lines[0]!}`)) {
       out.add("\n## Open threads\n");
+      const legendRoom = withConflicts ? BRIEFING_CONFLICT_LEGEND.length + 1 : 0;
       let n = 0;
-      for (const t of threads) {
-        if (!out.add(`- ${clip(t, ITEM_MAX_CHARS)}`)) break;
+      for (const t of lines) {
+        if (!out.fits(`${t}${" ".repeat(legendRoom)}`) || !out.add(t)) break;
         n += 1;
       }
-      const more = allThreads.length - n;
+      if (withConflicts) out.add(BRIEFING_CONFLICT_LEGEND);
+      const more = allThreads - n;
       if (more > 0) out.add(`- +${more} more open ${more === 1 ? "thread" : "threads"}`);
     }
   }
@@ -283,12 +319,11 @@ export async function composeBriefing(
   // 4. Recent knowledge not already shown.
   const fresh = recent.filter((f) => !shown.has(f.id));
   if (fresh.length) {
-    const first = factBullet(fresh[0]!);
+    const first = line(fresh[0]!);
     if (out.fits(`\n## Recent knowledge\n\n${first}`)) {
       out.add("\n## Recent knowledge\n");
       for (const fact of fresh) {
-        const line = factBullet(fact);
-        if (!out.add(line)) break;
+        if (!out.add(line(fact))) break;
         bullet(fact);
       }
     }
@@ -322,8 +357,12 @@ export async function composeProfile(
   const out = new Budget(limit - footer(total).length - 1);
   out.force("# Key facts\n");
   let shown = 0;
+  const conflicts = await openConflictsFor(
+    db,
+    pool.map((f) => f.id),
+  );
   for (const fact of pool) {
-    const line = factBullet(fact);
+    const line = factBullet(fact, conflicts.get(fact.id)?.floor ?? false);
     if (shown === 0) out.force(line);
     else if (!out.add(line)) break;
     shown += 1;

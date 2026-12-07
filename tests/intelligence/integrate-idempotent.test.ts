@@ -199,7 +199,12 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(result.skipped).toBe(false);
       expect(result.supersessions).toBe(0);
       expect(result.relations.some((r) => r.kind === "supersedes")).toBe(false);
-      expect(result.openThreads.join("\n")).toContain("it had already been superseded");
+      // The provider never compared Bath with Leeds: an open conflict, not a note.
+      expect(result.openThreads.join("\n")).not.toMatch(/conflict/i);
+      const clash = result.relations.filter((r) => r.kind === "kept_alongside");
+      expect(clash).toHaveLength(1);
+      expect(clash[0]!.related_fact_id).toBe(replacedBy);
+      expect(clash[0]!.reason).toContain("it had already been replaced when this run wrote");
 
       const oldRow = (await db
         .prepare(`SELECT status, superseded_by FROM facts WHERE id = ?`)

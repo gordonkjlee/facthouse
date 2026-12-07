@@ -13,7 +13,6 @@ import { withTransaction } from "./connection.js";
 import { getFact } from "./facts.js";
 import {
   HELD_FOR_DENIAL,
-  recomputeAfterRetire,
   recomputeConfidence,
   recomputeDeniedRepeats,
 } from "../intelligence/credence.js";
@@ -65,7 +64,16 @@ export async function recordFactCheck(
     if (!current) throw new FactNotCheckableError(input.factId, "not_found");
     if (current.status !== "active") throw new FactNotCheckableError(input.factId, "not_active");
 
-    const now = new Date().toISOString();
+    // The latest answer for a fact is the one that counts, so a later answer
+    // must sort after an earlier one even when both land in one millisecond.
+    const last = (await db
+      .prepare(`SELECT MAX(created_at) AS at FROM fact_checks WHERE fact_id = ?`)
+      .get(input.factId)) as { at: string | null } | undefined;
+    const clock = new Date().toISOString();
+    const now =
+      last?.at && String(last.at) >= clock
+        ? new Date(new Date(String(last.at)).getTime() + 1).toISOString()
+        : clock;
     await db
       .prepare(
         `INSERT INTO fact_checks (id, fact_id, answer, session_id, created_at)
@@ -93,7 +101,6 @@ export async function recordFactCheck(
             .run(input.factId);
       retired = Number(result.changes) > 0;
       if (retired) {
-        await recomputeAfterRetire(db, [input.factId]);
         // A current fact with the same wording now asks before it is used.
         await recomputeDeniedRepeats(db);
       }
@@ -140,7 +147,6 @@ async function applyHeldSupersessions(
     candidate_project: string | null;
     reason: string;
   }>;
-  const retired: string[] = [];
   for (const h of held) {
     if (!h.reason.startsWith(HELD_FOR_DENIAL)) continue;
     // Only replacements integrate would have made are held; "none" is a
@@ -178,9 +184,7 @@ async function applyHeldSupersessions(
       reason: "the user confirmed the repeat, settling a held replacement",
       decidedBy: "user",
     });
-    retired.push(h.related_fact_id);
   }
-  if (retired.length > 0) await recomputeAfterRetire(db, retired);
 }
 
 /** The latest answer recorded for a fact, if any. */

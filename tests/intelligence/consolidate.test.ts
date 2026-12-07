@@ -601,7 +601,7 @@ describe("consolidation pipeline", () => {
     expect(superseded!.system_retired_at).not.toBeNull();
   });
 
-  it("surfaces dropped supersessions via openThreads when two candidates target the same prior", async () => {
+  it("records a replacement clash as an open conflict when two candidates target the same prior", async () => {
     const sessionId = await setupSession();
 
     // Seed an existing integrated fact to be targeted
@@ -632,13 +632,23 @@ describe("consolidation pipeline", () => {
     expect(result.supersessions).toBe(1);
     // Both facts still integrate (the loser as a plain insert)
     expect(result.factsIntegrated).toBe(2);
-    // The loser's conflict is surfaced in openThreads
-    const conflictThreads = result.openThreads.filter((t: string) =>
-      t.toLowerCase().includes("conflict"),
-    );
-    expect(conflictThreads.length).toBeGreaterThanOrEqual(1);
-    // The conflict message references the targeted prior
-    expect(conflictThreads[0]).toContain("dark roast coffee");
+    // The loser is in an open conflict with the winner: state, not a note.
+    expect(result.openThreads.join("\n")).not.toMatch(/conflict/i);
+    const { openConflictPairs } = await import("../../src/db/open-conflicts.js");
+    const pairs = await openConflictPairs(db);
+    expect(pairs).toHaveLength(1);
+    expect([pairs[0]!.older.content, pairs[0]!.newer.content].sort()).toEqual([
+      "I no longer prefer dark roast coffee I prefer tea",
+      "I stopped drinking dark roast coffee entirely",
+    ]);
+    const clash = result.relations.filter((r) => r.kind === "kept_alongside");
+    expect(clash).toHaveLength(1);
+    // The reason names the fact both wanted to replace.
+    expect(clash[0]!.reason).toMatch(/^replacement clash: .*dark roast coffee/);
+    const stored = (await db
+      .prepare("SELECT open_threads FROM consolidations WHERE open_threads LIKE '%Conflict:%'")
+      .all()) as unknown[];
+    expect(stored).toHaveLength(0);
 
     // Old coffee is now superseded (by the winner)
     const { getFact } = await import("../../src/db/facts.js");
@@ -668,18 +678,13 @@ describe("consolidation pipeline", () => {
 
     const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));
     expect(result.supersessions).toBe(1);
-    // Every session summary row leads with the run's conflict.
-    const rows = (await db
-      .prepare("SELECT open_threads FROM consolidations WHERE summary IS NOT NULL")
-      .all()) as Array<{ open_threads: string }>;
-    expect(rows.length).toBe(2);
-    for (const r of rows) expect(JSON.parse(r.open_threads)[0]).toMatch(/^Conflict: /);
-
     const { buildBriefing } = await import("../../src/tools/resources.js");
-    expect(await buildBriefing(db)).toMatch(/## Open threads\n\n- Conflict: .*dark roast coffee/);
+    expect(await buildBriefing(db)).toMatch(
+      /## Open threads\n\n- ".*" \(id [^)]+\) vs ".*" \(id [^)]+\)/,
+    );
   });
 
-  describe("conflicts survive a summary that fails", () => {
+  describe("an open conflict does not depend on a summary", () => {
     /** Two new facts contend for one old fact, in the given sessions. */
     async function contend(sessionA: string, sessionB: string): Promise<void> {
       await ensureDomain(db, "preferences");
@@ -714,7 +719,10 @@ describe("consolidation pipeline", () => {
     async function briefingThreads(): Promise<string[]> {
       const { buildBriefing } = await import("../../src/tools/resources.js");
       const md = await buildBriefing(db);
-      return (md.split("## Open threads\n\n")[1] ?? "").split("\n\n")[0]!.split("\n").filter((l) => l.startsWith("- "));
+      return (md.split("## Open threads\n\n")[1] ?? "")
+        .split("\n\n")[0]!
+        .split("\n")
+        .filter((l) => l.startsWith('- "') && l.includes(" vs "));
     }
 
     it("one conversation", async () => {
@@ -724,7 +732,7 @@ describe("consolidation pipeline", () => {
       expect(result.supersessions).toBe(1);
       const threads = await briefingThreads();
       expect(threads.length).toBe(1);
-      expect(threads[0]).toMatch(/^- Conflict: .*dark roast coffee/);
+      expect(threads[0]).toMatch(/dark roast coffee/);
     });
 
     it("two conversations, every summary fails", async () => {
@@ -734,7 +742,6 @@ describe("consolidation pipeline", () => {
       await consolidate(db, failingSummaries());
       const threads = await briefingThreads();
       expect(threads.length).toBe(1);
-      expect(threads[0]).toMatch(/^- Conflict: /);
     });
 
     it("two conversations, one summary fails", async () => {
@@ -743,7 +750,7 @@ describe("consolidation pipeline", () => {
       await contend(s1.id, s2.id);
       await consolidate(db, failingSummaries([s1.id]));
       const threads = await briefingThreads();
-      expect(threads.filter((t) => t.startsWith("- Conflict: ")).length).toBe(1);
+      expect(threads.length).toBe(1);
     });
   });
 

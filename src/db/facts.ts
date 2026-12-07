@@ -291,7 +291,8 @@ export async function getFactsByEntity(
       //
       // MAX() because an entity can be linked to one fact more than once, with
       // different relationships; the fact is about it if any link says so.
-      `SELECT f.*, MAX(fe.relationship = ?) AS is_subject
+      // A CASE, not a bare comparison: Postgres has no MAX over a boolean.
+      `SELECT f.*, MAX(CASE WHEN fe.relationship = ? THEN 1 ELSE 0 END) AS is_subject
          FROM facts f
          JOIN fact_entities fe ON f.id = fe.fact_id
         WHERE fe.entity_id = ? AND ${currency.sql}
@@ -304,8 +305,8 @@ export async function getFactsByEntity(
 
   return rows.map((row) => ({
     ...row,
-    is_latest: row.is_latest === 1,
-    is_subject: row.is_subject === 1,
+    is_latest: row.is_latest === 1 || row.is_latest === true,
+    is_subject: Number(row.is_subject) === 1,
   }));
 }
 

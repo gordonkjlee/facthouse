@@ -8,6 +8,7 @@
  */
 
 import { assertAs } from "../intelligence/credence.js";
+import { openConflictsFor, type FactConflicts } from "../db/open-conflicts.js";
 import type { Db, SqlParam } from "../db/connection.js";
 import type {
   Fact,
@@ -531,13 +532,23 @@ export async function hybridSearch(
     pageFacts.map((fact) => fact.id),
   );
 
+  // A reconstruction of a past instant is not asked about today's conflicts.
+  const conflictsByFact = asOf
+    ? new Map<string, FactConflicts>()
+    : await openConflictsFor(
+        db,
+        pageFacts.map((fact) => fact.id),
+      );
+
   const results: SearchResult[] = topResults.map(({ fact, score }) => {
     const backing = backingByContent.get(fact.content);
     const relations = decisionsByFact.get(fact.id) ?? [];
+    const conflict = conflictsByFact.get(fact.id);
     return {
       fact,
       score: Math.round(score * 10000) / 10000,
-      assert_as: assertAs(fact.confidence),
+      assert_as: assertAs(fact.confidence, conflict?.floor ?? false),
+      ...(conflict ? { conflict_with: conflict.with } : {}),
       entities: entitiesByFact.get(fact.id) ?? [],
       source: null,
       ...(backing && backing.length > 0 ? { backing } : {}),

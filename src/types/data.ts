@@ -357,6 +357,11 @@ export interface SearchResult {
   backing?: BackingType[];
   /** Short key for the place the fact was recorded. Null when there is none. */
   recorded_in?: string | null;
+  /**
+   * Present while this fact is in an open conflict: the facts it conflicts
+   * with, each with what distinguishes it. Attached after ranking.
+   */
+  conflict_with?: import("../db/open-conflicts.js").ConflictWith[];
   /** Decisions that name this fact. Attached after ranking. */
   relations?: Array<{
     kind: FactRelationKind;

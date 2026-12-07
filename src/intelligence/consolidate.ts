@@ -115,10 +115,10 @@ import { isAboutTheUser } from "./subject.js";
 import {
   HELD_FOR_DENIAL,
   deniedWordings,
-  recomputeAfterRetire,
   recomputeConfidence,
   recomputeDeniedRepeats,
 } from "./credence.js";
+import { REPLACEMENT_CLASH, currentHeadOf } from "../db/open-conflicts.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
 import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
@@ -1074,7 +1074,16 @@ export async function consolidate(
     // Track supersession intents that were dropped because another candidate
     // in the same batch claimed the target first. Surfaced via openThreads so
     // the user knows their contradiction signal was partially lost.
-    const droppedSupersessions: Array<{ newContent: string; targetedContent: string }> = [];
+    // Replacement clashes: this candidate wanted to replace a fact another
+    // candidate replaced first. Kept as an independent fact, and recorded as
+    // an open conflict with whatever now holds that place.
+    const clashes: Array<{
+      sessionFactId: string;
+      targetId: string;
+      targetedContent: string;
+      factProject: string | null;
+      why: string;
+    }> = [];
     const pendingRelations: Array<{
       sessionFactId: string;
       kind: FactRelationKind;
@@ -1136,7 +1145,10 @@ export async function consolidate(
           : proposedVerdict !== "different" ? true
           : isReplacementBasis(result.basis) ? true
           : NEGATION_WORDS.test(item.content);
-        const basis = repeatsDenial ? "uncertain" : result.basis;
+        // Only a held replacement is unsettled. A repeat the provider says
+        // coexists with the other fact is not in conflict with it; the
+        // repeat is already capped by the denial of its wording.
+        const basis = repeatsDenial && wouldAccept ? "uncertain" : result.basis;
         const accept = repeatsDenial ? false : wouldAccept;
         const related = candidates.find((c) => c.id === proposedId);
         const given = result.reason.trim() !== "" ? result.reason : "no reason returned";
@@ -1164,9 +1176,12 @@ export async function consolidate(
               candidateProject: recordedProject(related?.session_id),
             });
           } else {
-            droppedSupersessions.push({
-              newContent: item.content,
+            clashes.push({
+              sessionFactId: item.sessionFactId,
+              targetId: proposedId,
               targetedContent: related?.content ?? proposedId,
+              factProject,
+              why: "another candidate in the same run replaced it first",
             });
           }
         } else {
@@ -1214,8 +1229,6 @@ export async function consolidate(
       }
     }
     let supersessionCount = supersessionMap.size;
-    // Targets another run replaced between this run's read and its write.
-    const staleSupersessions: Array<{ newContent: string; targetedContent: string }> = [];
 
     const integratedFacts: Fact[] = [];
 
@@ -1261,11 +1274,19 @@ export async function consolidate(
         if (supersededId && !(await isFactActive(db, supersededId))) {
           // Only an active fact can be superseded. Keep the new fact as an
           // independent one and say so, as for a supersede another candidate won.
-          staleSupersessions.push({
-            newContent: item.content,
+          // The target was replaced between this run's read and its write.
+          // Whatever holds its place now was not the fact the provider was
+          // asked to replace, so the pair is recorded as unsettled: a hedge
+          // and one question cost less than two contradictory facts stated
+          // plainly.
+          clashes.push({
+            sessionFactId: item.sessionFactId,
+            targetId: supersededId,
             targetedContent:
               (await getDomainFacts(item.domain)).find((f) => f.id === supersededId)?.content ??
               supersededId,
+            factProject: recordedProject(sessionFact.session_id),
+            why: "it had already been replaced when this run wrote",
           });
           const at = pendingRelations.findIndex(
             (r) => r.sessionFactId === item.sessionFactId && r.kind === "supersedes",
@@ -1442,6 +1463,36 @@ export async function consolidate(
         });
       }
 
+      // A clash is state: a relation between the kept fact and the current
+      // fact at the end of the target's chain. It stays until the user
+      // settles it or one side is replaced (open-conflicts.ts).
+      for (const clash of clashes) {
+        const factId = factIdBySessionFact.get(clash.sessionFactId);
+        const holder = await currentHeadOf(db, clash.targetId);
+        if (!factId || !holder || holder === factId) continue;
+        const reason = `${REPLACEMENT_CLASH}would have replaced "${clash.targetedContent}", but ${clash.why}`;
+        await insertFactRelation(db, {
+          consolidationId,
+          factId,
+          relatedFactId: holder,
+          sessionFactId: clash.sessionFactId,
+          kind: "kept_alongside",
+          contextVerdict: "not_comparable",
+          factProject: clash.factProject,
+          candidateProject: null,
+          basis: "uncertain",
+          reason,
+          decidedBy: null,
+        });
+        relations.push({
+          kind: "kept_alongside",
+          fact_id: factId,
+          related_fact_id: holder,
+          context_verdict: "not_comparable",
+          reason,
+        });
+      }
+
       const writeCorroboration = async (row: {
         factId: string;
         sessionFactId: string;
@@ -1490,12 +1541,10 @@ export async function consolidate(
       // Confidence is derived from the evidence rows, never accumulated: a
       // paraphrase (enrich) adds a corroboration row, and the score is
       // recomputed from all rows, so a rerun cannot inflate it.
-      await recomputeAfterRetire(db, [...supersessionMap.values()]);
       await recomputeConfidence(db, [
         ...integratedFacts.map((f) => f.id),
         ...enrichments.map((e) => e.existingFactId),
-        // Every fact a decision row names: corroboration raises it, an
-        // unsettled supersession (kept alongside, uncertain) lowers both sides.
+        // Every fact a decision row names: corroboration raises it.
         ...relations.flatMap((r) =>
           r.related_fact_id ? [r.fact_id, r.related_fact_id] : [r.fact_id],
         ),
@@ -1553,36 +1602,18 @@ export async function consolidate(
     // is acceptable (all facts are already integrated).
     await releaseLock(db, consolidationId);
 
-    // Build open threads from summary + any dropped supersessions
-    const conflictMessages = [
-      ...droppedSupersessions.map(
-        (d) =>
-          `Conflict: "${d.newContent}" also targeted "${d.targetedContent}" for supersession but another candidate won. Integrated as an independent fact — review manually.`,
-      ),
-      ...staleSupersessions.map(
-        (d) =>
-          `Conflict: "${d.newContent}" targeted "${d.targetedContent}" for supersession but it had already been superseded. Integrated as an independent fact — review manually.`,
-      ),
-    ];
-
     // Generate summaries (non-critical — don't lose a successful consolidation
     // on failure). One conversation updates the run row. Several conversations
     // leave the run row as the watermark clock and write a satellite row per
     // session so the next extract of that id still has a rolling summary.
     let summaryText: string | null = null;
-    let threads: string[] = [...conflictMessages];
+    let threads: string[] = [];
     if (recordSessionId) {
       const priorSessionSummary = await latestSessionSummary(
         db,
         recordSessionId,
         consolidationId,
       );
-      // Conflicts first, so a crash or a failed summary cannot lose them.
-      if (conflictMessages.length > 0) {
-        await db.prepare(
-          `UPDATE consolidations SET open_threads = ? WHERE id = ?`,
-        ).run(JSON.stringify(conflictMessages), consolidationId);
-      }
       try {
         await persistSituations(
           db,
@@ -1599,19 +1630,14 @@ export async function consolidate(
           closed,
         );
         summaryText = summaryResult.summary;
-        threads = [...conflictMessages, ...summaryResult.openThreads];
+        threads = summaryResult.openThreads;
         await db.prepare(
           `UPDATE consolidations SET summary = ?, open_threads = ? WHERE id = ?`,
         ).run(summaryText, JSON.stringify(threads), consolidationId);
       } catch {
-        // The conflicts are already on the row; the briefing reads them.
+        // Non-critical: the run stands without its summary.
       }
     } else {
-      if (conflictMessages.length > 0) {
-        await db.prepare(
-          `UPDATE consolidations SET open_threads = ? WHERE id = ?`,
-        ).run(JSON.stringify(conflictMessages), consolidationId);
-      }
       const situationRows = await persistSituations(
         db,
         consolidationId,
@@ -1633,10 +1659,7 @@ export async function consolidate(
             prior,
             closed,
           );
-          // The run's conflicts lead every session summary, as on the
-          // single-session path: the run row is older than these rows, so a
-          // reader of the latest summary would otherwise never see them.
-          const sessionThreads = [...conflictMessages, ...summaryResult.openThreads];
+          const sessionThreads = summaryResult.openThreads;
           const existingId = situationRows.get(sessionId);
           if (existingId) {
             await db.prepare(

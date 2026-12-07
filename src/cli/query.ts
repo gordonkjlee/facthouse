@@ -289,6 +289,12 @@ export function formatStats(stats: KnowledgeStats): string {
     ];
     lines.push(`                  ${stats.facts.total} total (${parts.join(", ")})`);
   }
+  if (stats.open_conflicts) {
+    const n = stats.open_conflicts;
+    lines.push(
+      `  Conflicts       ${n} ${n === 1 ? "pair" : "pairs"} of facts awaiting your answer`,
+    );
+  }
   if (stats.checks) {
     const c = stats.checks;
     if (c.confirmed + c.denied > 0) {

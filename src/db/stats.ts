@@ -7,6 +7,7 @@
 
 import { composeBriefing, DEFAULT_BRIEFING_TOKENS, estimateTokens } from "../tools/briefing.js";
 import { checkCounts } from "./fact-checks.js";
+import { openConflictCount } from "./open-conflicts.js";
 import type { Db } from "./connection.js";
 import { prunableEvents } from "./prune.js";
 import { getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.js";
@@ -43,6 +44,11 @@ export interface KnowledgeStats {
    * when any exist.
    */
   checks?: { confirmed: number; denied: number; corrections: number };
+  /**
+   * Pairs of current facts the store holds side by side without knowing
+   * which applies, waiting for the user's answer. Present only when any.
+   */
+  open_conflicts?: number;
   /**
    * The session-start briefing: its approximate size (characters / 4) against
    * `briefing.max_tokens` (0 = off), and how many facts it shows (key facts
@@ -155,6 +161,12 @@ async function checksField(
   return c.confirmed + c.denied + c.corrections > 0 ? { checks: c } : {};
 }
 
+/** `open_conflicts`, only when a pair is waiting for an answer. */
+async function openConflictsField(db: Db): Promise<{ open_conflicts?: number }> {
+  const n = await openConflictCount(db);
+  return n > 0 ? { open_conflicts: n } : {};
+}
+
 /** `extract.quarantined`, only when something is held. */
 async function quarantineField(
   db: Db,
@@ -230,6 +242,7 @@ export async function getStats(
       ...(await rejectedField(db)),
     },
     ...(await checksField(db)),
+    ...(await openConflictsField(db)),
     entities: await count(db, `SELECT COUNT(*) as count FROM entities`),
     domains: await count(db, `SELECT COUNT(*) as count FROM domains`),
     consolidations: await count(db, `SELECT COUNT(*) as count FROM consolidations`),
