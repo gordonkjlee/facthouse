@@ -689,13 +689,20 @@ export async function hybridSearch(
     partialOnly,
   );
 
-  // D only when K has no real match: nothing at all, or nothing but partial
-  // matches. An always-on search of raw lines would be a second retrieval
-  // product; a copied line that never integrated is the named gap, and
-  // any-word fact results must not close it.
+  // D only when K has no real match. An always-on search of raw lines would
+  // be a second retrieval product; a copied line that never integrated is the
+  // named gap. With no results at all, any raw line sharing a word is shown.
+  // Beside partial matches, which most full-sentence questions produce, a raw
+  // line is shown only when it holds every word of the query: the gap the
+  // partial facts did not fill, without a window on nearly every search.
   let episodes: EpisodeSlice[] = [];
-  if (!asOf && (results.length === 0 || partialOnly) && sanitised) {
-    episodes = await searchEpisodes(db, keywords);
+  if (
+    !asOf &&
+    opts?.everyWordOnly !== true &&
+    (results.length === 0 || partialOnly) &&
+    sanitised
+  ) {
+    episodes = await searchEpisodes(db, keywords, results.length > 0);
     if (episodes.length > 0) {
       quality.suggested_refinement = partialOnly
         ? `${PARTIAL_MATCH_REFINEMENT} ${EPISODE_NOTE}`

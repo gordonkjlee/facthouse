@@ -61,14 +61,12 @@ export function registerReadTools(
     `do that first — otherwise you start without this store's context. Returns facts ` +
     `ranked by relevance with source attribution and confidence scores. A result ` +
     `need not contain every word of the query: facts with all of the words rank ` +
-    `first and facts with only some follow. When no fact has all of them (and ` +
+    `higher than facts with only some. When no fact has all of them (and ` +
     `none was found by meaning), ` +
     `result_confidence is at most ${PARTIAL_MATCH_CONFIDENCE} and suggested_refinement says so; read ` +
     `suggested_refinement whenever it is not null. Judge such a result against ` +
-    `the question: one that answers it is the answer, however the question was ` +
-    `worded; one that only shares a word with it is not, and if none answers it ` +
-    `this store does not hold the answer.\n\n` +
-    `Three fields come back. \`results\` is integrated knowledge: deduplicated, ` +
+    `the question: sharing a word with it is not answering it.\n\n` +
+    `Three lists come back.\`results\` is integrated knowledge: deduplicated, ` +
     `reconciled against everything else known, entities resolved. Each result ` +
     `carries speaker_role when the primary event is known (user, assistant, ` +
     `system, or tool) and speaker when the transcript named the person — ` +
@@ -80,7 +78,7 @@ export function registerReadTools(
     `told minutes ago. It is matched on any of the query's words, so check a ` +
     `pending line is about what was asked. \`episodes\` is filled only when ` +
     `results holds no firm match (it is empty, or suggested_refinement says its ` +
-    `facts share only some of the query's words): a ` +
+    `facts share only some of the query's words and a raw line has all of them): a ` +
     `short raw-log window around a keyword hit in the copied transcript, not ` +
     `yet extracted. It is not knowledge of the same standing — do not report ` +
     `it as an integrated fact.

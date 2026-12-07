@@ -670,8 +670,8 @@ async function applyV12(db: Db): Promise<void> {
 // A pulled line that extraction has not yet turned into a fact is invisible,
 // which is the first-fact miss: the words are in the store and search says
 // nothing. Keyword-on-D is the honest fill — not embeddings, not a second
-// retrieval product. hybridSearch only reads this index when `results` is
-// empty, and returns a short window as `episodes`, kept off `results`.
+// retrieval product. hybridSearch only reads this index when `results` has
+// no firm match, and returns a short window as `episodes`, kept off `results`.
 //
 // Only `content` is indexed. Events are append-only: nothing UPDATEs content
 // (prune DELETEs). INSERT and DELETE triggers; no UPDATE trigger.

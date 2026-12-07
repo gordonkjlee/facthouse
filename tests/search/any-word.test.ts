@@ -383,6 +383,22 @@ describe.each(engines)("any-word search on %s", (engine, open) => {
       expect(response.suggested_refinement).toBe(`${PARTIAL_MATCH_REFINEMENT} ${EPISODE_NOTE}`);
     });
 
+    it("stays out, beside partial facts, when no raw line holds the whole query", async () => {
+      // Most full-sentence questions match facts only in part. A raw line
+      // sharing a word or two is not shown beside them, or nearly every
+      // search would carry a window.
+      const response = await hybridSearch(db, "blue flowerpot greenhouse", { limit: 5 });
+      expect(response.results.map((r) => r.fact.content)).toEqual(["The user has a blue bicycle."]);
+      expect(response.episodes).toEqual([]);
+      expect(response.suggested_refinement).toBe(PARTIAL_MATCH_REFINEMENT);
+    });
+
+    it("is not searched for a caller that asked for every-word matches only", async () => {
+      const response = await hybridSearch(db, "flowerpot spare", { limit: 5, everyWordOnly: true });
+      expect(response.results).toEqual([]);
+      expect(response.episodes).toEqual([]);
+    });
+
     it("finds a raw line from a query with a word the line lacks", async () => {
       const response = await hybridSearch(db, "flowerpot spare greenhouse", { limit: 5 });
       expect(response.results).toEqual([]);

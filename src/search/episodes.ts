@@ -1,8 +1,9 @@
 /**
- * Keyword search over session_events when integrated knowledge is empty.
+ * Keyword search over session_events when integrated knowledge has no firm
+ * match.
  *
  * Not a second retrieval product: hybridSearch only calls this when `results`
- * is empty. The slice is raw D — not extracted, not reconciled — so it stays
+ * is empty, or holds only partial matches and a raw line has the whole query. The slice is raw D — not extracted, not reconciled — so it stays
  * off the `results` list. Neighbours of a hit are the window; last-N as a
  * pronoun dictionary is not this.
  */
@@ -56,18 +57,25 @@ interface WindowRow {
 }
 
 /** Keyword-match session_events and return a short window around each hit. */
-export async function searchEpisodes(db: Db, query: KeywordQuery): Promise<EpisodeSlice[]> {
+export async function searchEpisodes(
+  db: Db,
+  query: KeywordQuery,
+  everyWord = false,
+): Promise<EpisodeSlice[]> {
   if (query.words.length === 0) return [];
 
-  // Any of the words, ranked: this is the fallback for a query no fact
-  // matched in full, so requiring every word here would repeat the miss.
+  // Any of the words, ranked, when no fact came back at all: requiring every
+  // word here would repeat the miss. Every word when facts did come back but
+  // only as partial matches: a raw line then earns its place beside them only
+  // by holding the whole query, or nearly every search would carry a window.
   let hits: HitRow[];
   if (db.dialect === "postgres") {
     const any = pgAnyWord("e.content_tsv", query.words);
+    const tsquery = everyWord ? any.tsquery.split(" || ").join(" && ") : any.tsquery;
     hits = (await db
       .prepare(
         `SELECT e.id, e.mcp_session_id, e.client_session_id, e.sequence
-           FROM session_events e, (SELECT ${any.tsquery} AS q) q
+           FROM session_events e, (SELECT ${tsquery} AS q) q
           WHERE e.content_tsv @@ q.q
           ORDER BY (${any.matched}) DESC, ts_rank(e.content_tsv, q.q) DESC
           LIMIT ?`,
@@ -83,7 +91,10 @@ export async function searchEpisodes(db: Db, query: KeywordQuery): Promise<Episo
           ORDER BY fts.rank
           LIMIT ?`,
       )
-      .all(query.any ?? query.every, EPISODE_HIT_CAP)) as unknown as HitRow[];
+      .all(
+        everyWord ? query.every : (query.any ?? query.every),
+        EPISODE_HIT_CAP,
+      )) as unknown as HitRow[];
   }
 
   if (hits.length === 0) return [];
