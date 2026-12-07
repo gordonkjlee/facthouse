@@ -99,6 +99,26 @@ function makeFact(createdAt: string, importance: number): Fact {
 }
 
 describe("temporalScore", () => {
+  it("runs from when the fact was said, where that is known", () => {
+    const sixty = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+    const fact = { ...makeFact(new Date().toISOString(), 1.0), said_at: sixty };
+    expect(temporalScore(fact)).toBeCloseTo(0.333, 2);
+    // Heard again since: that wins.
+    const thirty = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    expect(temporalScore(fact, thirty)).toBeCloseTo(0.5, 2);
+    // Heard again earlier than it was said: the said time stands.
+    const ninety = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+    expect(temporalScore(fact, ninety)).toBeCloseTo(0.333, 2);
+  });
+
+  it("ignores a said time later than the record, null, or unreadable", () => {
+    const thirty = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const base = makeFact(thirty, 1.0);
+    expect(temporalScore({ ...base, said_at: new Date().toISOString() })).toBeCloseTo(0.5, 2);
+    expect(temporalScore({ ...base, said_at: null })).toBeCloseTo(0.5, 2);
+    expect(temporalScore({ ...base, said_at: "not a date" })).toBeCloseTo(0.5, 2);
+  });
+
   it("runs from when the fact was recorded, not from when the thing became true", () => {
     const fact = { ...makeFact(new Date().toISOString(), 1.0), valid_from: "1980-05-03T00:00:00.000Z" };
     expect(temporalScore(fact)).toBeGreaterThan(0.99);

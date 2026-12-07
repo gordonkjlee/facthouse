@@ -10,6 +10,7 @@ import type { Fact, EntityFact, SpeakerRole, SourceQuality } from "../types/data
 // second copy of a magic string is a second definition with its own future.
 import { SUBJECT_OF } from "./entities.js";
 import { speakerNameOf } from "./session-facts.js";
+import { saidNoLaterThan } from "../intelligence/line-time.js";
 
 // ---------------------------------------------------------------------------
 // Input types
@@ -31,6 +32,8 @@ export interface NewFact {
   source_quality?: SourceQuality;
   speaker_role?: SpeakerRole | null;
   speaker?: string | null;
+  /** When it was said, if known. Omitted or null: unknown. */
+  said_at?: string | null;
 }
 
 /** Options for a supersession write. */
@@ -147,6 +150,7 @@ export async function insertFact(db: Db, fact: NewFact): Promise<Fact> {
   const sourceQuality = fact.source_quality ?? "heuristic";
   const speakerRole = fact.speaker_role ?? null;
   const speaker = speakerNameOf(fact.speaker);
+  const saidAt = saidNoLaterThan(fact.said_at, now);
 
   const result = await db.prepare(
     `INSERT INTO facts
@@ -154,9 +158,9 @@ export async function insertFact(db: Db, fact: NewFact): Promise<Fact> {
         source_type, source_tool, source_id, status, superseded_by,
         is_latest, created_at, valid_from, valid_until,
         system_retired_at, session_id, capture_context, access_count, source_quality,
-        speaker_role, speaker)
+        speaker_role, speaker, said_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL,
-             1, ?, ?, NULL, NULL, ?, ?, 0, ?, ?, ?)`,
+             1, ?, ?, NULL, NULL, ?, ?, 0, ?, ?, ?, ?)`,
   ).run(
     id,
     fact.content,
@@ -174,6 +178,7 @@ export async function insertFact(db: Db, fact: NewFact): Promise<Fact> {
     sourceQuality,
     speakerRole,
     speaker,
+    saidAt,
   );
 
   if (result.changes === 0) {
@@ -203,6 +208,7 @@ export async function insertFact(db: Db, fact: NewFact): Promise<Fact> {
     source_quality: sourceQuality,
     speaker_role: speakerRole,
     speaker,
+    said_at: saidAt,
   };
 }
 
@@ -356,6 +362,7 @@ export async function supersedeFact(
   const sourceQuality = newFact.source_quality ?? "heuristic";
   const speakerRole = newFact.speaker_role ?? null;
   const speaker = speakerNameOf(newFact.speaker);
+  const saidAt = saidNoLaterThan(newFact.said_at, now);
   const retireSystemTime = opts?.retireSystemTime === true;
   const validFrom =
     newFact.valid_from !== undefined && newFact.valid_from !== null
@@ -390,9 +397,9 @@ export async function supersedeFact(
           source_type, source_tool, source_id, status, superseded_by,
           is_latest, created_at, valid_from, valid_until,
           system_retired_at, session_id, capture_context, access_count, source_quality,
-          speaker_role, speaker)
+          speaker_role, speaker, said_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL,
-               1, ?, ?, NULL, NULL, ?, ?, 0, ?, ?, ?)`,
+               1, ?, ?, NULL, NULL, ?, ?, 0, ?, ?, ?, ?)`,
     ).run(
       newId,
       newFact.content,
@@ -410,6 +417,7 @@ export async function supersedeFact(
       sourceQuality,
       speakerRole,
       speaker,
+      saidAt,
     );
 
     return {
@@ -435,6 +443,7 @@ export async function supersedeFact(
       source_quality: sourceQuality,
       speaker_role: speakerRole,
       speaker,
+      said_at: saidAt,
     } satisfies Fact;
   });
 

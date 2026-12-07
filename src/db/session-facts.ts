@@ -15,6 +15,7 @@ import type {
   SourceQuality,
 } from "../types/data.js";
 import { BACKING_TYPES } from "../types/data.js";
+import { saidNoLaterThan } from "../intelligence/line-time.js";
 
 const SPEAKER_ROLES: readonly SpeakerRole[] = [
   "user",
@@ -91,6 +92,8 @@ export interface NewSessionFact {
   consolidation_id?: string | null;
   speaker_role?: SpeakerRole | null;
   speaker?: string | null;
+  /** When it was said, if known. Omitted or null: unknown. */
+  said_at?: string | null;
 }
 
 export interface NewFactSource {
@@ -142,6 +145,7 @@ export async function insertSessionFact(
   const consolidationId = fact.consolidation_id ?? null;
   const speakerRole = fact.speaker_role ?? null;
   const speaker = speakerNameOf(fact.speaker);
+  const saidAt = saidNoLaterThan(fact.said_at, now);
 
   return await withTransaction(db, async () => {
     const result = await db.prepare(
@@ -151,8 +155,8 @@ export async function insertSessionFact(
           confidence_signal, importance_signal,
           valid_from_hint, valid_until_hint, entities_json, source_quality,
           source_tool, capture_context,
-          consolidation_id, created_at, speaker_role, speaker)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          consolidation_id, created_at, speaker_role, speaker, said_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       fact.session_id,
@@ -176,6 +180,7 @@ export async function insertSessionFact(
       now,
       speakerRole,
       speaker,
+      saidAt,
     );
 
     if (result.changes === 0) {
@@ -205,6 +210,7 @@ export async function insertSessionFact(
       created_at: now,
       speaker_role: speakerRole,
       speaker,
+      said_at: saidAt,
     } satisfies SessionFact;
   });
 }

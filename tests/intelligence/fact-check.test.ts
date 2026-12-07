@@ -714,6 +714,129 @@ function suite(name: string, open: () => Promise<Db>) {
         expect((await order("Eton"))[0]).toBe(f1);
       });
 
+      describe("and from when a line was said, where the store knows", () => {
+        const saidOn = async (id: string, at: string) =>
+          db.prepare(`UPDATE facts SET said_at = ? WHERE id = ?`).run(at, id);
+        /** A repeat by the user, processed at one time and said at another. */
+        async function repeat(factId: string, processedAt: string, saidAt: string | null) {
+          const session = await createSession(db, { source_tool: "test", project: null });
+          const candidate = await insertSessionFact(db, {
+            session_id: session.id,
+            content: `repeat ${factId} ${processedAt} ${saidAt ?? ""}`,
+            speaker_role: "user",
+            said_at: saidAt,
+          });
+          const row = await insertFactRelation(db, {
+            consolidationId: "run-1",
+            factId,
+            relatedFactId: null,
+            sessionFactId: candidate!.id,
+            kind: "corroborated_by",
+            contextVerdict: "different",
+            factProject: null,
+            candidateProject: null,
+            basis: null,
+            reason: "said again",
+            decidedBy: null,
+          });
+          await db
+            .prepare(`UPDATE fact_relations SET created_at = ? WHERE id = ?`)
+            .run(processedAt, row.id);
+        }
+        const near = (iso: string, days: number) =>
+          Math.abs(new Date(iso).getTime() - (Date.now() - days * DAY)) < DAY / 2;
+
+        it("of two facts imported today, the one said recently outranks the one said months ago", async () => {
+          const g1 = await recorded("Alex rides a tandem in Hove", 0);
+          const g2 = await recorded("Alex rides a trike in Hove", 0);
+          await saidOn(g1, ago(180));
+          await saidOn(g2, ago(1));
+          expect((await order("Hove"))[0]).toBe(g2);
+          const h1 = await recorded("Robin rides a tandem in Rye", 0);
+          const h2 = await recorded("Robin rides a trike in Rye", 0);
+          await saidOn(h1, ago(1));
+          await saidOn(h2, ago(180));
+          expect((await order("Rye"))[0]).toBe(h1);
+        });
+
+        it("a fact with no known said time ranks from its record, as before", async () => {
+          const k1 = await recorded("Alex paints a fence in Diss", 0);
+          const k2 = await recorded("Alex paints a gate in Diss", 0);
+          await saidOn(k2, ago(180));
+          expect((await getFact(db, k1))!.said_at).toBeNull();
+          expect((await order("Diss"))[0]).toBe(k1);
+          const m1 = await recorded("Robin paints a fence in Looe", 0);
+          const m2 = await recorded("Robin paints a gate in Looe", 0);
+          await saidOn(m1, ago(180));
+          expect((await order("Looe"))[0]).toBe(m2);
+        });
+
+        it("a said time later than the record buys nothing", async () => {
+          const n1 = await recorded("Alex mends a clock in Bude", 60);
+          const n2 = await recorded("Alex mends a watch in Bude", 20);
+          // A transcript written by a machine whose clock ran a year ahead.
+          await saidOn(n1, new Date(Date.now() + 365 * DAY).toISOString());
+          expect((await order("Bude"))[0]).toBe(n2);
+          const p1 = await recorded("Robin mends a clock in Wem", 20);
+          const p2 = await recorded("Robin mends a watch in Wem", 60);
+          await saidOn(p2, new Date(Date.now() + 365 * DAY).toISOString());
+          expect((await order("Wem"))[0]).toBe(p1);
+        });
+
+        it("a repeat counts from when it was said, not from when the store processed it", async () => {
+          const q = await recorded("Alex owns a punt", 200);
+          await repeat(q, ago(0), ago(80));
+          expect(near((await lastHeardByFactId(db, [q])).get(q)!, 80)).toBe(true);
+          // A repeat with no known said time still counts from its record.
+          await repeat(q, ago(40), null);
+          expect(near((await lastHeardByFactId(db, [q])).get(q)!, 40)).toBe(true);
+          // A later-processed repeat that was said earlier does not pull it back.
+          await repeat(q, ago(0), ago(150));
+          expect(near((await lastHeardByFactId(db, [q])).get(q)!, 40)).toBe(true);
+
+          // In ranking: both repeats processed today, said at different times.
+          const r1 = await recorded("Robin sails a sloop in Fowey", 200);
+          const r2 = await recorded("Robin sails a yawl in Fowey", 200);
+          await repeat(r1, ago(0), ago(150));
+          await repeat(r2, ago(0), ago(2));
+          expect((await order("Fowey"))[0]).toBe(r2);
+          const s1 = await recorded("Alex sails a sloop in Salcombe", 200);
+          const s2 = await recorded("Alex sails a yawl in Salcombe", 200);
+          await repeat(s1, ago(0), ago(2));
+          await repeat(s2, ago(0), ago(150));
+          expect((await order("Salcombe"))[0]).toBe(s1);
+        });
+
+        it("a repeat said after it was processed counts from when it was processed", async () => {
+          const t = await recorded("Alex owns a coracle", 200);
+          await repeat(t, ago(30), new Date(Date.now() + 365 * DAY).toISOString());
+          expect(near((await lastHeardByFactId(db, [t])).get(t)!, 30)).toBe(true);
+        });
+
+        it("a read of a past instant goes by when the store processed a repeat", async () => {
+          const u = await recorded("Alex owns a wherry", 200);
+          // Said 90 days ago, processed 5 days ago: not known 10 days ago.
+          await repeat(u, ago(5), ago(90));
+          expect((await lastHeardByFactId(db, [u], ago(10))).has(u)).toBe(false);
+          expect(near((await lastHeardByFactId(db, [u], ago(1))).get(u)!, 90)).toBe(true);
+        });
+
+        it("a confirmation today outranks a fact said long ago and imported today", async () => {
+          const v1 = await recorded("Robin keeps a kiln in Stroud", 0);
+          const v2 = await recorded("Robin keeps a loom in Stroud", 0);
+          await saidOn(v1, ago(180));
+          await saidOn(v2, ago(180));
+          await recordFactCheck(db, { factId: v2, answer: "confirmed" });
+          expect((await order("Stroud"))[0]).toBe(v2);
+          const w1 = await recorded("Alex keeps a kiln in Tring", 0);
+          const w2 = await recorded("Alex keeps a loom in Tring", 0);
+          await saidOn(w1, ago(180));
+          await saidOn(w2, ago(180));
+          await recordFactCheck(db, { factId: w1, answer: "confirmed" });
+          expect((await order("Tring"))[0]).toBe(w1);
+        });
+      });
+
       it("a read of a past instant ignores what was heard after it", async () => {
         const f = await recorded("Alex owns a dinghy", 30);
         await saidAgain(f, ago(20));
