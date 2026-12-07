@@ -167,6 +167,67 @@ describe("a fact carries when it was said", () => {
     expect(await saidAtOf("facts", SWIM_FACT)).toBe(DECEMBER);
   });
 
+  it("a sentence quoted from a later chunk does not take an earlier chunk's line", async () => {
+    const BEES = "Alex keeps bees at the allotment";
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await line(session.id, `${BEES}, I think`, JUNE);
+    await line(session.id, `Yes: ${BEES}`, DECEMBER);
+    const heuristic = createHeuristicProvider();
+    const fromTheLaterChunk = {
+      ...heuristic,
+      async extractFactsFromEvents(events: SessionEvent[]) {
+        const hit = events.some((e) => (e.content ?? "").startsWith("Yes:"));
+        return { facts: hit ? [{ content: BEES, domain_hint: "profile" }] : [], degraded: false };
+      },
+    };
+    await consolidate(db, fromTheLaterChunk as never, extraction(1, 60));
+    expect(await saidAtOf("facts", BEES)).toBe(DECEMBER);
+  });
+
+  it("a rewritten fact does not take a later chunk's line that happens to contain it", async () => {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await line(session.id, RUNNING_LINE, JUNE);
+    await line(session.id, `Recap: ${RUNNING_FACT}`, DECEMBER);
+    await consolidate(db, rewriting() as never, extraction(1, 60));
+    expect(await saidAtOf("facts", RUNNING_FACT)).toBe(JUNE);
+  });
+
+  it("a said time ahead of the clock is stored as the instant of writing; an unreadable one as unknown", async () => {
+    const ahead = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const before = Date.now();
+    const candidate = await insertSessionFact(db, {
+      session_id: session.id,
+      content: SWIM_FACT,
+      said_at: ahead,
+    });
+    expect(candidate!.said_at).toBe(candidate!.created_at);
+    expect(await saidAtOf("session_facts", SWIM_FACT)).toBe(candidate!.created_at);
+    const fact = await insertFact(db, {
+      content: SWIM_FACT,
+      domain: "profile",
+      source_type: "conversation",
+      said_at: ahead,
+    });
+    expect(fact.said_at).toBe(fact.created_at);
+    expect(Date.parse(fact.said_at!)).toBeGreaterThanOrEqual(before);
+    const next = await supersedeFact(db, fact.id, {
+      content: "Alex swims on Thursdays",
+      domain: "profile",
+      source_type: "conversation",
+      said_at: ahead,
+    });
+    expect(next.said_at).toBe(next.created_at);
+    const garbled = await insertFact(db, {
+      content: "Alex swims in the sea",
+      domain: "profile",
+      source_type: "conversation",
+      said_at: "not a date",
+    });
+    expect(garbled.said_at).toBeNull();
+    expect((await getFact(db, garbled.id))!.said_at).toBeNull();
+  });
+
   it("lines with no time leave it unknown; copy time is not used", async () => {
     const session = await createSession(db, { source_tool: "test", project: null });
     await line(session.id, RUNNING_LINE, null);

@@ -58,6 +58,17 @@ export function saidAtFor(
   return at == null ? null : new Date(at).toISOString();
 }
 
+/**
+ * A said time as stored: never later than the instant the row is written.
+ * A line dated ahead of the clock was not said in the future.
+ */
+export function saidNoLaterThan(saidAt: string | null | undefined, now: string): string | null {
+  if (!saidAt) return null;
+  const said = Date.parse(saidAt);
+  if (Number.isNaN(said)) return null;
+  return said > Date.parse(now) ? now : saidAt;
+}
+
 export function lineTimeMs(event: {
   occurred_at?: string | null;
   created_at?: string | null;

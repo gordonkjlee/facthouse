@@ -15,6 +15,7 @@ import type {
   SourceQuality,
 } from "../types/data.js";
 import { BACKING_TYPES } from "../types/data.js";
+import { saidNoLaterThan } from "../intelligence/line-time.js";
 
 const SPEAKER_ROLES: readonly SpeakerRole[] = [
   "user",
@@ -144,7 +145,7 @@ export async function insertSessionFact(
   const consolidationId = fact.consolidation_id ?? null;
   const speakerRole = fact.speaker_role ?? null;
   const speaker = speakerNameOf(fact.speaker);
-  const saidAt = fact.said_at ?? null;
+  const saidAt = saidNoLaterThan(fact.said_at, now);
 
   return await withTransaction(db, async () => {
     const result = await db.prepare(

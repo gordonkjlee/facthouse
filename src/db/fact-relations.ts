@@ -110,6 +110,13 @@ export async function insertFactRelation(
   };
 }
 
+/** A repeat's time: when it was said if known, never later than its record. */
+function repeatSaidAt(saidAt: string | null, recordedAt: string): string {
+  if (!saidAt) return recordedAt;
+  // An unreadable time compares false and falls to the record.
+  return Date.parse(String(saidAt)) < Date.parse(recordedAt) ? String(saidAt) : recordedAt;
+}
+
 /**
  * When the store last heard each of these facts, beyond the day it was
  * recorded: the latest time it was said again (a `corroborated_by` relation)
@@ -122,13 +129,6 @@ export async function insertFactRelation(
  * that, and otherwise from when the store processed it; never later than
  * that. A confirmation counts from when it was given.
  */
-/** A repeat's time: when it was said if known, never later than its record. */
-function repeatSaidAt(saidAt: string | null, recordedAt: string): string {
-  if (!saidAt) return recordedAt;
-  // An unreadable time compares false and falls to the record.
-  return Date.parse(String(saidAt)) < Date.parse(recordedAt) ? String(saidAt) : recordedAt;
-}
-
 export async function lastHeardByFactId(
   db: Db,
   ids: readonly string[],

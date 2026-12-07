@@ -201,9 +201,11 @@ export interface SessionFact {
   /** Named participant copied from the primary event. Null when unnamed. */
   speaker: string | null;
   /**
-   * When this was said, as far as the store knows: the time of the line it
-   * came from, else the latest line time in the run of lines it was
-   * extracted from. Null when unknown. Never the time the line was copied.
+   * When this was said, as far as the store knows. Exact when it comes from
+   * the fact's own line, or from the call instant of a live capture. An "at
+   * or before" bound when it is the latest line time among the lines the
+   * fact was extracted from, or the time a transcript without line times
+   * was last written. Null when unknown. Never the time a line was copied.
    */
   said_at: string | null;
   created_at: string;
@@ -275,9 +277,10 @@ export interface Fact {
   /** Named participant copied from staging. Null when unnamed. */
   speaker: string | null;
   /**
-   * When this was said, copied from staging at integration. Null when
-   * unknown. `created_at` is when the store recorded it; `valid_from` is
-   * when the thing became true.
+   * When this was said, copied from the candidate (`session_facts`) at
+   * integrate; in some cases an "at or before" bound, as described there.
+   * Null when unknown. `created_at` is when the store recorded it;
+   * `valid_from` is when the thing became true.
    */
   said_at: string | null;
 }

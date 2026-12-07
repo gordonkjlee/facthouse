@@ -10,6 +10,7 @@ import type { Fact, EntityFact, SpeakerRole, SourceQuality } from "../types/data
 // second copy of a magic string is a second definition with its own future.
 import { SUBJECT_OF } from "./entities.js";
 import { speakerNameOf } from "./session-facts.js";
+import { saidNoLaterThan } from "../intelligence/line-time.js";
 
 // ---------------------------------------------------------------------------
 // Input types
@@ -149,7 +150,7 @@ export async function insertFact(db: Db, fact: NewFact): Promise<Fact> {
   const sourceQuality = fact.source_quality ?? "heuristic";
   const speakerRole = fact.speaker_role ?? null;
   const speaker = speakerNameOf(fact.speaker);
-  const saidAt = fact.said_at ?? null;
+  const saidAt = saidNoLaterThan(fact.said_at, now);
 
   const result = await db.prepare(
     `INSERT INTO facts
@@ -361,7 +362,7 @@ export async function supersedeFact(
   const sourceQuality = newFact.source_quality ?? "heuristic";
   const speakerRole = newFact.speaker_role ?? null;
   const speaker = speakerNameOf(newFact.speaker);
-  const saidAt = newFact.said_at ?? null;
+  const saidAt = saidNoLaterThan(newFact.said_at, now);
   const retireSystemTime = opts?.retireSystemTime === true;
   const validFrom =
     newFact.valid_from !== undefined && newFact.valid_from !== null

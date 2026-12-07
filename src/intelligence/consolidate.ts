@@ -2187,6 +2187,9 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
   for (const { group, facts } of pending) {
     for (const item of facts) {
       const primary = primaryEventForFact(group.events, item.content);
+      // Said time is read from the lines this fact was extracted from: the
+      // same sentence in another chunk of the conversation is another time.
+      const readFrom = chunkLinesOf.get(item) ?? group.events;
       const fact = await insertSessionFact(db, {
         session_id: group.ref.id,
         content: item.content,
@@ -2202,7 +2205,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
         source_quality: item.source_quality ?? "heuristic",
         speaker_role: speakerRoleOf(primary?.role),
         speaker: speakerNameOf(primary?.speaker),
-        said_at: saidAtFor(primary, chunkLinesOf.get(item) ?? group.events),
+        said_at: saidAtFor(primaryEventForFact(readFrom, item.content), readFrom),
         // Unclaimed: a later integrate-only run (shutdown) picks these up.
         consolidation_id: null,
       });

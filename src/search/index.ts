@@ -180,16 +180,16 @@ function rrfMerge(
 // ---------------------------------------------------------------------------
 
 /**
- * Compute temporal decay score. Facts the store heard more recently score
+ * Compute temporal decay score. Facts said or confirmed more recently score
  * higher, modulated by importance — important facts decay more slowly.
  *
  *   temporal_score = 1 / (1 + days_since / (30 * importance))
  *
- * The clock runs from when the store last heard the fact: when it was said
- * (`said_at`), or the day it was recorded where that is unknown, or
- * `lastHeard` when it was said again or confirmed since. It does not run
+ * The clock runs from the last time the fact was said or confirmed: when it
+ * was said (`said_at`), or the day it was recorded where that is unknown,
+ * or `lastHeard` when it was said again or confirmed since. It does not run
  * from `valid_from`. When a thing became true is not how stale
- * the knowledge is: a date of birth learned today is fresh.
+ * the knowledge is: a date of birth said today is fresh.
  */
 export function temporalScore(fact: Fact, lastHeard?: string): number {
   const recordedMs = new Date(fact.created_at).getTime();
