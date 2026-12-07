@@ -145,7 +145,10 @@ export const CHECK_FACT_DESCRIPTION =
   `is kept as it is and returned from then on with "(applies: …)" after it, ` +
   `and its conflict is settled. The condition stays through a later ` +
   `confirmed or unsure for that fact; to change the phrase, send conditional ` +
-  `again. A condition cannot be removed, only rephrased. The result carries applies_when and content as the fact now ` +
+  `again. unconditional means the user said the fact holds without that ` +
+  `situation: the condition is dropped, no other fact is changed, and the ` +
+  `result repeats conflict_with if the other side now needs an answer. The ` +
+  `result carries applies_when and content as the fact now ` +
   `reads; no conflict_with in it means nothing is left to ask. When each of ` +
   `two conflicting facts holds in ` +
   `its own situation, call once per fact; when the user gives a situation ` +
@@ -183,7 +186,10 @@ export async function checkFactPayload(
           applies_when: result.applies_when,
           content: withCondition(result.fact.content, result.applies_when),
         }
-      : {}),
+      : // After a condition is dropped, show the fact as it now reads.
+        result.answer === "unconditional"
+        ? { content: result.fact.content }
+        : {}),
     ...(conflict ? { conflict_with: conflict.with } : {}),
   };
 }
@@ -457,8 +463,9 @@ export function createFactManager(
             .describe(
               "confirmed: the user said it is right. denied: the user said it " +
                 "was never right (not that it has changed). conditional: the user " +
-                "said it is right only in a stated situation; pass when. unsure: " +
-                "the user did not know.",
+                "said it is right only in a stated situation; pass when. " +
+                "unconditional: the user said it holds without the situation " +
+                "they gave before. unsure: the user did not know.",
             ),
           when: z
             .string()

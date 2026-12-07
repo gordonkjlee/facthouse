@@ -21,16 +21,23 @@ import { isReplacementBasis } from "../types/data.js";
 import { insertFactRelation } from "./fact-relations.js";
 
 
-export const CHECK_ANSWERS = ["confirmed", "denied", "conditional", "unsure"] as const;
+export const CHECK_ANSWERS = [
+  "confirmed",
+  "denied",
+  "conditional",
+  "unconditional",
+  "unsure",
+] as const;
 export type CheckAnswer = (typeof CHECK_ANSWERS)[number];
 
 /**
  * What is stored. "conditional" is stored as confirmed with the user's
  * condition beside it: the user said the fact is right, in that situation.
- * So the latest answer for a fact stays one ordered rule, and a later plain
- * answer replaces the condition without a second source of truth.
+ * "unconditional" is stored as confirmed with no condition: the user said
+ * the fact is right without the situation they gave before. So the latest
+ * answer for a fact stays one ordered rule, with no second source of truth.
  */
-type StoredAnswer = Exclude<CheckAnswer, "conditional">;
+type StoredAnswer = Exclude<CheckAnswer, "conditional" | "unconditional">;
 
 /** Longest condition accepted: a short phrase, not a sentence to store. */
 export const CONDITION_MAX_CHARS = 80;
@@ -125,6 +132,8 @@ async function hasConflictPartner(db: Db, factId: string): Promise<boolean> {
 /**
  * Record the user's answer and apply it.
  * - conditional: confirmed, with the user's condition kept beside the answer.
+ * - unconditional: confirmed, and the condition the fact carried is dropped.
+ *   Nothing else changes: no other fact is replaced by it.
  * - confirmed: evidence; the fact's score is recomputed.
  * - denied: the fact is retired (status rejected, valid_until now).
  * - unsure: recorded only.
@@ -151,7 +160,10 @@ export async function recordFactCheck(
         `Fact '${input.factId}' is not held alongside a conflicting fact, so there is nothing for a condition to settle. Nothing was recorded. If the user confirmed it, send confirmed; if it needs rewording, use capture_fact.`,
       );
     }
-    const stored: StoredAnswer = input.answer === "conditional" ? "confirmed" : input.answer;
+    const stored: StoredAnswer =
+      input.answer === "conditional" || input.answer === "unconditional"
+        ? "confirmed"
+        : input.answer;
     const previous = (await db
       .prepare(
         `SELECT answer, applies_when FROM fact_checks WHERE fact_id = ?
@@ -162,10 +174,27 @@ export async function recordFactCheck(
     if (condition !== null && previous?.answer === "confirmed" && previous.applies_when === condition) {
       return { fact: current, answer: input.answer, retired: false, applies_when: condition };
     }
+    const clearing = input.answer === "unconditional";
+    if (clearing && !previous?.applies_when) {
+      const had = (await db
+        .prepare(
+          `SELECT 1 AS hit FROM fact_checks
+           WHERE fact_id = ? AND applies_when IS NOT NULL LIMIT 1`,
+        )
+        .get(input.factId)) as { hit: number } | undefined;
+      // Already cleared (a condition is only ever dropped by clearing it):
+      // the same report again records nothing new.
+      if (had) return { fact: current, answer: input.answer, retired: false, applies_when: null };
+      throw new FactCheckInputError(
+        `Fact '${input.factId}' carries no condition, so there is none to drop. Nothing was recorded. If the user confirmed it, send confirmed.`,
+      );
+    }
     // A condition stays on the fact through a later plain answer: "yes,
     // that's right" to a fact shown with its situation confirms it in that
-    // situation. Only another condition replaces it.
-    const kept = condition ?? (stored === "denied" ? null : (previous?.applies_when ?? null));
+    // situation. Another condition replaces it; only "unconditional" drops it.
+    const kept = clearing
+      ? null
+      : (condition ?? (stored === "denied" ? null : (previous?.applies_when ?? null)));
 
     // The latest answer for a fact is the one that counts, so a later answer
     // must sort after an earlier one even when both land in one millisecond.
@@ -210,7 +239,8 @@ export async function recordFactCheck(
     } else {
       // A plain confirmation settles a held replacement. Not when this fact
       // carries a condition, stated now or kept from before: that says both
-      // hold, each in its own situation.
+      // hold, each in its own situation. Nor when the user only dropped a
+      // condition: that reopens the question, it does not answer it.
       if (input.answer === "confirmed" && kept === null) {
         await applyHeldSupersessions(db, input.factId, now, input.retireSystemTime === true);
       }
