@@ -602,11 +602,16 @@ function suite(name: string, open: () => Promise<Db>) {
           .run(ago(daysAgo), validFrom ?? null, id);
         return id;
       }
-      async function saidAgain(factId: string, at: string): Promise<void> {
+      async function saidAgain(
+        factId: string,
+        at: string,
+        by?: "user" | "assistant" | "tool",
+      ): Promise<void> {
         const session = await createSession(db, { source_tool: "test", project: null });
         const candidate = await insertSessionFact(db, {
           session_id: session.id,
-          content: `again ${factId}`,
+          content: `again ${factId} ${at} ${by ?? ""}`,
+          ...(by ? { speaker_role: by } : {}),
         });
         const row = await insertFactRelation(db, {
           consolidationId: "run-1",
@@ -627,7 +632,8 @@ function suite(name: string, open: () => Promise<Db>) {
         (await hybridSearch(db, query)).results.map((r) => r.fact.id);
 
       it("a long-standing truth learned today is as fresh as anything learned today", async () => {
-        // Whichever way keyword rank falls, the one learned today comes first.
+        // With the clock on valid_from the fresh fact loses in either keyword
+        // order: it gets no boost, and the 60-day-old one still gets a little.
         const born = await recorded("Alex was born in Leeds in 1980", 0, "1980-05-03T00:00:00.000Z");
         const older = await recorded("Alex was seen in Leeds", 60);
         expect((await order("Leeds"))[0]).toBe(born);
@@ -681,6 +687,31 @@ function suite(name: string, open: () => Promise<Db>) {
         // A denial or an "unsure" is not hearing the fact again.
         await recordFactCheck(db, { factId: once, answer: "unsure" });
         expect((await lastHeardByFactId(db, [once])).has(once)).toBe(false);
+      });
+
+      it("the assistant or a tool repeating a fact is not the store hearing it again", async () => {
+        const echoed = await recorded("Alex owns a skiff", 90);
+        await saidAgain(echoed, ago(0), "assistant");
+        await saidAgain(echoed, ago(0), "tool");
+        expect((await lastHeardByFactId(db, [echoed])).has(echoed)).toBe(false);
+        // The user saying it again does count, and an echo after it changes nothing.
+        await saidAgain(echoed, ago(10), "user");
+        await saidAgain(echoed, ago(1), "assistant");
+        const heard = (await lastHeardByFactId(db, [echoed])).get(echoed)!;
+        expect(new Date(heard).getTime()).toBeLessThan(Date.now() - 9 * DAY);
+        expect(new Date(heard).getTime()).toBeGreaterThan(Date.now() - 11 * DAY);
+
+        // In ranking: an echoed fact does not overtake one the user repeated.
+        const e1 = await recorded("Robin rows a scull in Ely", 90);
+        const e2 = await recorded("Robin rows a shell in Ely", 90);
+        await saidAgain(e1, ago(0), "assistant");
+        await saidAgain(e2, ago(0), "user");
+        expect((await order("Ely"))[0]).toBe(e2);
+        const f1 = await recorded("Alex rows a scull in Eton", 90);
+        const f2 = await recorded("Alex rows a shell in Eton", 90);
+        await saidAgain(f1, ago(0), "user");
+        await saidAgain(f2, ago(0), "assistant");
+        expect((await order("Eton"))[0]).toBe(f1);
       });
 
       it("a read of a past instant ignores what was heard after it", async () => {

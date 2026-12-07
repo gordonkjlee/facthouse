@@ -111,16 +111,15 @@ export async function insertFactRelation(
 }
 
 /**
- * Relations whose `fact_id` is one of `ids`.
- *
- * One `SELECT` per chunk of {@link RELATION_LOOKUP_CHUNK}. Ids with no row
- * are absent. Order within an id is `created_at`, then `id`.
- */
-/**
  * When the store last heard each of these facts, beyond the day it was
  * recorded: the latest time it was said again (a `corroborated_by` relation)
  * or the user confirmed it. Facts with neither are absent. With `asOf`, only
  * what had happened by that instant.
+ *
+ * The assistant or a tool repeating a fact is an echo of the store, not the
+ * store hearing it again: counting it would let a fact that is surfaced keep
+ * itself fresh. The times are when the store processed the line, not when
+ * it was said.
  */
 export async function lastHeardByFactId(
   db: Db,
@@ -129,6 +128,7 @@ export async function lastHeardByFactId(
 ): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const until = asOf === undefined ? "" : "AND created_at <= ?";
+  const untilSaid = asOf === undefined ? "" : "AND r.created_at <= ?";
   const extra = asOf === undefined ? [] : [asOf];
   for (let i = 0; i < ids.length; i += RELATION_LOOKUP_CHUNK) {
     const chunk = ids.slice(i, i + RELATION_LOOKUP_CHUNK);
@@ -137,9 +137,12 @@ export async function lastHeardByFactId(
     // Postgres, and each comes back as an ISO string on its own.
     const said = (await db
       .prepare(
-        `SELECT fact_id, MAX(created_at) AS at FROM fact_relations
-         WHERE kind = 'corroborated_by' AND fact_id IN (${marks}) ${until}
-         GROUP BY fact_id`,
+        `SELECT r.fact_id AS fact_id, MAX(r.created_at) AS at
+         FROM fact_relations r
+         JOIN session_facts sf ON sf.id = r.session_fact_id
+         WHERE r.kind = 'corroborated_by' AND r.fact_id IN (${marks}) ${untilSaid}
+           AND (sf.speaker_role IS NULL OR sf.speaker_role NOT IN ('assistant', 'tool'))
+         GROUP BY r.fact_id`,
       )
       .all(...chunk, ...extra)) as Array<{ fact_id: string; at: string }>;
     const confirmed = (await db
