@@ -205,7 +205,10 @@ export interface SessionFact {
    * the fact's own line, or from the call instant of a live capture. An "at
    * or before" bound when it is the latest line time among the lines the
    * fact was extracted from, or the time a transcript without line times
-   * was last written. Null when unknown. Never the time a line was copied.
+   * was last written. A row filled at upgrade, with no line of its own, is
+   * dated by its whole conversation as far as its lines are still stored;
+   * after lines were pruned that can be earlier than it was said. Null when
+   * unknown. Never the time a line was copied.
    */
   said_at: string | null;
   created_at: string;

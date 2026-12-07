@@ -5,6 +5,12 @@
  * No model calls. Coarser than what extract stamps on new rows: a fact with
  * no line of its own is dated by its whole conversation, not by the run of
  * lines it was extracted from, because that run was never recorded.
+ *
+ * That conversation time is "said at or before" only while the
+ * conversation's lines are all still stored. Where lines have been pruned it
+ * is read from the lines that remain, and can be earlier than the fact was
+ * said. It is never later than the row's own record time, so the error only
+ * ever makes a fact look older.
  */
 
 import { withTransaction, type Db } from "../db/connection.js";
@@ -39,9 +45,10 @@ function lineSaidMs(row: { occurred_at: unknown; metadata: unknown }): number | 
 
 /**
  * For one conversation: given a moment, the latest said time among the lines
- * the store had copied by then. Null when no such line carries a time.
+ * the store had copied by then and still holds. Null when no such line
+ * carries a time. See the note on pruned lines at the top of this file.
  */
-async function conversationBound(
+async function conversationLatest(
   db: Db,
   sessionId: string,
 ): Promise<(byMs: number) => number | null> {
@@ -91,7 +98,8 @@ async function ownLineTimes(db: Db, ids: readonly string[]): Promise<Map<string,
         `SELECT b.session_fact_id AS id, e.occurred_at AS occurred_at, e.metadata AS metadata
          FROM session_fact_sources b JOIN session_events e ON e.id = b.event_id
          WHERE b.extraction_type = 'primary'
-           AND b.session_fact_id IN (${chunk.map(() => "?").join(",")})`,
+           AND b.session_fact_id IN (${chunk.map(() => "?").join(",")})
+         ORDER BY e.sequence ASC`,
       )
       .all(...chunk)) as Array<{ id: string; occurred_at: unknown; metadata: unknown }>;
     for (const row of rows) {
@@ -113,8 +121,8 @@ export interface SaidAtBackfill {
  * Fill unknown said times where the store can tell. In order, for a
  * candidate: its own line's time; for a capture with no line, its own record
  * time (the tool is called while the conversation is happening); otherwise
- * the latest said time among its conversation's lines copied by the time it
- * was extracted. A fact takes its candidate's. Never later than the row's own
+ * the latest said time among its conversation's remaining lines copied by
+ * the time it was extracted. A fact takes its candidate's. Never later than the row's own
  * record time. What cannot be told stays unknown. Safe to run again.
  */
 export async function backfillSaidAt(db: Db): Promise<SaidAtBackfill> {
@@ -141,15 +149,15 @@ export async function backfillSaidAt(db: Db): Promise<SaidAtBackfill> {
         db,
         rows.map((r) => r.id),
       );
-      let bound: ((byMs: number) => number | null) | null = null;
+      let latestBy: ((byMs: number) => number | null) | null = null;
       for (const row of rows) {
         const recorded = Date.parse(String(row.created_at));
         if (Number.isNaN(recorded)) continue;
         let at: number | null = own.get(row.id) ?? null;
         if (at == null && row.source_origin === "explicit") at = recorded;
         if (at == null) {
-          bound ??= await conversationBound(db, sessionId);
-          at = bound(recorded);
+          latestBy ??= await conversationLatest(db, sessionId);
+          at = latestBy(recorded);
         }
         if (at == null) continue;
         await setCandidate.run(new Date(Math.min(at, recorded)).toISOString(), row.id);
