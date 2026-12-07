@@ -541,14 +541,15 @@ export async function hybridSearch(
         pageFacts.map((fact) => fact.id),
       );
 
-  // Nor about today's conditions. The stored content is what keys every
-  // lookup above; the condition is rendered into what is returned.
-  const conditionByFact = asOf
-    ? new Map<string, string>()
-    : await conditionsFor(
-        db,
-        pageFacts.map((fact) => fact.id),
-      );
+  // A condition the user had stated by that instant is still shown: the
+  // fact's score reflects their answer, so the answer's terms go with it.
+  // The stored content is what keys every lookup above; the condition is
+  // rendered into what is returned.
+  const conditionByFact = await conditionsFor(
+    db,
+    pageFacts.map((fact) => fact.id),
+    asOf,
+  );
 
   const results: SearchResult[] = topResults.map(({ fact, score }) => {
     const backing = backingByContent.get(fact.content);

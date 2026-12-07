@@ -662,19 +662,95 @@ function suite(name: string, open: () => Promise<Db>) {
         expect((await conditionsFor(db, [bath])).get(bath)).toBe(TAX);
       });
 
-      it("a later condition replaces the phrase, and a later plain answer clears it", async () => {
+      it("a condition stays through a later plain answer; only another condition replaces it", async () => {
         const { bath } = await bathAndBristol();
         await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
         await recordFactCheck(db, { factId: bath, answer: "conditional", when: "on official forms" });
         expect((await conditionsFor(db, [bath])).get(bath)).toBe("on official forms");
-        const plain = await recordFactCheck(db, { factId: bath, answer: "confirmed" });
-        expect(plain.applies_when).toBeNull();
-        expect((await conditionsFor(db, [bath])).has(bath)).toBe(false);
+
+        // "Yes, that's right" to a fact shown with its situation keeps the situation.
+        const yes = await recordFactCheck(db, { factId: bath, answer: "confirmed" });
+        expect(yes.applies_when).toBe("on official forms");
+        expect((await checkFactPayload(db, yes)).content).toBe(
+          "The user lives in Bath (applies: on official forms)",
+        );
+        const unsure = await recordFactCheck(db, { factId: bath, answer: "unsure" });
+        expect(unsure.applies_when).toBe("on official forms");
         const found = (await hybridSearch(db, "Bath")).results.find((r) => r.fact.id === bath)!;
-        expect(found.fact.content).toBe("The user lives in Bath");
-        expect(found.applies_when).toBeUndefined();
-        // Without the condition the two contradict again, and Bristol is unanswered.
-        expect(await openConflictPairs(db)).toHaveLength(1);
+        expect(found.fact.content).toBe("The user lives in Bath (applies: on official forms)");
+        // The pair stays settled.
+        expect(await openConflictPairs(db)).toHaveLength(0);
+      });
+
+      it("reporting the same condition again records nothing new", async () => {
+        const { bath } = await bathAndBristol();
+        await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+        const again = await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+        expect(again.applies_when).toBe(TAX);
+        expect(again.answer).toBe("conditional");
+        expect(await answers()).toBe(1);
+        await recordFactCheck(db, { factId: bath, answer: "conditional", when: "on official forms" });
+        expect(await answers()).toBe(2);
+      });
+
+      it("takes a condition after the other side was denied, in either order", async () => {
+        const first = await bathAndBristol();
+        await recordFactCheck(db, { factId: first.bristol, answer: "denied" });
+        const late = await recordFactCheck(db, { factId: first.bath, answer: "conditional", when: TAX });
+        expect(late.applies_when).toBe(TAX);
+
+        const c = await firmFact("Robin works from Leeds");
+        const d = await firmFact("Robin works from York");
+        await conflictBetween(c, d);
+        await recordFactCheck(db, { factId: c, answer: "conditional", when: "on site days" });
+        const denied = await recordFactCheck(db, { factId: d, answer: "denied" });
+        expect(denied.retired).toBe(true);
+        expect(denied.applies_when).toBeNull();
+        expect((await conditionsFor(db, [c])).get(c)).toBe("on site days");
+      });
+
+      it("confirming a held repeat does not replace a fact the user gave a condition", async () => {
+        const { london, repeat } = await heldRepeat({ basis: "change" });
+        await recordFactCheck(db, { factId: london, answer: "conditional", when: TAX });
+        await recordFactCheck(db, { factId: repeat, answer: "confirmed" });
+        const row = (await getFact(db, london))!;
+        expect(row.status).toBe("active");
+        const found = (await hybridSearch(db, "London")).results.find((r) => r.fact.id === london)!;
+        expect(found.fact.content).toBe("Alex lives in London (applies: for tax purposes)");
+        expect((await getFact(db, repeat))!.status).toBe("active");
+      });
+
+      it("records what the user tells others as their statement, with the plain claim retired", async () => {
+        // The plain claim was stored as a fact; the user says it is only what they tell clients.
+        const claim = await relayedFact("The user is based in Leeds");
+        await recordFactCheck(db, { factId: claim, answer: "denied" });
+        const session = await createSession(db, { source_tool: "test", project: null });
+        await insertSessionFact(db, {
+          session_id: session.id,
+          content: "The user tells clients they are based in Leeds",
+          source_origin: "explicit",
+        });
+        await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY), undefined, null, integrateOnly);
+        // The statement is a current fact; the plain claim stays retired and is not returned.
+        expect((await getFact(db, claim))!.status).toBe("rejected");
+        const results = (await hybridSearch(db, "Leeds")).results.map((r) => r.fact.content);
+        expect(results).toEqual(["The user tells clients they are based in Leeds"]);
+        const plain = (await db
+          .prepare(`SELECT COUNT(*) AS n FROM facts WHERE content = 'The user is based in Leeds' AND status = 'active'`)
+          .get()) as { n: number | string };
+        expect(Number(plain.n)).toBe(0);
+        // If the plain claim is heard again, it comes back asking, not stated.
+        await insertSessionFact(db, {
+          session_id: session.id,
+          content: "The user is based in Leeds",
+          source_origin: "explicit",
+        });
+        await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY), undefined, null, integrateOnly);
+        const heard = (await hybridSearch(db, "Leeds")).results.find(
+          (r) => r.fact.content === "The user is based in Leeds",
+        )!;
+        expect(heard).toBeDefined();
+        expect(heard.assert_as).toBe("ask");
       });
 
       it("refuses a malformed or misplaced condition and records nothing", async () => {
@@ -749,15 +825,24 @@ function suite(name: string, open: () => Promise<Db>) {
         expect(withCondition("x", null)).toBe("x");
       });
 
-      it("leaves the condition out of a read of a past instant", async () => {
+      it("a read of a past instant shows the condition only if it had been stated by then", async () => {
         const { bath } = await bathAndBristol();
         await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
-        const past = await hybridSearch(db, "Bath", {
-          asOfSystemTime: new Date(Date.now() + 60_000).toISOString(),
-        });
-        const row = past.results.find((r) => r.fact.id === bath)!;
-        expect(row.fact.content).toBe("The user lives in Bath");
-        expect(row.applies_when).toBeUndefined();
+        // Stated at a known instant, after the fact was recorded.
+        const stated = new Date(Date.now() + 60_000).toISOString();
+        await db.prepare(`UPDATE fact_checks SET created_at = ? WHERE fact_id = ?`).run(stated, bath);
+        const at = async (ms: number) =>
+          (
+            await hybridSearch(db, "Bath", {
+              asOfSystemTime: new Date(new Date(stated).getTime() + ms).toISOString(),
+            })
+          ).results.find((r) => r.fact.id === bath)!;
+        const before = await at(-1_000);
+        expect(before.fact.content).toBe("The user lives in Bath");
+        expect(before.applies_when).toBeUndefined();
+        const after = await at(1_000);
+        expect(after.fact.content).toBe("The user lives in Bath (applies: for tax purposes)");
+        expect(after.applies_when).toBe(TAX);
       });
 
       it("shows the condition to the provider that judges a replacement", async () => {

@@ -101,9 +101,11 @@ function conditionOf(answer: CheckAnswer, when: string | null | undefined): stri
 }
 
 /**
- * True when the fact is, or was, held side by side with another current
- * fact without the store knowing which applies. A condition answers that
- * question; it is not a general way to annotate a fact.
+ * True when the fact is, or was, held side by side with another fact
+ * without the store knowing which applies, whatever became of the other
+ * one since (the user may deny one side and give the other a condition, in
+ * either order). A condition answers that question; it is not a general way
+ * to annotate a fact.
  */
 async function hasConflictPartner(db: Db, factId: string): Promise<boolean> {
   const row = (await db
@@ -113,7 +115,7 @@ async function hasConflictPartner(db: Db, factId: string): Promise<boolean> {
        JOIN facts o ON o.id = CASE WHEN r.fact_id = ? THEN r.related_fact_id ELSE r.fact_id END
        WHERE r.kind = 'kept_alongside' AND r.basis = 'uncertain'
          AND (r.fact_id = ? OR r.related_fact_id = ?)
-         AND o.id <> ? AND o.status = 'active'
+         AND o.id <> ?
        LIMIT 1`,
     )
     .get(factId, factId, factId, factId)) as { hit: number } | undefined;
@@ -150,6 +152,20 @@ export async function recordFactCheck(
       );
     }
     const stored: StoredAnswer = input.answer === "conditional" ? "confirmed" : input.answer;
+    const previous = (await db
+      .prepare(
+        `SELECT answer, applies_when FROM fact_checks WHERE fact_id = ?
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+      )
+      .get(input.factId)) as { answer: StoredAnswer; applies_when: string | null } | undefined;
+    // The same condition reported again: nothing new to record.
+    if (condition !== null && previous?.answer === "confirmed" && previous.applies_when === condition) {
+      return { fact: current, answer: input.answer, retired: false, applies_when: condition };
+    }
+    // A condition stays on the fact through a later plain answer: "yes,
+    // that's right" to a fact shown with its situation confirms it in that
+    // situation. Only another condition replaces it.
+    const kept = condition ?? (stored === "denied" ? null : (previous?.applies_when ?? null));
 
     // The latest answer for a fact is the one that counts, so a later answer
     // must sort after an earlier one even when both land in one millisecond.
@@ -166,7 +182,7 @@ export async function recordFactCheck(
         `INSERT INTO fact_checks (id, fact_id, answer, applies_when, session_id, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(randomUUID(), input.factId, stored, condition, input.sessionId ?? null, now);
+      .run(randomUUID(), input.factId, stored, kept, input.sessionId ?? null, now);
 
     let retired = false;
     if (input.answer === "denied") {
@@ -201,7 +217,7 @@ export async function recordFactCheck(
     }
 
     const fact = (await getFact(db, input.factId)) ?? current;
-    return { fact, answer: input.answer, retired, applies_when: condition };
+    return { fact, answer: input.answer, retired, applies_when: retired ? null : kept };
   });
 }
 
@@ -236,6 +252,10 @@ async function applyHeldSupersessions(
     candidate_project: string | null;
     reason: string;
   }>;
+  const conditioned = await conditionsFor(
+    db,
+    held.map((h) => h.related_fact_id),
+  );
   for (const h of held) {
     if (!h.reason.startsWith(HELD_FOR_DENIAL)) continue;
     // Only replacements integrate would have made are held; "none" is a
@@ -244,6 +264,9 @@ async function applyHeldSupersessions(
     const proposed: SupersessionBasis | null =
       given === "none" ? null : (given as SupersessionBasis);
     if (proposed !== null && !isReplacementBasis(proposed)) continue;
+    // The user said the other fact holds in a stated situation: both hold,
+    // so confirming this one replaces nothing.
+    if (conditioned.has(h.related_fact_id)) continue;
     const result = retireSystemTime
       ? await db
           .prepare(
@@ -279,13 +302,15 @@ async function applyHeldSupersessions(
 const CONDITION_LOOKUP_CHUNK = 400;
 
 /**
- * The condition on each of these facts, in the user's words: present when
- * the user's latest answer for the fact was conditional. A later plain
- * answer clears it. Facts with no condition are absent.
+ * The condition on each of these facts, in the user's words: the one the
+ * fact's latest answer carries (a plain answer carries the condition
+ * forward). With `asOf`, the latest answer recorded at or before that
+ * instant. Facts with no condition are absent.
  */
 export async function conditionsFor(
   db: Db,
   ids: readonly string[],
+  asOf?: string,
 ): Promise<Map<string, string>> {
   const latest = new Map<string, string | null>();
   for (let i = 0; i < ids.length; i += CONDITION_LOOKUP_CHUNK) {
@@ -294,9 +319,13 @@ export async function conditionsFor(
       .prepare(
         `SELECT fact_id, applies_when FROM fact_checks
          WHERE fact_id IN (${chunk.map(() => "?").join(",")})
+           ${asOf === undefined ? "" : "AND created_at <= ?"}
          ORDER BY created_at, id`,
       )
-      .all(...chunk)) as Array<{ fact_id: string; applies_when: string | null }>;
+      .all(...chunk, ...(asOf === undefined ? [] : [asOf]))) as Array<{
+      fact_id: string;
+      applies_when: string | null;
+    }>;
     // Oldest first, so the last row seen for a fact is its latest answer.
     for (const r of rows) latest.set(r.fact_id, r.applies_when);
   }

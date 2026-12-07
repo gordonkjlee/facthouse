@@ -143,7 +143,11 @@ export const CHECK_FACT_DESCRIPTION =
   `situation (a purpose, a place, a time of year): pass when, a short phrase ` +
   `in the user's words such as "for tax purposes" or "in winter". The fact ` +
   `is kept as it is and returned from then on with "(applies: …)" after it, ` +
-  `and its conflict is settled. When each of two conflicting facts holds in ` +
+  `and its conflict is settled. The condition stays through a later ` +
+  `confirmed or unsure for that fact; to change the phrase, send conditional ` +
+  `again. The result carries applies_when and content as the fact now ` +
+  `reads; no conflict_with in it means nothing is left to ask. When each of ` +
+  `two conflicting facts holds in ` +
   `its own situation, call once per fact; when the user gives a situation ` +
   `for only one, report that one and do not invent a condition for the ` +
   `other. conditional is only for a fact that carries, or carried, ` +
@@ -462,7 +466,9 @@ export function createFactManager(
             .describe(
               `Required with conditional; otherwise omit. The situation in the ` +
                 `user's words, a short phrase of at most ${CONDITION_MAX_CHARS} ` +
-                `characters, for example "for tax purposes" or "in winter".`,
+                `characters, for example "for tax purposes" or "in winter". Not ` +
+                `a sentence, not a change over time, and not who the user says ` +
+                `it to.`,
             ),
         },
         async (args) => {

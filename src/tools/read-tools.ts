@@ -340,7 +340,7 @@ export function registerReadTools(
       `those lines are kept but not in memory yet, and re-reading them is ` +
       `their choice on the command line.\n\n` +
       `\`checks\` counts the user's latest answer per fact through check_fact ` +
-      `(confirmed, denied), plus supersessions the provider recorded as ` +
+      `(confirmed, denied; a conditional answer counts as confirmed), plus supersessions the provider recorded as ` +
       `corrections (its reading of a replacement, not the user's answer); ` +
       `\`facts.rejected\` counts facts the user denied. \`open_conflicts\` ` +
       `counts pairs of current facts held side by side that await the user's ` +
