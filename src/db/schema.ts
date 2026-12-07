@@ -4,7 +4,7 @@
  * Postgres: schema_migrations, current version in one shot.
  */
 
-import { recomputeAllConfidence } from "../intelligence/credence.js";
+import { clearLegacyCaptureDefault, recomputeAllConfidence } from "../intelligence/credence.js";
 import { pragmaRead, pragmaWrite } from "./connection.js";
 import type { Db } from "./connection.js";
 import { applyPostgresSchema, postgresSchemaVersion } from "./postgres-schema.js";
@@ -1091,6 +1091,8 @@ CREATE INDEX IF NOT EXISTS idx_fact_relations_fact
   ON fact_relations(fact_id);
 CREATE INDEX IF NOT EXISTS idx_fact_relations_related
   ON fact_relations(related_fact_id);
+CREATE INDEX IF NOT EXISTS idx_fact_relations_kind_basis
+  ON fact_relations(kind, basis);
 CREATE INDEX IF NOT EXISTS idx_fact_relations_session_fact
   ON fact_relations(session_fact_id);
 `);
@@ -1151,20 +1153,18 @@ async function applyV27(db: Db): Promise<void> {
 }
 
 /**
- * v28: confidence is derived from evidence. No table changes; an existing
- * store's facts are scored once by the same function integrate now uses, so
- * old facts and new ones mean the same thing. No model calls.
+ * v28: confidence is derived from evidence. No table changes. An existing
+ * store's facts are scored by the same function integrate uses, so old facts
+ * and new ones mean the same thing; that pass runs at schema 30.
  */
 async function applyV28(db: Db, from: number): Promise<void> {
-  // The score reads these tables. A partial store (a test fixture, a store
-  // cut down by hand) has nothing to rescore.
-  const needed = ["facts", "session_facts", "sources", "fact_relations", "session_fact_sources"];
+  // The rescore itself runs at schema 30, once every table the score reads
+  // exists (the user's answers arrive at 29). Here: only the one-time
+  // clean-up of the default that older captures stored.
   const present = (await db
-    .prepare(
-      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${needed.map(() => "?").join(",")})`,
-    )
-    .all(...needed)) as Array<{ name: string }>;
-  if (from > 0 && present.length === needed.length) await recomputeAllConfidence(db);
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_facts'`)
+    .all()) as Array<{ name: string }>;
+  if (from > 0 && present.length === 1) await clearLegacyCaptureDefault(db);
   await pragmaWrite(db, "user_version = 28");
 }
 
@@ -1188,8 +1188,10 @@ async function applyV29(db: Db): Promise<void> {
 
 /**
  * v30: an open conflict between two facts no longer lowers either score; it
- * floors how the fact is used instead. No table changes; an existing store's
- * facts are scored once without that weight. No model calls.
+ * floors how the fact is used instead. An index for reading open conflicts;
+ * an existing store's facts are scored once without that weight (this is
+ * also where a store older than 28 is first scored from evidence). No model
+ * calls.
  */
 async function applyV30(db: Db, from: number): Promise<void> {
   const needed = [
@@ -1205,6 +1207,13 @@ async function applyV30(db: Db, from: number): Promise<void> {
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${needed.map(() => "?").join(",")})`,
     )
     .all(...needed)) as Array<{ name: string }>;
+  if (present.some((t) => t.name === "fact_relations")) {
+    await db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_fact_relations_kind_basis ON fact_relations(kind, basis)`,
+    );
+  }
+  // A partial store (a test fixture, a store cut down by hand) has nothing
+  // to rescore. Evidence is left as it is: a confidence a caller gave stays.
   if (from > 0 && present.length === needed.length) await recomputeAllConfidence(db);
   await pragmaWrite(db, "user_version = 30");
 }

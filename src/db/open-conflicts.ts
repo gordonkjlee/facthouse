@@ -33,8 +33,8 @@ export interface ConflictWith {
   content: string;
   /** Where the other fact was recorded, when known. */
   recorded_in: string | null;
-  /** The day the other fact was recorded. */
-  said_on: string;
+  /** The day the store recorded the other fact; not the day it was said. */
+  recorded_on: string;
   /** Who said it, when the store knows. */
   said_by: string | null;
   /**
@@ -211,11 +211,15 @@ export async function briefingConflictPairs(db: Db): Promise<OpenConflictPair[]>
       }
     }
   }
-  const snoozed = (id: string): boolean => {
-    const a = answers.get(id);
-    return a?.answer === "unsure" && a.created_at >= (lastTouched.get(id) ?? "");
+  // An "unsure" holds until something new is recorded about either side.
+  const snoozed = (p: OpenConflictPair): boolean => {
+    const touched = [lastTouched.get(p.older.id) ?? "", lastTouched.get(p.newer.id) ?? ""].sort()[1]!;
+    return [p.older.id, p.newer.id].some((id) => {
+      const a = answers.get(id);
+      return a?.answer === "unsure" && a.created_at >= touched;
+    });
   };
-  return pairs.filter((p) => !snoozed(p.older.id) && !snoozed(p.newer.id));
+  return pairs.filter((p) => !snoozed(p));
 }
 
 function sessionFactIdOf(metadata: string | null): string | null {
@@ -298,7 +302,10 @@ export async function openConflictsFor(
     const marks = chunk.map(() => "?").join(",");
     rows.push(
       ...((await db
-        .prepare(`${PAIR_SELECT} AND (a.id IN (${marks}) OR b.id IN (${marks}))`)
+        // On the relation's own columns, which are indexed.
+        .prepare(
+          `${PAIR_SELECT} AND (r.fact_id IN (${marks}) OR r.related_fact_id IN (${marks}))`,
+        )
         .all(...chunk, ...chunk)) as PairRow[]),
     );
   }
@@ -330,7 +337,7 @@ export async function openConflictsFor(
       fact_id: other.id,
       content: other.content,
       recorded_in: recorded.get(other.id) ?? null,
-      said_on: other.created_at.slice(0, 10),
+      recorded_on: other.created_at.slice(0, 10),
       said_by: saidBy.get(other.id) ?? null,
       seen_with: seen,
     };

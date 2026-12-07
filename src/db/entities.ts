@@ -582,13 +582,15 @@ export async function upsertEntityEdge(
 ): Promise<void> {
   const now = new Date().toISOString();
 
+  // strength is qualified: in Postgres a bare column in DO UPDATE is
+  // ambiguous with the proposed row.
   await db.prepare(
     `INSERT INTO entity_edges
        (from_entity, to_entity, relationship, strength, metadata, created_at, last_accessed_at)
      VALUES (?, ?, ?, ?, NULL, ?, ?)
      ON CONFLICT (from_entity, to_entity, relationship)
      DO UPDATE SET
-       strength = strength + (1.0 - strength) * ?,
+       strength = entity_edges.strength + (1.0 - entity_edges.strength) * ?,
        last_accessed_at = ?`,
   ).run(
     fromEntity, toEntity, relationship,

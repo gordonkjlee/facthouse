@@ -40,7 +40,10 @@ const { hybridSearch } = await import("../../src/search/index.js");
 const { getTopicContext } = await import("../../src/search/entity.js");
 const { evidenceScore, assertAs, recomputeConfidence, ROUTE_PRIOR, DENIED_REPEAT_CAP, HEDGE_AT } =
   await import("../../src/intelligence/credence.js");
-const { CHECK_FACT_DESCRIPTION } = await import("../../src/tools/fact-manager.js");
+const { CHECK_FACT_DESCRIPTION, checkFactPayload } = await import(
+  "../../src/tools/fact-manager.js"
+);
+const { buildProfile } = await import("../../src/tools/resources.js");
 const { SUPERSESSION_BASES, PROVIDER_SUPERSESSION_BASES, isReplacementBasis } = await import(
   "../../src/types/data.js"
 );
@@ -219,7 +222,7 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(byId.get(a)!.conflict_with![0]!.fact_id).toBe(b);
       expect(byId.get(a)!.conflict_with![0]!.content).toBe("The user lives in Bristol");
       expect(byId.get(b)!.conflict_with![0]!.fact_id).toBe(a);
-      expect(byId.get(b)!.conflict_with![0]!.said_on).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(byId.get(b)!.conflict_with![0]!.recorded_on).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     });
 
     it("a confirmed side is no longer floored but still names the other", async () => {
@@ -279,9 +282,142 @@ function suite(name: string, open: () => Promise<Db>) {
       const a = await firmFact("The user lives in Bath");
       const b = await firmFact("The user lives in Bristol");
       await conflictBetween(a, b);
+      // One side answered: it is firm, and the result names the side still open.
+      const first = await checkFactPayload(
+        db,
+        await recordFactCheck(db, { factId: a, answer: "confirmed" }),
+      );
+      expect(first.assert_as).toBe("state");
+      expect((first.conflict_with as Array<{ fact_id: string }>)[0]!.fact_id).toBe(b);
+      // An unsure answer leaves the side flagged and floored.
+      const unsure = await checkFactPayload(
+        db,
+        await recordFactCheck(db, { factId: b, answer: "unsure" }),
+      );
+      expect(unsure.assert_as).toBe("hedge");
+      expect(unsure.conflict_with).toHaveLength(1);
+      // Both answered: nothing is left open.
+      const second = await checkFactPayload(
+        db,
+        await recordFactCheck(db, { factId: b, answer: "confirmed" }),
+      );
+      expect(second.conflict_with).toBeUndefined();
+      // A denied fact is retired: its result carries no conflict.
+      const c = await firmFact("Robin works from Leeds");
+      const d = await firmFact("Robin works from York");
+      await conflictBetween(c, d);
+      const denied = await checkFactPayload(
+        db,
+        await recordFactCheck(db, { factId: d, answer: "denied" }),
+      );
+      expect(denied.status).toBe("rejected");
+      expect(denied.conflict_with).toBeUndefined();
+      // The result is tool output: it names no CLI command.
+      expect(JSON.stringify([first, unsure, second, denied])).not.toMatch(/facthouse \w/);
+
       expect(CHECK_FACT_DESCRIPTION).toMatch(/conflict_with/);
       expect(CONFLICT_WITH_RULE).toMatch(/Do not raise it unprompted/);
-      expect(CONFLICT_WITH_RULE).not.toMatch(/facthouse \w/);
+      expect(CONFLICT_WITH_RULE).toMatch(/a side the user has not confirmed is at most hedge/);
+      expect(CONFLICT_WITH_RULE).toMatch(/recorded_on \(the day the store recorded it/);
+    });
+
+    it("says where each side was recorded and who said it", async () => {
+      const session = await createSession(db, { source_tool: "test", project: "C:/dev/payroll" });
+      const sf = await insertSessionFact(db, {
+        session_id: session.id,
+        content: "The user lives in Bath",
+        speaker_role: "user",
+        speaker: "Alex",
+      });
+      const source = await createSource(db, {
+        type: "session-fact",
+        metadata: { session_fact_id: sf!.id },
+      });
+      const bath = await insertFact(db, {
+        content: "The user lives in Bath",
+        domain: "profile",
+        source_type: "conversation",
+        session_id: session.id,
+        source_id: source.id,
+      });
+      const bristol = await firmFact("The user lives in Bristol");
+      await conflictBetween(bath.id, bristol);
+      const other = (await openConflictsFor(db, [bristol])).get(bristol)!.with[0]!;
+      expect(other.fact_id).toBe(bath.id);
+      expect(other.said_by).toBe("Alex");
+      expect(other.recorded_in).toBe("c-dev-payroll");
+      const mine = (await openConflictsFor(db, [bath.id])).get(bath.id)!.with[0]!;
+      expect(mine.said_by).toBeNull();
+      expect(mine.recorded_in).toBeNull();
+    });
+
+    it("leaves today's conflicts out of a read of a past instant", async () => {
+      const a = await firmFact("The user lives in Bath");
+      const b = await firmFact("The user lives in Bristol");
+      await conflictBetween(a, b);
+      const now = await hybridSearch(db, "lives");
+      expect(now.results[0]!.conflict_with).toHaveLength(1);
+      const past = await hybridSearch(db, "lives", {
+        asOfSystemTime: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect(past.results).toHaveLength(2);
+      for (const r of past.results) expect(r.conflict_with).toBeUndefined();
+    });
+
+    it("floors a conflicted fact in the key-facts profile and in topic context", async () => {
+      const a = await firmFact("Robin works from Leeds");
+      const b = await firmFact("Robin works from York");
+      const robin = await createEntity(db, { type: "person", name: "Robin" });
+      const acme = await createEntity(db, { type: "organisation", name: "Acme" });
+      await linkFactEntity(db, a, robin.id, "about");
+      await linkFactEntity(db, b, robin.id, "about");
+      expect(await buildProfile(db)).not.toMatch(/\(hedge; id /);
+      await conflictBetween(a, b);
+      const profile = await buildProfile(db);
+      expect(profile).toContain(`Robin works from Leeds (hedge; id ${a})`);
+      expect(profile).toContain(`Robin works from York (hedge; id ${b})`);
+
+      // Reached through a connected entity, the flag still travels.
+      const { upsertEntityEdge } = await import("../../src/db/entities.js");
+      await upsertEntityEdge(db, acme.id, robin.id, "employs");
+      const anchor = await firmFact("Acme is based in Leeds city centre");
+      await linkFactEntity(db, anchor, acme.id, "about");
+      const context = await getTopicContext(db, "Acme");
+      const connected = context.connected.flatMap((c) => c.facts);
+      const viaEdge = connected.find((f) => f.id === a);
+      expect(viaEdge).toBeDefined();
+      expect(viaEdge!.assert_as).toBe("hedge");
+      expect(viaEdge!.conflict_with![0]!.fact_id).toBe(b);
+    });
+
+    it("a denied repeat the provider says coexists is not an open conflict", async () => {
+      const denied = await relayedFact("Alex lives in Paris");
+      await recordFactCheck(db, { factId: denied, answer: "denied" });
+      const london = await relayedFact("Alex lives in London");
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Alex lives in Paris",
+        source_origin: "explicit",
+      });
+      const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+      const provider = {
+        ...base,
+        detectSupersession: async () => ({
+          existingFactId: london,
+          reason: "two homes",
+          basis: "coexists" as const,
+          source_quality: "heuristic" as const,
+        }),
+      };
+      await consolidate(db, provider, undefined, null, integrateOnly);
+      const repeat = (await db
+        .prepare(`SELECT id FROM facts WHERE status = 'active' AND content = 'Alex lives in Paris'`)
+        .get()) as { id: string };
+      expect(repeat).toBeDefined();
+      // The repeat still asks (its wording was denied); London is untouched.
+      expect(await openConflictPairs(db)).toHaveLength(0);
+      expect((await openConflictsFor(db, [london])).size).toBe(0);
     });
 
     it("shows what separates the two sides, with counts, as hints", async () => {
@@ -342,8 +478,9 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(lines[0]).toContain(`(id ${pairs[2]![1]})`);
       expect(lines[0]).toMatch(/" \(id [^)]+\) vs "/);
       expect(lines[1]).toContain("Leeds");
-      expect(lines[2]).toBe("- +1 more open thread");
-      expect(lines[3]).toBe(BRIEFING_CONFLICT_LEGEND);
+      // The legend sits with the lines it explains, before the overflow count.
+      expect(lines[2]).toBe(BRIEFING_CONFLICT_LEGEND);
+      expect(lines[3]).toBe("- +1 more open thread");
       expect(md.split(BRIEFING_CONFLICT_LEGEND)).toHaveLength(2);
       expect(BRIEFING_CONFLICT_LEGEND).toMatch(/Do not open with it/);
       for (const l of lines.slice(0, 2)) expect(l.length).toBeLessThanOrEqual(280);
@@ -362,11 +499,45 @@ function suite(name: string, open: () => Promise<Db>) {
       // Still open, and still flagged wherever the facts are read.
       expect(await openConflictPairs(db)).toHaveLength(1);
       expect((await openConflictsFor(db, [a])).get(a)!.floor).toBe(true);
-      // A later run records something new about one side: it is listed again.
+      // A later run records something new about the OTHER side: listed again.
+      const c = await firmFact("The user lives in Bristol, near the harbour");
+      await conflictBetween(b, c, "2099-01-01T00:00:00.000Z");
+      const again = await briefingConflictPairs(db);
+      expect(again.map((p) => [p.older.id, p.newer.id].sort())).toContainEqual([a, b].sort());
+    });
+
+    it("lists the pair again when something new is recorded about the unsure side", async () => {
+      const a = await firmFact("The user lives in Bath");
+      const b = await firmFact("The user lives in Bristol");
+      await conflictBetween(a, b, "2026-01-01T00:00:00.000Z");
+      await recordFactCheck(db, { factId: a, answer: "unsure" });
+      expect(await briefingConflictPairs(db)).toHaveLength(0);
       const c = await firmFact("The user lives in Bath, near the station");
       await conflictBetween(a, c, "2099-01-01T00:00:00.000Z");
       const again = await briefingConflictPairs(db);
       expect(again.map((p) => [p.older.id, p.newer.id].sort())).toContainEqual([a, b].sort());
+    });
+
+    it("never shows a conflict line without its legend, at any budget", async () => {
+      const a = await firmFact("The user lives in Bath and commutes to the Acme office by train");
+      const b = await firmFact("The user lives in Bristol and commutes to the Acme office by bike");
+      await conflictBetween(a, b);
+      let withConflict = 0;
+      let without = 0;
+      for (let tokens = 100; tokens <= 700; tokens += 10) {
+        const md = await buildBriefing(db, tokens);
+        const shown = md.includes('" (id ') && md.includes(") vs ");
+        if (shown) {
+          withConflict += 1;
+          expect(md).toContain(BRIEFING_CONFLICT_LEGEND);
+        } else {
+          without += 1;
+          expect(md).not.toContain(BRIEFING_CONFLICT_LEGEND);
+        }
+      }
+      // The sweep covers both sides of the boundary, or it proves nothing.
+      expect(withConflict).toBeGreaterThan(0);
+      expect(without).toBeGreaterThan(0);
     });
 
     it("flags both sides when a named subject is looked up", async () => {
@@ -852,6 +1023,36 @@ suite("fact checks (SQLite)", async () => {
 suite("fact checks (PGlite)", () => openPgliteDatabase());
 
 describe("schema 30: an open conflict no longer lowers a score", () => {
+  /** A fact a caller saved with a deliberate hedge of exactly 0.7. */
+  async function hedgedCapture(db: Db): Promise<{ factId: string; sessionFactId: string }> {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const sf = await insertSessionFact(db, {
+      session_id: session.id,
+      content: "The user might be vegetarian",
+      source_origin: "explicit",
+      confidence: 0.7,
+    });
+    const source = await createSource(db, {
+      type: "session-fact",
+      metadata: { session_fact_id: sf!.id },
+    });
+    const f = await insertFact(db, {
+      content: "The user might be vegetarian",
+      domain: "preferences",
+      source_type: "conversation",
+      session_id: session.id,
+      source_id: source.id,
+    });
+    await recomputeConfidence(db, [f.id]);
+    return { factId: f.id, sessionFactId: sf!.id };
+  }
+  async function given(db: Db, sessionFactId: string): Promise<number | null> {
+    const row = (await db
+      .prepare(`SELECT confidence FROM session_facts WHERE id = ?`)
+      .get(sessionFactId)) as { confidence: number | null };
+    return row.confidence === null ? null : Number(row.confidence);
+  }
+
   it("rescores a fact the old weight had lowered, with no model calls", async () => {
     const db = openDatabase(":memory:");
     await applySchema(db);
@@ -864,6 +1065,52 @@ describe("schema 30: an open conflict no longer lowers a score", () => {
     await pragmaWrite(db, "user_version = 29");
     await applySchema(db);
     expect((await getFact(db, f.id))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
+    await closeDatabase(db);
+  });
+
+  it("keeps a hedge a caller gave on purpose (SQLite)", async () => {
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    const { factId, sessionFactId } = await hedgedCapture(db);
+    const before = (await getFact(db, factId))!.confidence;
+    expect(before).toBeLessThanOrEqual(0.7);
+    await pragmaWrite(db, "user_version = 29");
+    await applySchema(db);
+    expect(await given(db, sessionFactId)).toBe(0.7);
+    expect((await getFact(db, factId))!.confidence).toBeCloseTo(before);
+    await closeDatabase(db);
+  });
+
+  it("keeps a hedge a caller gave on purpose (Postgres)", async () => {
+    const db = await openPgliteDatabase();
+    const { factId, sessionFactId } = await hedgedCapture(db);
+    const before = (await getFact(db, factId))!.confidence;
+    await db.prepare(`DELETE FROM schema_migrations`).run();
+    await db.prepare(`INSERT INTO schema_migrations (version) VALUES (29)`).run();
+    await applySchema(db);
+    expect(await given(db, sessionFactId)).toBe(0.7);
+    expect((await getFact(db, factId))!.confidence).toBeCloseTo(before);
+    await closeDatabase(db);
+  }, 60_000);
+
+  it("upgrades a store older than 28 that holds facts", async () => {
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    const { factId, sessionFactId } = await hedgedCapture(db);
+    const inflated = await insertFact(db, {
+      content: "Alex prefers terse replies",
+      domain: "preferences",
+      source_type: "conversation",
+      confidence: 1.0,
+    });
+    // As a store last opened before the user's answers existed.
+    await db.exec(`DROP TABLE fact_checks`);
+    await pragmaWrite(db, "user_version = 27");
+    await applySchema(db);
+    // Before 28 a stored 0.7 was the shipped default, not a hedge.
+    expect(await given(db, sessionFactId)).toBeNull();
+    expect((await getFact(db, factId))!.confidence).toBeGreaterThan(0.7);
+    expect((await getFact(db, inflated.id))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
     await closeDatabase(db);
   });
 

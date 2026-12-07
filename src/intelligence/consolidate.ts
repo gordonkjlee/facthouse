@@ -1145,7 +1145,10 @@ export async function consolidate(
           : proposedVerdict !== "different" ? true
           : isReplacementBasis(result.basis) ? true
           : NEGATION_WORDS.test(item.content);
-        const basis = repeatsDenial ? "uncertain" : result.basis;
+        // Only a held replacement is unsettled. A repeat the provider says
+        // coexists with the other fact is not in conflict with it; the
+        // repeat is already capped by the denial of its wording.
+        const basis = repeatsDenial && wouldAccept ? "uncertain" : result.basis;
         const accept = repeatsDenial ? false : wouldAccept;
         const related = candidates.find((c) => c.id === proposedId);
         const given = result.reason.trim() !== "" ? result.reason : "no reason returned";
@@ -1271,9 +1274,11 @@ export async function consolidate(
         if (supersededId && !(await isFactActive(db, supersededId))) {
           // Only an active fact can be superseded. Keep the new fact as an
           // independent one and say so, as for a supersede another candidate won.
-          // Another run replaced the target between this run's read and
-          // its write, so the provider never compared this fact with the
-          // replacement.
+          // The target was replaced between this run's read and its write.
+          // Whatever holds its place now was not the fact the provider was
+          // asked to replace, so the pair is recorded as unsettled: a hedge
+          // and one question cost less than two contradictory facts stated
+          // plainly.
           clashes.push({
             sessionFactId: item.sessionFactId,
             targetId: supersededId,

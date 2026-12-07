@@ -288,18 +288,23 @@ export async function composeBriefing(
     ...narrative.map((t) => `- ${clip(t, ITEM_MAX_CHARS)}`),
   ].slice(0, THREADS_MAX);
   if (threads.length) {
-    if (out.fits(`\n## Open threads\n\n${threads[0]!}`)) {
+    // A conflict line is never shown without its legend: the legend is what
+    // says not to open with it. If both do not fit, conflicts are left out.
+    const withConflicts =
+      conflictLines.length > 0 &&
+      out.fits(`\n## Open threads\n\n${threads[0]!}\n${BRIEFING_CONFLICT_LEGEND}`);
+    const lines = withConflicts ? threads : threads.slice(conflictLines.length);
+    if (lines.length && out.fits(`\n## Open threads\n\n${lines[0]!}`)) {
       out.add("\n## Open threads\n");
+      const legendRoom = withConflicts ? BRIEFING_CONFLICT_LEGEND.length + 1 : 0;
       let n = 0;
-      let conflictsShown = 0;
-      for (const t of threads) {
-        if (!out.add(t)) break;
+      for (const t of lines) {
+        if (!out.fits(`${t}${" ".repeat(legendRoom)}`) || !out.add(t)) break;
         n += 1;
-        if (n <= conflictLines.length) conflictsShown += 1;
       }
+      if (withConflicts) out.add(BRIEFING_CONFLICT_LEGEND);
       const more = allThreads - n;
       if (more > 0) out.add(`- +${more} more open ${more === 1 ? "thread" : "threads"}`);
-      if (conflictsShown > 0) out.add(BRIEFING_CONFLICT_LEGEND);
     }
   }
 

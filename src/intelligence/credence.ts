@@ -448,19 +448,26 @@ export async function recomputeConfidence(db: Db, factIds: Iterable<string>): Pr
 const LEGACY_CAPTURE_DEFAULT = 0.7;
 
 /**
+ * Explicit captures from before schema 28 stored the shipped default when
+ * the caller gave none; clear those so they are not read as a hedge. Only
+ * for a store that predates schema 28: since then a stored 0.7 is a value
+ * the caller gave, and clearing it would turn a deliberate hedge into none.
+ */
+export async function clearLegacyCaptureDefault(db: Db): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE session_facts SET confidence = NULL
+       WHERE source_origin = 'explicit' AND confidence = ?`,
+    )
+    .run(LEGACY_CAPTURE_DEFAULT);
+}
+
+/**
  * Recompute every fact in the store, in one transaction. Used once when a
- * store upgrades. Explicit captures from before this rule stored the shipped
- * default when the caller gave none; those are cleared first so they are not
- * read as a hedge.
+ * store upgrades to a schema that changes the rule. Changes no evidence.
  */
 export async function recomputeAllConfidence(db: Db): Promise<number> {
   return withTransaction(db, async () => {
-    await db
-      .prepare(
-        `UPDATE session_facts SET confidence = NULL
-         WHERE source_origin = 'explicit' AND confidence = ?`,
-      )
-      .run(LEGACY_CAPTURE_DEFAULT);
     const rows = (await db.prepare(`SELECT id FROM facts`).all()) as Array<{ id: string }>;
     await recomputeConfidence(
       db,

@@ -15,13 +15,14 @@ export const ASSERT_AS_RULE =
  */
 export const CONFLICT_WITH_RULE =
   `conflict_with means the store holds this fact and another side by side ` +
-  `and does not know which applies; neither is above hedge until the user ` +
-  `settles it. Do not raise it unprompted. When you are about to rely on ` +
-  `either, ask the user once which holds, or whether both do, then report ` +
-  `each answer with check_fact. recorded_in, said_on, said_by and seen_with ` +
-  `(things mentioned around the other fact and not around this one, with ` +
-  `how many facts mention each) are hints about what separates the two, ` +
-  `not findings.`;
+  `and does not know which applies; a side the user has not confirmed is ` +
+  `at most hedge until the pair is settled. Do not raise it unprompted. ` +
+  `When you are about to rely on either, ask the user once which holds, or ` +
+  `whether both do, then report each answer with check_fact. recorded_in, ` +
+  `recorded_on (the day the store recorded it, not the day it was said), ` +
+  `said_by and seen_with (things mentioned in the other fact's conversation ` +
+  `and not in this one's, with how many facts from that conversation ` +
+  `mention each) are hints about what separates the two, not findings.`;
 
 /** The briefing's one-line key for its conflict lines: the same rule, short. */
 export const BRIEFING_CONFLICT_LEGEND =

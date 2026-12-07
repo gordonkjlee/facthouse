@@ -341,7 +341,9 @@ export function registerReadTools(
       `\`checks\` counts the user's latest answer per fact through check_fact ` +
       `(confirmed, denied), plus supersessions the provider recorded as ` +
       `corrections (its reading of a replacement, not the user's answer); ` +
-      `\`facts.rejected\` counts facts the user denied. Each appears only when ` +
+      `\`facts.rejected\` counts facts the user denied. \`open_conflicts\` ` +
+      `counts pairs of current facts held side by side that await the user's ` +
+      `answer; do not raise them unprompted. Each appears only when ` +
       `non-zero.\n\n` +
       `\`briefing\` is the session-start briefing's estimated size against its ` +
       `budget (max_tokens; 0 means it is off), and how many facts it shows ` +

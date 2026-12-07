@@ -4,7 +4,7 @@
  * get_session_context (retrieves facts captured in the current session).
  */
 
-import { CHECK_ANSWERS, recordFactCheck } from "../db/fact-checks.js";
+import { CHECK_ANSWERS, recordFactCheck, type FactCheckResult } from "../db/fact-checks.js";
 import { assertAs } from "../intelligence/credence.js";
 import { openConflictsFor } from "../db/open-conflicts.js";
 import type { Db } from "../db/connection.js";
@@ -123,13 +123,38 @@ export const CHECK_FACT_DESCRIPTION =
   `with it. A fact that was right but has changed (they moved, changed job, ` +
   `renamed something) is not denied: call capture_fact with the new version ` +
   `and the old one is superseded with its history. unsure records the answer ` +
-  `and changes nothing. Report each check once.
+  `and leaves the fact stored; a fact in a conflict stays flagged. Report ` +
+  `each check once.
 
 ` +
   `For a fact that carries conflict_with, report each side the user answers ` +
   `for: confirmed for a side that holds, denied for one that was never right, ` +
   `confirmed for both when the user says both hold. The result repeats ` +
   `conflict_with while the other side still needs an answer.`;
+
+/**
+ * What check_fact returns: the fact after the answer, and, while it is still
+ * in an open conflict, the other side, so the caller knows whether that one
+ * still needs asking.
+ */
+export async function checkFactPayload(
+  db: Db,
+  result: FactCheckResult,
+): Promise<Record<string, unknown>> {
+  const conflict =
+    result.fact.status === "active"
+      ? (await openConflictsFor(db, [result.fact.id])).get(result.fact.id)
+      : undefined;
+  return {
+    fact_id: result.fact.id,
+    answer: result.answer,
+    retired: result.retired,
+    status: result.fact.status,
+    confidence: result.fact.confidence,
+    assert_as: assertAs(result.fact.confidence, conflict?.floor ?? false),
+    ...(conflict ? { conflict_with: conflict.with } : {}),
+  };
+}
 
 export function createFactManager(
   db: Db,
@@ -412,26 +437,9 @@ export function createFactManager(
               sessionId: sessionManager.getActiveSession()?.id ?? null,
               retireSystemTime: serverConfig?.temporal?.mode === "bitemporal",
             });
-            // What is still open after this answer, so the caller knows
-            // whether the other side still needs asking.
-            const conflict =
-              result.fact.status === "active"
-                ? (await openConflictsFor(db, [result.fact.id])).get(result.fact.id)
-                : undefined;
             return {
               content: [
-                {
-                  type: "text" as const,
-                  text: JSON.stringify({
-                    fact_id: result.fact.id,
-                    answer: result.answer,
-                    retired: result.retired,
-                    status: result.fact.status,
-                    confidence: result.fact.confidence,
-                    assert_as: assertAs(result.fact.confidence, conflict?.floor ?? false),
-                    ...(conflict ? { conflict_with: conflict.with } : {}),
-                  }),
-                },
+                { type: "text" as const, text: JSON.stringify(await checkFactPayload(db, result)) },
               ],
             };
           } catch (err: unknown) {
