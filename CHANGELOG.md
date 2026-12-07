@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.0](https://github.com/gordonkjlee/facthouse/compare/v0.44.1...v0.45.0) (2026-12-07)
+
+
+### Features
+
+* **intelligence:** open conflicts are stored state, flagged on both sides ([#372](https://github.com/gordonkjlee/facthouse/issues/372)) ([e13ff96](https://github.com/gordonkjlee/facthouse/commit/e13ff9634917ba71f0e6b450738afa04851bffe1))
+
 ## [0.44.1](https://github.com/gordonkjlee/facthouse/compare/v0.44.0...v0.44.1) (2026-12-06)
 
 
