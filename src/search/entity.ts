@@ -16,6 +16,7 @@ import { getFactsByEntity } from "../db/facts.js";
 import { hybridSearch } from "./index.js";
 import { decisionsByFactId, type FactDecisionView } from "../db/fact-relations.js";
 import { assertAs } from "../intelligence/credence.js";
+import { openConflictsFor, type ConflictWith } from "../db/open-conflicts.js";
 import type { AssertAs } from "../types/data.js";
 
 /** A fact as the named-subject tools return it: decisions and how to use it. */
@@ -79,7 +80,7 @@ export interface TopicContext {
   connected: Array<{
     entity_name: string;
     relationship: string;
-    facts: Array<EntityFact & { assert_as: AssertAs }>;
+    facts: Array<EntityFact & { assert_as: AssertAs; conflict_with?: ConflictWith[] }>;
   }>;
 }
 
@@ -141,7 +142,7 @@ export async function getTopicContext(
       connected.push({
         entity_name: nameMap.get(connectedEntityId) ?? connectedEntityId,
         relationship: edge.relationship,
-        facts: facts.map((fact) => ({ ...fact, assert_as: assertAs(fact.confidence) })),
+        facts: await withConflicts(db, facts),
       });
     }
   }
@@ -200,16 +201,36 @@ async function packNamedSubject(
 async function withDecisions<T extends { id: string; confidence: number }>(
   db: Db,
   facts: T[],
-): Promise<Array<T & { relations: FactDecisionView[]; assert_as: AssertAs }>> {
+): Promise<
+  Array<T & { relations: FactDecisionView[]; assert_as: AssertAs; conflict_with?: ConflictWith[] }>
+> {
   const byFact = await decisionsByFactId(
     db,
     facts.map((fact) => fact.id),
   );
-  return facts.map((fact) => ({
+  return (await withConflicts(db, facts)).map((fact) => ({
     ...fact,
     relations: byFact.get(fact.id) ?? [],
-    assert_as: assertAs(fact.confidence),
   }));
+}
+
+/** How a client should use each fact, and any open conflict it is in. */
+async function withConflicts<T extends { id: string; confidence: number }>(
+  db: Db,
+  facts: T[],
+): Promise<Array<T & { assert_as: AssertAs; conflict_with?: ConflictWith[] }>> {
+  const conflicts = await openConflictsFor(
+    db,
+    facts.map((fact) => fact.id),
+  );
+  return facts.map((fact) => {
+    const conflict = conflicts.get(fact.id);
+    return {
+      ...fact,
+      assert_as: assertAs(fact.confidence, conflict?.floor ?? false),
+      ...(conflict ? { conflict_with: conflict.with } : {}),
+    };
+  });
 }
 
 function pickPrimaryEntity(

@@ -56,9 +56,9 @@ export type ClaimRoute = keyof typeof ROUTE_PRIOR;
  * conversation, then the user restating a claim someone else made, then a
  * different person in the same thread, then the same speaker in another
  * project, then a bare "yes". Echoes, repetition and paraphrase add nothing
- * (hearing it again is not new evidence). An unsettled supersession
- * (disputed) subtracts while both facts are current and the user has not
- * confirmed this one.
+ * (hearing it again is not new evidence). An open conflict with another
+ * fact is not evidence about either: it never changes the score, it floors
+ * how the fact is used (`assertAs`).
  */
 export const EVIDENCE_WEIGHT = {
   local_observation: 1.5,
@@ -69,8 +69,6 @@ export const EVIDENCE_WEIGHT = {
   other_person_same_thread: 0.4,
   same_speaker_other_project: 0.25,
   assent: 0.2,
-  /** A supersession was proposed and the provider could not settle it. */
-  disputed: -0.3,
 } as const;
 export type EvidenceKind = keyof typeof EVIDENCE_WEIGHT;
 
@@ -127,10 +125,14 @@ export function evidenceScore(input: CredenceInput): number {
   return Math.round(score * 1000) / 1000;
 }
 
-/** How a client should use a fact with this score. */
-export function assertAs(score: number | null | undefined): AssertAs {
+/**
+ * How a client should use a fact with this score. `openConflict` is true
+ * when the fact is in an open conflict the user has not settled for it
+ * (open-conflicts.ts): it is then at most "hedge", whatever its score.
+ */
+export function assertAs(score: number | null | undefined, openConflict = false): AssertAs {
   const s = score ?? 0;
-  if (s >= STATE_AT) return "state";
+  if (s >= STATE_AT) return openConflict ? "hedge" : "state";
   if (s >= HEDGE_AT) return "hedge";
   return "ask";
 }
@@ -365,12 +367,6 @@ export async function credenceInputFor(
     evidence.add("user_confirmed");
   }
 
-  // Open only while both facts are still current, and settled by the user
-  // confirming this one.
-  if (!evidence.has("user_confirmed") && (await disputePartners(db, [factId])).length > 0) {
-    evidence.add("disputed");
-  }
-
   return { route, given: givenValue(sf), evidence, deniedBefore };
 }
 
@@ -428,57 +424,6 @@ export async function recomputeDeniedRepeats(db: Db): Promise<void> {
     db,
     rows.filter((r) => denied.has(normaliseForDedup(r.content))).map((r) => r.id),
   );
-}
-
-/**
- * Current facts that share an unsettled supersession (kept alongside,
- * basis uncertain) with any of these, both sides still current. When one
- * side is retired or superseded, the other's dispute ends: recompute these.
- */
-export async function disputePartners(db: Db, factIds: string[]): Promise<string[]> {
-  const out = new Set<string>();
-  for (const id of factIds) {
-    const rows = (await db
-      .prepare(
-        `SELECT CASE WHEN r.fact_id = ? THEN r.related_fact_id ELSE r.fact_id END AS other
-         FROM fact_relations r
-         JOIN facts a ON a.id = r.fact_id
-         JOIN facts b ON b.id = r.related_fact_id
-         WHERE r.kind = 'kept_alongside' AND r.basis = 'uncertain'
-           AND (r.fact_id = ? OR r.related_fact_id = ?)
-           AND a.status = 'active' AND a.is_latest = 1
-           AND b.status = 'active' AND b.is_latest = 1`,
-      )
-      .all(id, id, id)) as Array<{ other: string }>;
-    for (const r of rows) out.add(r.other);
-  }
-  return [...out];
-}
-
-/** Every fact an unsettled supersession ever paired with these (current or not). */
-async function anyDisputePartners(db: Db, factIds: string[]): Promise<string[]> {
-  const out = new Set<string>();
-  for (const id of factIds) {
-    const rows = (await db
-      .prepare(
-        `SELECT CASE WHEN fact_id = ? THEN related_fact_id ELSE fact_id END AS other
-         FROM fact_relations
-         WHERE kind = 'kept_alongside' AND basis = 'uncertain'
-           AND (fact_id = ? OR related_fact_id = ?)`,
-      )
-      .all(id, id, id)) as Array<{ other: string | null }>;
-    for (const r of rows) if (r.other) out.add(r.other);
-  }
-  return [...out];
-}
-
-/**
- * After facts are retired or superseded: rescore the facts they were in an
- * unsettled dispute with, whose dispute has now ended.
- */
-export async function recomputeAfterRetire(db: Db, retiredIds: string[]): Promise<void> {
-  if (retiredIds.length === 0) return;
-  await recomputeConfidence(db, await anyDisputePartners(db, retiredIds));
 }
 
 /** Recompute and store the score for these facts. Idempotent. */

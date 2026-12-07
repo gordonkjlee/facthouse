@@ -6,6 +6,7 @@
 
 import { CHECK_ANSWERS, recordFactCheck } from "../db/fact-checks.js";
 import { assertAs } from "../intelligence/credence.js";
+import { openConflictsFor } from "../db/open-conflicts.js";
 import type { Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -122,7 +123,13 @@ export const CHECK_FACT_DESCRIPTION =
   `with it. A fact that was right but has changed (they moved, changed job, ` +
   `renamed something) is not denied: call capture_fact with the new version ` +
   `and the old one is superseded with its history. unsure records the answer ` +
-  `and changes nothing. Report each check once.`;
+  `and changes nothing. Report each check once.
+
+` +
+  `For a fact that carries conflict_with, report each side the user answers ` +
+  `for: confirmed for a side that holds, denied for one that was never right, ` +
+  `confirmed for both when the user says both hold. The result repeats ` +
+  `conflict_with while the other side still needs an answer.`;
 
 export function createFactManager(
   db: Db,
@@ -405,6 +412,12 @@ export function createFactManager(
               sessionId: sessionManager.getActiveSession()?.id ?? null,
               retireSystemTime: serverConfig?.temporal?.mode === "bitemporal",
             });
+            // What is still open after this answer, so the caller knows
+            // whether the other side still needs asking.
+            const conflict =
+              result.fact.status === "active"
+                ? (await openConflictsFor(db, [result.fact.id])).get(result.fact.id)
+                : undefined;
             return {
               content: [
                 {
@@ -415,7 +428,8 @@ export function createFactManager(
                     retired: result.retired,
                     status: result.fact.status,
                     confidence: result.fact.confidence,
-                    assert_as: assertAs(result.fact.confidence),
+                    assert_as: assertAs(result.fact.confidence, conflict?.floor ?? false),
+                    ...(conflict ? { conflict_with: conflict.with } : {}),
                   }),
                 },
               ],

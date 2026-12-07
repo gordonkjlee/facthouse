@@ -69,8 +69,9 @@ export async function applyPostgresSchema(db: Db): Promise<void> {
       UPDATE consolidation_lock SET heartbeat_at = started_at WHERE heartbeat_at IS NULL;
     `);
   }
-  if (version > 0 && version < 28) {
-    // Confidence is derived from evidence: score existing facts once.
+  if (version > 0 && version < 30) {
+    // 28: confidence is derived from evidence. 30: an open conflict no
+    // longer lowers a score. Either way, score existing facts once.
     await recomputeAllConfidence(db);
   }
   await db

@@ -112,6 +112,9 @@ export async function applySchema(db: Db): Promise<void> {
   if (version < 29) {
     await applyV29(db);
   }
+  if (version < 30) {
+    await applyV30(db, version);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1181,4 +1184,27 @@ async function applyV29(db: Db): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_fact_checks_fact ON fact_checks(fact_id, created_at);
   `);
   await pragmaWrite(db, "user_version = 29");
+}
+
+/**
+ * v30: an open conflict between two facts no longer lowers either score; it
+ * floors how the fact is used instead. No table changes; an existing store's
+ * facts are scored once without that weight. No model calls.
+ */
+async function applyV30(db: Db, from: number): Promise<void> {
+  const needed = [
+    "facts",
+    "session_facts",
+    "sources",
+    "fact_relations",
+    "session_fact_sources",
+    "fact_checks",
+  ];
+  const present = (await db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${needed.map(() => "?").join(",")})`,
+    )
+    .all(...needed)) as Array<{ name: string }>;
+  if (from > 0 && present.length === needed.length) await recomputeAllConfidence(db);
+  await pragmaWrite(db, "user_version = 30");
 }
