@@ -18,7 +18,7 @@ const { createSession, insertEvent } = await import("../../src/db/sessions.js");
 const { insertSessionFact, linkFactSource } = await import("../../src/db/session-facts.js");
 const { insertFact, getFact } = await import("../../src/db/facts.js");
 const { createSource } = await import("../../src/db/sources.js");
-const { insertFactRelation } = await import("../../src/db/fact-relations.js");
+const { insertFactRelation, lastHeardByFactId } = await import("../../src/db/fact-relations.js");
 const {
   recordFactCheck,
   checkCounts,
@@ -53,6 +53,7 @@ const { buildProfile } = await import("../../src/tools/resources.js");
 const { SUPERSESSION_BASES, PROVIDER_SUPERSESSION_BASES, isReplacementBasis } = await import(
   "../../src/types/data.js"
 );
+const { SUPERSESSION_CONTEXT_INSTRUCTION } = await import("../../src/intelligence/supersession.js");
 const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
 
 const integrateOnly = { copy: false, extract: false, integrate: true } as const;
@@ -65,6 +66,17 @@ describe("supersession bases", () => {
     expect(SUPERSESSION_BASES).toContain("update");
     for (const b of ["update", "correction", "change"] as const) expect(isReplacementBasis(b)).toBe(true);
     for (const b of ["coexists", "uncertain"] as const) expect(isReplacementBasis(b)).toBe(false);
+  });
+
+  it("tells the judge a dated event is history, replaced by no later event", () => {
+    expect(SUPERSESSION_CONTEXT_INSTRUCTION).toMatch(
+      /A dated event \([^)]*\) stays true as history: a later event of the same kind does not replace it\./,
+    );
+    expect(SUPERSESSION_CONTEXT_INSTRUCTION).toMatch(
+      /A later event may replace a current state \([^)]*\), never the earlier dated event itself\./,
+    );
+    // The existing guidance on states is still there.
+    expect(SUPERSESSION_CONTEXT_INSTRUCTION).toMatch(/a state that cannot hold twice/);
   });
 
   it("tells the client when to report a check and what a denial does", () => {
@@ -578,6 +590,138 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(byId.get(a)!.assert_as).toBe("hedge");
       expect(byId.get(a)!.conflict_with![0]!.fact_id).toBe(b);
       expect(byId.get(b)!.conflict_with![0]!.fact_id).toBe(a);
+    });
+
+    describe("recency follows when the store last heard a fact", () => {
+      const DAY = 24 * 60 * 60 * 1000;
+      const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
+      async function recorded(content: string, daysAgo: number, validFrom?: string): Promise<string> {
+        const id = await firmFact(content);
+        await db
+          .prepare(`UPDATE facts SET created_at = ?, valid_from = ? WHERE id = ?`)
+          .run(ago(daysAgo), validFrom ?? null, id);
+        return id;
+      }
+      async function saidAgain(
+        factId: string,
+        at: string,
+        by?: "user" | "assistant" | "tool",
+      ): Promise<void> {
+        const session = await createSession(db, { source_tool: "test", project: null });
+        const candidate = await insertSessionFact(db, {
+          session_id: session.id,
+          content: `again ${factId} ${at} ${by ?? ""}`,
+          ...(by ? { speaker_role: by } : {}),
+        });
+        const row = await insertFactRelation(db, {
+          consolidationId: "run-1",
+          factId,
+          relatedFactId: null,
+          sessionFactId: candidate!.id,
+          kind: "corroborated_by",
+          contextVerdict: "different",
+          factProject: null,
+          candidateProject: null,
+          basis: null,
+          reason: "said again",
+          decidedBy: null,
+        });
+        await db.prepare(`UPDATE fact_relations SET created_at = ? WHERE id = ?`).run(at, row.id);
+      }
+      const order = async (query: string) =>
+        (await hybridSearch(db, query)).results.map((r) => r.fact.id);
+
+      it("a long-standing truth learned today is as fresh as anything learned today", async () => {
+        // With the clock on valid_from the fresh fact loses in either keyword
+        // order: it gets no boost, and the 60-day-old one still gets a little.
+        const born = await recorded("Alex was born in Leeds in 1980", 0, "1980-05-03T00:00:00.000Z");
+        const older = await recorded("Alex was seen in Leeds", 60);
+        expect((await order("Leeds"))[0]).toBe(born);
+        const since = await recorded("Robin has worked at Acme since 2019", 0, "2019-01-01T00:00:00.000Z");
+        const stale = await recorded("Robin has visited Acme", 60);
+        expect((await order("Acme"))[0]).toBe(since);
+        expect([older, stale]).toHaveLength(2);
+      });
+
+      it("a fact said again recently outranks one not heard since, whichever was stored first", async () => {
+        const a1 = await recorded("Alex cycles to the office in York", 90);
+        const a2 = await recorded("Alex drives to the office in York", 90);
+        await saidAgain(a1, ago(0));
+        expect((await order("York"))[0]).toBe(a1);
+        const b1 = await recorded("Robin cycles to the depot in Hull", 90);
+        const b2 = await recorded("Robin drives to the depot in Hull", 90);
+        await saidAgain(b2, ago(0));
+        expect((await order("Hull"))[0]).toBe(b2);
+        expect([a2, b1]).toHaveLength(2);
+      });
+
+      it("a fact the user confirmed recently outranks one not heard since", async () => {
+        const c1 = await recorded("Alex keeps a boat in Poole", 90);
+        const c2 = await recorded("Alex keeps a bike in Poole", 90);
+        await recordFactCheck(db, { factId: c2, answer: "confirmed" });
+        expect((await order("Poole"))[0]).toBe(c2);
+        const d1 = await recorded("Robin keeps a boat in Deal", 90);
+        const d2 = await recorded("Robin keeps a bike in Deal", 90);
+        await recordFactCheck(db, { factId: d1, answer: "confirmed" });
+        expect((await order("Deal"))[0]).toBe(d1);
+        expect([c1, d2]).toHaveLength(2);
+      });
+
+      it("reports the latest of saying again and confirming, and nothing for a fact heard once", async () => {
+        const once = await recorded("Alex owns a kayak", 30);
+        const twice = await recorded("Alex owns a canoe", 30);
+        await saidAgain(twice, ago(20));
+        await saidAgain(twice, ago(10));
+        // Being held alongside a conflicting fact is not hearing it again.
+        const rival = await recorded("Alex owns a punt", 30);
+        await conflictBetween(rival, once);
+        const heard = await lastHeardByFactId(db, [once, twice]);
+        expect(heard.has(once)).toBe(false);
+        expect(new Date(heard.get(twice)!).getTime()).toBeLessThan(Date.now() - 9 * DAY);
+        expect(new Date(heard.get(twice)!).getTime()).toBeGreaterThan(Date.now() - 11 * DAY);
+
+        const checked = await recordFactCheck(db, { factId: twice, answer: "confirmed" });
+        expect(checked.retired).toBe(false);
+        const after = await lastHeardByFactId(db, [once, twice]);
+        expect(new Date(after.get(twice)!).getTime()).toBeGreaterThan(Date.now() - DAY);
+        // A denial or an "unsure" is not hearing the fact again.
+        await recordFactCheck(db, { factId: once, answer: "unsure" });
+        expect((await lastHeardByFactId(db, [once])).has(once)).toBe(false);
+      });
+
+      it("the assistant or a tool repeating a fact is not the store hearing it again", async () => {
+        const echoed = await recorded("Alex owns a skiff", 90);
+        await saidAgain(echoed, ago(0), "assistant");
+        await saidAgain(echoed, ago(0), "tool");
+        expect((await lastHeardByFactId(db, [echoed])).has(echoed)).toBe(false);
+        // The user saying it again does count, and an echo after it changes nothing.
+        await saidAgain(echoed, ago(10), "user");
+        await saidAgain(echoed, ago(1), "assistant");
+        const heard = (await lastHeardByFactId(db, [echoed])).get(echoed)!;
+        expect(new Date(heard).getTime()).toBeLessThan(Date.now() - 9 * DAY);
+        expect(new Date(heard).getTime()).toBeGreaterThan(Date.now() - 11 * DAY);
+
+        // In ranking: an echoed fact does not overtake one the user repeated.
+        const e1 = await recorded("Robin rows a scull in Ely", 90);
+        const e2 = await recorded("Robin rows a shell in Ely", 90);
+        await saidAgain(e1, ago(0), "assistant");
+        await saidAgain(e2, ago(0), "user");
+        expect((await order("Ely"))[0]).toBe(e2);
+        const f1 = await recorded("Alex rows a scull in Eton", 90);
+        const f2 = await recorded("Alex rows a shell in Eton", 90);
+        await saidAgain(f1, ago(0), "user");
+        await saidAgain(f2, ago(0), "assistant");
+        expect((await order("Eton"))[0]).toBe(f1);
+      });
+
+      it("a read of a past instant ignores what was heard after it", async () => {
+        const f = await recorded("Alex owns a dinghy", 30);
+        await saidAgain(f, ago(20));
+        await saidAgain(f, ago(5));
+        const then = await lastHeardByFactId(db, [f], ago(10));
+        expect(new Date(then.get(f)!).getTime()).toBeLessThan(Date.now() - 19 * DAY);
+        expect((await lastHeardByFactId(db, [f], ago(25))).has(f)).toBe(false);
+      });
     });
 
     describe("a fact that holds only in a stated situation", () => {
