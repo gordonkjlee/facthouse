@@ -182,12 +182,16 @@ export async function recordFactCheck(
            WHERE fact_id = ? AND applies_when IS NOT NULL LIMIT 1`,
         )
         .get(input.factId)) as { hit: number } | undefined;
-      // Already cleared (a condition is only ever dropped by clearing it):
-      // the same report again records nothing new.
-      if (had) return { fact: current, answer: input.answer, retired: false, applies_when: null };
-      throw new FactCheckInputError(
-        `Fact '${input.factId}' carries no condition, so there is none to drop. Nothing was recorded. If the user confirmed it, send confirmed.`,
-      );
+      if (!had) {
+        throw new FactCheckInputError(
+          `Fact '${input.factId}' carries no condition, so there is none to drop. Nothing was recorded. If the user confirmed it, send confirmed.`,
+        );
+      }
+      // Dropped already and still confirmed: the same report again records
+      // nothing new. After an unsure it is a fresh answer and is recorded.
+      if (previous?.answer === "confirmed") {
+        return { fact: current, answer: input.answer, retired: false, applies_when: null };
+      }
     }
     // A condition stays on the fact through a later plain answer: "yes,
     // that's right" to a fact shown with its situation confirms it in that
