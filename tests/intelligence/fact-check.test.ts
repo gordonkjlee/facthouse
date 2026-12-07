@@ -19,15 +19,21 @@ const { insertSessionFact, linkFactSource } = await import("../../src/db/session
 const { insertFact, getFact } = await import("../../src/db/facts.js");
 const { createSource } = await import("../../src/db/sources.js");
 const { insertFactRelation } = await import("../../src/db/fact-relations.js");
-const { recordFactCheck, checkCounts, FactNotCheckableError } = await import(
-  "../../src/db/fact-checks.js"
-);
+const {
+  recordFactCheck,
+  checkCounts,
+  conditionsFor,
+  withCondition,
+  FactNotCheckableError,
+  FactCheckInputError,
+  CONDITION_MAX_CHARS,
+} = await import("../../src/db/fact-checks.js");
 const { getStats } = await import("../../src/db/stats.js");
 const { openConflictsFor, openConflictPairs, briefingConflictPairs, currentHeadOf } = await import(
   "../../src/db/open-conflicts.js"
 );
 const { buildBriefing } = await import("../../src/tools/resources.js");
-const { BRIEFING_CONFLICT_LEGEND, CONFLICT_WITH_RULE } = await import(
+const { BRIEFING_CONFLICT_LEGEND, CONFLICT_WITH_RULE, APPLIES_WHEN_RULE } = await import(
   "../../src/tools/assert-rule.js"
 );
 const { pragmaWrite } = await import("../../src/db/connection.js");
@@ -572,6 +578,253 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(byId.get(a)!.assert_as).toBe("hedge");
       expect(byId.get(a)!.conflict_with![0]!.fact_id).toBe(b);
       expect(byId.get(b)!.conflict_with![0]!.fact_id).toBe(a);
+    });
+
+    describe("a fact that holds only in a stated situation", () => {
+      const TAX = "for tax purposes";
+      async function bathAndBristol(): Promise<{ bath: string; bristol: string }> {
+        const bath = await firmFact("The user lives in Bath");
+        const bristol = await firmFact("The user lives in Bristol");
+        await conflictBetween(bath, bristol);
+        return { bath, bristol };
+      }
+      async function answers(): Promise<number> {
+        const row = (await db.prepare(`SELECT COUNT(*) AS n FROM fact_checks`).get()) as {
+          n: number | string;
+        };
+        return Number(row.n);
+      }
+
+      it("keeps the fact as it is, shows the condition on every read, and settles the pair", async () => {
+        const { bath, bristol } = await bathAndBristol();
+        const before = (await getFact(db, bristol))!.confidence;
+        const result = await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+        expect(result.answer).toBe("conditional");
+        expect(result.applies_when).toBe(TAX);
+        expect(result.retired).toBe(false);
+
+        // The stored fact is untouched: no new fact, nothing replaced.
+        const row = (await getFact(db, bath))!;
+        expect(row.content).toBe("The user lives in Bath");
+        expect(row.status).toBe("active");
+        const total = (await db.prepare(`SELECT COUNT(*) AS n FROM facts`).get()) as { n: number };
+        expect(Number(total.n)).toBe(2);
+
+        const found = new Map((await hybridSearch(db, "lives")).results.map((r) => [r.fact.id, r]));
+        expect(found.get(bath)!.fact.content).toBe("The user lives in Bath (applies: for tax purposes)");
+        expect(found.get(bath)!.applies_when).toBe(TAX);
+        expect(found.get(bath)!.assert_as).toBe("state");
+        expect(found.get(bath)!.conflict_with).toBeUndefined();
+        // The other side is no longer in conflict, and gained no confirmation.
+        expect(found.get(bristol)!.conflict_with).toBeUndefined();
+        expect(found.get(bristol)!.applies_when).toBeUndefined();
+        expect(found.get(bristol)!.fact.content).toBe("The user lives in Bristol");
+        expect((await getFact(db, bristol))!.confidence).toBeCloseTo(before);
+        expect(await openConflictPairs(db)).toHaveLength(0);
+        expect((await getStats(db)).open_conflicts).toBeUndefined();
+
+        const payload = await checkFactPayload(db, result);
+        expect(payload.applies_when).toBe(TAX);
+        expect(payload.content).toBe("The user lives in Bath (applies: for tax purposes)");
+        expect(payload.conflict_with).toBeUndefined();
+        expect(payload.assert_as).toBe("state");
+      });
+
+      it("takes a condition for the other side too, after the pair has closed", async () => {
+        const { bath, bristol } = await bathAndBristol();
+        await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+        const second = await recordFactCheck(db, {
+          factId: bristol,
+          answer: "conditional",
+          when: "where the user actually lives",
+        });
+        expect(second.applies_when).toBe("where the user actually lives");
+        const conditions = await conditionsFor(db, [bath, bristol]);
+        expect(conditions.get(bath)).toBe(TAX);
+        expect(conditions.get(bristol)).toBe("where the user actually lives");
+      });
+
+      it("hearing the plain wording again changes nothing", async () => {
+        const { bath } = await bathAndBristol();
+        await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+        const session = await createSession(db, { source_tool: "test", project: null });
+        await insertSessionFact(db, {
+          session_id: session.id,
+          content: "The user lives in Bath",
+          source_origin: "explicit",
+        });
+        await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY), undefined, null, integrateOnly);
+        const rows = (await db
+          .prepare(`SELECT id, status FROM facts WHERE content = 'The user lives in Bath'`)
+          .all()) as Array<{ id: string; status: string }>;
+        expect(rows).toEqual([{ id: bath, status: "active" }]);
+        expect(await openConflictPairs(db)).toHaveLength(0);
+        expect((await conditionsFor(db, [bath])).get(bath)).toBe(TAX);
+      });
+
+      it("a later condition replaces the phrase, and a later plain answer clears it", async () => {
+        const { bath } = await bathAndBristol();
+        await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+        await recordFactCheck(db, { factId: bath, answer: "conditional", when: "on official forms" });
+        expect((await conditionsFor(db, [bath])).get(bath)).toBe("on official forms");
+        const plain = await recordFactCheck(db, { factId: bath, answer: "confirmed" });
+        expect(plain.applies_when).toBeNull();
+        expect((await conditionsFor(db, [bath])).has(bath)).toBe(false);
+        const found = (await hybridSearch(db, "Bath")).results.find((r) => r.fact.id === bath)!;
+        expect(found.fact.content).toBe("The user lives in Bath");
+        expect(found.applies_when).toBeUndefined();
+        // Without the condition the two contradict again, and Bristol is unanswered.
+        expect(await openConflictPairs(db)).toHaveLength(1);
+      });
+
+      it("refuses a malformed or misplaced condition and records nothing", async () => {
+        const { bath } = await bathAndBristol();
+        const alone = await firmFact("Acme ships on Thursdays");
+        const cases: Array<[Parameters<typeof recordFactCheck>[1], RegExp]> = [
+          [{ factId: bath, answer: "conditional" }, /needs when/],
+          [{ factId: bath, answer: "conditional", when: "   " }, /needs when/],
+          [{ factId: bath, answer: "confirmed", when: TAX }, /when is only for answer "conditional"/],
+          [
+            { factId: bath, answer: "conditional", when: "x".repeat(CONDITION_MAX_CHARS + 1) },
+            /at most 80/,
+          ],
+          [{ factId: alone, answer: "conditional", when: TAX }, /not held alongside a conflicting fact/],
+        ];
+        for (const [input, message] of cases) {
+          const call = recordFactCheck(db, input);
+          await expect(call).rejects.toBeInstanceOf(FactCheckInputError);
+          await expect(recordFactCheck(db, input)).rejects.toThrow(message);
+          await expect(recordFactCheck(db, input)).rejects.toThrow(/Nothing was recorded/);
+        }
+        expect(await answers()).toBe(0);
+        // The longest phrase allowed is accepted, and whitespace is tidied.
+        const ok = await recordFactCheck(db, {
+          factId: bath,
+          answer: "conditional",
+          when: "  for   tax\n purposes ",
+        });
+        expect(ok.applies_when).toBe(TAX);
+        await recordFactCheck(db, {
+          factId: bath,
+          answer: "conditional",
+          when: "y".repeat(CONDITION_MAX_CHARS),
+        });
+        expect(await answers()).toBe(2);
+      });
+
+      it("shows the condition in entity lookups, topic context, the briefing and the profile, once", async () => {
+        const a = await firmFact("Robin works from Leeds");
+        const b = await firmFact("Robin works from York");
+        const robin = await createEntity(db, { type: "person", name: "Robin" });
+        const acme = await createEntity(db, { type: "organisation", name: "Acme" });
+        await linkFactEntity(db, a, robin.id, "about");
+        await linkFactEntity(db, b, robin.id, "about");
+        await conflictBetween(a, b);
+        await recordFactCheck(db, { factId: a, answer: "conditional", when: "on site days" });
+        const shown = "Robin works from Leeds (applies: on site days)";
+
+        const { lookupNamedSubject } = await import("../../src/search/entity.js");
+        const named = (await lookupNamedSubject(db, "Robin")).facts.find((f) => f.id === a)!;
+        expect(named.content).toBe(shown);
+        expect(named.applies_when).toBe("on site days");
+
+        const { upsertEntityEdge } = await import("../../src/db/entities.js");
+        await upsertEntityEdge(db, acme.id, robin.id, "employs");
+        const anchor = await firmFact("Acme is based in Leeds city centre");
+        await linkFactEntity(db, anchor, acme.id, "about");
+        const context = await getTopicContext(db, "Acme");
+        const viaEdge = context.connected.flatMap((c) => c.facts).find((f) => f.id === a)!;
+        expect(viaEdge.content).toBe(shown);
+
+        // No entity by this name: the lookup falls back to search, whose
+        // results are already rendered. The condition must not be added twice.
+        const fallback = await lookupNamedSubject(db, "Leeds");
+        const viaSearch = fallback.facts.find((f) => f.id === a)!;
+        expect(viaSearch.content).toBe(shown);
+
+        expect(await buildBriefing(db)).toContain(`- ${shown}`);
+        expect(await buildProfile(db)).toContain(`- ${shown}`);
+        expect((await buildBriefing(db)).split("(applies: on site days)")).toHaveLength(2);
+        expect(withCondition(shown, "on site days")).toBe(shown);
+        expect(withCondition("x", null)).toBe("x");
+      });
+
+      it("leaves the condition out of a read of a past instant", async () => {
+        const { bath } = await bathAndBristol();
+        await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+        const past = await hybridSearch(db, "Bath", {
+          asOfSystemTime: new Date(Date.now() + 60_000).toISOString(),
+        });
+        const row = past.results.find((r) => r.fact.id === bath)!;
+        expect(row.fact.content).toBe("The user lives in Bath");
+        expect(row.applies_when).toBeUndefined();
+      });
+
+      it("shows the condition to the provider that judges a replacement", async () => {
+        const bath = await insertFact(db, {
+          content: "Alex lives in Bath",
+          domain: "general",
+          source_type: "conversation",
+        });
+        const bristol = await insertFact(db, {
+          content: "Alex lives in Bristol",
+          domain: "general",
+          source_type: "conversation",
+        });
+        await conflictBetween(bath.id, bristol.id);
+        await recordFactCheck(db, { factId: bath.id, answer: "conditional", when: TAX });
+        const session = await createSession(db, { source_tool: "test", project: null });
+        await insertSessionFact(db, {
+          session_id: session.id,
+          content: "Alex lives in Leeds",
+          source_origin: "explicit",
+        });
+        const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+        const seen: string[] = [];
+        const provider = {
+          ...base,
+          detectSupersession: async (
+            ...args: Parameters<typeof base.detectSupersession>
+          ) => {
+            for (const c of args[1]) seen.push(c.content);
+            return null;
+          },
+        };
+        await consolidate(db, provider, undefined, null, integrateOnly);
+        expect(seen).toContain("Alex lives in Bath (applies: for tax purposes)");
+        expect(seen).toContain("Alex lives in Bristol");
+        expect(seen).not.toContain("Alex lives in Bath");
+        // What the provider was shown is not what is stored.
+        expect((await getFact(db, bath.id))!.content).toBe("Alex lives in Bath");
+      });
+
+      it("a condition on a held repeat does not replace the other fact", async () => {
+        const { london, repeat } = await heldRepeat({ basis: "change" });
+        const result = await recordFactCheck(db, {
+          factId: repeat,
+          answer: "conditional",
+          when: "during the week",
+        });
+        expect(result.applies_when).toBe("during the week");
+        // A plain confirmation would have applied the held replacement.
+        expect((await getFact(db, london))!.status).toBe("active");
+        expect(await openConflictPairs(db)).toHaveLength(0);
+      });
+
+      it("tells the client when to use it, and how to record what the user tells others", () => {
+        expect(CHECK_FACT_DESCRIPTION).toMatch(/conditional means the user said the fact is right only in a stated situation/);
+        expect(CHECK_FACT_DESCRIPTION).toMatch(/do not invent a condition for the other/);
+        expect(CHECK_FACT_DESCRIPTION).toMatch(/not for a change over time: capture the new version/);
+        expect(CHECK_FACT_DESCRIPTION).toMatch(/report that fact as denied and capture what the user says/);
+        expect(CHECK_FACT_DESCRIPTION).toMatch(/every connected client can read every fact/);
+        // The engine records what was said; it does not judge it.
+        for (const text of [CHECK_FACT_DESCRIPTION, APPLIES_WHEN_RULE, CONFLICT_WITH_RULE]) {
+          expect(text).not.toMatch(/\b(lie|lies|lying|false|private|secret|cover story)\b/i);
+          expect(text).not.toMatch(/facthouse \w/);
+        }
+        expect(APPLIES_WHEN_RULE).toMatch(/\(applies: …\)/);
+        expect(CONFLICT_WITH_RULE).toMatch(/whether each holds in its own situation/);
+      });
     });
 
     it("counts open conflicts in stats, and says nothing when there are none", async () => {
@@ -1145,6 +1398,50 @@ describe("schema 30: an open conflict no longer lowers a score", () => {
     await db.prepare(`INSERT INTO schema_migrations (version) VALUES (29)`).run();
     await applySchema(db);
     expect((await getFact(db, f.id))!.confidence).toBeCloseTo(ROUTE_PRIOR.relayed);
+    await closeDatabase(db);
+  }, 60_000);
+});
+
+describe("schema 31: the user's condition beside an answer", () => {
+  it("adds the column to a store at 30 and keeps its answers (SQLite)", async () => {
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    const f = await insertFact(db, {
+      content: "Acme ships on Thursdays",
+      domain: "work",
+      source_type: "conversation",
+    });
+    await recordFactCheck(db, { factId: f.id, answer: "confirmed" });
+    await db.exec(`ALTER TABLE fact_checks DROP COLUMN applies_when`);
+    await pragmaWrite(db, "user_version = 30");
+    await applySchema(db);
+    const rows = (await db.prepare(`SELECT answer, applies_when FROM fact_checks`).all()) as Array<{
+      answer: string;
+      applies_when: string | null;
+    }>;
+    expect(rows).toEqual([{ answer: "confirmed", applies_when: null }]);
+    // Applying again is harmless.
+    await pragmaWrite(db, "user_version = 30");
+    await applySchema(db);
+    await closeDatabase(db);
+  });
+
+  it("adds the column to a store at 30 (Postgres)", async () => {
+    const db = await openPgliteDatabase();
+    await db.exec(`ALTER TABLE fact_checks DROP COLUMN applies_when`);
+    await db.prepare(`DELETE FROM schema_migrations`).run();
+    await db.prepare(`INSERT INTO schema_migrations (version) VALUES (30)`).run();
+    await applySchema(db);
+    const f = await insertFact(db, {
+      content: "Acme ships on Thursdays",
+      domain: "work",
+      source_type: "conversation",
+    });
+    await recordFactCheck(db, { factId: f.id, answer: "confirmed" });
+    const row = (await db.prepare(`SELECT applies_when FROM fact_checks`).get()) as {
+      applies_when: string | null;
+    };
+    expect(row.applies_when).toBeNull();
     await closeDatabase(db);
   }, 60_000);
 });

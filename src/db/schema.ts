@@ -115,6 +115,9 @@ export async function applySchema(db: Db): Promise<void> {
   if (version < 30) {
     await applyV30(db, version);
   }
+  if (version < 31) {
+    await applyV31(db);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,4 +1219,24 @@ async function applyV30(db: Db, from: number): Promise<void> {
   // to rescore. Evidence is left as it is: a confidence a caller gave stays.
   if (from > 0 && present.length === needed.length) await recomputeAllConfidence(db);
   await pragmaWrite(db, "user_version = 30");
+}
+
+/**
+ * v31: the user's condition beside an answer ("for tax purposes"). Null on
+ * every existing answer. A partial store without the table has nothing to
+ * alter.
+ */
+async function applyV31(db: Db): Promise<void> {
+  const present = (await db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fact_checks'`)
+    .all()) as Array<{ name: string }>;
+  if (present.length === 1) {
+    const columns = (await db.prepare(`PRAGMA table_info(fact_checks)`).all()) as Array<{
+      name: string;
+    }>;
+    if (!columns.some((c) => c.name === "applies_when")) {
+      await db.exec(`ALTER TABLE fact_checks ADD COLUMN applies_when TEXT`);
+    }
+  }
+  await pragmaWrite(db, "user_version = 31");
 }

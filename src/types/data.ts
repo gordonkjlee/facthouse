@@ -358,6 +358,12 @@ export interface SearchResult {
   /** Short key for the place the fact was recorded. Null when there is none. */
   recorded_in?: string | null;
   /**
+   * Present when the user said the fact holds only in a stated situation:
+   * their words. The same phrase is rendered into `fact.content` as
+   * "(applies: …)".
+   */
+  applies_when?: string;
+  /**
    * Present while this fact is in an open conflict: the facts it conflicts
    * with, each with what distinguishes it. Attached after ranking.
    */

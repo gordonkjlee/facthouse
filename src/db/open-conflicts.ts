@@ -4,9 +4,10 @@
  *
  * One definition, read by search, the entity tools, the briefing and stats.
  * A pair is open while a `kept_alongside` / `uncertain` relation joins two
- * facts that are both active and latest, unless the user confirmed both. It
- * closes by state, never by narrative: one side is denied or replaced, or
- * both are confirmed.
+ * facts that are both active and latest, unless the user confirmed both or
+ * said one holds only in a stated situation. It closes by state, never by
+ * narrative: one side is denied or replaced, both are confirmed, or one
+ * carries a condition (then the two no longer contradict).
  *
  * A conflict is not evidence about either fact, so it never changes
  * `confidence`. It sets a floor on how a fact is used instead: a side the
@@ -100,23 +101,41 @@ function pairKey(x: string, y: string): string {
   return x < y ? `${x}|${y}` : `${y}|${x}`;
 }
 
+interface LatestAnswer {
+  answer: string;
+  /** The user said it holds only in a stated situation. */
+  conditional: boolean;
+  created_at: string;
+}
+
 /** The latest answer the user gave for each of these facts. */
 async function latestAnswers(
   db: Db,
   ids: readonly string[],
-): Promise<Map<string, { answer: string; created_at: string }>> {
-  const out = new Map<string, { answer: string; created_at: string }>();
+): Promise<Map<string, LatestAnswer>> {
+  const out = new Map<string, LatestAnswer>();
   for (let i = 0; i < ids.length; i += LOOKUP_CHUNK) {
     const chunk = ids.slice(i, i + LOOKUP_CHUNK);
     const rows = (await db
       .prepare(
-        `SELECT fact_id, answer, created_at FROM fact_checks
+        `SELECT fact_id, answer, applies_when, created_at FROM fact_checks
          WHERE fact_id IN (${chunk.map(() => "?").join(",")})
          ORDER BY created_at, id`,
       )
-      .all(...chunk)) as Array<{ fact_id: string; answer: string; created_at: string }>;
+      .all(...chunk)) as Array<{
+      fact_id: string;
+      answer: string;
+      applies_when: string | null;
+      created_at: string;
+    }>;
     // Ordered oldest first, so the last row seen for a fact is its latest.
-    for (const r of rows) out.set(r.fact_id, { answer: r.answer, created_at: String(r.created_at) });
+    for (const r of rows) {
+      out.set(r.fact_id, {
+        answer: r.answer,
+        conditional: !!r.applies_when,
+        created_at: String(r.created_at),
+      });
+    }
   }
   return out;
 }
@@ -154,13 +173,21 @@ function toPairs(rows: PairRow[]): OpenConflictPair[] {
 async function dropSettled(
   db: Db,
   pairs: OpenConflictPair[],
-): Promise<{ pairs: OpenConflictPair[]; answers: Map<string, { answer: string; created_at: string }> }> {
+): Promise<{ pairs: OpenConflictPair[]; answers: Map<string, LatestAnswer> }> {
   const ids = [...new Set(pairs.flatMap((p) => [p.older.id, p.newer.id]))];
   const answers = await latestAnswers(db, ids);
   const confirmed = (id: string) => answers.get(id)?.answer === "confirmed";
+  const conditional = (id: string) => answers.get(id)?.conditional === true;
   return {
-    // Both confirmed: the user said each holds. Nothing is left to ask.
-    pairs: pairs.filter((p) => !(confirmed(p.older.id) && confirmed(p.newer.id))),
+    // Both confirmed: the user said each holds. A condition on either side:
+    // the user said when it holds, so the two no longer contradict. Either
+    // way nothing is left to ask.
+    pairs: pairs.filter(
+      (p) =>
+        !(confirmed(p.older.id) && confirmed(p.newer.id)) &&
+        !conditional(p.older.id) &&
+        !conditional(p.newer.id),
+    ),
     answers,
   };
 }

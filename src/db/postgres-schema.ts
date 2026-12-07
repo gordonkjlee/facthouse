@@ -389,8 +389,10 @@ CREATE TABLE IF NOT EXISTS fact_checks (
   fact_id TEXT NOT NULL,
   answer TEXT NOT NULL CHECK (answer IN ('confirmed', 'denied', 'unsure')),
   session_id TEXT,
-  created_at TIMESTAMPTZ NOT NULL
+  created_at TIMESTAMPTZ NOT NULL,
+  applies_when TEXT
 );
+ALTER TABLE fact_checks ADD COLUMN IF NOT EXISTS applies_when TEXT;
 CREATE INDEX IF NOT EXISTS idx_fact_checks_fact ON fact_checks(fact_id, created_at);
 
 CREATE TABLE IF NOT EXISTS extract_quarantine (

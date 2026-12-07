@@ -21,14 +21,39 @@ import { isReplacementBasis } from "../types/data.js";
 import { insertFactRelation } from "./fact-relations.js";
 
 
-export const CHECK_ANSWERS = ["confirmed", "denied", "unsure"] as const;
+export const CHECK_ANSWERS = ["confirmed", "denied", "conditional", "unsure"] as const;
 export type CheckAnswer = (typeof CHECK_ANSWERS)[number];
+
+/**
+ * What is stored. "conditional" is stored as confirmed with the user's
+ * condition beside it: the user said the fact is right, in that situation.
+ * So the latest answer for a fact stays one ordered rule, and a later plain
+ * answer replaces the condition without a second source of truth.
+ */
+type StoredAnswer = Exclude<CheckAnswer, "conditional">;
+
+/** Longest condition accepted: a short phrase, not a sentence to store. */
+export const CONDITION_MAX_CHARS = 80;
+
+/**
+ * A fact as a reader sees it when the user said it holds only in a stated
+ * situation. The fact row is never changed; the condition is rendered into
+ * the content every read returns, so a reader that only prints the content
+ * still sees it. Idempotent.
+ */
+export function withCondition(content: string, when: string | null | undefined): string {
+  if (!when) return content;
+  const suffix = ` (applies: ${when})`;
+  return content.endsWith(suffix) ? content : `${content}${suffix}`;
+}
 
 export interface FactCheckResult {
   fact: Fact;
   answer: CheckAnswer;
   /** True when this answer retired the fact. */
   retired: boolean;
+  /** The condition now on the fact, in the user's words; null when none. */
+  applies_when: string | null;
 }
 
 /** Thrown when the fact does not exist or is no longer current. */
@@ -43,8 +68,61 @@ export class FactNotCheckableError extends Error {
   }
 }
 
+/** Thrown when a check_fact call is malformed or cannot apply to this fact. */
+export class FactCheckInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FactCheckInputError";
+  }
+}
+
+/** The user's condition as stored: one line, single-spaced, or an error. */
+function conditionOf(answer: CheckAnswer, when: string | null | undefined): string | null {
+  const phrase = (when ?? "").replace(/\s+/g, " ").trim();
+  if (answer !== "conditional") {
+    if (phrase !== "") {
+      throw new FactCheckInputError(
+        `when is only for answer "conditional". Nothing was recorded; send it again without when, or as conditional.`,
+      );
+    }
+    return null;
+  }
+  if (phrase === "") {
+    throw new FactCheckInputError(
+      `answer "conditional" needs when: the situation in the user's words, for example "for tax purposes". Nothing was recorded.`,
+    );
+  }
+  if (phrase.length > CONDITION_MAX_CHARS) {
+    throw new FactCheckInputError(
+      `when is ${phrase.length} characters; it takes a short phrase of at most ${CONDITION_MAX_CHARS}. Nothing was recorded. If the fact itself has changed or needs rewording, use capture_fact for the new version instead.`,
+    );
+  }
+  return phrase;
+}
+
+/**
+ * True when the fact is, or was, held side by side with another current
+ * fact without the store knowing which applies. A condition answers that
+ * question; it is not a general way to annotate a fact.
+ */
+async function hasConflictPartner(db: Db, factId: string): Promise<boolean> {
+  const row = (await db
+    .prepare(
+      `SELECT 1 AS hit
+       FROM fact_relations r
+       JOIN facts o ON o.id = CASE WHEN r.fact_id = ? THEN r.related_fact_id ELSE r.fact_id END
+       WHERE r.kind = 'kept_alongside' AND r.basis = 'uncertain'
+         AND (r.fact_id = ? OR r.related_fact_id = ?)
+         AND o.id <> ? AND o.status = 'active'
+       LIMIT 1`,
+    )
+    .get(factId, factId, factId, factId)) as { hit: number } | undefined;
+  return row !== undefined;
+}
+
 /**
  * Record the user's answer and apply it.
+ * - conditional: confirmed, with the user's condition kept beside the answer.
  * - confirmed: evidence; the fact's score is recomputed.
  * - denied: the fact is retired (status rejected, valid_until now).
  * - unsure: recorded only.
@@ -54,6 +132,8 @@ export async function recordFactCheck(
   input: {
     factId: string;
     answer: CheckAnswer;
+    /** With "conditional": the situation, in the user's words. */
+    when?: string | null;
     sessionId?: string | null;
     /** Bi-temporal stores also stamp when the system stopped believing it. */
     retireSystemTime?: boolean;
@@ -63,6 +143,13 @@ export async function recordFactCheck(
     const current = await getFact(db, input.factId);
     if (!current) throw new FactNotCheckableError(input.factId, "not_found");
     if (current.status !== "active") throw new FactNotCheckableError(input.factId, "not_active");
+    const condition = conditionOf(input.answer, input.when);
+    if (condition !== null && !(await hasConflictPartner(db, input.factId))) {
+      throw new FactCheckInputError(
+        `Fact '${input.factId}' is not held alongside a conflicting fact, so there is nothing for a condition to settle. Nothing was recorded. If the user confirmed it, send confirmed; if it needs rewording, use capture_fact.`,
+      );
+    }
+    const stored: StoredAnswer = input.answer === "conditional" ? "confirmed" : input.answer;
 
     // The latest answer for a fact is the one that counts, so a later answer
     // must sort after an earlier one even when both land in one millisecond.
@@ -76,10 +163,10 @@ export async function recordFactCheck(
         : clock;
     await db
       .prepare(
-        `INSERT INTO fact_checks (id, fact_id, answer, session_id, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO fact_checks (id, fact_id, answer, applies_when, session_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(randomUUID(), input.factId, input.answer, input.sessionId ?? null, now);
+      .run(randomUUID(), input.factId, stored, condition, input.sessionId ?? null, now);
 
     let retired = false;
     if (input.answer === "denied") {
@@ -105,6 +192,8 @@ export async function recordFactCheck(
         await recomputeDeniedRepeats(db);
       }
     } else {
+      // A plain confirmation settles a held replacement. A condition does
+      // not: it says both hold, each in its own situation.
       if (input.answer === "confirmed") {
         await applyHeldSupersessions(db, input.factId, now, input.retireSystemTime === true);
       }
@@ -112,7 +201,7 @@ export async function recordFactCheck(
     }
 
     const fact = (await getFact(db, input.factId)) ?? current;
-    return { fact, answer: input.answer, retired };
+    return { fact, answer: input.answer, retired, applies_when: condition };
   });
 }
 
@@ -187,14 +276,43 @@ async function applyHeldSupersessions(
   }
 }
 
-/** The latest answer recorded for a fact, if any. */
-export async function latestCheck(db: Db, factId: string): Promise<CheckAnswer | null> {
+const CONDITION_LOOKUP_CHUNK = 400;
+
+/**
+ * The condition on each of these facts, in the user's words: present when
+ * the user's latest answer for the fact was conditional. A later plain
+ * answer clears it. Facts with no condition are absent.
+ */
+export async function conditionsFor(
+  db: Db,
+  ids: readonly string[],
+): Promise<Map<string, string>> {
+  const latest = new Map<string, string | null>();
+  for (let i = 0; i < ids.length; i += CONDITION_LOOKUP_CHUNK) {
+    const chunk = ids.slice(i, i + CONDITION_LOOKUP_CHUNK);
+    const rows = (await db
+      .prepare(
+        `SELECT fact_id, applies_when FROM fact_checks
+         WHERE fact_id IN (${chunk.map(() => "?").join(",")})
+         ORDER BY created_at, id`,
+      )
+      .all(...chunk)) as Array<{ fact_id: string; applies_when: string | null }>;
+    // Oldest first, so the last row seen for a fact is its latest answer.
+    for (const r of rows) latest.set(r.fact_id, r.applies_when);
+  }
+  const out = new Map<string, string>();
+  for (const [id, when] of latest) if (when) out.set(id, when);
+  return out;
+}
+
+/** The latest answer recorded for a fact, if any, as stored. */
+export async function latestCheck(db: Db, factId: string): Promise<StoredAnswer | null> {
   const row = (await db
     .prepare(
       `SELECT answer FROM fact_checks WHERE fact_id = ?
        ORDER BY created_at DESC, id DESC LIMIT 1`,
     )
-    .get(factId)) as { answer: CheckAnswer } | undefined;
+    .get(factId)) as { answer: StoredAnswer } | undefined;
   return row?.answer ?? null;
 }
 
@@ -215,7 +333,7 @@ export async function checkCounts(
        )
        GROUP BY c.answer`,
     )
-    .all()) as Array<{ answer: CheckAnswer; n: number | string }>;
+    .all()) as Array<{ answer: StoredAnswer; n: number | string }>;
   const by = new Map(rows.map((r) => [r.answer, Number(r.n)]));
   const corrections = (await db
     .prepare(

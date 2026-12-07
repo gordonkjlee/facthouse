@@ -18,7 +18,8 @@ export const CONFLICT_WITH_RULE =
   `and does not know which applies; a side the user has not confirmed is ` +
   `at most hedge until the pair is settled. Do not raise it unprompted. ` +
   `When you are about to rely on either, ask the user once which holds, or ` +
-  `whether both do, then report each answer with check_fact. recorded_in, ` +
+  `whether each holds in its own situation, then report each answer with ` +
+  `check_fact. recorded_in, ` +
   `recorded_on (the day the store recorded it, not the day it was said), ` +
   `said_by and seen_with (things mentioned in the other fact's conversation ` +
   `and not in this one's, with how many facts from that conversation ` +
@@ -28,5 +29,15 @@ export const CONFLICT_WITH_RULE =
 export const BRIEFING_CONFLICT_LEGEND =
   `A line with "vs" is an open conflict: the store holds both statements ` +
   `and does not know which applies. Do not open with it. When you are about ` +
-  `to rely on either, ask once which holds, or whether both do, then report ` +
-  `each answer with check_fact.`;
+  `to rely on either, ask once which holds, or whether each holds in its ` +
+  `own situation, then report each answer with check_fact.`;
+
+/**
+ * How a client should read a fact the user said holds only in a stated
+ * situation. One definition, shared by the tool descriptions that return
+ * facts.
+ */
+export const APPLIES_WHEN_RULE =
+  `A fact whose content ends "(applies: …)" holds only in the situation the ` +
+  `user stated, also given as applies_when; rely on it only where that ` +
+  `situation fits what you are doing.`;
