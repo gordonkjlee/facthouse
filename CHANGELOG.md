@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.0](https://github.com/gordonkjlee/facthouse/compare/v0.48.0...v0.49.0) (2026-12-07)
+
+
+### Features
+
+* **search:** a query finds a fact even when it carries a word the fact lacks ([#385](https://github.com/gordonkjlee/facthouse/issues/385)) ([e481344](https://github.com/gordonkjlee/facthouse/commit/e48134401011e1ccf8038c37e8fba5651deb5999))
+
 ## [0.48.0](https://github.com/gordonkjlee/facthouse/compare/v0.47.0...v0.48.0) (2026-12-07)
 
 
