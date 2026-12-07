@@ -116,6 +116,48 @@ export async function insertFactRelation(
  * One `SELECT` per chunk of {@link RELATION_LOOKUP_CHUNK}. Ids with no row
  * are absent. Order within an id is `created_at`, then `id`.
  */
+/**
+ * When the store last heard each of these facts, beyond the day it was
+ * recorded: the latest time it was said again (a `corroborated_by` relation)
+ * or the user confirmed it. Facts with neither are absent. With `asOf`, only
+ * what had happened by that instant.
+ */
+export async function lastHeardByFactId(
+  db: Db,
+  ids: readonly string[],
+  asOf?: string,
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const until = asOf === undefined ? "" : "AND created_at <= ?";
+  const extra = asOf === undefined ? [] : [asOf];
+  for (let i = 0; i < ids.length; i += RELATION_LOOKUP_CHUNK) {
+    const chunk = ids.slice(i, i + RELATION_LOOKUP_CHUNK);
+    const marks = chunk.map(() => "?").join(",");
+    // Two reads, not a UNION: the two timestamp columns differ in type on
+    // Postgres, and each comes back as an ISO string on its own.
+    const said = (await db
+      .prepare(
+        `SELECT fact_id, MAX(created_at) AS at FROM fact_relations
+         WHERE kind = 'corroborated_by' AND fact_id IN (${marks}) ${until}
+         GROUP BY fact_id`,
+      )
+      .all(...chunk, ...extra)) as Array<{ fact_id: string; at: string }>;
+    const confirmed = (await db
+      .prepare(
+        `SELECT fact_id, MAX(created_at) AS at FROM fact_checks
+         WHERE answer = 'confirmed' AND fact_id IN (${marks}) ${until}
+         GROUP BY fact_id`,
+      )
+      .all(...chunk, ...extra)) as Array<{ fact_id: string; at: string }>;
+    for (const r of [...said, ...confirmed]) {
+      const at = String(r.at);
+      const seen = out.get(r.fact_id);
+      if (seen === undefined || at > seen) out.set(r.fact_id, at);
+    }
+  }
+  return out;
+}
+
 /** The decision fields a reader shows next to a fact. */
 export interface FactDecisionView {
   kind: FactRelationKind;

@@ -99,6 +99,28 @@ function makeFact(createdAt: string, importance: number): Fact {
 }
 
 describe("temporalScore", () => {
+  it("runs from when the fact was recorded, not from when the thing became true", () => {
+    const fact = { ...makeFact(new Date().toISOString(), 1.0), valid_from: "1980-05-03T00:00:00.000Z" };
+    expect(temporalScore(fact)).toBeGreaterThan(0.99);
+  });
+
+  it("runs from the last time the fact was heard when that is later", () => {
+    const sixty = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+    const thirty = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const fact = makeFact(sixty, 1.0);
+    expect(temporalScore(fact)).toBeCloseTo(0.333, 2);
+    expect(temporalScore(fact, thirty)).toBeCloseTo(0.5, 2);
+    expect(temporalScore(fact, new Date().toISOString())).toBeGreaterThan(0.99);
+  });
+
+  it("ignores a last-heard time that is earlier than the record, or unreadable", () => {
+    const thirty = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const ninety = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+    const fact = makeFact(thirty, 1.0);
+    expect(temporalScore(fact, ninety)).toBeCloseTo(0.5, 2);
+    expect(temporalScore(fact, "not a date")).toBeCloseTo(0.5, 2);
+  });
+
   it("returns ~1.0 for a fact created now", () => {
     const fact = makeFact(new Date().toISOString(), 1.0);
     const score = temporalScore(fact);

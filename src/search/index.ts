@@ -27,7 +27,11 @@ import {
 } from "../db/facts.js";
 import { resolveEntityFamily, getEntitiesForFacts } from "../db/entities.js";
 import { keywordSearchPending, getBackingKindsByContent } from "../db/session-facts.js";
-import { decisionsByFactId, recordedInByFactId } from "../db/fact-relations.js";
+import {
+  decisionsByFactId,
+  lastHeardByFactId,
+  recordedInByFactId,
+} from "../db/fact-relations.js";
 import { vectorSearch, type VectorSearchOpts } from "./vector.js";
 import { interlocutorRankMultiplier } from "./interlocutor-rank.js";
 import type { InterlocutorConfig } from "../types/config.js";
@@ -176,13 +180,20 @@ function rrfMerge(
 // ---------------------------------------------------------------------------
 
 /**
- * Compute temporal decay score. More recent facts score higher, modulated
- * by importance — important facts decay more slowly.
+ * Compute temporal decay score. Facts the store heard more recently score
+ * higher, modulated by importance — important facts decay more slowly.
  *
  *   temporal_score = 1 / (1 + days_since / (30 * importance))
+ *
+ * The clock runs from when the store last heard the fact: the day it was
+ * recorded, or `lastHeard` when it was said again or confirmed since. It
+ * does not run from `valid_from`. When a thing became true is not how stale
+ * the knowledge is: a date of birth learned today is fresh.
  */
-export function temporalScore(fact: Fact): number {
-  const anchorMs = new Date(fact.valid_from ?? fact.created_at).getTime();
+export function temporalScore(fact: Fact, lastHeard?: string): number {
+  const recordedMs = new Date(fact.created_at).getTime();
+  const heardMs = lastHeard === undefined ? NaN : new Date(lastHeard).getTime();
+  const anchorMs = Number.isNaN(heardMs) ? recordedMs : Math.max(recordedMs, heardMs);
   const nowMs = Date.now();
   const daysSince = Math.max(0, (nowMs - anchorMs) / (1000 * 60 * 60 * 24));
   // Floor at 0.1: importance=0 gives τ=0 → instant decay (score=0), meaning the
@@ -476,8 +487,13 @@ export async function hybridSearch(
 
   // 5. Apply temporal ranking boost
   const scored: Array<{ fact: Fact; score: number }> = [];
+  const lastHeard = await lastHeardByFactId(
+    db,
+    [...merged.values()].map((ranked) => ranked.fact.id),
+    asOf,
+  );
   for (const ranked of merged.values()) {
-    const tScore = temporalScore(ranked.fact);
+    const tScore = temporalScore(ranked.fact, lastHeard.get(ranked.fact.id));
     const prior = interlocutorRankMultiplier(ranked.fact, opts?.interlocutor);
     const finalScore = ranked.rrfScore * (1 + 0.3 * tScore) * prior;
     scored.push({ fact: ranked.fact, score: finalScore });
