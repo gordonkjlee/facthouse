@@ -4,3 +4,6 @@ dist/
 _site/
 __pycache__/
 .pytest_cache/
+
+# Recall benchmark reports (local results of `npm run test:recall`)
+.recall/

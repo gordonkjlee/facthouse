@@ -640,6 +640,10 @@ model:
 - Local HTTP extract needs a chat model on an OpenAI-compatible host and
   `FACTHOUSE_HTTP_MODEL` (verified on `qwen2.5vl:7b`). Run
   `npm run test:http-intelligence`.
+- The recall benchmark asks a model questions about a synthetic store under
+  three conditions (alone, with the server attached, and with the store's
+  output handed over) and writes a local report under `.recall/`. It needs
+  the `claude` CLI and spends model calls. Run `npm run test:recall`.
 
 Each of those scripts fails rather than skips when its dependency is missing,
 so a green run means the claim was actually verified rather than quietly
