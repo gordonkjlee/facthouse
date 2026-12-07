@@ -7,7 +7,9 @@
  * facts that are both active and latest, unless the user confirmed both or
  * said one holds only in a stated situation. It closes by state, never by
  * narrative: one side is denied or replaced, both are confirmed, or one
- * carries a condition (then the two no longer contradict).
+ * carries a condition (then the two no longer contradict). A confirmation
+ * counts towards "both confirmed" only if it was given after the other side
+ * last dropped a condition: before that it answered a different question.
  *
  * A conflict is not evidence about either fact, so it never changes
  * `confidence`. It sets a floor on how a fact is used instead: a side the
@@ -106,6 +108,8 @@ interface LatestAnswer {
   /** The user said it holds only in a stated situation. */
   conditional: boolean;
   created_at: string;
+  /** When the user last dropped a condition this fact carried, if ever. */
+  cleared_at?: string;
 }
 
 /** The latest answer the user gave for each of these facts. */
@@ -130,10 +134,13 @@ async function latestAnswers(
     }>;
     // Ordered oldest first, so the last row seen for a fact is its latest.
     for (const r of rows) {
+      const before = out.get(r.fact_id);
+      const at = String(r.created_at);
       out.set(r.fact_id, {
         answer: r.answer,
         conditional: !!r.applies_when,
-        created_at: String(r.created_at),
+        created_at: at,
+        cleared_at: before?.conditional && !r.applies_when ? at : before?.cleared_at,
       });
     }
   }
@@ -178,13 +185,22 @@ async function dropSettled(
   const answers = await latestAnswers(db, ids);
   const confirmed = (id: string) => answers.get(id)?.answer === "confirmed";
   const conditional = (id: string) => answers.get(id)?.conditional === true;
+  // A confirmation given while the other side carried a condition answered
+  // a different question. Once that condition is dropped it no longer
+  // settles the pair; an answer given since does.
+  const answeredSinceCleared = (id: string, other: string) => {
+    const cleared = answers.get(other)?.cleared_at;
+    return cleared === undefined || (answers.get(id)?.created_at ?? "") > cleared;
+  };
+  const bothConfirmed = (x: string, y: string) =>
+    confirmed(x) && confirmed(y) && answeredSinceCleared(x, y) && answeredSinceCleared(y, x);
   return {
     // Both confirmed: the user said each holds. A condition on either side:
     // the user said when it holds, so the two no longer contradict. Either
     // way nothing is left to ask.
     pairs: pairs.filter(
       (p) =>
-        !(confirmed(p.older.id) && confirmed(p.newer.id)) &&
+        !bothConfirmed(p.older.id, p.newer.id) &&
         !conditional(p.older.id) &&
         !conditional(p.newer.id),
     ),

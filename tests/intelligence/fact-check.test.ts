@@ -719,6 +719,229 @@ function suite(name: string, open: () => Promise<Db>) {
         expect(found).toContain(london);
       });
 
+      describe("dropping the condition", () => {
+        it("the fact reads plainly again and an unanswered other side is asked about", async () => {
+          const { bath, bristol } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          const facts = async () =>
+            Number(((await db.prepare(`SELECT COUNT(*) AS n FROM facts`).get()) as { n: number }).n);
+          const before = await facts();
+          const cleared = await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          expect(cleared.answer).toBe("unconditional");
+          expect(cleared.applies_when).toBeNull();
+          expect(cleared.retired).toBe(false);
+          expect((await conditionsFor(db, [bath])).has(bath)).toBe(false);
+          // Nothing was added, replaced or retired.
+          expect(await facts()).toBe(before);
+          expect((await getFact(db, bath))!.status).toBe("active");
+          expect((await getFact(db, bristol))!.status).toBe("active");
+
+          expect(await openConflictPairs(db)).toHaveLength(1);
+          const found = new Map((await hybridSearch(db, "lives")).results.map((r) => [r.fact.id, r]));
+          expect(found.get(bath)!.fact.content).toBe("The user lives in Bath");
+          expect(found.get(bath)!.applies_when).toBeUndefined();
+          expect(found.get(bath)!.assert_as).toBe("state");
+          expect(found.get(bath)!.conflict_with![0]!.fact_id).toBe(bristol);
+          expect(found.get(bristol)!.assert_as).toBe("hedge");
+          expect(found.get(bristol)!.conflict_with![0]!.fact_id).toBe(bath);
+
+          const payload = await checkFactPayload(db, cleared);
+          expect(payload.answer).toBe("unconditional");
+          expect(payload.content).toBe("The user lives in Bath");
+          expect(payload.applies_when).toBeUndefined();
+          expect(payload.conflict_with![0]!.fact_id).toBe(bristol);
+        });
+
+        it("a confirmation given while the condition stood no longer settles the pair; one given since does", async () => {
+          const { bath, bristol } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: bristol, answer: "confirmed" });
+          expect(await openConflictPairs(db)).toHaveLength(0);
+          const one = await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          expect(await openConflictPairs(db)).toHaveLength(1);
+          expect((await checkFactPayload(db, one)).conflict_with![0]!.fact_id).toBe(bristol);
+          // Both were confirmed by the user, so neither is hedged; the flag asks.
+          const found = new Map((await hybridSearch(db, "lives")).results.map((r) => [r.fact.id, r]));
+          expect(found.get(bristol)!.assert_as).toBe("state");
+          expect(found.get(bristol)!.conflict_with![0]!.fact_id).toBe(bath);
+
+          const both = await recordFactCheck(db, { factId: bristol, answer: "confirmed" });
+          expect(await openConflictPairs(db)).toHaveLength(0);
+          expect((await checkFactPayload(db, both)).conflict_with).toBeUndefined();
+        });
+
+        it("a later condition on the cleared fact settles the pair again", async () => {
+          const { bath, bristol } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: bristol, answer: "confirmed" });
+          await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: "in winter" });
+          expect(await openConflictPairs(db)).toHaveLength(0);
+        });
+
+        it("the pair stays settled when the other side has its own condition", async () => {
+          const c = await firmFact("Robin works from Leeds");
+          const d = await firmFact("Robin works from York");
+          await conflictBetween(c, d);
+          await recordFactCheck(db, { factId: c, answer: "conditional", when: "on site days" });
+          await recordFactCheck(db, { factId: d, answer: "conditional", when: "in winter" });
+          await recordFactCheck(db, { factId: c, answer: "unconditional" });
+          expect(await openConflictPairs(db)).toHaveLength(0);
+          expect((await conditionsFor(db, [c, d])).get(d)).toBe("in winter");
+        });
+
+        it("stays dropped through later answers, and a new condition can be given", async () => {
+          const { bath } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          const yes = await recordFactCheck(db, { factId: bath, answer: "confirmed" });
+          expect(yes.applies_when).toBeNull();
+          const unsure = await recordFactCheck(db, { factId: bath, answer: "unsure" });
+          expect(unsure.applies_when).toBeNull();
+          const again = await recordFactCheck(db, { factId: bath, answer: "conditional", when: "in winter" });
+          expect(again.applies_when).toBe("in winter");
+          expect((await conditionsFor(db, [bath])).get(bath)).toBe("in winter");
+        });
+
+        it("after an unsure, dropping it again is a fresh answer and is recorded", async () => {
+          const { bath, bristol } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          await recordFactCheck(db, { factId: bath, answer: "unsure" });
+          const recorded = await answers();
+          const again = await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          expect(await answers()).toBe(recorded + 1);
+          expect((await getStats(db)).checks).toMatchObject({ confirmed: 1 });
+          expect((await checkFactPayload(db, again)).assert_as).toBe("state");
+          await recordFactCheck(db, { factId: bristol, answer: "confirmed" });
+          expect(await openConflictPairs(db)).toHaveLength(0);
+        });
+
+        it("reporting it twice is a second confirmation and changes nothing else", async () => {
+          const { bath, bristol } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          const recorded = await answers();
+          const twice = await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          expect(twice.answer).toBe("unconditional");
+          expect(twice.applies_when).toBeNull();
+          expect(twice.retired).toBe(false);
+          expect(await answers()).toBe(recorded + 1);
+          expect((await getStats(db)).checks).toMatchObject({ confirmed: 1 });
+          expect((await getFact(db, bristol))!.status).toBe("active");
+          expect(await openConflictPairs(db)).toHaveLength(1);
+        });
+
+        it("two answers in the same instant still settle a reopened pair", async () => {
+          for (let round = 0; round < 40; round++) {
+            const a = await firmFact(`Robin works from site ${round}a`);
+            const b = await firmFact(`Robin works from site ${round}b`);
+            await conflictBetween(a, b);
+            await recordFactCheck(db, { factId: a, answer: "conditional", when: TAX });
+            await recordFactCheck(db, { factId: b, answer: "confirmed" });
+            // Nothing between these two: on a fast store they share a millisecond.
+            await recordFactCheck(db, { factId: a, answer: "unconditional" });
+            await recordFactCheck(db, { factId: b, answer: "confirmed" });
+          }
+          expect(await openConflictPairs(db)).toHaveLength(0);
+          const stamps = (await db.prepare(`SELECT created_at FROM fact_checks`).all()) as Array<{
+            created_at: string;
+          }>;
+          expect(new Set(stamps.map((s) => String(s.created_at))).size).toBe(stamps.length);
+        });
+
+        it("when each side dropped its condition in turn, dropping the first again settles the pair", async () => {
+          const { bath, bristol } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: bristol, answer: "conditional", when: "in winter" });
+          await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          const second = await recordFactCheck(db, { factId: bristol, answer: "unconditional" });
+          // Bath was answered while Bristol still had its condition.
+          expect((await checkFactPayload(db, second)).conflict_with![0]!.fact_id).toBe(bath);
+          const again = await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          expect((await checkFactPayload(db, again)).conflict_with).toBeUndefined();
+          expect(await openConflictPairs(db)).toHaveLength(0);
+        });
+
+        it("refuses a fact that never had a condition, and refuses when", async () => {
+          const { bath, bristol } = await bathAndBristol();
+          await expect(recordFactCheck(db, { factId: bath, answer: "unconditional" })).rejects.toThrow(
+            /carries no condition/,
+          );
+          // A confirmed fact with no condition is refused too, not treated as cleared.
+          await recordFactCheck(db, { factId: bristol, answer: "confirmed" });
+          const recorded = await answers();
+          await expect(recordFactCheck(db, { factId: bristol, answer: "unconditional" })).rejects.toThrow(
+            FactCheckInputError,
+          );
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await expect(
+            recordFactCheck(db, { factId: bath, answer: "unconditional", when: TAX }),
+          ).rejects.toThrow(/when is only for answer "conditional"/);
+          expect(await answers()).toBe(recorded + 1);
+          expect((await conditionsFor(db, [bath])).get(bath)).toBe(TAX);
+        });
+
+        it("replaces nothing itself; a later plain confirmation of the held repeat does", async () => {
+          const { london, repeat } = await heldRepeat({ basis: "change" });
+          await recordFactCheck(db, { factId: london, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: repeat, answer: "confirmed" });
+          expect((await getFact(db, london))!.status).toBe("active");
+
+          const cleared = await recordFactCheck(db, { factId: london, answer: "unconditional" });
+          expect((await getFact(db, london))!.status).toBe("active");
+          expect((await getFact(db, repeat))!.status).toBe("active");
+          // The two are in question again, so the caller is told to ask.
+          expect((await checkFactPayload(db, cleared)).conflict_with![0]!.fact_id).toBe(repeat);
+
+          await recordFactCheck(db, { factId: repeat, answer: "confirmed" });
+          const old = (await getFact(db, london))!;
+          expect(old.status).toBe("superseded");
+          expect(old.superseded_by).toBe(repeat);
+        });
+
+        it("dropping it on the held repeat itself replaces nothing", async () => {
+          const { london, repeat } = await heldRepeat({ basis: "change" });
+          await recordFactCheck(db, { factId: repeat, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: repeat, answer: "unconditional" });
+          expect((await getFact(db, london))!.status).toBe("active");
+          expect((await getFact(db, repeat))!.status).toBe("active");
+        });
+
+        it("a read of a past instant shows the condition while it stood", async () => {
+          const { bath } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          const stated = new Date(Date.now() + 60_000).toISOString();
+          const dropped = new Date(Date.now() + 120_000).toISOString();
+          await db
+            .prepare(`UPDATE fact_checks SET created_at = ? WHERE fact_id = ? AND applies_when IS NOT NULL`)
+            .run(stated, bath);
+          await db
+            .prepare(`UPDATE fact_checks SET created_at = ? WHERE fact_id = ? AND applies_when IS NULL`)
+            .run(dropped, bath);
+          const at = async (iso: string, ms: number) =>
+            (
+              await hybridSearch(db, "Bath", {
+                asOfSystemTime: new Date(new Date(iso).getTime() + ms).toISOString(),
+              })
+            ).results.find((r) => r.fact.id === bath)!;
+          expect((await at(stated, 1_000)).fact.content).toBe(
+            "The user lives in Bath (applies: for tax purposes)",
+          );
+          const later = await at(dropped, 1_000);
+          expect(later.fact.content).toBe("The user lives in Bath");
+          expect(later.applies_when).toBeUndefined();
+        });
+
+        it("counts as a confirmation in the store's totals", async () => {
+          const { bath } = await bathAndBristol();
+          await recordFactCheck(db, { factId: bath, answer: "conditional", when: TAX });
+          await recordFactCheck(db, { factId: bath, answer: "unconditional" });
+          expect((await getStats(db)).checks).toMatchObject({ confirmed: 1 });
+        });
+      });
+
       it("confirming a held repeat does not replace a fact the user gave a condition", async () => {
         const { london, repeat } = await heldRepeat({ basis: "change" });
         await recordFactCheck(db, { factId: london, answer: "conditional", when: TAX });
@@ -910,7 +1133,11 @@ function suite(name: string, open: () => Promise<Db>) {
         expect(CHECK_FACT_DESCRIPTION).toMatch(/conditional means the user said the fact is right only in a stated situation/);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/do not invent a condition for the other/);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/condition stays through a later confirmed or unsure/);
-        expect(CHECK_FACT_DESCRIPTION).toMatch(/A condition cannot be removed, only rephrased\./);
+        expect(CHECK_FACT_DESCRIPTION).not.toMatch(/cannot be removed/);
+        expect(CHECK_FACT_DESCRIPTION).toMatch(
+          /unconditional means the user said the fact holds whatever the situation, not only in the one they gave: the condition is dropped and no other fact is changed/,
+        );
+        expect(CHECK_FACT_DESCRIPTION).toMatch(/counts as their confirmation, so do not also send confirmed/);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/not for a change over time: capture the new version/);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/report that fact as denied and capture what the user says/);
         expect(CHECK_FACT_DESCRIPTION).toMatch(/every connected client can read every fact/);
