@@ -121,7 +121,7 @@ import {
 import { REPLACEMENT_CLASH, currentHeadOf } from "../db/open-conflicts.js";
 import { conditionsFor, withCondition } from "../db/fact-checks.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
-import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
+import { DEFAULT_DOMAIN, importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
   acquireLock,
   refreshLock,
@@ -160,7 +160,7 @@ import {
   resolveStageProviderType,
   setHttpExtractCliFallback,
 } from "./stage-router.js";
-import type { IntelligenceConfig, IntelligenceStageName } from "../types/config.js";
+import type { DomainDef, IntelligenceConfig, IntelligenceStageName } from "../types/config.js";
 import {
   billedCapName,
   breachForProvider,
@@ -2233,6 +2233,29 @@ function prefixIsHonest(examined: SessionEvent[], remaining: SessionEvent[]): bo
  */
 const chunkLinesOf = new WeakMap<ExtractedFact, SessionEvent[]>();
 
+/**
+ * Add the domains these facts name to the vocabulary the run's later extract
+ * calls are shown. The store's own list is read once, before the walk, and a
+ * domain is only written at integrate; without this, each conversation of a
+ * first import names its domains unseen by the next, and two statements of
+ * one subject land under two spellings where nothing compares them.
+ */
+function noteRunDomains(
+  vocabulary: DomainDef[],
+  facts: ExtractedFact[],
+  seen: Set<string>,
+): void {
+  for (const fact of facts) {
+    if (!fact.domain_hint) continue;
+    seen.add(normaliseDomainName(fact.domain_hint));
+  }
+  const known = new Set(vocabulary.map((d) => normaliseDomainName(d.name)));
+  for (const name of seen) {
+    if (name === DEFAULT_DOMAIN || known.has(name)) continue;
+    vocabulary.push({ name, subdomains: [] });
+  }
+}
+
 function mergeChunk(pending: ExtractPending[], chunk: ExtractPending): void {
   // A copy: the first chunk's own array becomes the merged group's and grows.
   const lines = [...chunk.group.events];
@@ -2358,6 +2381,8 @@ async function extractFactsFromEvents(
   const retried: ExtractPending[] = [];
   let retriedRows = 0;
   let cleared = 0;
+  // Domains named by this run's extract calls, so far.
+  const runDomains = new Set<string>();
   const partial = (): ExtractResult => ({
     ...empty,
     pending: retried,
@@ -2447,6 +2472,7 @@ async function extractFactsFromEvents(
             break;
           }
           lastCleanCall = calls;
+          if (!needsReread(outcome)) noteRunDomains(retryVocabulary, outcome.facts, runDomains);
           mergeChunk(got, {
             group: { ref, events: [...chunk] },
             facts: needsReread(outcome) ? [] : outcome.facts,
@@ -2508,6 +2534,7 @@ async function extractFactsFromEvents(
   onProgress?.(0, total);
 
   const vocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
+  noteRunDomains(vocabulary, [], runDomains);
   const entityTypes = await listEntityTypes(db);
 
   const pending: ExtractPending[] = [...retried];
@@ -2784,6 +2811,7 @@ async function extractFactsFromEvents(
           ? built.situation
           : null;
       if (built.situation) prior = built.situation;
+      noteRunDomains(vocabulary, outcome.facts, runDomains);
       mergeChunk(thisPending, {
         group: { ref, events: [...chunk] },
         facts: outcome.facts,
