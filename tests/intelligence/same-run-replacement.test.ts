@@ -179,7 +179,7 @@ describe.each(engines)("same-run replacement on %s", (_engine, open) => {
     expect(facts.find((f) => f.content === BRISTOL)!.status).toBe("active");
   });
 
-  it("keeps row order for lines with no said time", async () => {
+  it("judges two lines with no said time in row order", async () => {
     const one = await conversation();
     await said(one, BATH, null);
     await said(one, BRISTOL, null);

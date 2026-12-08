@@ -1200,7 +1200,9 @@ export async function consolidate(
         // A provider may name a fact this run already replaced, which is no
         // longer among the candidates it was shown.
         const related =
-          candidates.find((c) => c.id === proposedId) ?? stored.find((c) => c.id === proposedId);
+          candidates.find((c) => c.id === proposedId) ??
+          stored.find((c) => c.id === proposedId) ??
+          runFacts.find((c) => c.id === proposedId);
         const given = result.reason.trim() !== "" ? result.reason : "no reason returned";
         // A replacement integrate would have made, held back because the
         // candidate repeats a denied statement. The provider's basis is kept

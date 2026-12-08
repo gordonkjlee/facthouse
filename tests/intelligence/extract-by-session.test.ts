@@ -909,6 +909,8 @@ describe("working memory is kind-branched", () => {
 });
 
 describe("a run's later extract calls see the domains its earlier calls named", () => {
+  const APP_DIR = "C:\\dev\\app";
+
   /** Names each conversation by its first line; records the domains it was shown. */
   function naming(domainFor: (line: string) => string | null) {
     const shown: Array<{ line: string; domains: string[] }> = [];
@@ -942,7 +944,7 @@ describe("a run's later extract calls see the domains its earlier calls named", 
 
   function twoConversations(first: string, second: string): string {
     const home = path.join(tmpRoot, "claude-home");
-    const group = encodeProjectDir("C:\dev\app");
+    const group = encodeProjectDir(APP_DIR);
     const fileA = path.join(home, "projects", group, "sess-aaa.jsonl");
     const fileB = path.join(home, "projects", group, "sess-bbb.jsonl");
     writeJsonl(fileA, [userLine("sess-aaa", first)]);
@@ -970,15 +972,19 @@ describe("a run's later extract calls see the domains its earlier calls named", 
     expect(later.domains).toEqual(["home"]);
   });
 
-  it("names nothing new for the fallback, a missing hint, or a domain the store has", async () => {
+  it("names nothing new for the fallback, a missing hint, or a domain already listed", async () => {
     const first = "Alex lives in Leeds.";
     const second = "Alex moved to York.";
     const home = twoConversations(first, second);
+    const third = "Alex has a garden.";
+    const fileC = path.join(home, "projects", encodeProjectDir(APP_DIR), "sess-ccc.jsonl");
+    writeJsonl(fileC, [userLine("sess-ccc", third)]);
+    utimesSync(fileC, new Date("2026-03-01T00:00:00Z"), new Date("2026-03-01T00:00:00Z"));
     await copySources(db, [{ kind: "claude-code", home }]);
-
     const hints = new Map<string, string | null>([
       [first, "general"],
-      [second, null],
+      [second, "HOME"],
+      [third, null],
     ]);
     const { provider, shown } = naming((line) => hints.get(line) ?? null);
     await consolidate(db, provider as never, {
@@ -986,8 +992,7 @@ describe("a run's later extract calls see the domains its earlier calls named", 
       domains: [{ name: "Home", subdomains: [] }],
     } as never);
 
-    expect(shown).toHaveLength(2);
-    expect(shown[0].domains).toEqual(["home"]);
-    expect(shown[1].domains).toEqual(["home"]);
+    expect(shown).toHaveLength(3);
+    for (const call of shown) expect(call.domains).toEqual(["home"]);
   });
 });
