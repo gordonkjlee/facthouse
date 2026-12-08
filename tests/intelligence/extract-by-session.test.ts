@@ -907,3 +907,92 @@ describe("working memory is kind-branched", () => {
     expect(aaa!.workingMemory.join(" ")).not.toContain("mcp-only collision");
   });
 });
+
+describe("a run's later extract calls see the domains its earlier calls named", () => {
+  const APP_DIR = "C:\\dev\\app";
+
+  /** Names each conversation by its first line; records the domains it was shown. */
+  function naming(domainFor: (line: string) => string | null) {
+    const shown: Array<{ line: string; domains: string[] }> = [];
+    const provider = {
+      ...createHeuristicProvider([]),
+      async extractFactsFromEvents(
+        events: SessionEvent[],
+        _workingMemory: SessionEvent[],
+        _summary: string | null,
+        _related: unknown,
+        extras?: { vocabulary?: Array<{ name: string }> },
+      ) {
+        const line = events[0]?.content ?? "";
+        shown.push({
+          line,
+          domains: (extras?.vocabulary ?? []).map((d) => d.name),
+        });
+        return {
+          facts: events
+            .filter((e) => e.content)
+            .map((e) => ({
+              content: e.content as string,
+              domain_hint: domainFor(e.content as string),
+            })),
+          degraded: false,
+        };
+      },
+    };
+    return { provider, shown };
+  }
+
+  function twoConversations(first: string, second: string): string {
+    const home = path.join(tmpRoot, "claude-home");
+    const group = encodeProjectDir(APP_DIR);
+    const fileA = path.join(home, "projects", group, "sess-aaa.jsonl");
+    const fileB = path.join(home, "projects", group, "sess-bbb.jsonl");
+    writeJsonl(fileA, [userLine("sess-aaa", first)]);
+    writeJsonl(fileB, [userLine("sess-bbb", second)]);
+    // The walk takes conversations oldest first.
+    utimesSync(fileA, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+    utimesSync(fileB, new Date("2026-02-01T00:00:00Z"), new Date("2026-02-01T00:00:00Z"));
+    return home;
+  }
+
+  it("an empty store's second conversation is shown the first one's domain", async () => {
+    const first = "Alex lives in Leeds.";
+    const second = "Alex moved to York.";
+    const home = twoConversations(first, second);
+    await copySources(db, [{ kind: "claude-code", home }]);
+
+    const { provider, shown } = naming(() => " Home ");
+    await consolidate(db, provider as never, {
+      extraction: { enabled: true } as never,
+    });
+
+    expect(shown).toHaveLength(2);
+    const [earlier, later] = shown;
+    expect(earlier.domains).toEqual([]);
+    expect(later.domains).toEqual(["home"]);
+  });
+
+  it("names nothing new for the fallback, a missing hint, or a domain already listed", async () => {
+    const first = "Alex lives in Leeds.";
+    const second = "Alex moved to York.";
+    const home = twoConversations(first, second);
+    const third = "Alex has a garden.";
+    const fileC = path.join(home, "projects", encodeProjectDir(APP_DIR), "sess-ccc.jsonl");
+    writeJsonl(fileC, [userLine("sess-ccc", third)]);
+    utimesSync(fileC, new Date("2026-03-01T00:00:00Z"), new Date("2026-03-01T00:00:00Z"));
+    await copySources(db, [{ kind: "claude-code", home }]);
+    const hints = new Map<string, string | null>([
+      [first, "general"],
+      [second, "HOME"],
+      [third, null],
+    ]);
+    const { provider, shown } = naming((line) => hints.get(line) ?? null);
+    await consolidate(db, provider as never, {
+      extraction: { enabled: true } as never,
+      domains: [{ name: "Home", subdomains: [] }],
+    } as never);
+
+    expect(shown).toHaveLength(3);
+    for (const call of shown) expect(call.domains).toEqual(["home"]);
+  });
+});

@@ -121,7 +121,7 @@ import {
 import { REPLACEMENT_CLASH, currentHeadOf } from "../db/open-conflicts.js";
 import { conditionsFor, withCondition } from "../db/fact-checks.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
-import { importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
+import { DEFAULT_DOMAIN, importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
   acquireLock,
   refreshLock,
@@ -160,7 +160,7 @@ import {
   resolveStageProviderType,
   setHttpExtractCliFallback,
 } from "./stage-router.js";
-import type { IntelligenceConfig, IntelligenceStageName } from "../types/config.js";
+import type { DomainDef, IntelligenceConfig, IntelligenceStageName } from "../types/config.js";
 import {
   billedCapName,
   breachForProvider,
@@ -1060,14 +1060,30 @@ export async function consolidate(
       uniqueSessionIds.size === 1 ? [...uniqueSessionIds][0] : null;
 
     // Step 4: Detect supersessions (outside transaction — may involve LLM)
-    // Known limitation: supersession only checks new facts against EXISTING
-    // integrated facts (from the domainCache populated above). Two facts in the
-    // SAME batch cannot supersede each other. If a user captures "I prefer
-    // coffee" then "I no longer prefer coffee" in one session, both integrate
-    // as active facts. Fix: add an intra-batch supersession pass over
-    // toIntegrate before the write transaction.
-    const supersessionMap = new Map<string, string>(); // sessionFactId → existingFactId to supersede
-    const alreadySuperseded = new Set<string>(); // existingFactId already claimed by another candidate
+    // A candidate is judged against what would be current when it was said:
+    // the stored facts of its domain, plus the facts this run will write that
+    // were said before it, minus anything this run has already replaced. So
+    // "sold the car" replaces "drives a Fiat" whether the two arrive in
+    // separate runs or in one import.
+    //
+    // sessionFactId → what it replaces: a stored fact's id, or the candidate
+    // id of an earlier fact of this run (`runFactIds`), resolved to that
+    // fact's id once it is written.
+    const supersessionMap = new Map<string, string>();
+    const alreadySuperseded = new Set<string>(); // ids already replaced in this run
+    const claimedBy = new Map<string, string>(); // replaced id → session of the fact that replaced it
+    const runFacts: Fact[] = []; // facts this run will write, in said order, under their candidate ids
+    const runFactIds = new Set<string>();
+    // Said order, not extract order: "earlier" must mean earlier in the
+    // conversation. A line with no said time keeps its row time.
+    const saidMs = (sessionFactId: string): number => {
+      const row = sessionFactMap.get(sessionFactId);
+      const ms = Date.parse(row?.said_at ?? row?.created_at ?? "");
+      return Number.isNaN(ms) ? Number.POSITIVE_INFINITY : ms;
+    };
+    const saidOrder = toIntegrate.map((item, index) => ({ item, index, ms: saidMs(item.sessionFactId) }));
+    saidOrder.sort((a, b) => (a.ms === b.ms ? a.index - b.index : a.ms < b.ms ? -1 : 1));
+    toIntegrate.splice(0, toIntegrate.length, ...saidOrder.map((entry) => entry.item));
     // Wordings the user denied. A repeat of one may not retire another fact:
     // it is kept alongside as uncertain, so both stay current until the user
     // settles it.
@@ -1102,14 +1118,21 @@ export async function consolidate(
       return projectBySession.get(sessionId) ?? null;
     };
 
-    // toIntegrate is ordered by capture time (classifyFacts preserves input order).
-    // First candidate to claim an existing fact wins — temporal priority.
+    // toIntegrate is in said order. The first candidate to replace a fact
+    // wins; later candidates are shown its replacement instead.
     // The candidate pool is the domain scan. The project each fact was
     // recorded in is evidence on the decision, not a filter on that pool.
     const conditionsByDomain = new Map<string, Map<string, string>>();
     for (const item of toIntegrate) {
+      // One provider call per fact once anything is comparable: a long run
+      // must still stop when asked.
+      throwIfAborted(caller.abort);
       const sessionFact = sessionFactMap.get(item.sessionFactId);
-      const candidates = await getDomainFacts(item.domain);
+      const stored = await getDomainFacts(item.domain);
+      const candidates = [
+        ...stored,
+        ...runFacts.filter((fact) => fact.domain === item.domain),
+      ].filter((fact) => !alreadySuperseded.has(fact.id));
       const factProject = recordedProject(sessionFact?.session_id);
       const verdicts = new Map<string, ContextVerdict>();
       const projects = new Map<string, string | null>();
@@ -1135,9 +1158,11 @@ export async function consolidate(
       // replacing "lives in Bath (applies: for tax purposes)".
       let conditions = conditionsByDomain.get(item.domain);
       if (!conditions) {
+        // Only a stored fact can carry a condition: the user sets one on a
+        // fact they were shown.
         conditions = await conditionsFor(
           db,
-          candidates.map((c) => c.id),
+          stored.map((c) => c.id),
         );
         conditionsByDomain.set(item.domain, conditions);
       }
@@ -1172,7 +1197,12 @@ export async function consolidate(
         // repeat is already capped by the denial of its wording.
         const basis = repeatsDenial && wouldAccept ? "uncertain" : result.basis;
         const accept = repeatsDenial ? false : wouldAccept;
-        const related = candidates.find((c) => c.id === proposedId);
+        // A provider may name a fact this run already replaced, which is no
+        // longer among the candidates it was shown.
+        const related =
+          candidates.find((c) => c.id === proposedId) ??
+          stored.find((c) => c.id === proposedId) ??
+          runFacts.find((c) => c.id === proposedId);
         const given = result.reason.trim() !== "" ? result.reason : "no reason returned";
         // A replacement integrate would have made, held back because the
         // candidate repeats a denied statement. The provider's basis is kept
@@ -1186,6 +1216,7 @@ export async function consolidate(
           if (!alreadySuperseded.has(proposedId)) {
             supersessionMap.set(item.sessionFactId, proposedId);
             alreadySuperseded.add(proposedId);
+            if (sessionFact) claimedBy.set(proposedId, sessionFact.session_id);
             pendingRelations.push({
               sessionFactId: item.sessionFactId,
               kind: "supersedes",
@@ -1197,7 +1228,7 @@ export async function consolidate(
               factProject,
               candidateProject: recordedProject(related?.session_id),
             });
-          } else {
+          } else if (claimedBy.get(proposedId) !== sessionFact?.session_id) {
             clashes.push({
               sessionFactId: item.sessionFactId,
               targetId: proposedId,
@@ -1206,6 +1237,9 @@ export async function consolidate(
               why: "another candidate in the same run replaced it first",
             });
           }
+          // Else: two statements of one conversation replaced the same fact
+          // ("sold the Fiat", "bought a Skoda"). They agree, so the second is
+          // kept as a fact of its own with nothing to settle.
         } else {
           keptAlongside += 1;
           pendingRelations.push({
@@ -1249,6 +1283,35 @@ export async function consolidate(
           });
         }
       }
+
+      if (sessionFact) {
+        runFactIds.add(item.sessionFactId);
+        runFacts.push({
+          id: item.sessionFactId,
+          content: item.content,
+          domain: item.domain,
+          subdomain: item.subdomain,
+          confidence: item.confidence,
+          importance: item.importance,
+          source_type: "conversation",
+          source_tool: sessionFact.source_tool,
+          source_id: null,
+          status: "active",
+          superseded_by: null,
+          is_latest: true,
+          created_at: sessionFact.created_at,
+          valid_from: sessionFact.valid_from_hint ?? null,
+          valid_until: null,
+          system_retired_at: null,
+          session_id: sessionFact.session_id,
+          capture_context: sessionFact.capture_context ?? null,
+          access_count: 0,
+          source_quality: sessionFact.source_quality,
+          speaker_role: sessionFact.speaker_role,
+          speaker: sessionFact.speaker,
+          said_at: sessionFact.said_at,
+        });
+      }
     }
     let supersessionCount = supersessionMap.size;
 
@@ -1269,6 +1332,11 @@ export async function consolidate(
       let entitiesCreated = 0;
       let entitiesLinked = 0;
       const factIdBySessionFact = new Map<string, string>();
+      // A fact of this run was named by its candidate id while the run
+      // decided; it has a fact id once written. Said order guarantees the
+      // earlier fact is written before whatever replaces or relates to it.
+      const storedId = (id: string): string =>
+        runFactIds.has(id) ? (factIdBySessionFact.get(id) ?? id) : id;
 
       // Ensure all unique domains exist once, before the per-fact loop
       const uniqueDomains = new Set(toIntegrate.map((item) => item.domain));
@@ -1292,7 +1360,8 @@ export async function consolidate(
           },
         });
 
-        let supersededId = supersessionMap.get(item.sessionFactId);
+        const replaces = supersessionMap.get(item.sessionFactId);
+        let supersededId = replaces === undefined ? undefined : storedId(replaces);
         if (supersededId && !(await isFactActive(db, supersededId))) {
           // Only an active fact can be superseded. Keep the new fact as an
           // independent one and say so, as for a supersede another candidate won.
@@ -1306,6 +1375,7 @@ export async function consolidate(
             targetId: supersededId,
             targetedContent:
               (await getDomainFacts(item.domain)).find((f) => f.id === supersededId)?.content ??
+              runFacts.find((f) => f.id === replaces)?.content ??
               supersededId,
             factProject: recordedProject(sessionFact.session_id),
             why: "it had already been replaced when this run wrote",
@@ -1465,10 +1535,11 @@ export async function consolidate(
       for (const rel of pendingRelations) {
         const factId = factIdBySessionFact.get(rel.sessionFactId);
         if (!factId) continue;
+        const relatedFactId = storedId(rel.relatedFactId);
         await insertFactRelation(db, {
           consolidationId,
           factId,
-          relatedFactId: rel.relatedFactId,
+          relatedFactId,
           sessionFactId: rel.sessionFactId,
           kind: rel.kind,
           contextVerdict: rel.verdict,
@@ -1481,7 +1552,7 @@ export async function consolidate(
         relations.push({
           kind: rel.kind,
           fact_id: factId,
-          related_fact_id: rel.relatedFactId,
+          related_fact_id: relatedFactId,
           context_verdict: rel.verdict,
           reason: rel.reason,
         });
@@ -1492,7 +1563,7 @@ export async function consolidate(
       // settles it or one side is replaced (open-conflicts.ts).
       for (const clash of clashes) {
         const factId = factIdBySessionFact.get(clash.sessionFactId);
-        const holder = await currentHeadOf(db, clash.targetId);
+        const holder = await currentHeadOf(db, storedId(clash.targetId));
         if (!factId || !holder || holder === factId) continue;
         const reason = `${REPLACEMENT_CLASH}would have replaced "${clash.targetedContent}", but ${clash.why}`;
         await insertFactRelation(db, {
@@ -2164,6 +2235,29 @@ function prefixIsHonest(examined: SessionEvent[], remaining: SessionEvent[]): bo
  */
 const chunkLinesOf = new WeakMap<ExtractedFact, SessionEvent[]>();
 
+/**
+ * Add the domains these facts name to the vocabulary the run's later extract
+ * calls are shown. The store's own list is read once, before the walk, and a
+ * domain is only written at integrate; without this, each conversation of a
+ * first import names its domains unseen by the next, and two statements of
+ * one subject land under two spellings where nothing compares them.
+ */
+function noteRunDomains(
+  vocabulary: DomainDef[],
+  facts: ExtractedFact[],
+  seen: Set<string>,
+): void {
+  for (const fact of facts) {
+    if (!fact.domain_hint) continue;
+    seen.add(normaliseDomainName(fact.domain_hint));
+  }
+  const known = new Set(vocabulary.map((d) => normaliseDomainName(d.name)));
+  for (const name of seen) {
+    if (name === DEFAULT_DOMAIN || known.has(name)) continue;
+    vocabulary.push({ name, subdomains: [] });
+  }
+}
+
 function mergeChunk(pending: ExtractPending[], chunk: ExtractPending): void {
   // A copy: the first chunk's own array becomes the merged group's and grows.
   const lines = [...chunk.group.events];
@@ -2289,6 +2383,8 @@ async function extractFactsFromEvents(
   const retried: ExtractPending[] = [];
   let retriedRows = 0;
   let cleared = 0;
+  // Domains named by this run's extract calls, so far.
+  const runDomains = new Set<string>();
   const partial = (): ExtractResult => ({
     ...empty,
     pending: retried,
@@ -2378,6 +2474,7 @@ async function extractFactsFromEvents(
             break;
           }
           lastCleanCall = calls;
+          if (!needsReread(outcome)) noteRunDomains(retryVocabulary, outcome.facts, runDomains);
           mergeChunk(got, {
             group: { ref, events: [...chunk] },
             facts: needsReread(outcome) ? [] : outcome.facts,
@@ -2439,6 +2536,7 @@ async function extractFactsFromEvents(
   onProgress?.(0, total);
 
   const vocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
+  noteRunDomains(vocabulary, [], runDomains);
   const entityTypes = await listEntityTypes(db);
 
   const pending: ExtractPending[] = [...retried];
@@ -2715,6 +2813,7 @@ async function extractFactsFromEvents(
           ? built.situation
           : null;
       if (built.situation) prior = built.situation;
+      noteRunDomains(vocabulary, outcome.facts, runDomains);
       mergeChunk(thisPending, {
         group: { ref, events: [...chunk] },
         facts: outcome.facts,

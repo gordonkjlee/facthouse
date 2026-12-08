@@ -59,6 +59,26 @@ async function setupSession(): Promise<string> {
   return session.id;
 }
 
+/**
+ * A judge that names one stored fact whatever it was shown, as a provider
+ * that does not check its answer against the list might. The only way two
+ * facts of one run can still contend for the same older fact.
+ */
+function alwaysReplacing(targetId: string) {
+  const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+  return {
+    ...base,
+    async detectSupersession() {
+      return {
+        existingFactId: targetId,
+        reason: "scripted",
+        basis: "update" as const,
+        source_quality: "heuristic" as const,
+      };
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -418,7 +438,7 @@ describe("consolidation pipeline", () => {
     expect(retry.factsIn).toBe(1);
   });
 
-  it("handles two new facts targeting the same existing fact for supersession", async () => {
+  it("two new facts against one older fact replace in turn, as two runs would", async () => {
     const session = await createSession(db, { source_tool: "test", project: null });
 
     // Pre-existing fact that two new ones will try to supersede
@@ -440,13 +460,15 @@ describe("consolidation pipeline", () => {
       domain_hint: "preferences",
     });
 
-    // Should not throw — dedup prevents transaction rollback
     const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));
 
     expect(result.skipped).toBe(false);
     expect(result.factsIntegrated).toBe(2);
-    // Exactly one supersession (the first candidate wins)
-    expect(result.supersessions).toBe(1);
+    // The first replaces the stored fact; the second is shown the first in
+    // its place and replaces that.
+    expect(result.supersessions).toBe(2);
+    const current = (await getFactsByDomain(db, "preferences")).map((f) => f.content);
+    expect(current).toEqual(["I stopped drinking dark roast coffee every morning"]);
   });
 
   it("consolidation record session_id is null when batch spans multiple sessions", async () => {
@@ -601,8 +623,9 @@ describe("consolidation pipeline", () => {
     expect(superseded!.system_retired_at).not.toBeNull();
   });
 
-  it("records a replacement clash as an open conflict when two candidates target the same prior", async () => {
+  it("records a replacement clash as an open conflict when two conversations target the same prior", async () => {
     const sessionId = await setupSession();
+    const otherSessionId = await setupSession();
 
     // Seed an existing integrated fact to be targeted
     await ensureDomain(db, "preferences");
@@ -621,12 +644,12 @@ describe("consolidation pipeline", () => {
       domain_hint: "preferences",
     });
     await insertSessionFact(db, {
-      session_id: sessionId,
+      session_id: otherSessionId,
       content: "I stopped drinking dark roast coffee entirely",
       domain_hint: "preferences",
     });
 
-    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));
+    const result = await consolidate(db, alwaysReplacing(oldCoffee.id));
 
     // Exactly one supersession fires — the other is a conflict
     expect(result.supersessions).toBe(1);
@@ -656,11 +679,44 @@ describe("consolidation pipeline", () => {
     expect(oldState!.status).toBe("superseded");
   });
 
+  it("two statements of one conversation replacing the same prior leave nothing to settle", async () => {
+    const sessionId = await setupSession();
+    await ensureDomain(db, "preferences");
+    const oldCoffee = await insertFact(db, {
+      content: "I prefer dark roast coffee",
+      domain: "preferences",
+      source_type: "conversation",
+    });
+    await insertSessionFact(db, {
+      session_id: sessionId,
+      content: "I no longer prefer dark roast coffee I prefer tea",
+      domain_hint: "preferences",
+    });
+    await insertSessionFact(db, {
+      session_id: sessionId,
+      content: "I stopped drinking dark roast coffee entirely",
+      domain_hint: "preferences",
+    });
+
+    const result = await consolidate(db, alwaysReplacing(oldCoffee.id));
+
+    expect(result.supersessions).toBe(1);
+    expect(result.factsIntegrated).toBe(2);
+    const { openConflictPairs } = await import("../../src/db/open-conflicts.js");
+    expect(await openConflictPairs(db)).toHaveLength(0);
+    expect(result.relations.filter((r) => r.kind === "kept_alongside")).toHaveLength(0);
+    // Both statements stay current: the second is a fact of its own.
+    expect((await getFactsByDomain(db, "preferences")).map((f) => f.content).sort()).toEqual([
+      "I no longer prefer dark roast coffee I prefer tea",
+      "I stopped drinking dark roast coffee entirely",
+    ]);
+  });
+
   it("a conflict from a run that spans two sessions reaches the session briefing", async () => {
     const s1 = await createSession(db, { source_tool: "test", project: null });
     const s2 = await createSession(db, { source_tool: "test", project: null });
     await ensureDomain(db, "preferences");
-    await insertFact(db, {
+    const oldCoffee = await insertFact(db, {
       content: "I prefer dark roast coffee",
       domain: "preferences",
       source_type: "conversation",
@@ -676,7 +732,7 @@ describe("consolidation pipeline", () => {
       domain_hint: "preferences",
     });
 
-    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));
+    const result = await consolidate(db, alwaysReplacing(oldCoffee.id));
     expect(result.supersessions).toBe(1);
     const { buildBriefing } = await import("../../src/tools/resources.js");
     expect(await buildBriefing(db)).toMatch(
@@ -686,9 +742,9 @@ describe("consolidation pipeline", () => {
 
   describe("an open conflict does not depend on a summary", () => {
     /** Two new facts contend for one old fact, in the given sessions. */
-    async function contend(sessionA: string, sessionB: string): Promise<void> {
+    async function contend(sessionA: string, sessionB: string): Promise<string> {
       await ensureDomain(db, "preferences");
-      await insertFact(db, {
+      const old = await insertFact(db, {
         content: "I prefer dark roast coffee",
         domain: "preferences",
         source_type: "conversation",
@@ -703,10 +759,11 @@ describe("consolidation pipeline", () => {
         content: "I stopped drinking dark roast coffee entirely",
         domain_hint: "preferences",
       });
+      return old.id;
     }
-    /** Heuristic provider whose summarise throws for the given sessions (all when empty). */
-    function failingSummaries(failFor: string[] = []) {
-      const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+    /** A judge naming `targetId` whose summarise throws for the given sessions (all when empty). */
+    function failingSummaries(targetId: string, failFor: string[] = []) {
+      const base = alwaysReplacing(targetId);
       return {
         ...base,
         async summarise(...args: Parameters<typeof base.summarise>) {
@@ -725,30 +782,29 @@ describe("consolidation pipeline", () => {
         .filter((l) => l.startsWith('- "') && l.includes(" vs "));
     }
 
-    it("one conversation", async () => {
+    it("one conversation: the two agree, so there is no thread", async () => {
       const s = await createSession(db, { source_tool: "test", project: null });
-      await contend(s.id, s.id);
-      const result = await consolidate(db, failingSummaries());
+      const old = await contend(s.id, s.id);
+      const result = await consolidate(db, failingSummaries(old));
       expect(result.supersessions).toBe(1);
-      const threads = await briefingThreads();
-      expect(threads.length).toBe(1);
-      expect(threads[0]).toMatch(/dark roast coffee/);
+      expect(await briefingThreads()).toEqual([]);
     });
 
     it("two conversations, every summary fails", async () => {
       const s1 = await createSession(db, { source_tool: "test", project: null });
       const s2 = await createSession(db, { source_tool: "test", project: null });
-      await contend(s1.id, s2.id);
-      await consolidate(db, failingSummaries());
+      const old = await contend(s1.id, s2.id);
+      await consolidate(db, failingSummaries(old));
       const threads = await briefingThreads();
       expect(threads.length).toBe(1);
+      expect(threads[0]).toMatch(/dark roast coffee/);
     });
 
     it("two conversations, one summary fails", async () => {
       const s1 = await createSession(db, { source_tool: "test", project: null });
       const s2 = await createSession(db, { source_tool: "test", project: null });
-      await contend(s1.id, s2.id);
-      await consolidate(db, failingSummaries([s1.id]));
+      const old = await contend(s1.id, s2.id);
+      await consolidate(db, failingSummaries(old, [s1.id]));
       const threads = await briefingThreads();
       expect(threads.length).toBe(1);
     });
