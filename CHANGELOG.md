@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.1](https://github.com/gordonkjlee/facthouse/compare/v0.49.0...v0.49.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **integrate:** a fact can replace an earlier fact of the same run ([#387](https://github.com/gordonkjlee/facthouse/issues/387)) ([791fc25](https://github.com/gordonkjlee/facthouse/commit/791fc25eaf9c4fbf4598ac653efad8f2b766c9bb))
+
 ## [0.49.0](https://github.com/gordonkjlee/facthouse/compare/v0.48.0...v0.49.0) (2026-12-07)
 
 
