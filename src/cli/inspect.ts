@@ -150,7 +150,7 @@ export async function runInspect(db: Db, opts: InspectOpts): Promise<InspectResu
     const version = opts.packageVersion ?? null;
 
     if (layer === "health" && !wantHtml && !wantJson) {
-      return { stdout: formatStats(health) };
+      return { stdout: formatStats(health, opts.dataDir) };
     }
 
     const rows =
@@ -188,9 +188,9 @@ export async function runInspect(db: Db, opts: InspectOpts): Promise<InspectResu
     const out: InspectResult = {};
     if (layer && layer !== "health") {
       const body = formatLayers(rows ?? (await loadLayerRows(db, tableLimit)), layer);
-      out.stdout = layer === "all" ? `${formatStats(health)}${body}` : body;
+      out.stdout = layer === "all" ? `${formatStats(health, opts.dataDir)}${body}` : body;
     } else if (layer === "health") {
-      out.stdout = formatStats(health);
+      out.stdout = formatStats(health, opts.dataDir);
     }
 
     if (wantHtml && progress) {

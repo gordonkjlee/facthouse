@@ -280,10 +280,10 @@ export function appendCaptureRecipe(
   opts: {
     captureAskedAndEmpty?: boolean;
     captureSkippedCwd?: boolean;
-    dataDir?: string;
+    dataDir: string;
     /** First-run done card: next command only, no mix/record warnings. */
     brief?: boolean;
-  } = {},
+  },
 ): string[] {
   if (opts.captureSkippedCwd) {
     return [INIT_PROMPTS.cwdSkipped];
@@ -313,7 +313,7 @@ export function appendCaptureRecipe(
  */
 export function sourcesStatusLines(
   sources: unknown,
-  dataDir?: string,
+  dataDir: string,
   brief?: boolean,
 ): string[] {
   let n: number;

@@ -46,6 +46,7 @@ import {
   PRODUCT_NAME,
   cliDataArg,
   envIsSet,
+  storeCommand,
   envValue,
   npmPackageSpec,
 } from "../identity.js";
@@ -732,7 +733,7 @@ async function runStatsCmd() {
   stats.listener = await isServerListening(dataDir);
   const payload = { ...stats, package_version: packageVersion() };
 
-  console.log(values.json ? JSON.stringify(payload, null, 2) : formatStats(stats));
+  console.log(values.json ? JSON.stringify(payload, null, 2) : formatStats(stats, dataDir));
 }
 
 async function runInspectCmd() {
@@ -1031,8 +1032,8 @@ export async function consolidateInProcess(
       console.error(
         `[facthouse] ${
           result.prefixCommitted
-            ? INIT_PROMPTS.extractDegradedKept(result.examinedThrough)
-            : INIT_PROMPTS.extractDegradedHeld
+            ? INIT_PROMPTS.extractDegradedKept(result.examinedThrough, dataDir)
+            : INIT_PROMPTS.extractDegradedHeld(dataDir)
         }`,
       );
     }
@@ -1045,11 +1046,11 @@ export async function consolidateInProcess(
     ) {
       console.error(
         `[facthouse] ${result.eventsRemaining} line(s) still waiting to be extracted. ` +
-          `Run ${CLI_NAME} consolidate --all to take them all now, or --limit N for the oldest N.`,
+          `Run ${storeCommand("consolidate --all", dataDir)} to take them all now, or --limit N for the oldest N.`,
       );
     }
     if (opts.print !== false) {
-      console.log(opts.json ? JSON.stringify(result) : formatConsolidate(result));
+      console.log(opts.json ? JSON.stringify(result) : formatConsolidate(result, dataDir));
     }
     return result;
   } catch (err: unknown) {
@@ -1120,7 +1121,7 @@ async function notifyMoment(
   if (!delivered) {
     console.error(
       `[facthouse] No MCP server is listening for this store, so there is nothing ` +
-        `to notify. Run ${CLI_NAME} consolidate to process pending events now.`,
+        `to notify. Run ${storeCommand("consolidate", dataDir)} to process pending lines now.`,
     );
   }
   console.log(JSON.stringify({ delivered, moment }));

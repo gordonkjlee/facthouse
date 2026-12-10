@@ -67,6 +67,15 @@ export function cliDataArg(dataDir: string): string {
   return /\s/.test(normalised) ? `"${normalised}"` : normalised;
 }
 
+/**
+ * A printed command that works on a store names that store. Without `--data`
+ * the line resolves its own store (env, then the nearest `.facthouse`, then
+ * the home store), so a resume copied from one store runs against another.
+ */
+export function storeCommand(verbAndFlags: string, dataDir: string): string {
+  return `${CLI_NAME} ${verbAndFlags} --data ${cliDataArg(dataDir)}`;
+}
+
 /** Env keys that select a store. Tests must strip this prefix. */
 export const STORE_ENV_KEYS: readonly string[] = [
   envName("DATA"),

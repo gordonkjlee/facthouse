@@ -564,11 +564,12 @@ describe("init knobs — one definition", () => {
     expect(INIT_PROMPTS.historicExtractConfirm("all", HISTORIC_CONFIRM_LINES, 800_000)).not.toMatch(
       /\[all\]:/,
     );
-    expect(INIT_PROMPTS.copyNext()).toContain(String(EXTRACT_CAP_EVENTS));
-    expect(INIT_PROMPTS.copyNext()).toMatch(new RegExp(`^Run ${"facthouse"} consolidate`));
-    expect(INIT_PROMPTS.copyNext("C:/dev/app/.facthouse")).toContain("--data");
-    expect(INIT_PROMPTS.integrated(3, 7)).toMatch(/7 line\(s\) remain/);
-    expect(INIT_PROMPTS.integrated(3, 0)).not.toMatch(/remain/);
+    expect(INIT_PROMPTS.copyNext("C:/dev/app/.facthouse")).toContain(String(EXTRACT_CAP_EVENTS));
+    expect(INIT_PROMPTS.copyNext("C:/dev/app/.facthouse")).toMatch(
+      /^Run facthouse consolidate --data C:\/dev\/app\/\.facthouse /,
+    );
+    expect(INIT_PROMPTS.integrated(3, 7, "C:/dev/app/.facthouse")).toMatch(/7 line\(s\) remain/);
+    expect(INIT_PROMPTS.integrated(3, 0, "C:/dev/app/.facthouse")).not.toMatch(/remain/);
   });
 
   it("does not recommend a Stop hook as the copy path", () => {

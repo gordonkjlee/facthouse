@@ -26,7 +26,7 @@ import type {
   EmbeddingProviderType,
   ServerConfig,
 } from "../types/config.js";
-import { CLI_NAME, cliDataArg, pathFreeCli } from "../identity.js";
+import { CLI_NAME, pathFreeCli, storeCommand } from "../identity.js";
 import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import { formatDiskBudget } from "../db/disk-budget.js";
 import { formatEta } from "./eta.js";
@@ -616,24 +616,25 @@ export const INIT_PROMPTS = {
     etaMs == null
       ? `${done} of ${total} fact(s)…`
       : `${done} of ${total} fact(s), ~${formatEta(etaMs)} left`,
-  semanticBackfill: `Not yet embedded. Run ${CLI_NAME} consolidate --integrate.`,
+  semanticBackfill: (dataDir: string) =>
+    `Not yet embedded. Run ${storeCommand("consolidate --integrate", dataDir)}.`,
   embedFailed: (err: string) => `Embedding failed — ${err}`,
-  extractInterrupted: (remaining: number) =>
+  extractInterrupted: (remaining: number, dataDir: string) =>
     remaining > 0
-      ? `Stopped. ${remaining} line(s) still waiting.\nContinue: ${CLI_NAME} consolidate --all`
+      ? `Stopped. ${remaining} line(s) still waiting.\nContinue: ${storeCommand("consolidate --all", dataDir)}`
       : "Stopped.",
   extractTimedOut: (idleSeconds: number) =>
     `No output from the model for ${idleSeconds}s. That chunk was not examined and stays eligible.`,
   extractSkippedHeuristic:
     "Skipped extract — the heuristic does not read transcripts.",
-  extractDegradedKept: (through: number) =>
-    `Extraction stopped after a failed call. Facts from earlier examined events were kept and the watermark advanced to ${through}. Remaining events are still eligible. Re-run ${CLI_NAME} consolidate to continue.`,
-  extractDegradedHeld:
-    `Extraction could not run — events were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${CLI_NAME} consolidate when the CLI provider can run.`,
+  extractDegradedKept: (through: number, dataDir: string) =>
+    `Extraction stopped after a failed call. Facts from earlier examined lines were kept and the watermark advanced to ${through}. Remaining lines are still eligible. Re-run ${storeCommand("consolidate", dataDir)} to continue.`,
+  extractDegradedHeld: (dataDir: string) =>
+    `Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${storeCommand("consolidate", dataDir)} when the CLI provider can run.`,
   /** After the init offer ran extract + integrate. Same channel as the prompts. */
-  integrated: (facts: number, remaining: number) =>
+  integrated: (facts: number, remaining: number, dataDir: string) =>
     remaining > 0
-      ? `Integrated ${facts} fact(s). ${remaining} line(s) remain — ${CLI_NAME} consolidate --all takes the lot.`
+      ? `Integrated ${facts} fact(s). ${remaining} line(s) remain — ${storeCommand("consolidate --all", dataDir)} takes the lot.`
       : `Integrated ${facts} fact(s).`,
   captureDeclined:
     `Capture: copy is off (record). capture_fact is how facts get in; a client hook can pipe into ${CLI_NAME} record.`,
@@ -642,13 +643,9 @@ export const INIT_PROMPTS = {
   /** The one sentence that says how a copy store starts. init prints it; README repeats it. */
   copyRecipe:
     `${CLI_NAME} init on a terminal, pick copy, set cwd. Init asks whether to copy existing logs, then whether to extract and integrate.`,
-  copyNext: (dataDir?: string) => {
-    const extra = dataDir ? ` --data ${cliDataArg(dataDir)}` : "";
-    return (
-      `Run ${CLI_NAME} consolidate${extra} ` +
-      `(oldest ${EXTRACT_CAP_EVENTS} lines per run; --all takes the lot).`
-    );
-  },
+  copyNext: (dataDir: string) =>
+    `Run ${storeCommand("consolidate", dataDir)} ` +
+    `(oldest ${EXTRACT_CAP_EVENTS} lines per run; --all takes the lot).`,
   copyStorewide:
     "On a copy store, capture_fact is a correction for every MCP client, not only the one that writes JSONL.",
   webExisting:

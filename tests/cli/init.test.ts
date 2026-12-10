@@ -401,7 +401,7 @@ describe("providerStatusLines", () => {
 
 describe("sourcesStatusLines", () => {
   it("tells a fresh store capture_fact is how facts get in, then how to turn copy on", () => {
-    const text = sourcesStatusLines([]).join("\n");
+    const text = sourcesStatusLines([], "C:/dev/app/.facthouse").join("\n");
     expect(text).toMatch(/capture_fact is how facts get in/);
     expect(text).toMatch(/copy is off/i);
     expect(text).toContain(INIT_PROMPTS.copyRecipe);
@@ -412,16 +412,17 @@ describe("sourcesStatusLines", () => {
   it("names an already-configured source", () => {
     const text = sourcesStatusLines([
       { kind: "claude-code", home: "~/.claude", cwd: "C:\\dev\\app" },
-    ]).join("\n");
+    ], "C:/dev/app/.facthouse").join("\n");
     expect(text).toMatch(/1 source/);
-    expect(text).toContain(INIT_PROMPTS.copyNext());
+    expect(text).toContain(INIT_PROMPTS.copyNext("C:/dev/app/.facthouse"));
+    expect(text).toContain("facthouse consolidate --data C:/dev/app/.facthouse");
     expect(text).not.toMatch(/pull/);
     expect(text).toContain(INIT_PROMPTS.copyStorewide);
     expect(text).not.toMatch(/copy is off/i);
   });
 
   it("does not swallow an unknown kind", () => {
-    const text = sourcesStatusLines([{ kind: "codex", home: "~/.codex" }]).join("\n");
+    const text = sourcesStatusLines([{ kind: "codex", home: "~/.codex" }], "C:/dev/app/.facthouse").join("\n");
     expect(text).toMatch(/invalid/i);
     expect(text).toMatch(/codex/);
   });
@@ -429,13 +430,13 @@ describe("sourcesStatusLines", () => {
 
 describe("appendCaptureRecipe", () => {
   it("uses declined copy instead of the empty-sources tutorial", () => {
-    const lines = appendCaptureRecipe([], { captureAskedAndEmpty: true });
+    const lines = appendCaptureRecipe([], { captureAskedAndEmpty: true, dataDir: "C:/dev/app/.facthouse" });
     expect(lines.join("\n")).toMatch(/record/i);
     expect(lines.join("\n")).not.toMatch(/Add a claude-code/);
   });
 
   it("does not throw or mix-warn on invalid sources", () => {
-    const lines = appendCaptureRecipe([{ kind: "codex", home: "~/.codex" }]);
+    const lines = appendCaptureRecipe([{ kind: "codex", home: "~/.codex" }], { dataDir: "C:/dev/app/.facthouse" });
     expect(lines.join("\n")).toMatch(/invalid/i);
     expect(lines.join("\n")).not.toMatch(/record hooks/i);
   });
@@ -443,7 +444,7 @@ describe("appendCaptureRecipe", () => {
   it("adds the mix warning when a source is present", () => {
     const lines = appendCaptureRecipe([
       { kind: "claude-code", home: "~/.claude", cwd: "C:\\dev\\app" },
-    ]);
+    ], { dataDir: "C:/dev/app/.facthouse" });
     expect(lines.join("\n")).toMatch(/record hooks/i);
   });
 });

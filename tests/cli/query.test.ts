@@ -10,7 +10,11 @@ import { describe, it, expect } from "vitest";
 import type { SearchResponse } from "../../src/types/data.js";
 import type { KnowledgeStats } from "../../src/db/stats.js";
 
-const { formatSearch, formatStats, formatConsolidate } = await import("../../src/cli/query.js");
+const query = await import("../../src/cli/query.js");
+const { formatSearch } = query;
+const STORE = "C:/dev/app/.facthouse";
+const formatStats = (s: KnowledgeStats) => query.formatStats(s, STORE);
+const formatConsolidate = (r: ConsolidationResult) => query.formatConsolidate(r, STORE);
 import type { ConsolidationResult } from "../../src/intelligence/consolidate.js";
 
 function result(content: string, domain = "preferences", subdomain: string | null = "food") {
@@ -377,7 +381,7 @@ describe("formatStats", () => {
     expect(out).toContain("Semantic coverage");
     expect(out).toContain("nomic-embed-text  0/6186 (0%)");
     expect(out).not.toContain("@ 0d");
-    expect(out).toContain("Not yet embedded. Run facthouse consolidate --integrate.");
+    expect(out).toContain("Not yet embedded. Run facthouse consolidate --integrate --data C:/dev/app/.facthouse.");
   });
 
   it("labels leftover groups after a model change and still prints the repair line", () => {

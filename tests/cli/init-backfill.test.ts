@@ -399,7 +399,7 @@ describe("offerInitBackfill", () => {
         prefixCommitted: false,
       }),
     });
-    expect(io.writes).toContain(INIT_PROMPTS.extractDegradedHeld);
+    expect(io.writes).toContain(INIT_PROMPTS.extractDegradedHeld("/tmp/store"));
     expect(io.writes.some((w) => w.startsWith("Integrated "))).toBe(false);
   });
 
@@ -412,7 +412,21 @@ describe("offerInitBackfill", () => {
       unextracted: async () => 60,
       consolidate: async () => ({ factsIntegrated: 4, eventsRemaining: 10 }),
     });
-    expect(io.writes).toContain(INIT_PROMPTS.integrated(4, 10));
+    expect(io.writes).toContain(INIT_PROMPTS.integrated(4, 10, "/tmp/store"));
     expect(io.writes.at(-1)).toMatch(/10 line\(s\) remain/);
+  });
+
+  it("a stopped import names the store it was working on", async () => {
+    const io = fakeIo(["", "all"]);
+    await offerInitBackfill(io, "C:/Users/alex/.facthouse trial", {
+      providerIsHeuristic: false,
+      selection: defaultSelection,
+      copy: async () => ({ events_inserted: 60 }),
+      unextracted: async () => 60,
+      consolidate: async () => ({ aborted: true, factsIntegrated: 0, eventsRemaining: 57 }),
+    });
+    expect(io.writes).toContain(
+      'Stopped. 57 line(s) still waiting.\nContinue: facthouse consolidate --all --data "C:/Users/alex/.facthouse trial"',
+    );
   });
 });

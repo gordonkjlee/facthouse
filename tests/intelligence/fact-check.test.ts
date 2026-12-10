@@ -39,7 +39,9 @@ const { BRIEFING_CONFLICT_LEGEND, CONFLICT_WITH_RULE, APPLIES_WHEN_RULE } = awai
 const { pragmaWrite } = await import("../../src/db/connection.js");
 const { supersedeFact } = await import("../../src/db/facts.js");
 const { linkFactEntity, createEntity } = await import("../../src/db/entities.js");
-const { formatStats } = await import("../../src/cli/query.js");
+const query = await import("../../src/cli/query.js");
+const formatStats = (s: Parameters<typeof query.formatStats>[0]) =>
+  query.formatStats(s, "C:/dev/app/.facthouse");
 const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { hybridSearch } = await import("../../src/search/index.js");

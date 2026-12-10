@@ -23,7 +23,9 @@ const {
 } = await import("../../src/tools/briefing.js");
 const { getStats } = await import("../../src/db/stats.js");
 const { ASSERT_AS_RULE } = await import("../../src/tools/assert-rule.js");
-const { formatStats } = await import("../../src/cli/query.js");
+const query = await import("../../src/cli/query.js");
+const formatStats = (s: Parameters<typeof query.formatStats>[0]) =>
+  query.formatStats(s, "C:/dev/app/.facthouse");
 const { defaultServerConfig } = await import("../../src/config.js");
 
 let db: Db;

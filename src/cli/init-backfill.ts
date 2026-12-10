@@ -180,7 +180,7 @@ export async function offerInitBackfill(
         consolidateOpts(extract, selection.chosenCount, deps.abort),
       );
       if (result?.aborted) {
-        io.write(INIT_PROMPTS.extractInterrupted(result.eventsRemaining));
+        io.write(INIT_PROMPTS.extractInterrupted(result.eventsRemaining, dataDir));
         return { aborted: true };
       }
       if (result?.skipped && result.skipReason) {
@@ -190,13 +190,13 @@ export async function offerInitBackfill(
       if (result?.extractionDegraded) {
         io.write(
           result.prefixCommitted
-            ? INIT_PROMPTS.extractDegradedKept(result.examinedThrough ?? 0)
-            : INIT_PROMPTS.extractDegradedHeld,
+            ? INIT_PROMPTS.extractDegradedKept(result.examinedThrough ?? 0, dataDir)
+            : INIT_PROMPTS.extractDegradedHeld(dataDir),
         );
         if (!result.prefixCommitted) return { aborted: false };
       }
       if (result) {
-        io.write(INIT_PROMPTS.integrated(result.factsIntegrated, result.eventsRemaining));
+        io.write(INIT_PROMPTS.integrated(result.factsIntegrated, result.eventsRemaining, dataDir));
         if (result.embedding?.error) {
           io.write(INIT_PROMPTS.embedFailed(result.embedding.error));
         }
@@ -204,7 +204,7 @@ export async function offerInitBackfill(
     } catch (err: unknown) {
       if (isConsolidateAbort(err)) {
         const remaining = await deps.unextracted(dataDir);
-        io.write(INIT_PROMPTS.extractInterrupted(remaining));
+        io.write(INIT_PROMPTS.extractInterrupted(remaining, dataDir));
         return { aborted: true };
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -214,7 +214,7 @@ export async function offerInitBackfill(
   } catch (err: unknown) {
     if (isConsolidateAbort(err) || (err instanceof Error && err.name === "AbortError")) {
       const remaining = await deps.unextracted(dataDir).catch(() => 0);
-      io.write(INIT_PROMPTS.extractInterrupted(remaining));
+      io.write(INIT_PROMPTS.extractInterrupted(remaining, dataDir));
       return { aborted: true };
     }
     throw err;
