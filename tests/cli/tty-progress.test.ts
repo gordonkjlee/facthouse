@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { createTtyProgress } from "../../src/cli/tty-progress.js";
+import {
+  createTtyProgress,
+  progressCallbacks,
+  progressModels,
+  reportStoppedRun,
+} from "../../src/cli/tty-progress.js";
+import { defaultServerConfig } from "../../src/config.js";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
 import { EXTRACT_CAP_EVENTS } from "../../src/intelligence/steps.js";
 
@@ -8,8 +14,7 @@ const MODELS = { extract: "cli/haiku", integrate: "cli/sonnet" };
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
 
-function fakeOut(isTTY: boolean, columns = 80) {
-  const writes: string[] = [];
+function fakeOut(isTTY: boolean, columns = 80, writes: string[] = []) {
   const out = {
     isTTY,
     columns,
@@ -100,7 +105,7 @@ describe("progress screen on a terminal", () => {
     expect(o.text()).toContain("\x1b[K");
     const rows = screen(o.text()).filter((r) => r.includes("of 7416"));
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatch(/^Reading lines {2}\[[█░]{20}\] {2}300 of 7416 {2}0:00:00/);
+    expect(rows[0]).toMatch(/^Reading lines {2}\[[#-]{20}\] {2}300 of 7416 {2}0:00:00/);
     p.stop();
   });
 
@@ -244,8 +249,158 @@ describe("progress screen with --json", () => {
 
 describe("wait tips", () => {
   it("state the automatic cap from the constant, not a copy of the number", () => {
-    expect(INIT_PROMPTS.waitTips(STORE).join("\n")).toContain(
-      `at most ${EXTRACT_CAP_EVENTS} new lines`,
+    expect(INIT_PROMPTS.waitTips(STORE, { integrate: true }).join("\n")).toContain(
+      `at most ${EXTRACT_CAP_EVENTS} unread lines`,
     );
+  });
+});
+
+describe("the live line owns the terminal while it is up", () => {
+  it("a write to stderr mid-run lands on its own row and the live line repaints under it", () => {
+    const writes: string[] = [];
+    const o = fakeOut(true, 80, writes);
+    const e = fakeOut(true, 80, writes);
+    const originalErrWrite = e.out.write;
+    const p = createTtyProgress({ out: o.out, err: e.out, tickMs: 0 });
+    p.start({ models: MODELS, dataDir: STORE });
+    p.onExtractProgress(100, 7416);
+    e.out.write("[facthouse] stage failed: timeout\n");
+    o.out.write("a stray console.log without a newline");
+    p.onExtractProgress(200, 7416);
+    p.stop();
+    const rows = screen(writes.join(""));
+    const err = rows.findIndex((r) => r === "[facthouse] stage failed: timeout");
+    const stray = rows.findIndex((r) => r === "a stray console.log without a newline");
+    const live = rows.findIndex((r) => r.startsWith("Reading lines") && r.includes("200 of 7416"));
+    expect(err).toBeGreaterThanOrEqual(0);
+    expect(stray).toBeGreaterThan(err);
+    expect(live).toBeGreaterThan(stray);
+    expect(rows.filter((r) => r.startsWith("Reading lines"))).toHaveLength(1);
+    // Restored on stop.
+    expect(e.out.write).toBe(originalErrWrite);
+  });
+});
+
+describe("piped liveness", () => {
+  it("prints a plain still-working line when a step has been quiet, and none while milestones flow", () => {
+    const o = fakeOut(false);
+    const c = clock();
+    const p = createTtyProgress({ out: o.out, now: c.now, tickMs: 0, quietMs: 150_000 });
+    p.start({ models: MODELS, dataDir: STORE });
+    p.onIntegrateProgress(0, 1189, "supersede");
+    c.advance(100_000);
+    p.tick();
+    expect(o.text()).not.toContain("still working");
+    c.advance(60_000);
+    p.tick();
+    expect(o.text()).toContain("Checking for replaced facts: still working (0:02:40)");
+    expect(o.text()).not.toMatch(/\x1b|\r/);
+    const before = o.text();
+    c.advance(10_000);
+    p.tick();
+    expect(o.text()).toBe(before);
+    p.stop();
+  });
+});
+
+describe("timing", () => {
+  it("has no elapsed time for a run that never started, so nothing claims Took 0s", () => {
+    const p = createTtyProgress({ out: fakeOut(false).out, tickMs: 0 });
+    expect(p.elapsedMs()).toBeUndefined();
+  });
+});
+
+describe("tips", () => {
+  const WIN_STORE = "C:/Users/alexander/.facthouse";
+
+  it("only mention integrate when integrate runs", () => {
+    const readOnly = INIT_PROMPTS.waitTips(STORE, { integrate: false }).join("\n");
+    expect(readOnly).not.toMatch(/search|replaces/);
+    const both = INIT_PROMPTS.waitTips(STORE, { integrate: true }).join("\n");
+    expect(both).toContain("Facts reach search once duplicates and replaced facts are checked");
+    expect(both).toContain("A fact that corrects or updates an older one replaces it");
+  });
+
+  it("every tip fits an 80-column terminal with a typical Windows store", () => {
+    for (const tip of INIT_PROMPTS.waitTips(WIN_STORE, { integrate: true })) {
+      expect(`Tip: ${tip}`.length).toBeLessThan(80);
+    }
+  });
+
+  it("change no more often than once a minute", () => {
+    const o = fakeOut(true, 120);
+    const c = clock();
+    const p = createTtyProgress({ out: o.out, now: c.now, tickMs: 0 });
+    p.start({ models: MODELS, dataDir: STORE });
+    p.onExtractProgress(1, 10);
+    const tipAt = () => screen(o.text()).find((r) => r.startsWith("Tip: "));
+    const first = tipAt();
+    c.advance(59_000);
+    p.tick();
+    expect(tipAt()).toBe(first);
+    c.advance(2_000);
+    p.tick();
+    expect(tipAt()).not.toBe(first);
+    p.stop();
+  });
+});
+
+describe("header models", () => {
+  it("names the heuristic when sampling cannot run from a terminal", () => {
+    const intel = { ...defaultServerConfig().intelligence, provider: "sampling" as const };
+    expect(progressModels(intel, { extract: true, integrate: true }, {})).toEqual({
+      extract: "heuristic",
+      integrate: "heuristic",
+    });
+  });
+
+  it("the Ctrl+C lines match what is kept and do not promise Ctrl+C never copies", () => {
+    expect(INIT_PROMPTS.progressStopHint).toContain("Finished conversations are kept; integrating starts over.");
+    expect(INIT_PROMPTS.progressCopyHint).toMatch(/may stop the run/);
+  });
+});
+
+describe("run wiring", () => {
+  it("ends the live line before the run prints anything (beforeOutput is stop)", () => {
+    const o = fakeOut(true);
+    const p = createTtyProgress({ out: o.out, tickMs: 0 });
+    const wiring = progressCallbacks(p);
+    p.start({ models: MODELS, dataDir: STORE });
+    wiring.onExtractProgress(3, 10);
+    wiring.beforeOutput();
+    o.out.write("Facthouse consolidate\n");
+    const rows = screen(o.text());
+    const live = rows.findIndex((r) => r.startsWith("Reading lines"));
+    const summary = rows.findIndex((r) => r === "Facthouse consolidate");
+    expect(summary).toBeGreaterThan(live);
+    expect(rows.some((r) => r.startsWith("Tip: "))).toBe(false);
+    expect(typeof wiring.elapsedMs()).toBe("number");
+  });
+
+  it("a stopped consolidate ends the live line, then prints how to continue on this store", () => {
+    const o = fakeOut(true);
+    const p = createTtyProgress({ out: o.out, tickMs: 0 });
+    p.start({ models: MODELS, dataDir: STORE });
+    p.onExtractProgress(1200, 7416);
+    const printed: string[] = [];
+    const stopped = reportStoppedRun(
+      { aborted: true, eventsRemaining: 6216 },
+      { progress: p, json: false, dataDir: STORE, write: (l) => { printed.push(l); o.out.write(`${l}\n`); } },
+    );
+    expect(stopped).toBe(true);
+    expect(printed[0]).toBe(INIT_PROMPTS.extractInterrupted(6216, STORE));
+    expect(printed[0]).toContain(`--data ${STORE}`);
+    const rows = screen(o.text());
+    expect(rows.findIndex((r) => r.startsWith("Stopped."))).toBeGreaterThan(
+      rows.findIndex((r) => r.startsWith("Reading lines")),
+    );
+    expect(reportStoppedRun({ eventsRemaining: 0 }, { progress: p, json: false, dataDir: STORE, write: () => {} })).toBe(false);
+  });
+
+  it("a stopped --json run prints no stop line", () => {
+    const printed: string[] = [];
+    const p = createTtyProgress({ json: true, out: fakeOut(true).out, tickMs: 0 });
+    reportStoppedRun({ aborted: true, eventsRemaining: 5 }, { progress: p, json: true, dataDir: STORE, write: (l) => printed.push(l) });
+    expect(printed).toEqual([]);
   });
 });

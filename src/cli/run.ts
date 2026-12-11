@@ -99,7 +99,12 @@ import {
 import { reapCliChildren } from "../intelligence/cli.js";
 import { isConsolidateAbort } from "../intelligence/abort.js";
 import { measureHistoricSelection } from "../intelligence/historic-selection.js";
-import { createTtyProgress, progressModels } from "./tty-progress.js";
+import {
+  createTtyProgress,
+  progressCallbacks,
+  progressModels,
+  reportStoppedRun,
+} from "./tty-progress.js";
 import type { SessionEvent } from "../types/data.js";
 import {
   CONFIG_FILENAME,
@@ -378,11 +383,15 @@ async function runInit() {
         reapCliChildren();
         return;
       }
-      if (Date.now() - abortedAt > ABORT_SECOND_KEYPRESS_MS) process.exit(130);
+      if (Date.now() - abortedAt > ABORT_SECOND_KEYPRESS_MS) {
+        // A hard exit must not leave the live line under the shell prompt.
+        progress.stop();
+        process.exit(130);
+      }
     };
+    const progress = createTtyProgress();
     rl.on("SIGINT", onUserAbort);
     process.on("SIGINT", onUserAbort);
-    const progress = createTtyProgress();
     try {
       const provider = resolveProviderType(written.intelligence.provider);
       const io = bindInitIo(rl);
@@ -431,13 +440,7 @@ async function runInit() {
               extractSince: opts.extractSince,
               progressTotal: opts.progressTotal,
               timeoutMs: CLI_HISTORIC_TIMEOUT_MS,
-              onExtractProgress: progress.onExtractProgress,
-              onModelChunk: progress.onModelChunk,
-              onIntegrateStart: progress.onIntegrateStart,
-              onIntegrateProgress: progress.onIntegrateProgress,
-              onEmbedStart: progress.onEmbedStart,
-              onEmbedProgress: progress.onEmbedProgress,
-              onEmbedEnd: progress.onEmbedEnd,
+              ...progressCallbacks(progress),
               onExtractTimeout: () => {
                 progress.log(
                   INIT_PROMPTS.extractTimedOut(
@@ -891,10 +894,14 @@ async function runConsolidate() {
       reapCliChildren();
       return;
     }
-    if (Date.now() - abortedAt > ABORT_SECOND_KEYPRESS_MS) process.exit(130);
+    if (Date.now() - abortedAt > ABORT_SECOND_KEYPRESS_MS) {
+      // A hard exit must not leave the live line under the shell prompt.
+      progress.stop();
+      process.exit(130);
+    }
   };
-  process.on("SIGINT", onUserAbort);
   const progress = createTtyProgress({ json });
+  process.on("SIGINT", onUserAbort);
   try {
     if (steps.extract || steps.integrate) {
       progress.start({
@@ -908,21 +915,16 @@ async function runConsolidate() {
       json,
       abort: abort.signal,
       fatal: false,
-      elapsedMs: progress.elapsedMs,
-      beforeOutput: progress.stop,
-      onExtractProgress: progress.onExtractProgress,
-      onModelChunk: progress.onModelChunk,
-      onIntegrateStart: progress.onIntegrateStart,
-      onIntegrateProgress: progress.onIntegrateProgress,
-      onEmbedStart: progress.onEmbedStart,
-      onEmbedProgress: progress.onEmbedProgress,
-      onEmbedEnd: progress.onEmbedEnd,
+      ...progressCallbacks(progress),
     });
-    if (result?.aborted) {
-      progress.stop();
-      if (!json) {
-        console.log(INIT_PROMPTS.extractInterrupted(result.eventsRemaining, dataDir));
-      }
+    if (
+      reportStoppedRun(result, {
+        progress,
+        json,
+        dataDir,
+        write: (line) => console.log(line),
+      })
+    ) {
       process.exit(130);
     }
   } finally {
@@ -965,7 +967,7 @@ interface ConsolidateStoreOpts {
   ) => void;
   onEmbedEnd?: () => void;
   /** Run time so far, for the closing summary's "Took" row. */
-  elapsedMs?: () => number;
+  elapsedMs?: () => number | undefined;
   /** Called once before anything is printed after the run (ends a live line). */
   beforeOutput?: () => void;
 }

@@ -70,7 +70,7 @@ describe("every printed store command names its store", () => {
   }
 
   it("every wait tip that shows a command names the store", () => {
-    const withCommand = INIT_PROMPTS.waitTips(SPACED).filter((t) => /\bfacthouse /.test(t));
+    const withCommand = INIT_PROMPTS.waitTips(SPACED, { integrate: true }).filter((t) => /\bfacthouse /.test(t));
     expect(withCommand.length).toBeGreaterThan(0);
     for (const tip of withCommand) expect(tip).toContain(NAMED);
   });

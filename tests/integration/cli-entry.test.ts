@@ -871,6 +871,25 @@ describe.skipIf(!runnable)("cli entry — consolidate steps", () => {
     expect(JSON.parse(json.stdout)).toHaveProperty("factsIntegrated");
   });
 
+  it("names the models first and says how long it took last; a copy-only run times nothing", () => {
+    const dir = path.join(root, "summary-timed");
+    run(["init", dir]);
+    const human = run(["consolidate", "--data", dir]);
+    expect(human.status).toBe(0);
+    const out = human.stdout;
+    expect(out.indexOf("Models: ")).toBeGreaterThanOrEqual(0);
+    expect(out.indexOf("Models: ")).toBeLessThan(out.indexOf("Facthouse consolidate"));
+    expect(out).toMatch(/ {2}Took {15}\d+s/);
+    // Piped: no escape codes and no Ctrl+C line.
+    expect(out).not.toMatch(/\x1b|\r/);
+    expect(out).not.toContain("Ctrl+C");
+
+    const copyOnly = run(["consolidate", "--copy", "--data", dir]);
+    expect(copyOnly.status).toBe(0);
+    expect(copyOnly.stdout).not.toContain("Took");
+    expect(copyOnly.stdout).not.toContain("Models:");
+  });
+
   it("-i integrates a pending fact without an extract pass", async () => {
     const dir = path.join(root, "integrate-only");
     run(["init", dir]);

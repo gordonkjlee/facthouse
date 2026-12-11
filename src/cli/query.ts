@@ -216,7 +216,8 @@ export function formatConsolidate(
   lines.push(
     `  Entities           ${r.entitiesCreated} created, ${r.entitiesLinked} linked`,
   );
-  if (r.supersessions > 0) lines.push(`  Supersessions      ${r.supersessions}`);
+  // Same word as the progress screen's "Checking for replaced facts".
+  if (r.supersessions > 0) lines.push(`  Replaced           ${r.supersessions}`);
   if (r.keptAlongside > 0) lines.push(`  Kept alongside     ${r.keptAlongside}`);
   if (r.corroborations > 0) lines.push(`  Corroborations     ${r.corroborations}`);
   lines.push(`  Lines remaining    ${r.eventsRemaining}`);

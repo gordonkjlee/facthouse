@@ -615,10 +615,17 @@ export const INIT_PROMPTS = {
       .filter(Boolean)
       .join(" · "),
   /** Printed when a run reads and integrates: the time shown is per step. */
-  progressPerStep: "Time left is for the current step; integrating starts after reading.",
-  /** Terminal only. Ctrl+C kills the in-flight model call; there is no confirm. */
+  progressPerStep: "Reading comes first, then integrating; each step shows its own time left.",
+  /**
+   * Terminal only. Ctrl+C kills the in-flight model call; there is no confirm.
+   * Extract keeps what it finished per conversation; integrate is one unit and
+   * runs again next time.
+   */
   progressStopHint:
-    "Ctrl+C stops the run (it does not copy text). Lines already read are kept.",
+    "Ctrl+C stops the run. Finished conversations are kept; integrating starts over.",
+  /** Terminal only. In some terminals Ctrl+C copies a selection; in others it stops. */
+  progressCopyHint:
+    "To copy text, use your terminal's copy command: Ctrl+C may stop the run instead.",
   /** Live-line labels, one per step the run reports. */
   progressStep: {
     extract: "Reading lines",
@@ -630,7 +637,9 @@ export const INIT_PROMPTS = {
     embed: "Embedding facts",
   },
   progressEstimating: "estimating…",
-  progressLeft: (etaMs: number) => `~${formatEta(etaMs)} left`,
+  progressLeft: (etaMs: number) => `~${formatEta(etaMs)} left in this step`,
+  /** Piped output with no milestone for a while: the run is alive. */
+  progressStillWorking: (label: string, clock: string) => `${label}: still working (${clock})`,
   /** Piped output: one plain line per 10% of a step. No ANSI, no clock. */
   progressMilestone: (label: string, done: number, total: number) =>
     `${label}: ${done} of ${total} (${Math.floor((done / total) * 100)}%)`,
@@ -638,12 +647,16 @@ export const INIT_PROMPTS = {
    * Shown one at a time under the live line, terminal only. Every claim here is
    * something the engine does; commands name the store.
    */
-  waitTips: (dataDir: string) => [
-    "Facts reach search when integrating finishes, near the end of the run.",
-    `Later automatic runs read at most ${EXTRACT_CAP_EVENTS} new lines at a time.`,
-    "A fact that contradicts an older one replaces it; the old one stays in its history.",
-    `Browse the store afterwards (read-only): ${storeCommand("inspect", dataDir)}`,
-    `Change the extract and integrate models for next time: ${storeCommand("settings", dataDir)}`,
+  waitTips: (dataDir: string, steps: { integrate: boolean }) => [
+    ...(steps.integrate
+      ? [
+          "Facts reach search once duplicates and replaced facts are checked.",
+          "A fact that corrects or updates an older one replaces it; history is kept.",
+        ]
+      : []),
+    `Later automatic runs read at most ${EXTRACT_CAP_EVENTS} unread lines at a time, oldest first.`,
+    `Browse later: ${storeCommand("inspect", dataDir)}`,
+    `Change models: ${storeCommand("settings", dataDir)}`,
   ],
   /** Closing summary row. */
   took: (ms: number) => formatDuration(ms),

@@ -4,9 +4,8 @@
  * a step is called (INIT_PROMPTS) or when it changes (tty-progress.ts).
  */
 
-/** Below this many columns the bar is dropped so the count survives. */
-export const BAR_MIN_COLUMNS = 60;
 const BAR_CELLS = 20;
+const SHORT_BAR_CELLS = 10;
 const FALLBACK_COLUMNS = 80;
 
 export interface ProgressLine {
@@ -15,7 +14,7 @@ export interface ProgressLine {
   /** 0 = no per-unit count for this step (no bar, no "n of m"). */
   total: number;
   elapsedMs: number;
-  /** "~33m left", "estimating…", or null for nothing. */
+  /** "~33m left in this step", "estimating…", or null for nothing. */
   eta: string | null;
 }
 
@@ -43,43 +42,88 @@ export function terminalColumns(columns: number | undefined): number {
 }
 
 /**
+ * Terminal cells one code point takes. Wide (East Asian Wide / Fullwidth,
+ * emoji) is 2. Ambiguous-width punctuation we print (… ·) is also counted as
+ * 2: a CJK-locale terminal draws it wide, and over-counting only shortens a
+ * line, while under-counting wraps it.
+ */
+function codePointCells(cp: number): number {
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (cp < 0x7f) return 1;
+  if (cp === 0x2026 || cp === 0x00b7) return 2;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe4f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+export function cellWidth(text: string): number {
+  let cells = 0;
+  for (const ch of text) cells += codePointCells(ch.codePointAt(0)!);
+  return cells;
+}
+
+/**
  * Never as wide as the terminal: a line that reaches the last column wraps on
- * some terminals, and `\r` then returns only to the wrapped row.
+ * some terminals, and `\r` then returns only to the wrapped row. Counted in
+ * terminal cells, not string length.
  */
 export function fitLine(line: string, columns: number): string {
   const max = Math.max(10, columns - 1);
-  if (line.length <= max) return line;
-  return `${line.slice(0, max - 1)}…`;
+  if (cellWidth(line) <= max) return line;
+  const room = max - cellWidth("…");
+  let out = "";
+  let cells = 0;
+  for (const ch of line) {
+    const w = codePointCells(ch.codePointAt(0)!);
+    if (cells + w > room) break;
+    out += ch;
+    cells += w;
+  }
+  return `${out}…`;
 }
 
-export function progressBar(done: number, total: number): string {
+/** ASCII on purpose: block glyphs are ambiguous-width and draw double in some locales. */
+export function progressBar(done: number, total: number, cells = BAR_CELLS): string {
   const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
-  const filled = Math.round(ratio * BAR_CELLS);
-  return `[${"█".repeat(filled)}${"░".repeat(BAR_CELLS - filled)}]`;
+  const filled = Math.round(ratio * cells);
+  return `[${"#".repeat(filled)}${"-".repeat(cells - filled)}]`;
 }
 
 /**
  * Label, bar, count, clock, time left. When the terminal is too narrow the
- * time left goes first, then the clock, so the count is the last to be cut.
+ * pieces go in this order: the full bar shrinks, then the bar goes, then the
+ * time left, then the clock. The count is the last thing cut.
  */
 export function renderProgressLine(p: ProgressLine, columns: number): string {
-  const head = [p.label];
-  if (p.total > 0) {
-    if (columns >= BAR_MIN_COLUMNS) head.push(progressBar(p.done, p.total));
-    head.push(`${p.done} of ${p.total}`);
-  }
+  const count = p.total > 0 ? [`${p.done} of ${p.total}`] : [];
+  const bar = (cells: number) =>
+    p.total > 0 ? [progressBar(p.done, p.total, cells)] : [];
   const clock = formatClock(p.elapsedMs);
+  const eta = p.eta ? [p.eta] : [];
   const tries = [
-    p.eta ? [...head, clock, p.eta] : [...head, clock],
-    [...head, clock],
-    head,
+    [p.label, ...bar(BAR_CELLS), ...count, clock, ...eta],
+    [p.label, ...bar(SHORT_BAR_CELLS), ...count, clock, ...eta],
+    [p.label, ...count, clock, ...eta],
+    [p.label, ...count, clock],
+    [p.label, ...count],
   ];
   const max = Math.max(10, columns - 1);
   for (const parts of tries) {
     const line = parts.join("  ");
-    if (line.length <= max) return line;
+    if (cellWidth(line) <= max) return line;
   }
-  return fitLine(head.join("  "), columns);
+  return fitLine([p.label, ...count].join("  "), columns);
 }
 
 export interface LiveRegion {
@@ -87,6 +131,12 @@ export interface LiveRegion {
   paint(first: string, second: string | null): void;
   /** Print a finished line above the region, then repaint it. */
   log(text: string): void;
+  /**
+   * Run a write that does not belong to the region (another module's
+   * console.error) with the region cleared first and repainted after, so the
+   * text lands on its own rows instead of over the live line.
+   */
+  around(write: () => void, endsWithNewline: boolean): void;
   /** Leave the last first line on screen, clear the second, end the line. */
   finish(): void;
   columns(): number;
@@ -96,8 +146,14 @@ export interface LiveRegion {
  * The one writer of the live lines. The cursor rests at the start of the first
  * line between paints, so the next paint and `log` both start from a known
  * place. `\x1b[K` clears to the end of the line; `\x1b[1A` moves up one row.
+ * `raw` is the stream's own write, taken before anyone wraps it.
  */
-export function createLiveRegion(out: NodeJS.WriteStream): LiveRegion {
+export function createLiveRegion(
+  out: NodeJS.WriteStream,
+  raw: (text: string) => void = (text) => {
+    out.write(text);
+  },
+): LiveRegion {
   let first = "";
   let second: string | null = null;
   let painted = false;
@@ -116,13 +172,13 @@ export function createLiveRegion(out: NodeJS.WriteStream): LiveRegion {
       else text += "\r";
       rows = 1;
     }
-    out.write(text);
+    raw(text);
     painted = true;
   };
 
   const clear = () => {
     if (!painted) return;
-    out.write(rows === 2 ? `\r\x1b[K\n\x1b[K\x1b[1A\r` : `\r\x1b[K`);
+    raw(rows === 2 ? `\r\x1b[K\n\x1b[K\x1b[1A\r` : `\r\x1b[K`);
   };
 
   return {
@@ -133,14 +189,20 @@ export function createLiveRegion(out: NodeJS.WriteStream): LiveRegion {
     },
     log(text) {
       clear();
-      out.write(`${text}\n`);
+      raw(`${text}\n`);
+      if (painted) draw();
+    },
+    around(write, endsWithNewline) {
+      clear();
+      write();
+      if (!endsWithNewline) raw("\n");
       if (painted) draw();
     },
     finish() {
       if (!painted) return;
       let text = `\r\x1b[K${fitLine(first, cols())}`;
       text += rows === 2 ? `\n\x1b[K` : "\n";
-      out.write(text);
+      raw(text);
       painted = false;
       rows = 0;
     },
