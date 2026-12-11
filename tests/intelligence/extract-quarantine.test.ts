@@ -20,9 +20,12 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
 const { prunableEvents, pruneEvents } = await import("../../src/db/prune.js");
 const { getStats } = await import("../../src/db/stats.js");
-const { formatConsolidate, formatStats, RETRY_QUARANTINE_COMMAND } = await import(
-  "../../src/cli/query.js"
-);
+const query = await import("../../src/cli/query.js");
+const STORE = "C:/dev/app/.facthouse";
+const formatConsolidate = (r: Parameters<typeof query.formatConsolidate>[0]) =>
+  query.formatConsolidate(r, STORE);
+const formatStats = (s: Parameters<typeof query.formatStats>[0]) => query.formatStats(s, STORE);
+const RETRY_QUARANTINE_COMMAND = query.retryQuarantineCommand(STORE);
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
 const { QUARANTINE_AFTER_RUNS } = await import("../../src/db/extract-quarantine.js");
 const { PERSONAL_VOCABULARY } = await import("../fixtures/vocabulary.js");

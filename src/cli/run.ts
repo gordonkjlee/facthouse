@@ -46,6 +46,7 @@ import {
   PRODUCT_NAME,
   cliDataArg,
   envIsSet,
+  storeCommand,
   envValue,
   npmPackageSpec,
 } from "../identity.js";
@@ -491,7 +492,7 @@ async function runInit() {
     `  Config          ${result.configPath}${
       result.wroteConfig
         ? " (written)"
-        : ` (${INIT_PROMPTS.existingConfig})`
+        : ` (${INIT_PROMPTS.existingConfig(result.dataDir)})`
     }`,
     ``,
     INIT_PROMPTS.mcpRestart,
@@ -514,7 +515,7 @@ async function runInit() {
   ];
   if (result.wroteConfig) {
     lines.push(
-      `Later: ${CLI_NAME} settings --data ${cliDataArg(result.dataDir)}  ` +
+      `Later: ${storeCommand("settings", result.dataDir)}  ` +
         `(extra knobs; does not reset this file)`,
       ``,
     );
@@ -602,7 +603,7 @@ async function withDb<T>(
     !existsSync(sqliteMemoryPath(dataDir))
   ) {
     console.error(
-      `No database at ${dataDir}. Run 'facthouse init ${dataDir}' first, ` +
+      `No database at ${dataDir}. Run ${CLI_NAME} init ${cliDataArg(dataDir)} first, ` +
         `or point at another directory with --data.`,
     );
     process.exit(1);
@@ -732,7 +733,7 @@ async function runStatsCmd() {
   stats.listener = await isServerListening(dataDir);
   const payload = { ...stats, package_version: packageVersion() };
 
-  console.log(values.json ? JSON.stringify(payload, null, 2) : formatStats(stats));
+  console.log(values.json ? JSON.stringify(payload, null, 2) : formatStats(stats, dataDir));
 }
 
 async function runInspectCmd() {
@@ -825,7 +826,7 @@ async function runPruneCmd() {
     console.log(JSON.stringify({ ...result, applied: apply }, null, 2));
     return;
   }
-  console.log(formatPrune(result, apply, keep, values.vacuum as boolean));
+  console.log(formatPrune(result, apply, keep, values.vacuum as boolean, dataDir));
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,8 +1032,8 @@ export async function consolidateInProcess(
       console.error(
         `[facthouse] ${
           result.prefixCommitted
-            ? INIT_PROMPTS.extractDegradedKept(result.examinedThrough)
-            : INIT_PROMPTS.extractDegradedHeld
+            ? INIT_PROMPTS.extractDegradedKept(result.examinedThrough, dataDir)
+            : INIT_PROMPTS.extractDegradedHeld(dataDir)
         }`,
       );
     }
@@ -1045,11 +1046,11 @@ export async function consolidateInProcess(
     ) {
       console.error(
         `[facthouse] ${result.eventsRemaining} line(s) still waiting to be extracted. ` +
-          `Run ${CLI_NAME} consolidate --all to take them all now, or --limit N for the oldest N.`,
+          `Run ${storeCommand("consolidate --all", dataDir)} to take them all now, or --limit N for the oldest N.`,
       );
     }
     if (opts.print !== false) {
-      console.log(opts.json ? JSON.stringify(result) : formatConsolidate(result));
+      console.log(opts.json ? JSON.stringify(result) : formatConsolidate(result, dataDir));
     }
     return result;
   } catch (err: unknown) {
@@ -1120,7 +1121,7 @@ async function notifyMoment(
   if (!delivered) {
     console.error(
       `[facthouse] No MCP server is listening for this store, so there is nothing ` +
-        `to notify. Run ${CLI_NAME} consolidate to process pending events now.`,
+        `to notify. Run ${storeCommand("consolidate", dataDir)} to process pending lines now.`,
     );
   }
   console.log(JSON.stringify({ delivered, moment }));

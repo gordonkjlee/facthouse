@@ -225,7 +225,7 @@ describe("collectInitAnswers", () => {
     expect(result.writeConfig).toBe(false);
     expect(result.overlay).toEqual({});
     expect(io.prompts).toHaveLength(1);
-    expect(io.writes.join("\n")).not.toContain(INIT_PROMPTS.existingConfig);
+    expect(io.writes.join("\n")).not.toContain(INIT_PROMPTS.existingConfig(resolved));
   });
 
   it("--force on an existing config skips data dir and still asks the knobs", async () => {

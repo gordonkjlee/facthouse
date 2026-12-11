@@ -8,9 +8,9 @@
 import { parseArgs } from "node:util";
 import { mkdirSync, readFileSync } from "node:fs";
 import {
-  CLI_NAME,
   DEFAULT_MCP_SERVER_NAME,
   envValue,
+  storeCommand,
 } from "./identity.js";
 import { dataDirFromEnvOrDefault, resolveUserPath } from "./paths.js";
 import { clientProjectKey, sessionProject } from "./sources/resolve.js";
@@ -313,7 +313,7 @@ async function main() {
         ) {
           console.error(
             `[facthouse] ${result.eventsRemaining} line(s) still waiting to be extracted ` +
-              `after this run's cap. Run ${CLI_NAME} consolidate --all, or let the ` +
+              `after this run's cap. Run ${storeCommand("consolidate --all", dataDir)}, or let the ` +
               `next session start take the next batch.`,
           );
         }

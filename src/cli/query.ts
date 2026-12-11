@@ -16,6 +16,7 @@ import type { VectorSearchOpts } from "../search/vector.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
 import { getStats, type KnowledgeStats } from "../db/stats.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
+import { storeCommand } from "../identity.js";
 import type {
   IntelligenceRunSummary,
   IntelligenceSpendRollup,
@@ -184,13 +185,15 @@ export function quarantineValue(chunks: number, lines: number): string {
 }
 
 /** The command that re-reads quarantined chunks. */
-export const RETRY_QUARANTINE_COMMAND = "facthouse consolidate --retry-quarantine";
+export function retryQuarantineCommand(dataDir: string): string {
+  return storeCommand("consolidate --retry-quarantine", dataDir);
+}
 
 /**
  * Human summary of one consolidate run. `--json` prints the result object
  * instead; this is what a person reads at the terminal.
  */
-export function formatConsolidate(r: ConsolidationResult): string {
+export function formatConsolidate(r: ConsolidationResult, dataDir: string): string {
   const lines: string[] = ["", "Facthouse consolidate", ""];
   if (r.skipped) {
     // Copy runs before the lock, so a skipped run may still have copied.
@@ -233,7 +236,7 @@ export function formatConsolidate(r: ConsolidationResult): string {
       lines.push(`  Quarantined        ${quarantineValue(q.chunks, q.lines)}`);
       // A run that just retried has said what happened; do not tell the
       // person to run the command they just ran.
-      if (!q.retryRequested) lines.push(`  Re-read them       ${RETRY_QUARANTINE_COMMAND}`);
+      if (!q.retryRequested) lines.push(`  Re-read them       ${retryQuarantineCommand(dataDir)}`);
     } else if (q.retryRequested && q.retried === 0) {
       lines.push(`  Quarantined        none held — nothing to retry`);
     }
@@ -276,7 +279,7 @@ function formatCoverageLine(
   return `    ${model}${dim}${counts}${leftover ? "  leftover" : ""}`;
 }
 
-export function formatStats(stats: KnowledgeStats): string {
+export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   const lines: string[] = ["", "Facthouse statistics", ""];
 
   lines.push(`  Facts           ${stats.facts.active_latest} current`);
@@ -357,7 +360,7 @@ export function formatStats(stats: KnowledgeStats): string {
         lines.push(`    ${working.model}  (none yet)`);
       } else {
         lines.push(formatCoverageLine(working.model, dim, working.stored, of, false));
-        if (working.stored < of) lines.push(`    ${INIT_PROMPTS.semanticBackfill}`);
+        if (working.stored < of) lines.push(`    ${INIT_PROMPTS.semanticBackfill(dataDir)}`);
       }
     }
   }
@@ -388,7 +391,7 @@ export function formatStats(stats: KnowledgeStats): string {
       lines.push(
         `    Reclaimable    ${reclaim.events} events  (${formatDiskBudget(reclaim.bytes)} of content)`,
       );
-      lines.push(`    Reclaim what nothing can reach:  facthouse prune`);
+      lines.push(`    Reclaim what nothing can reach:  ${storeCommand("prune", dataDir)}`);
     }
   }
 
@@ -398,7 +401,7 @@ export function formatStats(stats: KnowledgeStats): string {
   if (stats.extract.quarantined) {
     const q = stats.extract.quarantined;
     lines.push(`    quarantined         ${quarantineValue(q.chunks, q.lines)}`);
-    lines.push(`    Re-read them:  ${RETRY_QUARANTINE_COMMAND}`);
+    lines.push(`    Re-read them:  ${retryQuarantineCommand(dataDir)}`);
   }
   lines.push(`    pending facts (I)   ${stats.pending_facts}`);
   if (typeof stats.listener === "boolean") {
@@ -501,6 +504,7 @@ export function formatPrune(
   applied: boolean,
   keepPerSession: number,
   vacuumed: boolean,
+  dataDir: string,
 ): string {
   const mb = (stats.bytes / 1048576).toFixed(1);
   const lines: string[] = ["", applied ? "Pruned raw events" : "Prune (dry run)", ""];
@@ -524,11 +528,11 @@ export function formatPrune(
 
   if (applied && !vacuumed) {
     lines.push("  The file will not shrink until the database is rebuilt:");
-    lines.push("    facthouse prune --apply --vacuum");
+    lines.push(`    ${storeCommand("prune --apply --vacuum", dataDir)}`);
     lines.push("  (VACUUM rewrites the whole database and needs comparable free disk.)");
   } else if (!applied) {
     lines.push("  Nothing has been deleted. To do it:");
-    lines.push("    facthouse prune --apply --vacuum");
+    lines.push(`    ${storeCommand("prune --apply --vacuum", dataDir)}`);
   }
   lines.push("");
   return lines.join("\n");

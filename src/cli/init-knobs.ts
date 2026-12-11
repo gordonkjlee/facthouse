@@ -26,7 +26,7 @@ import type {
   EmbeddingProviderType,
   ServerConfig,
 } from "../types/config.js";
-import { CLI_NAME, cliDataArg, pathFreeCli } from "../identity.js";
+import { CLI_NAME, cliDataArg, pathFreeCli, storeCommand } from "../identity.js";
 import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import { formatDiskBudget } from "../db/disk-budget.js";
 import { formatEta } from "./eta.js";
@@ -554,8 +554,8 @@ export const INIT_PROMPTS = {
     "Do not install record hooks on this store — both write the same rows.",
   forceHelp:
     "Replace config.json with shipped defaults (and, on a TTY, with the wizard answers). Does not merge with the previous file.",
-  existingConfig:
-    `already exists — left unchanged; run ${CLI_NAME} settings to change extra knobs, or --force to reset. Prompts run only when writing config.json.`,
+  existingConfig: (dataDir: string) =>
+    `already exists — left unchanged; run ${storeCommand("settings", dataDir)} to change extra knobs, or --force to reset. Prompts run only when writing config.json.`,
   configMalformed:
     "config.json is malformed. Fix or restore it, or pass --force to replace it.",
   homeMissing: (stored: string) =>
@@ -569,14 +569,14 @@ export const INIT_PROMPTS = {
     "  Y  yes\n" +
     "  N  not now\n" +
     "  [Y]: ",
-  historicExtract: (n: number, opts?: { hasCursor?: boolean }) =>
+  historicExtract: (n: number, dataDir: string, opts?: { hasCursor?: boolean }) =>
     `Turn ${n} copied line(s) into knowledge now?  [all]\n` +
     "  Extract reads transcripts. Integrate writes facts.\n" +
     "  all    every remaining line (model calls; can take hours)\n" +
     "  7d     last 7 days; older lines are skipped (not extracted later)\n" +
     "  30d    last 30 days; older lines are skipped (not extracted later)\n" +
     "  <n>    oldest n lines (any whole number)\n" +
-    "  N      not now — later: facthouse consolidate --all\n" +
+    `  N      not now — later: ${storeCommand("consolidate --all", dataDir)}\n` +
     (opts?.hasCursor
       ? "  Cursor has no said-at; 7d/30d there is last file activity, whole conversation.\n"
       : "") +
@@ -616,43 +616,40 @@ export const INIT_PROMPTS = {
     etaMs == null
       ? `${done} of ${total} fact(s)…`
       : `${done} of ${total} fact(s), ~${formatEta(etaMs)} left`,
-  semanticBackfill: `Not yet embedded. Run ${CLI_NAME} consolidate --integrate.`,
+  semanticBackfill: (dataDir: string) =>
+    `Not yet embedded. To embed them: ${storeCommand("consolidate --integrate", dataDir)}`,
   embedFailed: (err: string) => `Embedding failed — ${err}`,
-  extractInterrupted: (remaining: number) =>
+  extractInterrupted: (remaining: number, dataDir: string) =>
     remaining > 0
-      ? `Stopped. ${remaining} line(s) still waiting.\nContinue: ${CLI_NAME} consolidate --all`
+      ? `Stopped. ${remaining} line(s) still waiting.\nContinue: ${storeCommand("consolidate --all", dataDir)}`
       : "Stopped.",
   extractTimedOut: (idleSeconds: number) =>
     `No output from the model for ${idleSeconds}s. That chunk was not examined and stays eligible.`,
   extractSkippedHeuristic:
     "Skipped extract — the heuristic does not read transcripts.",
-  extractDegradedKept: (through: number) =>
-    `Extraction stopped after a failed call. Facts from earlier examined events were kept and the watermark advanced to ${through}. Remaining events are still eligible. Re-run ${CLI_NAME} consolidate to continue.`,
-  extractDegradedHeld:
-    `Extraction could not run — events were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${CLI_NAME} consolidate when the CLI provider can run.`,
+  extractDegradedKept: (through: number, dataDir: string) =>
+    `Extraction stopped after a failed call. Facts from earlier examined lines were kept and the watermark advanced to ${through}. Remaining lines are still eligible. Re-run ${storeCommand("consolidate", dataDir)} to continue.`,
+  extractDegradedHeld: (dataDir: string) =>
+    `Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${storeCommand("consolidate", dataDir)} when the CLI provider can run.`,
   /** After the init offer ran extract + integrate. Same channel as the prompts. */
-  integrated: (facts: number, remaining: number) =>
+  integrated: (facts: number, remaining: number, dataDir: string) =>
     remaining > 0
-      ? `Integrated ${facts} fact(s). ${remaining} line(s) remain — ${CLI_NAME} consolidate --all takes the lot.`
+      ? `Integrated ${facts} fact(s). ${remaining} line(s) remain — ${storeCommand("consolidate --all", dataDir)} takes the lot.`
       : `Integrated ${facts} fact(s).`,
   captureDeclined:
     `Capture: copy is off (record). capture_fact is how facts get in; a client hook can pipe into ${CLI_NAME} record.`,
-  cwdSkipped:
-    `Capture: copy is off — no cwd was given. capture_fact is how facts get in; re-run ${CLI_NAME} init --force on a terminal to name a source.`,
+  cwdSkipped: (dataDir: string) =>
+    `Capture: copy is off — no cwd was given. capture_fact is how facts get in; re-run ${CLI_NAME} init ${cliDataArg(dataDir)} --force on a terminal to name a source.`,
   /** The one sentence that says how a copy store starts. init prints it; README repeats it. */
   copyRecipe:
     `${CLI_NAME} init on a terminal, pick copy, set cwd. Init asks whether to copy existing logs, then whether to extract and integrate.`,
-  copyNext: (dataDir?: string) => {
-    const extra = dataDir ? ` --data ${cliDataArg(dataDir)}` : "";
-    return (
-      `Run ${CLI_NAME} consolidate${extra} ` +
-      `(oldest ${EXTRACT_CAP_EVENTS} lines per run; --all takes the lot).`
-    );
-  },
+  copyNext: (dataDir: string) =>
+    `Run ${storeCommand("consolidate", dataDir)} ` +
+    `(oldest ${EXTRACT_CAP_EVENTS} lines per run; --all takes the lot).`,
   copyStorewide:
     "On a copy store, capture_fact is a correction for every MCP client, not only the one that writes JSONL.",
-  webExisting:
-    "config.json already exists — left unchanged; --web does not start a page. Run facthouse settings --web for extra knobs, or --force to reset.",
+  webExisting: (dataDir: string) =>
+    `config.json already exists — left unchanged; --web does not start a page. Run ${storeCommand("settings --web", dataDir)} for extra knobs, or --force to reset.`,
   mcpVsCli:
     "The MCP JSON starts the server via npx and does not need a global install. " +
     `npm install -g puts ${CLI_NAME} on PATH for init, settings, stats, and inspect. ` +
