@@ -561,7 +561,7 @@ describe("init project question", () => {
     expect(result.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: "C:\\Users\\alex" }]);
   });
 
-  it("says a home of only automated runs has nothing to copy, before the typed question", async () => {
+  it("says a home of only automated runs has nothing to copy, and asks the typed question", async () => {
     const bots = path.join(root, "bots-home");
     for (const n of [1, 2]) {
       const cwd = `C:\\dev\\tool${n}`;

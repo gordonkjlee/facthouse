@@ -16,7 +16,7 @@ import {
   resetReportedEntrypoints,
 } from "../../src/sources/automated.js";
 import { copyClaudeCodeFile } from "../../src/sources/claude-code.js";
-import { RELIST_EVERY_PASSES, copySources, createCopyPassCache } from "../../src/sources/copy.js";
+import { RELIST_EVERY_MS, RELIST_EVERY_PASSES, copySources, createCopyPassCache } from "../../src/sources/copy.js";
 import * as fs from "node:fs";
 import { encodeProjectDir, resolveSources } from "../../src/sources/resolve.js";
 
@@ -321,6 +321,36 @@ describe("long lines", () => {
   });
 });
 
+describe("a last line still being written", () => {
+  /** The user line cut off mid-write, before its entrypoint, with no newline. */
+  const cutUserLine = (entrypoint: string) => {
+    const whole = realOrderUserLine("hello", entrypoint).trimEnd();
+    return whole.slice(0, whole.indexOf('"entrypoint"'));
+  };
+
+  it("does not decide from the folder: a person's line in a temp-named folder is not skipped", async () => {
+    const p = transcript(`${ALEX_TEMP}\\scratch`, "w.jsonl", queueOp("hello") + cutUserLine("cli"));
+    expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "undecided" });
+    const r = await copyClaudeCodeFile(db, p, {}, TMP);
+    expect(r.skippedAutomated).toBeUndefined();
+    expect(await countCopySkips(db)).toBe(0);
+    // The write finishes: now it decides, as a person.
+    appendFileSync(p, realOrderUserLine("hello", "cli").trimEnd().slice(cutUserLine("cli").length) + "\n");
+    expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "interactive" });
+  });
+
+  it("does not copy a run whose user line is still being written", async () => {
+    const p = transcript("C:\\dev\\app", "r.jsonl", queueOp("Summarise: Alex lives in Lisbon") + cutUserLine("sdk-cli"));
+    expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "undecided" });
+    const r = await copyClaudeCodeFile(db, p, {}, TMP);
+    expect(r.inserted).toBe(0);
+    expect(await eventCount()).toBe(0);
+    expect(
+      await db.prepare(`SELECT 1 FROM source_watermarks WHERE path = ?`).get(path.resolve(p)),
+    ).toBeUndefined();
+  });
+});
+
 describe("old logs with no marker", () => {
   it("with no cwd either, a project folder named after the temp folder is a run", () => {
     const dir = path.join(root, ".claude", "projects", encodeProjectDir(`${ALEX_TEMP}\\job-9`));
@@ -396,6 +426,21 @@ describe("moved and duplicated homes", () => {
 });
 
 describe("the copy pass cache", () => {
+  it("drops folder listings after five minutes, whatever the pass count", async () => {
+    transcript("C:\\dev\\app", "a.jsonl", META + spoken("hello", { entrypoint: "cli" }));
+    let clock = 1_000_000;
+    const cache = createCopyPassCache(() => clock);
+    await copySources(db, [{ kind: "claude-code", home }], cache);
+    const group = path.join(home, "projects", encodeProjectDir("C:\\dev\\app"));
+    const hit = cache.groups.get(group)!;
+    transcript("C:\\dev\\app", "hidden.jsonl", META + spoken("new", { entrypoint: "cli" }));
+    cache.groups.set(group, { mtimeMs: fs.statSync(group).mtimeMs, files: hit.files });
+    clock += RELIST_EVERY_MS - 1;
+    expect((await copySources(db, [{ kind: "claude-code", home }], cache)).events_inserted).toBe(0);
+    clock += 1;
+    expect((await copySources(db, [{ kind: "claude-code", home }], cache)).events_inserted).toBe(1);
+  });
+
   it("drops folder listings now and then, so a stale one cannot hide a file for long", async () => {
     transcript("C:\\dev\\app", "a.jsonl", META + spoken("hello", { entrypoint: "cli" }));
     const cache = createCopyPassCache();

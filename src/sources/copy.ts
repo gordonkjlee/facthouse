@@ -56,6 +56,8 @@ export interface CopyPassCache {
   passes: number;
   /** When the folder listings were last dropped (ms). */
   relistedAt: number;
+  /** The cache's clock; tests pass a fake one. */
+  now: () => number;
 }
 
 /**
@@ -69,8 +71,8 @@ export interface CopyPassCache {
 export const RELIST_EVERY_PASSES = 50;
 export const RELIST_EVERY_MS = 5 * 60 * 1000;
 
-export function createCopyPassCache(now: number = Date.now()): CopyPassCache {
-  return { groups: new Map(), files: new Map(), passes: 0, relistedAt: now };
+export function createCopyPassCache(now: () => number = Date.now): CopyPassCache {
+  return { groups: new Map(), files: new Map(), passes: 0, relistedAt: now(), now };
 }
 
 interface PassContext {
@@ -195,7 +197,7 @@ export async function copySources(
   const resolved = resolveSources(sources);
   if (cache) {
     cache.passes += 1;
-    const now = Date.now();
+    const now = cache.now();
     if (cache.passes >= RELIST_EVERY_PASSES || now - cache.relistedAt >= RELIST_EVERY_MS) {
       cache.groups.clear();
       cache.passes = 0;

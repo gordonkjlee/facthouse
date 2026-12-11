@@ -41,6 +41,8 @@ import { encodeProjectDir } from "./resolve.js";
  * Bytes read from the start of a file, at most, before giving up and copying
  * it as before. Memory stays bounded whatever this is (see CLASSIFY_LINE_KEEP);
  * reading usually stops at the first spoken line, in the first few kilobytes.
+ * The queue-operation line repeats the prompt before the user line, so the
+ * longest first prompt still recognised is about half this (~32 MB).
  */
 export const CLASSIFY_MAX_BYTES = 64 * 1024 * 1024;
 /** Characters kept from each end of an over-long line for a raw scan. */
@@ -162,7 +164,9 @@ function lineVerdict(line: string, file: string, tmpDirs: string[]): HeadVerdict
 // (a tool input, say) with its own `entrypoint` key matches too. A nested
 // `sdk-*` seen before the real key would skip a person's conversation, and a
 // nested person value before a real `sdk-*` would copy a run. Only reached
-// for lines too long to parse whole; the real key sits near the line's end.
+// for whole lines too long to parse; the real key sits near the line's end.
+// The lookbehind is redundant (inside a string, `entrypoint` is followed by
+// `\"`, never `"`) and kept only as a guard if the pattern is ever loosened.
 const RAW_ENTRYPOINT = /(?<!\\)"entrypoint"\s*:\s*"((?:[^"\\]|\\.)*)"/;
 const RAW_TYPE = /(?<!\\)"type"\s*:\s*"(user|assistant)"/;
 const RAW_CWD = /(?<!\\)"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/;
@@ -245,9 +249,19 @@ export function classifyClaudeCodeHead(
     while (offset < maxBytes) {
       const n = readSync(fd, buf, 0, Math.min(buf.length, maxBytes - offset), offset);
       if (n <= 0) {
-        // The whole file is read: a final line with no newline still counts.
+        // The end of the file. A last line with no newline may be one still
+        // being written: it decides only if it parses whole as JSON, never by
+        // a raw scan or a location guess. Otherwise ask again on a later pass
+        // (the file's size changes when the write finishes).
         take(decoder.end());
-        return finishLine() ?? { kind: "undecided" };
+        if (long || head.trim() === "") return { kind: "undecided" };
+        let whole = true;
+        try {
+          JSON.parse(head.trim());
+        } catch {
+          whole = false;
+        }
+        return (whole ? lineVerdict(head, file, tmpDirs) : null) ?? { kind: "undecided" };
       }
       offset += n;
       const text = decoder.write(buf.subarray(0, n));
