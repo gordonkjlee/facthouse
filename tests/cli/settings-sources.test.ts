@@ -135,6 +135,19 @@ describe("askSourcesEdit", () => {
     expect(io.writes).toContain(SETTINGS_PROMPTS.sourceAlready);
   });
 
+  it("a Windows drive path compares without case on any host (a config can move to Linux)", async () => {
+    const real = process.platform;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    try {
+      const app: CaptureSource = { kind: "claude-code", home: HOME, cwd: "C:\\dev\\app" };
+      const io = fakeIo(["add", "", "c:/Users/alex/.claude", "C:\\DEV\\app", ""]);
+      expect(await askSourcesEdit(io, deps, [app])).toEqual([app]);
+      expect(io.writes).toContain(SETTINGS_PROMPTS.sourceAlready);
+    } finally {
+      Object.defineProperty(process, "platform", { value: real });
+    }
+  });
+
   it("a project of a home already copied whole is already covered", async () => {
     const io = fakeIo(["add", "", HOME, "C:\\dev\\app", ""]);
     expect(await askSourcesEdit(io, deps, [WHOLE])).toEqual([WHOLE]);

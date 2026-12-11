@@ -17,7 +17,7 @@ import {
   honourLegacyConfigKeys,
 } from "../config.js";
 import type { CaptureSource, ServerConfig } from "../types/config.js";
-import { resolveUserPath } from "../paths.js";
+import { expandTilde, resolveUserPath } from "../paths.js";
 import { resolveSources } from "../sources/resolve.js";
 import {
   INIT_PROMPTS,
@@ -271,9 +271,18 @@ function caseless(): boolean {
   return process.platform === "win32" || process.platform === "darwin";
 }
 
-/** A path as a comparison key: resolved, no trailing separator, case per platform. */
+/**
+ * A path as a comparison key: no trailing separator; case folded where the
+ * file system ignores it. A Windows drive path ignores case wherever it is
+ * read (a config written on Windows may be read on Linux), so it is folded
+ * by its form, and kept verbatim (not resolved against this machine).
+ */
 function pathKey(p: string): string {
-  const resolved = resolveUserPath(p).replace(/[\\/]+$/, "");
+  const expanded = expandTilde(p.trim());
+  if (/^[A-Za-z]:[\\/]/.test(expanded)) {
+    return expanded.replace(/\//g, "\\").replace(/[\\]+$/, "").toLowerCase();
+  }
+  const resolved = resolveUserPath(expanded).replace(/[\\/]+$/, "");
   return caseless() ? resolved.toLowerCase() : resolved;
 }
 
