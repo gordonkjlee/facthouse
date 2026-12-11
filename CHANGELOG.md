@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.50.0](https://github.com/gordonkjlee/facthouse/compare/v0.49.2...v0.50.0) (2026-12-11)
+
+
+### Features
+
+* **cli:** import progress screen with steps, clock, time left and tips ([#393](https://github.com/gordonkjlee/facthouse/issues/393)) ([6c1dff7](https://github.com/gordonkjlee/facthouse/commit/6c1dff7c9d482ac447d9a7a4aef24c80caf8b45f))
+* **init:** pick projects from the client's own logs ([#392](https://github.com/gordonkjlee/facthouse/issues/392)) ([6da8c58](https://github.com/gordonkjlee/facthouse/commit/6da8c58cee4c1270fea63ee38690afbbfa9a7ed4))
+* **intelligence:** pin claude -p effort per step ([#395](https://github.com/gordonkjlee/facthouse/issues/395)) ([881651f](https://github.com/gordonkjlee/facthouse/commit/881651fe749b81ca5b62df03ccc39d6a61d7dac7))
+
+
+### Bug Fixes
+
+* **cli:** say lines, not events, and make Quick Start runnable ([#391](https://github.com/gordonkjlee/facthouse/issues/391)) ([6ec05d4](https://github.com/gordonkjlee/facthouse/commit/6ec05d4fdde1d659b617fc5254770b45750493cf))
+
+
+### Performance
+
+* **extract:** read several conversations at once on the CLI ([#394](https://github.com/gordonkjlee/facthouse/issues/394)) ([a560eb3](https://github.com/gordonkjlee/facthouse/commit/a560eb389e77e23994c164b5cd8727613a2a1db2))
+* **integrate:** judge replaced facts in batches on the CLI provider ([#396](https://github.com/gordonkjlee/facthouse/issues/396)) ([65e7fe3](https://github.com/gordonkjlee/facthouse/commit/65e7fe3de9f3f304e48c9a8c767e3a317e7574ba))
+
 ## [0.49.2](https://github.com/gordonkjlee/facthouse/compare/v0.49.1...v0.49.2) (2026-12-11)
 
 
