@@ -52,6 +52,7 @@ import { domainRoutingInstruction, normaliseDomainName } from "../schemas/domain
 import {
   CLI_DEFAULT_MODEL,
   CLI_DEFAULT_TIMEOUT_MS,
+  CLI_EXTRACT_CONCURRENCY,
   cliEffortForStage,
   type CliEffort,
   type DomainDef,
@@ -842,10 +843,11 @@ export function createCliProvider(
     stageName: string,
     prompt: string,
     schema: unknown,
+    callOpts: Parameters<typeof invokeClaude>[3],
   ): Promise<SubprocessResult | SubprocessFailure> {
     if (!effortUnsupported) {
       const effort = cliEffortForStage(canonicalStage(stageName));
-      const result = await invokeClaude(prompt, schema, getCommand(), opts, effort);
+      const result = await invokeClaude(prompt, schema, getCommand(), callOpts, effort);
       if (!isEffortFlagRejected(result)) {
         recordAttempt(stageName, result, effort);
         return result;
@@ -860,20 +862,26 @@ export function createCliProvider(
         );
       }
     }
-    const result = await invokeClaude(prompt, schema, getCommand(), opts);
+    const result = await invokeClaude(prompt, schema, getCommand(), callOpts);
     recordAttempt(stageName, result, undefined);
     return result;
   }
 
-  let lastStageError: SubprocessFailure["error"] | null = null;
-
-  /** Standardised stage runner. Returns null on failure so callers can fall back. */
+  /**
+   * Standardised stage runner. Returns null on failure so callers can fall back.
+   * `failed`, when given, receives this call's failure kind. It is per call, not
+   * a closure variable: extract calls run side by side, and a shared "last
+   * error" could be overwritten by a sibling between the failure and the read.
+   * `callAbort` is merged with the provider's own signal for this call only.
+   */
   async function runStage<T>(
     stageName: string,
     systemPrompt: string,
     userPayload: unknown,
     schema: unknown,
     retryTransient = false,
+    failed?: { kind: SubprocessFailure["error"] | null },
+    callAbort?: AbortSignal,
   ): Promise<T | null> {
     // Claude's --json-schema flag expects a user prompt; we pass the system
     // prompt prepended to the user content, separated by a marker. We don't
@@ -881,13 +889,20 @@ export function createCliProvider(
     // --exclude-dynamic-system-prompt-sections and other flags; this keeps
     // behaviour predictable.
     const prompt = `${systemPrompt}\n\nINPUT:\n${JSON.stringify(userPayload)}`;
-    const attempt = () => attemptStage(stageName, prompt, schema);
+    const signals = [opts.abort, callAbort].filter(
+      (s): s is AbortSignal => s !== undefined,
+    );
+    const callOpts =
+      callAbort === undefined || callAbort === opts.abort
+        ? opts
+        : { ...opts, abort: signals.length === 1 ? signals[0] : AbortSignal.any(signals) };
+    const attempt = () => attemptStage(stageName, prompt, schema, callOpts);
 
-    lastStageError = null;
-    if (opts.abort?.aborted) throw new ConsolidateAbortError();
+    if (failed) failed.kind = null;
+    if (callOpts.abort?.aborted) throw new ConsolidateAbortError();
     let result = await attempt();
     if ("error" in result) {
-      lastStageError = result.error;
+      if (failed) failed.kind = result.error;
       if (result.error === "aborted") throw new ConsolidateAbortError();
       const retryable =
         retryTransient &&
@@ -899,13 +914,13 @@ export function createCliProvider(
       if (retryable) {
         result = await attempt();
         if ("error" in result) {
-          lastStageError = result.error;
+          if (failed) failed.kind = result.error;
           console.error(formatStageFailure(stageName, result, "retry", {
             timeoutMs: result.error === "timeout" ? opts.timeoutMs : undefined,
           }));
           return null;
         }
-        lastStageError = null;
+        if (failed) failed.kind = null;
         log(`${stageName} retry ok in ${result.elapsedMs}ms`);
         return result.structured as T;
       }
@@ -916,12 +931,14 @@ export function createCliProvider(
   }
 
   return {
+    extractConcurrency: CLI_EXTRACT_CONCURRENCY,
     async extractFactsFromEvents(events, workingMemory, sessionSummary, longTermMemory, extras) {
       // Nothing to examine is not a failure — there is no watermark to hold back.
       if (events.length === 0) return { facts: [], degraded: false };
       if (extras?.abort?.aborted || opts.abort?.aborted) {
         return { facts: [], degraded: false, aborted: true };
       }
+      const failed: { kind: SubprocessFailure["error"] | null } = { kind: null };
       const result = await runStage<{
         facts: Array<{
           content: string;
@@ -975,6 +992,8 @@ export function createCliProvider(
         },
         STAGE_1_SCHEMA,
         true,
+        failed,
+        extras?.abort,
       );
 
       if (!result || !Array.isArray(result.facts)) {
@@ -993,9 +1012,9 @@ export function createCliProvider(
           facts: fell.facts,
           degraded: true,
           degradedKind:
-            lastStageError === "timeout"
+            failed.kind === "timeout"
               ? "timeout"
-              : lastStageError === "non-zero-exit"
+              : failed.kind === "non-zero-exit"
                 ? "overflow"
                 : "other",
         };

@@ -1477,3 +1477,78 @@ describe("parseClaudeCliStdout", () => {
     expect(() => parseClaudeCliStdout("")).toThrow();
   });
 });
+
+describe("createCliProvider — extract calls side by side", () => {
+  it("says it can run conversations side by side", () => {
+    expect(createCliProvider().extractConcurrency).toBe(3);
+  });
+
+  it("classifies each failed call by its own failure, not a sibling's", async () => {
+    // Call A fails twice with a non-zero exit (overflow). While A is still in
+    // its fallback, call B starts and succeeds. A shared "last error" would
+    // be reset by B's start, and A would report "other".
+    let enterFallback: () => void = () => {};
+    const inFallback = new Promise<void>((r) => (enterFallback = r));
+    let releaseFallback: () => void = () => {};
+    const fallbackGate = new Promise<void>((r) => (releaseFallback = r));
+    const gatedFallback = {
+      async classifyFacts() { return []; },
+      async extractEntities() { return new Map(); },
+      async extractFactsFromEvents() {
+        enterFallback();
+        await fallbackGate;
+        return { facts: [], degraded: false };
+      },
+      async reconcile() { return { kind: "add" as const }; },
+      async detectSupersession() { return null; },
+      async summarise() { return { summary: "", openThreads: [] } as never; },
+    };
+    behaviourQueue = [
+      (child) => child.emit("close", 1),
+      (child) => child.emit("close", 1),
+      respondWith({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "",
+        structured_output: { facts: [] },
+      }),
+    ];
+    const provider = createCliProvider({}, gatedFallback as never);
+    const a = provider.extractFactsFromEvents(
+      [{ id: "a1", role: "user", content: "Alex prefers tea", sequence: 1 } as any],
+      [],
+    );
+    await inFallback;
+    const b = await provider.extractFactsFromEvents(
+      [{ id: "b1", role: "user", content: "Robin works at Acme", sequence: 1 } as any],
+      [],
+    );
+    expect(b.degraded).toBe(false);
+    releaseFallback();
+    const outcome = await a;
+    expect(outcome.degraded).toBe(true);
+    expect(outcome.degradedKind).toBe("overflow");
+  });
+
+  it("stops a call in flight when the extract's own stop signal fires", async () => {
+    // The child never answers. Only the per-call signal can end it early.
+    nextMockChildBehaviour = () => {};
+    const stop = new AbortController();
+    const provider = createCliProvider({ timeoutMs: 60_000 });
+    const call = provider.extractFactsFromEvents(
+      [{ id: "e1", role: "user", content: "Alex prefers tea", sequence: 1 } as any],
+      [],
+      null,
+      [],
+      { abort: stop.signal } as never,
+    );
+    setTimeout(() => stop.abort(), 20);
+    const started = Date.now();
+    await expect(call).rejects.toBeInstanceOf(
+      (await import("../../src/intelligence/abort.js")).ConsolidateAbortError,
+    );
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(lastKillSignals.length).toBeGreaterThan(0);
+  });
+});
