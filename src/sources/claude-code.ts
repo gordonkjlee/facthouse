@@ -61,19 +61,27 @@ export function discoverClaudeCodeFiles(source: ResolvedCaptureSource): string[]
 
   const groups = listProjectGroups(projectsRoot, source.cwd);
   const files: string[] = [];
-  for (const group of groups) {
-    files.push(...listJsonl(group));
-    const sessionsDir = path.join(group, "sessions");
-    if (isDir(sessionsDir)) {
-      files.push(...listJsonl(sessionsDir));
-      // Some versions nest one more level under sessions/<id>/.
-      for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        files.push(...listJsonl(path.join(sessionsDir, entry.name)));
-      }
+  for (const group of groups) files.push(...listClaudeCodeGroupFiles(group));
+  return [...new Set(files)].sort();
+}
+
+/**
+ * Session JSONL files in one project group directory. The one walk copy and
+ * the init project list share, so the conversations init counts are the
+ * files copy reads.
+ */
+export function listClaudeCodeGroupFiles(group: string): string[] {
+  const files = [...listJsonl(group)];
+  const sessionsDir = path.join(group, "sessions");
+  if (isDir(sessionsDir)) {
+    files.push(...listJsonl(sessionsDir));
+    // Some versions nest one more level under sessions/<id>/.
+    for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      files.push(...listJsonl(path.join(sessionsDir, entry.name)));
     }
   }
-  return [...new Set(files)].sort();
+  return files;
 }
 
 /** Tail one Claude Code JSONL file into session_events. */
