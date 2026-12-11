@@ -14,6 +14,7 @@
 
 import { closeSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
 import { listClaudeCodeGroupFiles } from "../sources/claude-code.js";
 import { encodeProjectDir } from "../sources/resolve.js";
@@ -119,12 +120,14 @@ export function readCwdFromFile(
     let pending = "";
     let offset = 0;
     const buf = Buffer.alloc(PROJECT_CWD_CHUNK_BYTES);
+    // A multi-byte character can straddle two chunks.
+    const decoder = new StringDecoder("utf8");
     while (offset < maxBytes) {
       const want = Math.min(buf.length, maxBytes - offset);
       const n = readSync(fd, buf, 0, want, offset);
       if (n <= 0) break;
       offset += n;
-      pending += buf.subarray(0, n).toString("utf8");
+      pending += decoder.write(buf.subarray(0, n));
       const lines = pending.split("\n");
       pending = lines.pop() ?? "";
       for (const line of lines) {
@@ -133,7 +136,7 @@ export function readCwdFromFile(
       }
     }
     // A final line with no newline counts only if the whole file was read.
-    if (offset < maxBytes) return cwdOfLine(pending);
+    if (offset < maxBytes) return cwdOfLine(pending + decoder.end());
     return null;
   } catch {
     return null;
@@ -186,10 +189,8 @@ export function listClaudeCodeProjects(
     if (!entry.isDirectory()) continue;
     const name = entry.name;
     const group = path.join(projectsRoot, name);
-    const timed = listClaudeCodeGroupFiles(group)
-      .map((file) => ({ file, mtime: mtimeOf(file) }))
-      .filter((f): f is { file: string; mtime: number } => f.mtime !== null);
-    if (timed.length === 0) continue;
+    const files = listClaudeCodeGroupFiles(group);
+    if (files.length === 0) continue;
 
     if (
       name !== terminalGroup &&
@@ -198,6 +199,11 @@ export function listClaudeCodeProjects(
       hidden.add(`name:${name}`);
       continue;
     }
+
+    const timed = files
+      .map((file) => ({ file, mtime: mtimeOf(file) }))
+      .filter((f): f is { file: string; mtime: number } => f.mtime !== null);
+    if (timed.length === 0) continue;
 
     timed.sort((a, b) => b.mtime - a.mtime);
     let cwd: string | null = null;

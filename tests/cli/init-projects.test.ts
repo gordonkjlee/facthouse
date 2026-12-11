@@ -123,6 +123,17 @@ describe("readCwdFromFile", () => {
     expect(readCwdFromFile(p, 10 * PROJECT_CWD_MAX_BYTES)).toBe("C:\\dev\\late");
   });
 
+  it("keeps a multi-byte character that straddles two reads", () => {
+    const p = path.join(root, "utf8.jsonl");
+    const cwdLine = line({ cwd: "C:\\dev\\café" });
+    const before = Buffer.byteLength(cwdLine.slice(0, cwdLine.indexOf("é")));
+    // Byte offsets 8190..8192: the 2-byte "é" starts before, across and after the 8 KB read.
+    for (const at of [8190, 8191, 8192]) {
+      writeFileSync(p, "x".repeat(at - before - 1) + "\n" + cwdLine);
+      expect(readCwdFromFile(p)).toBe("C:\\dev\\café");
+    }
+  });
+
   it("reads a last line with no newline", () => {
     const p = path.join(root, "nonl.jsonl");
     writeFileSync(p, JSON.stringify({ cwd: "C:\\dev\\x" }));
