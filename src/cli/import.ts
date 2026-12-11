@@ -45,12 +45,13 @@ function asides(r: CopyWalkResult, withNothingNew: boolean): string {
     parts.push(`${r.files_unchanged.toLocaleString("en-GB")} had nothing new`);
   }
   if (r.automated_runs > 0) parts.push(`${plural(r.automated_runs, "automated run", "automated runs")} skipped`);
+  if (r.files_unread > 0) parts.push(`${r.files_unread.toLocaleString("en-GB")} could not be read; run it again to retry`);
   return parts.length > 0 ? ` (${parts.join("; ")})` : "";
 }
 
 /** Conversations that gave at least one new line. */
 export function conversationsWithNewLines(r: CopyWalkResult): number {
-  return Math.max(0, r.files_done - r.files_unchanged - r.automated_runs);
+  return Math.max(0, r.files_done - r.files_unchanged - r.automated_runs - r.files_unread);
 }
 
 /** Every string `import` prints. One definition; tests read these. */
@@ -91,7 +92,8 @@ export const IMPORT_PROMPTS = {
     `Nothing new in ${plural(r.files_done, "conversation", "conversations")}${asides(r, false)}.`,
   next: (dataDir: string) =>
     `To turn them into knowledge: ${storeCommand("consolidate --all", dataDir)}\n` +
-    `Until then, each Facthouse start reads them ${EXTRACT_CAP_EVENTS} lines at a time, ahead of newer conversations.`,
+    `Until then, Facthouse reads them up to ${EXTRACT_CAP_EVENTS} lines per run (on start, threshold and compaction), ` +
+    "after lines already waiting and ahead of conversations copied later.",
   stopped: (done: number, total: number) =>
     `Stopped after ${done.toLocaleString("en-GB")} of ${plural(total, "conversation", "conversations")}. ` +
     "What was copied is kept; run the same command again to continue.",
@@ -257,6 +259,7 @@ export async function runImport(opts: RunImportOpts): Promise<number> {
           conversations_with_new_lines: conversationsWithNewLines(result),
           conversations_unchanged: result.files_unchanged,
           automated_runs_skipped: result.automated_runs,
+          conversations_unread: result.files_unread,
           lines_inserted: result.events_inserted,
           lines_skipped: result.events_skipped,
           stopped: result.stopped,

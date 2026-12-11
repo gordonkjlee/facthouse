@@ -255,6 +255,25 @@ describe("stopping", () => {
   });
 });
 
+describe("unreadable files", () => {
+  it("a file gone before it is read counts as unread, not as nothing new", async () => {
+    const home = claudeHome(root, ".claude-old", {
+      [S1]: ["Alex works at Acme."],
+      [S2]: ["Robin drives a Fiat."],
+    });
+    const result = await copyResolvedSources(db, [{ kind: "claude-code", home }], {
+      fileFilter: (file) => {
+        // Removed between discovery and copy, as a client may do mid-run.
+        if (file.includes(S2)) rmSync(file);
+        return true;
+      },
+    });
+    expect(result.files_unread).toBe(1);
+    expect(result.files_unchanged).toBe(0);
+    expect(result.events_inserted).toBe(1);
+  });
+});
+
 describe("copyResolvedSources", () => {
   it("reports progress per file and counts files with nothing new", async () => {
     const home = claudeHome(root, ".claude", {

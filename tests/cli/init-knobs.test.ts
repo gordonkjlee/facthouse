@@ -284,6 +284,7 @@ describe("init knobs — one definition", () => {
         "sourcesHeader",
         "sourcesNone",
         "sourcesNowOff",
+        "sourcesReplaced",
         "wrote",
       ].sort(),
     );

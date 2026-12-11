@@ -257,6 +257,8 @@ export interface CopyWalkResult extends CopyResult {
    * (`runs_skipped_automated` counts only the new ones, as stats does.)
    */
   automated_runs: number;
+  /** Files that could not be read this pass (locked, gone mid-run); tried again next time. */
+  files_unread: number;
   stopped: boolean;
 }
 
@@ -286,6 +288,7 @@ export async function copyResolvedSources(
     files_done: 0,
     files_unchanged: 0,
     automated_runs: 0,
+    files_unread: 0,
     stopped: false,
   };
 
@@ -323,6 +326,9 @@ export async function copyResolvedSources(
     if (fileResult.skippedAutomated) result.runs_skipped_automated += 1;
     if (fileResult.skippedAutomated || fileResult.skippedAutomatedBefore) {
       result.automated_runs += 1;
+    } else if (fileResult.retry) {
+      // Could not be read this pass: not "nothing new".
+      result.files_unread += 1;
     } else if (fileResult.inserted === 0) {
       result.files_unchanged += 1;
     }

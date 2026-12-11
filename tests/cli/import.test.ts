@@ -92,7 +92,7 @@ describe("runImport", () => {
     expect(text).toContain(IMPORT_PROMPTS.ownership);
     expect(text).toContain("Copied 2 lines from 2 conversations.");
     expect(text).toContain(storeCommand("consolidate --all", store));
-    expect(text).toContain("50 lines at a time");
+    expect(text).toContain("up to 50 lines per run (on start, threshold and compaction)");
     expect(readFileSync(path.join(store, "config.json"), "utf-8")).toBe('{"sources":[]}\n');
     // Piped: 10% milestones, no escape codes.
     expect(text).not.toMatch(/\x1b\[/);

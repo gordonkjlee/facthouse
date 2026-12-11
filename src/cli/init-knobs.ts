@@ -843,6 +843,8 @@ export const SETTINGS_PROMPTS = {
   sourceCovered: (home: string) =>
     `Every project in ${home} is already copied, so that project is already covered.`,
   sourceNothingAdded: "Nothing added.",
+  sourcesReplaced: (home: string, n: number) =>
+    `Every project in ${home} is now copied, so ${n === 1 ? "its project entry is" : `its ${n} project entries are`} no longer needed and ${n === 1 ? "was" : "were"} replaced.`,
   sourceRemoved: (index: number) =>
     `Stopped copying directory ${index}. Lines already copied stay in the store.`,
   sourcesNowOff: "No directories left: copy is now off.",

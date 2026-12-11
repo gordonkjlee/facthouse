@@ -75,6 +75,7 @@ describe("SETTINGS_PROMPTS", () => {
         "sourcesHeader",
         "sourcesNone",
         "sourcesNowOff",
+        "sourcesReplaced",
         "wrote",
       ].sort(),
     );

@@ -185,6 +185,10 @@ export async function runSettings(opts: RunSettingsOpts): Promise<number> {
       );
     } else {
       for (const line of sourceListLines(doc.sources)) writeLine(stdout, line);
+      const homes = Array.isArray(doc.sources)
+        ? distinctHomes(doc.sources as CaptureSource[])
+        : [];
+      if (homes.length > 1) writeLine(stdout, SETTINGS_PROMPTS.sourcesCombined(homes));
       for (const line of moreDumpLines(shown)) writeLine(stdout, line);
       writeLine(stdout, SETTINGS_PROMPTS.needTty);
     }
@@ -359,6 +363,12 @@ export async function askSourcesEdit(
             : SETTINGS_PROMPTS.sourceAlready,
         );
         continue;
+      }
+      // A whole home makes its project entries redundant: replace them.
+      const replaced = list.filter((s) => fresh.some((f) => f.cwd === undefined && coveredByWholeHome(s, [f])));
+      if (replaced.length > 0) {
+        list = list.filter((s) => !replaced.includes(s));
+        io.write(SETTINGS_PROMPTS.sourcesReplaced(fresh.find((f) => f.cwd === undefined)!.home, replaced.length));
       }
       list = [...list, ...fresh];
       if (wasEmpty) io.write(INIT_PROMPTS.mixCopyRecord);

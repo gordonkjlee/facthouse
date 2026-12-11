@@ -148,6 +148,14 @@ describe("askSourcesEdit", () => {
     }
   });
 
+  it("adding a whole home replaces that home's project entries", async () => {
+    const app: CaptureSource = { kind: "claude-code", home: OLD, cwd: "C:\\dev\\app" };
+    const io = fakeIo(["add", "", OLD, "", ""]);
+    const next = await askSourcesEdit(io, listDeps, [WHOLE, app]);
+    expect(next).toEqual([WHOLE, { kind: "claude-code", home: OLD }]);
+    expect(io.writes).toContain(SETTINGS_PROMPTS.sourcesReplaced(OLD, 1));
+  });
+
   it("a project of a home already copied whole is already covered", async () => {
     const io = fakeIo(["add", "", HOME, "C:\\dev\\app", ""]);
     expect(await askSourcesEdit(io, deps, [WHOLE])).toEqual([WHOLE]);
@@ -254,6 +262,19 @@ describe("runSettings with directories", () => {
       readDocument: () => ({ sources: [WHOLE] }),
     });
     expect(lines.chunks.join("")).toContain(SETTINGS_PROMPTS.sourceLine(1, "claude-code", HOME, undefined));
+  });
+
+  it("the non-TTY dump says when two client directories are combined", async () => {
+    const lines = sink();
+    await runSettings({
+      dataDir: "/tmp/s",
+      json: false,
+      stdinIsTTY: false,
+      stdout: lines,
+      stderr: sink(),
+      readDocument: () => ({ sources: [WHOLE, { kind: "claude-code", home: OLD }] }),
+    });
+    expect(lines.chunks.join("")).toContain(SETTINGS_PROMPTS.sourcesCombined([HOME, OLD]));
   });
 
   it("a sources key that does not parse skips the editor and says why", async () => {

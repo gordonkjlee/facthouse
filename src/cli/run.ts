@@ -274,7 +274,9 @@ async function runImportCmd() {
   }
   const dataDir = resolveUserPath(values.data as string);
   // First Ctrl+C: stop between files (each file is its own transaction).
-  // Second: exit at once. At the history question, Ctrl+C exits at once.
+  // A second one exits, but it too is handled at the next file boundary:
+  // copying a file is synchronous I/O, so no handler runs inside one. At the
+  // history question, Ctrl+C exits at once.
   let stop = false;
   const onSigint = () => {
     if (stop) process.exit(130);
@@ -312,11 +314,12 @@ async function runImportCmd() {
       withDb: (fn) => withDbAsync(dataDir, fn),
       stopped: () => stop,
     });
-    process.off("SIGINT", onSigint);
-    process.exit(code);
+    process.exitCode = code;
   } finally {
     rl?.close();
+    process.off("SIGINT", onSigint);
   }
+  process.exit(process.exitCode ?? 0);
 }
 
 async function runInit() {
