@@ -17,8 +17,10 @@ export interface StageUsage {
   provider: string;
   model?: string;
   /**
-   * `--effort` every call of this stage ran at (CLI provider). Absent when the
-   * flag was not passed, or when calls differed — never claims more than ran.
+   * `--effort` every call of this stage requested (CLI provider). It is the
+   * level asked for, not a measurement: a model may round it to a level it
+   * offers or ignore it. Absent when the flag was not passed, or when calls
+   * asked for different levels.
    */
   effort?: string;
   calls: number;
@@ -155,8 +157,8 @@ export class UsageAccumulator {
       elapsed_ms: (prev?.elapsed_ms ?? 0) + Math.max(0, call.elapsed_ms),
     };
     if (model) next.model = model;
-    // Same effort on every call, or none recorded: a stage line must not claim
-    // an effort some of its calls did not run at.
+    // Same requested effort on every call, or none recorded: a stage line must
+    // not name a level some of its calls did not ask for.
     const effort = prev ? (prev.effort === call.effort ? prev.effort : undefined) : call.effort;
     if (effort) next.effort = effort;
     const input = addOptional(prev?.input_tokens, call.input_tokens);

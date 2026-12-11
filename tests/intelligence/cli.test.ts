@@ -1350,6 +1350,80 @@ describe("createCliProvider — pinned effort", () => {
     expect(provider.takeUsage?.()!.stages.extract.calls).toBe(2);
   });
 
+  it("a user's effort variable does not reach a pinned call", async () => {
+    const { CLAUDE_EFFORT_ENV } = await import("../../src/intelligence/cli.js");
+    expect(CLAUDE_EFFORT_ENV).toBe("CLAUDE_CODE_EFFORT_LEVEL");
+    vi.stubEnv(CLAUDE_EFFORT_ENV, "max");
+    try {
+      nextMockChildBehaviour = ok({ facts: [] });
+      const provider = createCliProvider({}, stubFallback as any);
+      await provider.extractFactsFromEvents([event], []);
+      expect(lastSpawnArgs!.opts.env).not.toHaveProperty(CLAUDE_EFFORT_ENV);
+      expect(lastSpawnArgs!.opts.env.FACTHOUSE_SUBPROCESS).toBe("1");
+      // The parent's own environment is untouched.
+      expect(process.env[CLAUDE_EFFORT_ENV]).toBe("max");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("an old claude keeps the user's effort variable once the flag is dropped", async () => {
+    const { CLAUDE_EFFORT_ENV } = await import("../../src/intelligence/cli.js");
+    vi.stubEnv(CLAUDE_EFFORT_ENV, "high");
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const envs: Array<Record<string, string | undefined>> = [];
+    try {
+      nextMockChildBehaviour = (child, args) => {
+        envs.push(lastSpawnArgs!.opts.env);
+        old({ facts: [] })(child, args);
+      };
+      const provider = createCliProvider({}, stubFallback as any);
+      await provider.extractFactsFromEvents([event], []);
+    } finally {
+      err.mockRestore();
+      vi.unstubAllEnvs();
+    }
+    expect(envs).toHaveLength(2);
+    expect(envs[0]).not.toHaveProperty(CLAUDE_EFFORT_ENV);
+    expect(envs[1][CLAUDE_EFFORT_ENV]).toBe("high");
+  });
+
+  it("concurrent calls on an old claude log the fallback once", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    nextMockChildBehaviour = old({ facts: [] });
+    const provider = createCliProvider({}, stubFallback as any);
+    await Promise.all([
+      provider.extractFactsFromEvents([event], []),
+      provider.extractFactsFromEvents([{ ...event, id: "e2", sequence: 2 }], []),
+      provider.extractFactsFromEvents([{ ...event, id: "e3", sequence: 3 }], []),
+    ]);
+    const logged = err.mock.calls.map((c) => String(c[0]));
+    err.mockRestore();
+    // All three were in flight with the flag; each falls back, one line.
+    expect(seen.map(effortOf).filter((e) => e === "low")).toHaveLength(3);
+    expect(logged.filter((l) => l.includes("does not accept --effort"))).toHaveLength(1);
+    expect(provider.takeUsage?.()!.stages.extract.calls).toBe(3);
+  });
+
+  it("finds the rejection past the stderr slice", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    nextMockChildBehaviour = (child, args) => {
+      seen.push(args);
+      if (args.includes("--effort")) {
+        child.stderr.emit("data", Buffer.from("w".repeat(400) + "\nerror: unknown option '--effort'\n"));
+        child.emit("close", 1);
+        return;
+      }
+      ok({ facts: [] })(child, args);
+      seen.pop();
+    };
+    const provider = createCliProvider({}, stubFallback as any);
+    const out = await provider.extractFactsFromEvents([event], []);
+    err.mockRestore();
+    expect(out.degraded).toBe(false);
+    expect(seen.map(effortOf)).toEqual(["low", null]);
+  });
+
   it("integrate effort stages are the integrate step's stages", async () => {
     const { CLI_INTEGRATE_EFFORT_STAGES } = await import("../../src/types/config.js");
     const { INTEGRATE_STAGE_NAMES } = await import("../../src/intelligence/stage-router.js");

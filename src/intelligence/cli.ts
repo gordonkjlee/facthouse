@@ -146,7 +146,19 @@ interface SubprocessFailure {
   elapsedMs?: number;
   /** Which watchdog fired. Only set when `error` is `timeout`. */
   watchdog?: "idle" | "hard";
+  /** Non-zero exit because this `claude` does not know `--effort` (full stderr, not the slice). */
+  effortRejected?: boolean;
 }
+
+/** Commander's rejection of a flag it does not know. */
+const EFFORT_REJECTED = /unknown option ['"]?--effort\b/i;
+
+/**
+ * The `claude` binary reads this variable and it beats `--effort`. Forwarded
+ * through the guard env, a user's export would still set every background
+ * call's effort, so it is removed whenever the flag is passed.
+ */
+export const CLAUDE_EFFORT_ENV = "CLAUDE_CODE_EFFORT_LEVEL";
 
 /** Transient extract failures that are retried once. Not spawn/parse/is-error. */
 export const CLI_EXTRACT_RETRY_KINDS = ["timeout", "non-zero-exit"] as const;
@@ -226,11 +238,14 @@ function formatStageFailure(
  * (Commander: `error: unknown option '--effort'`, exit 1).
  */
 export function isEffortFlagRejected(result: SubprocessResult | SubprocessFailure): boolean {
-  return (
-    "error" in result &&
-    result.error === "non-zero-exit" &&
-    /unknown option ['"]?--effort\b/i.test(result.stderr ?? "")
-  );
+  return "error" in result && result.error === "non-zero-exit" && result.effortRejected === true;
+}
+
+/** Child env for one stage call. With a pinned effort, the user's override variable goes. */
+function stageEnv(effort: CliEffort | undefined): NodeJS.ProcessEnv {
+  const env = subprocessGuardEnv();
+  if (effort) delete env[CLAUDE_EFFORT_ENV];
+  return env;
 }
 
 async function invokeClaude(
@@ -294,7 +309,7 @@ async function invokeClaude(
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         detached: false,
-        env: subprocessGuardEnv(),
+        env: stageEnv(effort),
       });
     } catch (err) {
       return finish({ error: "spawn-error", detail: (err as Error).message });
@@ -396,6 +411,7 @@ async function invokeClaude(
           error: "non-zero-exit",
           exitCode: code,
           stderr: stderr.slice(0, CLI_FAILURE_SLICE),
+          ...(effort && EFFORT_REJECTED.test(stderr) ? { effortRejected: true } : {}),
         });
       }
       let envelope: Record<string, unknown>;
@@ -834,11 +850,15 @@ export function createCliProvider(
         recordAttempt(stageName, result, effort);
         return result;
       }
-      effortUnsupported = true;
-      console.error(
-        "[facthouse cli-provider] this claude does not accept --effort; " +
-          "running at its own effort level. Update Claude Code to pin it.",
-      );
+      // Log on the transition only: calls already in flight when the first
+      // rejection lands are rejected too, and must not repeat the line.
+      if (!effortUnsupported) {
+        effortUnsupported = true;
+        console.error(
+          "[facthouse cli-provider] this claude does not accept --effort; " +
+            "running at its own effort level. Update Claude Code to pin it.",
+        );
+      }
     }
     const result = await invokeClaude(prompt, schema, getCommand(), opts);
     recordAttempt(stageName, result, undefined);

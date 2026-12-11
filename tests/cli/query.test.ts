@@ -573,7 +573,7 @@ describe("formatStats", () => {
     expect(out).toContain("extract×2 (cli/haiku)");
   });
 
-  it("names the effort a recent stage ran at", () => {
+  it("names the effort a recent stage requested", () => {
     const out = formatStats(
       stats({
         facts: { active_latest: 1, total: 1 },
@@ -597,7 +597,7 @@ describe("formatStats", () => {
         },
       }),
     );
-    expect(out).toContain("extract×1 (cli/haiku, low effort)");
+    expect(out).toContain("extract×1 (cli/haiku, low effort requested)");
     expect(out).toContain("supersede×1 (cli/sonnet)");
   });
 
