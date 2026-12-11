@@ -390,10 +390,12 @@ describe("copySources", () => {
 
     writeFileSync(file, header + compactedBody, "utf-8");
     const again = await copySources(db, [{ kind: "claude-code", home }]);
-    expect(again.events_inserted).toBe(2);
+    // Re-read from the start; the unchanged header line is already in the
+    // store, so only the compacted body is new.
+    expect(again.events_inserted).toBe(1);
     const rows = await events(db);
-    expect(rows).toHaveLength(4);
-    expect(rows[3].content).toContain("Compacted summary");
+    expect(rows).toHaveLength(3);
+    expect(rows[2].content).toContain("Compacted summary");
   });
 
   it("re-reads a replaced file when the fingerprint no longer matches", async () => {

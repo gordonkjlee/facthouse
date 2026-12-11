@@ -282,6 +282,17 @@ describe("listClaudeCodeProjects", () => {
     const listing = listClaudeCodeProjects(home, { ...opts, terminalCwd: terminal });
     expect(listing.rows.some((r) => r.isTerminal)).toBe(false);
     expect(listing.hiddenAutomated).toBe(3);
+    expect(listing.terminalAutomated).toBe(true);
+    expect(listClaudeCodeProjects(home, opts).terminalAutomated).toBeUndefined();
+  });
+
+  it("says so when the folder init runs from has only automated runs", async () => {
+    const terminal = `${ALEX_TEMP}\\vitest-1`;
+    const io = fakeIo(walk(""));
+    const result = await collectInitAnswers(io, seed, wizardDeps(terminal));
+    expect(io.writes).toContain(INIT_PROMPTS.projectsThisFolderAutomated(terminal, "Claude Code"));
+    expect(io.writes).not.toContain(INIT_PROMPTS.projectsThisFolderNoLogs(terminal, "Claude Code"));
+    expect(result.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: terminal }]);
   });
 
   it("skips one unreadable folder and lists the rest", () => {
@@ -440,7 +451,7 @@ describe("init whole-home question", () => {
     // app 3 + site 1 + notes 1 + old 1 + weird 1 + caps 2 = 9 in 6 projects; 4 automated.
     expect(io.writes.join("\n")).toContain(INIT_PROMPTS.wholeHomeFound(9, 6, 4));
     expect(INIT_PROMPTS.wholeHomeFound(9, 6, 4)).toBe(
-      "Found 9 conversations in 6 projects (4 automated runs skipped).",
+      "Found 9 conversations in 6 projects (4 automated runs will be left out).",
     );
     expect(INIT_PROMPTS.wholeHomeFound(1, 1, 0)).toBe("Found 1 conversation in 1 project.");
     expect(io.writes.join("\n")).toContain(INIT_PROMPTS.wholeHomeMore(3));
@@ -487,11 +498,11 @@ describe("init project question", () => {
     expect(result.captureAskedAndEmpty).toBe(false);
   });
 
-  it("all takes every listed project and no temporary one", async () => {
-    const result = await collectInitAnswers(fakeIo(walk("all")), seed, wizardDeps());
-    const cwds = result.overlay.sources!.map((s) => s.cwd);
-    expect(cwds).toHaveLength(8);
-    expect(cwds.some((c) => /vitest|run-1/.test(c ?? ""))).toBe(false);
+  it("all in the list means the whole home, as Y does at the question before", async () => {
+    const io = fakeIo(walk("all"));
+    const result = await collectInitAnswers(io, seed, wizardDeps());
+    expect(result.overlay.sources).toEqual([{ kind: "claude-code", home }]);
+    expect(io.writes).toContain(INIT_PROMPTS.wholeHomeChosen(home));
   });
 
   it("re-asks on a number outside the list", async () => {
@@ -539,7 +550,7 @@ describe("init project question", () => {
     expect(io.writes).toContain(INIT_PROMPTS.projectsPickInvalid);
     expect(picked.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: "C:\\dev\\p20" }]);
     const all = await collectInitAnswers(fakeIo(["copy", "", home, "pick", "all", "n"]), seed, many);
-    expect(all.overlay.sources).toHaveLength(25);
+    expect(all.overlay.sources).toEqual([{ kind: "claude-code", home }]);
   });
 
   it("Enter is the terminal folder itself when it has no logs, and says so", async () => {

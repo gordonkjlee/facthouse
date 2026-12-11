@@ -407,7 +407,7 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
     // not read. The switch is a hand edit, so name the file it lives in.
     lines.push("", "  Copy");
     lines.push(
-      `    Automated runs skipped  ${automated}  (one-off claude -p / SDK runs; to copy them set "include_automated": true on the source in ${storeConfigPath(dataDir)})`,
+      `    Automated runs skipped  ${automated}  (claude -p, Agent SDK and GitHub action runs, and old logs with no marker from a temp folder; to copy them set "include_automated": true on the claude-code source in ${storeConfigPath(dataDir)})`,
     );
   }
 

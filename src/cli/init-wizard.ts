@@ -312,7 +312,13 @@ async function askProjectPick(
   io.write(formatProjectList(client, home, listing));
   const terminalListed = listing.rows[0]?.isTerminal === true;
   const shownDefault = terminalListed ? "1" : deps.cwd();
-  if (!terminalListed) io.write(INIT_PROMPTS.projectsThisFolderNoLogs(deps.cwd(), client));
+  if (!terminalListed) {
+    io.write(
+      listing.terminalAutomated
+        ? INIT_PROMPTS.projectsThisFolderAutomated(deps.cwd(), client)
+        : INIT_PROMPTS.projectsThisFolderNoLogs(deps.cwd(), client),
+    );
+  }
   // Numbers address the rows on screen; `all` still takes every row.
   const shownRows = Math.min(listing.rows.length, PROJECT_LIST_MAX_ROWS);
 
@@ -331,7 +337,10 @@ async function askProjectPick(
     }
     let rows: ProjectRow[];
     if (pick.kind === "all") {
-      rows = listing.rows;
+      // One meaning for "all": the whole home, as Y at the question before.
+      overlay.sources = [{ kind, home }];
+      io.write(INIT_PROMPTS.wholeHomeChosen(home));
+      return "copy";
     } else if (pick.kind === "rows") {
       rows = pick.rows.map((n) => listing.rows[n - 1]!);
     } else if (pick.kind === "default" && terminalListed) {

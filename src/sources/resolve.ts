@@ -315,6 +315,13 @@ export function resolveSources(sources: unknown): ResolvedCaptureSource[] {
         "config.sources[" + index + "].include_automated must be true or false when set.",
       );
     }
+    if (entry.include_automated !== undefined && kind !== "claude-code") {
+      // Only Claude Code logs say a program started the session; elsewhere
+      // the switch would change nothing, and a setting that does nothing lies.
+      throw new Error(
+        "config.sources[" + index + "].include_automated applies to claude-code sources only.",
+      );
+    }
 
     const source: ResolvedCaptureSource = {
       kind,

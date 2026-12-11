@@ -442,7 +442,7 @@ export interface CaptureSource {
    */
   cwd?: string;
   /**
-   * Claude Code only. Copy automated runs too: one-off `claude -p` and
+   * Claude Code only (refused on other kinds). Copy automated runs too: one-off `claude -p` and
    * Agent SDK sessions (their `entrypoint` starts `sdk-`) and the GitHub
    * action. Default false: their user turns are text a program wrote, and
    * copy would credit it to the store's owner. Skipped runs are counted by

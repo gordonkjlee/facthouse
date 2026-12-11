@@ -1,9 +1,11 @@
 /**
- * Transcript files the copy step decided not to copy (automated runs).
+ * Conversations the copy step decided not to copy (automated runs).
  *
- * One row per file, written before any line of it is copied, so a skipped
- * file is never half in the store. Read on every copy pass in place of the
- * file itself; counted by stats.
+ * Keyed like copy progress: client kind + conversation (see
+ * `watermarkKeyForPath`), with the path it was decided from kept as a hint.
+ * A moved home, or a second copy of the same conversation, is therefore
+ * neither read again nor counted twice. One row is written before any line
+ * of the conversation is copied, so a skipped run is never half in the store.
  */
 
 import type { Db } from "./connection.js";
@@ -11,6 +13,9 @@ import type { Db } from "./connection.js";
 export type CopySkipReason = "entrypoint" | "temp-folder";
 
 export interface CopySkip {
+  source_kind: string;
+  conversation_key: string;
+  /** The file the verdict was read from (a hint; another copy may live elsewhere). */
   path: string;
   reason: CopySkipReason;
   /** The `entrypoint` value that decided it, or null for the temp-folder fallback. */
@@ -18,11 +23,25 @@ export interface CopySkip {
   checked_at: string;
 }
 
-export async function getCopySkip(db: Db, filePath: string): Promise<CopySkip | null> {
+const COLUMNS = "source_kind, conversation_key, path, reason, marker, checked_at";
+
+export async function getCopySkip(
+  db: Db,
+  sourceKind: string,
+  conversationKey: string,
+): Promise<CopySkip | null> {
   const row = (await db
-    .prepare(`SELECT path, reason, marker, checked_at FROM copy_skips WHERE path = ?`)
-    .get(filePath)) as CopySkip | undefined;
+    .prepare(`SELECT ${COLUMNS} FROM copy_skips WHERE source_kind = ? AND conversation_key = ?`)
+    .get(sourceKind, conversationKey)) as CopySkip | undefined;
   return row ?? null;
+}
+
+/** Every skipped conversation of one client kind, for one in-memory set per copy pass. */
+export async function copySkipKeys(db: Db, sourceKind: string): Promise<Set<string>> {
+  const rows = (await db
+    .prepare(`SELECT conversation_key FROM copy_skips WHERE source_kind = ?`)
+    .all(sourceKind)) as Array<{ conversation_key: string }>;
+  return new Set(rows.map((r) => r.conversation_key));
 }
 
 export async function recordCopySkip(
@@ -31,15 +50,27 @@ export async function recordCopySkip(
 ): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO copy_skips (path, reason, marker, checked_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(path) DO UPDATE SET reason = excluded.reason,
-         marker = excluded.marker, checked_at = excluded.checked_at`,
+      `INSERT INTO copy_skips (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(source_kind, conversation_key) DO NOTHING`,
     )
-    .run(skip.path, skip.reason, skip.marker, new Date().toISOString());
+    .run(
+      skip.source_kind,
+      skip.conversation_key,
+      skip.path,
+      skip.reason,
+      skip.marker,
+      new Date().toISOString(),
+    );
 }
 
-export async function clearCopySkip(db: Db, filePath: string): Promise<void> {
-  await db.prepare(`DELETE FROM copy_skips WHERE path = ?`).run(filePath);
+export async function clearCopySkip(
+  db: Db,
+  sourceKind: string,
+  conversationKey: string,
+): Promise<void> {
+  await db
+    .prepare(`DELETE FROM copy_skips WHERE source_kind = ? AND conversation_key = ?`)
+    .run(sourceKind, conversationKey);
 }
 
 export async function countCopySkips(db: Db): Promise<number> {

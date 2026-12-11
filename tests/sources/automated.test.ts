@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { closeDatabase, openDatabase, type Db } from "../../src/db/connection.js";
@@ -12,9 +12,11 @@ import {
   CLASSIFY_MAX_BYTES,
   classifyClaudeCodeHead,
   isAutomatedEntrypoint,
+  reportUnrecognisedEntrypoint,
+  resetReportedEntrypoints,
 } from "../../src/sources/automated.js";
 import { copyClaudeCodeFile } from "../../src/sources/claude-code.js";
-import { copySources } from "../../src/sources/copy.js";
+import { copySources, createCopyPassCache } from "../../src/sources/copy.js";
 import { encodeProjectDir, resolveSources } from "../../src/sources/resolve.js";
 
 // Synthetic machine: a Windows user "alex"; nothing here is real data.
@@ -73,11 +75,19 @@ describe("classifyClaudeCodeHead", () => {
     });
   });
 
-  it("treats cli, the editor and desktop surfaces, and unknown values as a person", () => {
-    for (const v of ["cli", "claude-vscode", "claude-desktop", "brand-new-surface"]) {
+  it("treats cli, the editor and desktop surfaces as a person", () => {
+    for (const v of ["cli", "claude-vscode", "claude-desktop"]) {
       const p = file(`${v}.jsonl`, META + spoken("hi", { entrypoint: v }));
       expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "interactive" });
     }
+  });
+
+  it("copies an unknown surface as a person's but names it, so drift shows", () => {
+    const p = file("new.jsonl", META + spoken("hi", { entrypoint: "brand-new-surface" }));
+    expect(classifyClaudeCodeHead(p, TMP)).toEqual({
+      kind: "interactive",
+      unrecognised: "brand-new-surface",
+    });
   });
 
   it("falls back to where the run happened when no line has an entrypoint", () => {
@@ -161,8 +171,8 @@ describe("copy skips automated runs", () => {
     const result = await copySources(db, [{ kind: "claude-code", home }]);
     expect(result.events_inserted).toBe(1);
     expect(result.runs_skipped_automated).toBe(1);
-    const skip = await getCopySkip(db, path.resolve(bot));
-    expect(skip).toMatchObject({ reason: "entrypoint", marker: "sdk-cli" });
+    const skip = await getCopySkip(db, "claude-code", "script");
+    expect(skip).toMatchObject({ reason: "entrypoint", marker: "sdk-cli", path: path.resolve(bot) });
     const contents = (await db.prepare(`SELECT content FROM session_events`).all()) as Array<{
       content: string;
     }>;
@@ -211,7 +221,7 @@ describe("copy skips automated runs", () => {
     expect(await countCopySkips(db)).toBe(1);
     const r = await copySources(db, [{ kind: "claude-code", home, include_automated: true }]);
     expect(r.events_inserted).toBe(1);
-    expect(await getCopySkip(db, path.resolve(bot))).toBeNull();
+    expect(await getCopySkip(db, "claude-code", path.basename(bot, ".jsonl"))).toBeNull();
   });
 
   it("applies to a project source as well as a whole home", async () => {
@@ -233,6 +243,124 @@ describe("copy skips automated runs", () => {
   });
 });
 
+describe("long lines", () => {
+  it("skips a script run whose first prompt is 100 KB long", () => {
+    // The entrypoint key comes after the long message, past the head cap's
+    // per-line window: only the line's two ends are kept, and the tail has it.
+    const p = file(
+      "long-prompt.jsonl",
+      META + spoken("x".repeat(100 * 1024)) .replace('"message"', '"pad":0,"message"').replace(/}\n$/, ',"entrypoint":"sdk-cli"}\n'),
+    );
+    expect(classifyClaudeCodeHead(p, TMP)).toMatchObject({ kind: "automated", marker: "sdk-cli" });
+  });
+
+  it("skips a script run whose first line is 100 KB of metadata", () => {
+    const big = line({ type: "queue-operation", pad: "y".repeat(100 * 1024) });
+    const p = file("long-meta.jsonl", big + spoken("go", { entrypoint: "sdk-cli" }));
+    expect(classifyClaudeCodeHead(p, TMP)).toMatchObject({ kind: "automated", marker: "sdk-cli" });
+  });
+
+  it("does not take a quoted key inside a value for the real one", () => {
+    const p = file(
+      "quoted.jsonl",
+      META + spoken('the log said \"entrypoint\":\"sdk-cli\"', { entrypoint: "cli" }),
+    );
+    expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "interactive" });
+  });
+});
+
+describe("old logs with no marker", () => {
+  it("with no cwd either, a project folder named after the temp folder is a run", () => {
+    const dir = path.join(root, ".claude", "projects", encodeProjectDir(`${ALEX_TEMP}\\job-9`));
+    mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, "j.jsonl");
+    writeFileSync(p, META + line({ type: "user", message: { role: "user", content: "go" } }));
+    expect(classifyClaudeCodeHead(p, TMP)).toMatchObject({ kind: "automated", reason: "temp-folder" });
+    const realDir = path.join(root, ".claude", "projects", encodeProjectDir("C:\\dev\\app"));
+    mkdirSync(realDir, { recursive: true });
+    const q = path.join(realDir, "a.jsonl");
+    writeFileSync(q, META + line({ type: "user", message: { role: "user", content: "hi" } }));
+    expect(classifyClaudeCodeHead(q, TMP)).toEqual({ kind: "interactive" });
+  });
+});
+
+describe("unrecognised surfaces", () => {
+  it("are reported once per value", () => {
+    resetReportedEntrypoints();
+    const lines: string[] = [];
+    reportUnrecognisedEntrypoint("brand-new", (l) => lines.push(l));
+    reportUnrecognisedEntrypoint("brand-new", (l) => lines.push(l));
+    reportUnrecognisedEntrypoint("other-new", (l) => lines.push(l));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/"brand-new" is not a known surface/);
+  });
+
+  it("copy reports one and still copies it", async () => {
+    transcript("C:\\dev\\app", "n.jsonl", META + spoken("hello", { entrypoint: "brand-new" }));
+    const seen: string[] = [];
+    const r = await copyClaudeCodeFile(
+      db,
+      path.join(home, "projects", encodeProjectDir("C:\\dev\\app"), "n.jsonl"),
+      {},
+      { tmpDirs: [ALEX_TEMP], onUnrecognised: (v) => seen.push(v) },
+    );
+    expect(r.inserted).toBe(1);
+    expect(seen).toEqual(["brand-new"]);
+  });
+});
+
+describe("moved and duplicated homes", () => {
+  it("a moved home carries on with a conversation it had started, without re-deciding it", async () => {
+    // Started before automated runs were skipped (include_automated stands in).
+    const p = transcript("C:\\dev\\app", "conv-1.jsonl", META + spoken("first", { entrypoint: "sdk-cli" }));
+    await copySources(db, [{ kind: "claude-code", home, include_automated: true }]);
+    expect(await eventCount()).toBe(1);
+    const moved = path.join(root, "moved", ".claude");
+    cpSync(home, moved, { recursive: true });
+    appendFileSync(
+      path.join(moved, "projects", path.basename(path.dirname(p)), "conv-1.jsonl"),
+      spoken("second", { entrypoint: "sdk-cli" }),
+    );
+    const r = await copySources(db, [{ kind: "claude-code", home: moved }]);
+    expect(r.runs_skipped_automated).toBe(0);
+    expect(r.events_inserted).toBe(1);
+    expect(await countCopySkips(db)).toBe(0);
+  });
+
+  it("a duplicated home counts each skipped run once and does not decide it again", async () => {
+    transcript("C:\\dev\\app", "run-1.jsonl", META + spoken("go", { entrypoint: "sdk-cli" }));
+    transcript("C:\\dev\\app", "run-2.jsonl", META + spoken("go", { entrypoint: "sdk-ts" }));
+    const backup = path.join(root, "backup", ".claude");
+    cpSync(home, backup, { recursive: true });
+    const r = await copySources(db, [
+      { kind: "claude-code", home },
+      { kind: "claude-code", home: backup },
+    ]);
+    expect(r.files).toBe(4);
+    expect(r.runs_skipped_automated).toBe(2);
+    expect(await countCopySkips(db)).toBe(2);
+    expect((await getStats(db)).copy).toEqual({ automated_runs_skipped: 2 });
+  });
+});
+
+describe("the copy pass cache", () => {
+  it("passes over an unchanged file without handling it, and sees a new one", async () => {
+    const p = transcript("C:\\dev\\app", "a.jsonl", META + spoken("hello", { entrypoint: "cli" }));
+    const cache = createCopyPassCache();
+    expect((await copySources(db, [{ kind: "claude-code", home }], cache)).events_inserted).toBe(1);
+    // Forget the copy in the store: handling the file again would re-insert it.
+    await db.exec(`DELETE FROM session_events; DELETE FROM source_watermarks; DELETE FROM source_line_ids;`);
+    expect((await copySources(db, [{ kind: "claude-code", home }], cache)).events_inserted).toBe(0);
+    // Without the cache it is handled again.
+    expect((await copySources(db, [{ kind: "claude-code", home }])).events_inserted).toBe(1);
+    // Growth is seen; so is a new file in the folder.
+    appendFileSync(p, spoken("more", { entrypoint: "cli" }));
+    transcript("C:\\dev\\app", "b.jsonl", META + spoken("new one", { entrypoint: "cli" }));
+    const later = await copySources(db, [{ kind: "claude-code", home }], cache);
+    expect(later.events_inserted).toBe(2);
+  });
+});
+
 describe("include_automated in config", () => {
   it("must be true or false", () => {
     expect(() => resolveSources([{ kind: "claude-code", home: "~/.claude", include_automated: "yes" }])).toThrow(
@@ -242,6 +370,12 @@ describe("include_automated in config", () => {
       includeAutomated: true,
     });
     expect(resolveSources([{ kind: "claude-code", home: "~/.claude" }])[0]!.includeAutomated).toBeUndefined();
+    // Only Claude Code logs carry the mark: elsewhere the switch would do nothing.
+    for (const kind of ["cursor", "grok"]) {
+      expect(() => resolveSources([{ kind, home: "~/.x", include_automated: true }])).toThrow(
+        /include_automated applies to claude-code sources only/,
+      );
+    }
   });
 });
 
@@ -264,22 +398,24 @@ describe("stats", () => {
   });
 });
 
-describe("schema v34", () => {
-  it("adds copy_skips to a v33 store without touching its rows", async () => {
+describe("schema v35", () => {
+  it("adds copy_skips, keyed by conversation, to a v34 store", async () => {
     const legacy = await openDatabase(":memory:");
     await applySchema(legacy);
     await legacy.exec(`DROP TABLE copy_skips`);
-    await legacy.exec(`PRAGMA user_version = 33`);
+    await legacy.exec(`PRAGMA user_version = 34`);
     await applySchema(legacy);
-    expect(await getSchemaVersion(legacy)).toBe(34);
-    await legacy
-      .prepare(`INSERT INTO copy_skips (path, reason, marker, checked_at) VALUES (?, ?, ?, ?)`)
-      .run("/x.jsonl", "entrypoint", "sdk-cli", "2026-12-11T00:00:00Z");
+    expect(await getSchemaVersion(legacy)).toBe(35);
+    const insert = `INSERT INTO copy_skips (source_kind, conversation_key, path, reason, marker, checked_at)
+                    VALUES (?, ?, ?, ?, ?, ?)`;
+    await legacy.prepare(insert).run("claude-code", "c1", "/a/c1.jsonl", "entrypoint", "sdk-cli", "2026-12-11T00:00:00Z");
     expect(await countCopySkips(legacy)).toBe(1);
+    // One row per conversation, whatever path it was seen at.
     await expect(
-      legacy
-        .prepare(`INSERT INTO copy_skips (path, reason, marker, checked_at) VALUES (?, ?, ?, ?)`)
-        .run("/y.jsonl", "because", null, "2026-12-11T00:00:00Z"),
+      legacy.prepare(insert).run("claude-code", "c1", "/b/c1.jsonl", "entrypoint", "sdk-cli", "2026-12-11T00:00:00Z"),
+    ).rejects.toThrow();
+    await expect(
+      legacy.prepare(insert).run("claude-code", "c2", "/a/c2.jsonl", "because", null, "2026-12-11T00:00:00Z"),
     ).rejects.toThrow();
     await closeDatabase(legacy);
   });

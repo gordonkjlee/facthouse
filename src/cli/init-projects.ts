@@ -49,6 +49,8 @@ export interface ProjectListing {
   hiddenAutomated: number;
   /** Transcript files that are automated runs, across the whole home (copy skips them). */
   automatedRuns: number;
+  /** The terminal folder has logs, but every one is an automated run. */
+  terminalAutomated?: boolean;
 }
 
 export interface ListProjectsOptions {
@@ -180,6 +182,7 @@ export function listClaudeCodeProjects(
   const byKey = new Map<string, ProjectRow>();
   let hiddenAutomated = 0;
   let automatedRuns = 0;
+  let terminalAutomated = false;
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
@@ -205,7 +208,10 @@ export function listClaudeCodeProjects(
     }
     automatedRuns += automatedHere;
     if (spoken.length === 0) {
-      if (automatedHere > 0) hiddenAutomated += 1;
+      if (automatedHere > 0) {
+        hiddenAutomated += 1;
+        if (sameName(name, terminalGroup)) terminalAutomated = true;
+      }
       continue;
     }
 
@@ -258,7 +264,7 @@ export function listClaudeCodeProjects(
       b.lastActive - a.lastActive ||
       a.label.localeCompare(b.label, undefined, { numeric: true }),
   );
-  return { rows, hiddenAutomated, automatedRuns };
+  return { rows, hiddenAutomated, automatedRuns, ...(terminalAutomated ? { terminalAutomated } : {}) };
 }
 
 export type ProjectPick =
