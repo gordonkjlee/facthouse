@@ -46,6 +46,7 @@ describe("listing surfaces — one inventory", () => {
     expect(mcpservers?.dump).toMatch(/npx -y @facthouse\/mcp/);
     // The scrape still finds the server command; the terminal step is init.
     expect(mcpservers?.dump).toMatch(/facthouse init/);
+    expect(mcpservers?.dump).toMatch(/installs the CLI globally/);
   });
 
   it("only Cursor Directory has a client overlay", () => {
