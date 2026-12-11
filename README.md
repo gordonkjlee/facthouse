@@ -85,7 +85,7 @@ Two ways. Pick one per store.
 |---|---|---|
 | Who | Claude Code, Cursor or Grok Build (session logs on disk, under the client home) | Any MCP client with no log on disk (Desktop, …) |
 | How | Name a source; Facthouse copies new lines from those logs into the store | Empty `sources`; the assistant calls `capture_fact` |
-| First run | TTY walk-through, pick **copy**, set cwd; init asks whether to copy existing logs, then whether to extract and integrate | TTY walk-through, pick **record** |
+| First run | TTY walk-through, pick **copy**, pick the projects; init asks whether to copy existing logs, then whether to extract and integrate | TTY walk-through, pick **record** |
 
 On a copy store, capture_fact is a correction for every MCP client, not only the one that writes JSONL. To use Claude Code and Grok Build on one store, name a `claude-code` source and a `grok` source with the same `cwd`: both copy in, and neither is asked to record. Do not also install record hooks on that store.
 
@@ -93,7 +93,7 @@ On a copy store, capture_fact is a correction for every MCP client, not only the
 facthouse init
 ```
 
-Pick copy, set cwd. Init asks whether to copy existing logs, then whether to extract and integrate (Enter = all copied lines; a selection of 500 or more asks you to type the choice again). Decline extract to do that later with `facthouse consolidate` (`--all` takes remaining unexamined lines, not ones skipped as outside a 7-day or 30-day window). After that, the server copies new lines when it handles a Facthouse call. Extract and integrate follow the table in [How it works](#how-it-works).
+Pick copy, then the projects to copy logs from. For Claude Code, init lists the folders it has logs for (this folder first, then most recent; temporary folders left out) and takes one or several by number (`1,3`, `1-3`, `all`) or a typed folder; Cursor and Grok Build ask for the folder. Init asks whether to copy existing logs, then whether to extract and integrate (Enter = all copied lines; a selection of 500 or more asks you to type the choice again). Decline extract to do that later with `facthouse consolidate` (`--all` takes remaining unexamined lines, not ones skipped as outside a 7-day or 30-day window). After that, the server copies new lines when it handles a Facthouse call. Extract and integrate follow the table in [How it works](#how-it-works).
 
 Compact (recommended): `facthouse notify compaction` — we do not install the hook. Not a turn-end Stop hook.
 

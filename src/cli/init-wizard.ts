@@ -11,8 +11,20 @@ import { CONFIG_FILENAME } from "../config.js";
 import { acceptTypedPath, expandTilde, resolveUserPath } from "../paths.js";
 import {
   isCaptureSourceKind,
+  type CaptureSource,
   type CaptureSourceKind,
 } from "../types/config.js";
+import {
+  PROJECT_LIST_CLIENTS,
+  PROJECT_LIST_MAX_ROWS,
+  formatProjectList,
+  listProjects,
+  parseProjectPick,
+  projectChosenLabel,
+  type ListProjectsOptions,
+  type ProjectListing,
+  type ProjectRow,
+} from "./init-projects.js";
 import {
   encodeCursorProjectDir,
   encodeProjectDir,
@@ -68,6 +80,15 @@ export interface InitWizardDeps {
   platform: () => NodeJS.Platform;
   /** Client env for home defaults. Tests pass `{}`. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Projects a client has logs for (`listProjects` in init-projects.ts).
+   * Omitted, or null / no rows: the typed project-folder question.
+   */
+  listProjects?: (
+    kind: CaptureSourceKind,
+    homeAbs: string,
+    opts: ListProjectsOptions,
+  ) => ProjectListing | null;
   /** OpenAI-compat GET /v1/models. Omit in tests. */
   probeHttp?: (
     baseUrl: string,
@@ -79,6 +100,7 @@ export const defaultInitWizardDeps: InitWizardDeps = {
   exists: existsSync,
   platform: () => process.platform,
   env: process.env,
+  listProjects,
 };
 
 export interface InitWizardSeed {
@@ -200,6 +222,22 @@ async function askCapture(
   const homeOk = deps.exists(homeAbs);
   if (!homeOk) io.write(INIT_PROMPTS.homeMissing(home));
 
+  let listing: ProjectListing | null = null;
+  const listClient = PROJECT_LIST_CLIENTS[kind];
+  if (homeOk && deps.listProjects && listClient) {
+    // The list can take a few seconds on a large home.
+    io.write(INIT_PROMPTS.projectsReading(listClient));
+    try {
+      listing = deps.listProjects(kind, homeAbs, { terminalCwd: deps.cwd() });
+    } catch {
+      listing = null;
+    }
+    if (listing && listing.rows.length === 0) listing = null;
+  }
+  if (listing) {
+    return await askProjectPick(io, deps, overlay, { kind, home, homeAbs, listing });
+  }
+
   let cwdRaw: string;
   for (;;) {
     cwdRaw = (await io.question(INIT_PROMPTS.cwd(deps.cwd()))).trim();
@@ -218,7 +256,87 @@ async function askCapture(
     io.write(INIT_PROMPTS.cwdSkip);
     return "cwd-skipped";
   }
+  overlay.sources = [typedCwdSource(io, deps, { kind, home, homeAbs, homeOk }, stored)];
+  return "copy";
+}
 
+/**
+ * The project list: pick rows by number, `all`, a typed folder, or skip.
+ * Enter is the terminal folder: its row (always row 1) when it has logs,
+ * otherwise the folder itself, as the typed question has always meant.
+ */
+async function askProjectPick(
+  io: InitIo,
+  deps: InitWizardDeps,
+  overlay: InitOverlay,
+  ctx: {
+    kind: CaptureSourceKind;
+    home: string;
+    homeAbs: string;
+    listing: ProjectListing;
+  },
+): Promise<CaptureOutcome> {
+  const { kind, home, homeAbs, listing } = ctx;
+  const client = PROJECT_LIST_CLIENTS[kind] ?? kind;
+  io.write(formatProjectList(client, home, listing));
+  const terminalListed = listing.rows[0]?.isTerminal === true;
+  const shownDefault = terminalListed ? "1" : deps.cwd();
+  if (!terminalListed) io.write(INIT_PROMPTS.projectsThisFolderNoLogs(deps.cwd(), client));
+  // Numbers address the rows on screen; `all` still takes every row.
+  const shownRows = Math.min(listing.rows.length, PROJECT_LIST_MAX_ROWS);
+
+  for (;;) {
+    const pick = parseProjectPick(
+      await io.question(INIT_PROMPTS.projectsPick(shownDefault)),
+      shownRows,
+    );
+    if (pick.kind === "invalid") {
+      io.write(INIT_PROMPTS.projectsPickInvalid);
+      continue;
+    }
+    if (pick.kind === "skip") {
+      io.write(INIT_PROMPTS.cwdSkip);
+      return "cwd-skipped";
+    }
+    let rows: ProjectRow[];
+    if (pick.kind === "all") {
+      rows = listing.rows;
+    } else if (pick.kind === "rows") {
+      rows = pick.rows.map((n) => listing.rows[n - 1]!);
+    } else if (pick.kind === "default" && terminalListed) {
+      rows = [listing.rows[0]!];
+    } else {
+      const raw = pick.kind === "path" ? pick.raw : "";
+      if (raw !== "" && !acceptTypedPath(raw, deps.exists)) {
+        io.write(INIT_PROMPTS.notAPath);
+        continue;
+      }
+      const stored = storeCwdAnswer(raw, deps.cwd());
+      if (stored === "skip") {
+        io.write(INIT_PROMPTS.cwdSkip);
+        return "cwd-skipped";
+      }
+      overlay.sources = [
+        typedCwdSource(io, deps, { kind, home, homeAbs, homeOk: true }, stored),
+      ];
+      return "copy";
+    }
+    overlay.sources = rows.flatMap((row) =>
+      row.cwds.map((cwd) => ({ kind, home, cwd })),
+    );
+    io.write(INIT_PROMPTS.projectsChosen(rows.map(projectChosenLabel)));
+    return "copy";
+  }
+}
+
+/** A typed or default folder: the hints the typed question always gave. */
+function typedCwdSource(
+  io: InitIo,
+  deps: InitWizardDeps,
+  ctx: { kind: CaptureSourceKind; home: string; homeAbs: string; homeOk: boolean },
+  stored: string,
+): CaptureSource {
+  const { kind, home, homeAbs, homeOk } = ctx;
   if (shouldHintGitBashCwd(stored, deps.platform())) {
     io.write(INIT_PROMPTS.gitBashCwdHint(stored, encodeProjectDir(stored)));
   }
@@ -237,9 +355,7 @@ async function askCapture(
       io.write(INIT_PROMPTS.projectGroupMissing(home, stored, names[0] ?? stored));
     }
   }
-
-  overlay.sources = [{ kind, home, cwd: stored }];
-  return "copy";
+  return { kind, home, cwd: stored };
 }
 
 async function askSearch(io: InitIo, overlay: InitOverlay): Promise<void> {

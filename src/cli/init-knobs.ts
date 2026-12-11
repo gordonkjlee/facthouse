@@ -26,7 +26,13 @@ import type {
   EmbeddingProviderType,
   ServerConfig,
 } from "../types/config.js";
-import { CLI_NAME, cliDataArg, pathFreeCli, storeCommand } from "../identity.js";
+import {
+  CLI_NAME,
+  PRODUCT_NAME,
+  cliDataArg,
+  pathFreeCli,
+  storeCommand,
+} from "../identity.js";
 import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import { formatDiskBudget } from "../db/disk-budget.js";
 import { formatEta } from "./eta.js";
@@ -502,6 +508,29 @@ export const INIT_PROMPTS = {
     `Which project folder are the logs for?  [${shown}]: `,
   cwdSkip:
     "A project folder is required to add a source. Leaving copy off (sources stays empty).",
+  projectsIntro: (client: string, home: string, thisFolderListed: boolean) =>
+    `Which projects should ${PRODUCT_NAME} copy logs from?\n` +
+    `${client} has logs for these folders in ${home} ` +
+    `(${thisFolderListed ? "this folder first, then most recent" : "most recent first"}):`,
+  projectsMore: (n: number) =>
+    `  …and ${n} more (all includes them; type a path to pick one).`,
+  projectsHidden: (n: number, withHint: boolean = true) =>
+    `  Not listed: ${n.toLocaleString("en-GB")} temporary folder${n === 1 ? "" : "s"}.` +
+    (withHint ? " Type a path to pick one." : ""),
+  projectsPick: (shown: string) =>
+    `Numbers (1,3 or 1-3), all, a folder path, or skip  [${shown}]: `,
+  projectsPickInvalid:
+    "Use numbers from the list (1,3 or 1-3), all, a folder path, or skip.",
+  projectsThisFolder: "(this folder)",
+  projectsChosen: (labels: string[]) =>
+    `Copying from ${labels.length} project${labels.length === 1 ? "" : "s"}: ${labels.join(", ")}`,
+  projectsReading: (client: string) => `Reading ${client} projects…`,
+  projectsThisFolderNoLogs: (cwd: string, client: string) =>
+    `This folder (${cwd}) has no ${client} logs yet. Enter adds it anyway; copy picks its logs up once there are some.`,
+  projectsLogFolders: (n: number) => `(${n} log folders)`,
+  projectsConversations: (n: number) =>
+    `${n} conversation${n === 1 ? "" : "s"}`,
+  projectsLast: (day: string) => `last ${day}`,
   notAPath:
     "That is not a directory path. Use C:/..., ~/..., or ./... (or leave it blank for the default).",
   embedding:
