@@ -833,6 +833,10 @@ export const SETTINGS_PROMPTS = {
   eacces: (configPath: string) =>
     `Could not write ${configPath} (permission denied).`,
   sourcesHeader: (n: number) => `Directories copied from (${n}):`,
+  sourceLineInvalid: (index: number) =>
+    `  ${index}. (an entry this version cannot read: fix it in config.json)`,
+  sourceKeptHandSet: (folder: string, keys: readonly string[]) =>
+    `The entry for ${folder} is kept: it has ${keys.join(", ")}.`,
   sourcesNone: "No directories: copy is off.",
   sourceLine: (index: number, kind: CaptureSourceKind, home: string, cwd: string | undefined) =>
     `  ${index}. ${KIND_LABEL[kind]}  ${home}  (${cwd ? cwd : "every project"})`,

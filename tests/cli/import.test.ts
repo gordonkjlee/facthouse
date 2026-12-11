@@ -104,7 +104,7 @@ describe("runImport", () => {
     const t = io();
     await runImport({ from: home, dataDir: store, json: false, io: t, withDb });
     const text = t.out.chunks.join("");
-    expect(text).toContain("Nothing new in 2 conversations.");
+    expect(text).toContain("Nothing new in 2 conversations read.");
     expect(text).not.toContain("consolidate --all");
   });
 
@@ -125,6 +125,31 @@ describe("runImport", () => {
     expect(t.prompts).toEqual([IMPORT_PROMPTS.since, IMPORT_PROMPTS.since]);
     expect(t.out.chunks.join("")).toContain(IMPORT_PROMPTS.sinceInvalid);
     expect(t.out.chunks.join("")).toContain("Copied 1 line from 1 conversation.");
+  });
+
+  it("a conversation that cannot be read is named, not counted as nothing new", async () => {
+    const home = claudeHome(root);
+    await runImport({ from: home, dataDir: store, json: false, io: io(), withDb });
+    const now = Date.parse("2026-12-11T12:00:00Z");
+    const t = io();
+    await runImport({
+      from: home,
+      dataDir: store,
+      since: "400d",
+      json: false,
+      io: t,
+      withDb,
+      now: () => now,
+      // Gone between listing and reading, as a client may do mid-run.
+      mtimeMs: (f) => {
+        if (f.includes(S2)) rmSync(f);
+        return now;
+      },
+    });
+    expect(t.out.chunks.join("")).toContain(
+      "Nothing new in 1 conversation read; 1 could not be read — run it again to retry.",
+    );
+    expect(IMPORT_PROMPTS.stopped(1, 2, 1)).toContain("(1 could not be read)");
   });
 
   it("--since ALL is all, in any case", async () => {

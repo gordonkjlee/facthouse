@@ -320,7 +320,15 @@ export async function copyResolvedSources(
       opts.onFile?.(result.files_done, work.length, 0);
       continue;
     }
-    const fileResult = await adapter.copy(db, file, source, ctx);
+    let fileResult: Awaited<ReturnType<SourceAdapter["copy"]>>;
+    try {
+      fileResult = await adapter.copy(db, file, source, ctx);
+    } catch (err) {
+      // Gone between listing and reading (a client rotated or deleted it):
+      // unread this pass, tried again on the next. Anything else is an error.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      fileResult = { path: file, inserted: 0, skipped: 0, duplicates: 0, retry: true };
+    }
     result.events_inserted += fileResult.inserted;
     result.events_skipped += fileResult.skipped;
     if (fileResult.skippedAutomated) result.runs_skipped_automated += 1;

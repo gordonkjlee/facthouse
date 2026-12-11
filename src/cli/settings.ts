@@ -16,7 +16,7 @@ import {
   writeConfigDocument,
   honourLegacyConfigKeys,
 } from "../config.js";
-import type { CaptureSource, ServerConfig } from "../types/config.js";
+import { isCaptureSourceKind, type CaptureSource, type ServerConfig } from "../types/config.js";
 import { expandTilde, resolveUserPath } from "../paths.js";
 import { resolveSources } from "../sources/resolve.js";
 import {
@@ -185,9 +185,7 @@ export async function runSettings(opts: RunSettingsOpts): Promise<number> {
       );
     } else {
       for (const line of sourceListLines(doc.sources)) writeLine(stdout, line);
-      const homes = Array.isArray(doc.sources)
-        ? distinctHomes(doc.sources as CaptureSource[])
-        : [];
+      const homes = listedHomes(doc.sources);
       if (homes.length > 1) writeLine(stdout, SETTINGS_PROMPTS.sourcesCombined(homes));
       for (const line of moreDumpLines(shown)) writeLine(stdout, line);
       writeLine(stdout, SETTINGS_PROMPTS.needTty);
@@ -262,13 +260,42 @@ function currentSources(
   return Array.isArray(raw) ? (raw as CaptureSource[]).map((s) => ({ ...s })) : [];
 }
 
+/**
+ * An entry the list can show and compare: kind and home as strings. A
+ * hand-edited config.json can hold anything; the dump prints it, never
+ * crashes on it (the terminal walk refuses such a list before it starts).
+ */
+function isListable(raw: unknown): raw is CaptureSource {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const entry = raw as Record<string, unknown>;
+  return (
+    isCaptureSourceKind(entry.kind) &&
+    typeof entry.home === "string" &&
+    (entry.cwd === undefined || typeof entry.cwd === "string")
+  );
+}
+
+/** Keys beyond kind, home and cwd, set by hand (e.g. include_automated). */
+function handSetKeys(source: CaptureSource): string[] {
+  return Object.keys(source).filter((k) => k !== "kind" && k !== "home" && k !== "cwd");
+}
+
 function sourceListLines(raw: unknown): string[] {
-  const list = Array.isArray(raw) ? (raw as CaptureSource[]) : [];
+  const list = Array.isArray(raw) ? (raw as unknown[]) : [];
   if (list.length === 0) return [SETTINGS_PROMPTS.sourcesNone];
   return [
     SETTINGS_PROMPTS.sourcesHeader(list.length),
-    ...list.map((s, i) => SETTINGS_PROMPTS.sourceLine(i + 1, s.kind, s.home, s.cwd)),
+    ...list.map((s, i) =>
+      isListable(s)
+        ? SETTINGS_PROMPTS.sourceLine(i + 1, s.kind, s.home, s.cwd)
+        : SETTINGS_PROMPTS.sourceLineInvalid(i + 1),
+    ),
   ];
+}
+
+/** The combined line's directories, from the entries that name one. */
+function listedHomes(raw: unknown): string[] {
+  return Array.isArray(raw) ? distinctHomes(raw.filter(isListable)) : [];
 }
 
 function caseless(): boolean {
@@ -365,10 +392,18 @@ export async function askSourcesEdit(
         continue;
       }
       // A whole home makes its project entries redundant: replace them.
-      const replaced = list.filter((s) => fresh.some((f) => f.cwd === undefined && coveredByWholeHome(s, [f])));
+      // A whole home makes that home's plain project entries redundant:
+      // replace them. An entry with a hand-set key (include_automated, …) is
+      // kept: the key must not silently vanish or spread to the whole home.
+      const whole = fresh.find((f) => f.cwd === undefined);
+      const underWhole = whole ? list.filter((s) => coveredByWholeHome(s, [whole])) : [];
+      const replaced = underWhole.filter((s) => handSetKeys(s).length === 0);
+      for (const kept of underWhole.filter((s) => handSetKeys(s).length > 0)) {
+        io.write(SETTINGS_PROMPTS.sourceKeptHandSet(kept.cwd ?? kept.home, handSetKeys(kept)));
+      }
       if (replaced.length > 0) {
         list = list.filter((s) => !replaced.includes(s));
-        io.write(SETTINGS_PROMPTS.sourcesReplaced(fresh.find((f) => f.cwd === undefined)!.home, replaced.length));
+        io.write(SETTINGS_PROMPTS.sourcesReplaced(whole!.home, replaced.length));
       }
       list = [...list, ...fresh];
       if (wasEmpty) io.write(INIT_PROMPTS.mixCopyRecord);

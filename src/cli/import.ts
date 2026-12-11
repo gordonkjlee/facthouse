@@ -45,8 +45,14 @@ function asides(r: CopyWalkResult, withNothingNew: boolean): string {
     parts.push(`${r.files_unchanged.toLocaleString("en-GB")} had nothing new`);
   }
   if (r.automated_runs > 0) parts.push(`${plural(r.automated_runs, "automated run", "automated runs")} skipped`);
-  if (r.files_unread > 0) parts.push(`${r.files_unread.toLocaleString("en-GB")} could not be read; run it again to retry`);
   return parts.length > 0 ? ` (${parts.join("; ")})` : "";
+}
+
+/** " 2 could not be read — run it again to retry." — empty when none. */
+function unreadSentence(unread: number): string {
+  return unread > 0
+    ? ` ${unread.toLocaleString("en-GB")} could not be read — run it again to retry.`
+    : "";
 }
 
 /** Conversations that gave at least one new line. */
@@ -87,16 +93,21 @@ export const IMPORT_PROMPTS = {
     `No conversation changed in the last ${plural(days, "day", "days")}. Nothing copied.`,
   done: (r: CopyWalkResult) =>
     `Copied ${plural(r.events_inserted, "line", "lines")} from ` +
-    `${plural(conversationsWithNewLines(r), "conversation", "conversations")}${asides(r, true)}.`,
+    `${plural(conversationsWithNewLines(r), "conversation", "conversations")}${asides(r, true)}.` +
+    unreadSentence(r.files_unread),
   nothingNew: (r: CopyWalkResult) =>
-    `Nothing new in ${plural(r.files_done, "conversation", "conversations")}${asides(r, false)}.`,
+    `Nothing new in ${plural(r.files_done - r.files_unread, "conversation", "conversations")} read${asides(r, false)}` +
+    (r.files_unread > 0
+      ? `; ${r.files_unread.toLocaleString("en-GB")} could not be read — run it again to retry.`
+      : "."),
   next: (dataDir: string) =>
     `To turn them into knowledge: ${storeCommand("consolidate --all", dataDir)}\n` +
     `Until then, Facthouse reads them up to ${EXTRACT_CAP_EVENTS} lines per run (on start, threshold and compaction), ` +
     "after lines already waiting and ahead of conversations copied later.",
-  stopped: (done: number, total: number) =>
-    `Stopped after ${done.toLocaleString("en-GB")} of ${plural(total, "conversation", "conversations")}. ` +
-    "What was copied is kept; run the same command again to continue.",
+  stopped: (done: number, total: number, unread = 0) =>
+    `Stopped after ${done.toLocaleString("en-GB")} of ${plural(total, "conversation", "conversations")}` +
+    (unread > 0 ? ` (${unread.toLocaleString("en-GB")} could not be read)` : "") +
+    ". What was copied is kept; run the same command again to continue.",
 } as const;
 
 /** `30d` → 30; anything else null. */
@@ -273,7 +284,7 @@ export async function runImport(opts: RunImportOpts): Promise<number> {
   }
 
   if (result.stopped) {
-    line(io.out, IMPORT_PROMPTS.stopped(result.files_done, result.files));
+    line(io.out, IMPORT_PROMPTS.stopped(result.files_done, result.files, result.files_unread));
     return 130;
   }
   if (result.files === 0 && days !== null) {

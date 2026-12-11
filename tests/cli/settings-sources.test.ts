@@ -156,6 +156,16 @@ describe("askSourcesEdit", () => {
     expect(io.writes).toContain(SETTINGS_PROMPTS.sourcesReplaced(OLD, 1));
   });
 
+  it("a project entry with a hand-set key is kept when its whole home is added, and says why", async () => {
+    const app = { kind: "claude-code", home: OLD, cwd: "C:\\dev\\app", include_automated: true } as CaptureSource;
+    const io = fakeIo(["add", "", OLD, "", ""]);
+    const next = await askSourcesEdit(io, listDeps, [WHOLE, app]);
+    expect(next).toEqual([WHOLE, app, { kind: "claude-code", home: OLD }]);
+    expect(io.writes).toContain(SETTINGS_PROMPTS.sourceKeptHandSet("C:\\dev\\app", ["include_automated"]));
+    // The key does not spread to the whole home.
+    expect((next[2] as Record<string, unknown>).include_automated).toBeUndefined();
+  });
+
   it("a project of a home already copied whole is already covered", async () => {
     const io = fakeIo(["add", "", HOME, "C:\\dev\\app", ""]);
     expect(await askSourcesEdit(io, deps, [WHOLE])).toEqual([WHOLE]);
@@ -262,6 +272,26 @@ describe("runSettings with directories", () => {
       readDocument: () => ({ sources: [WHOLE] }),
     });
     expect(lines.chunks.join("")).toContain(SETTINGS_PROMPTS.sourceLine(1, "claude-code", HOME, undefined));
+  });
+
+  it.each([
+    ["an entry with no home", [{ kind: "claude-code" }, { kind: "cursor", home: "/x" }]],
+    ["a null entry", [null, { kind: "cursor", home: "/x" }]],
+  ])("the non-TTY dump lists %s without crashing", async (_name, sources) => {
+    const lines = sink();
+    const code = await runSettings({
+      dataDir: "/tmp/s",
+      json: false,
+      stdinIsTTY: false,
+      stdout: lines,
+      stderr: sink(),
+      readDocument: () => ({ sources }),
+    });
+    expect(code).toBe(0);
+    const text = lines.chunks.join("");
+    expect(text).toContain(SETTINGS_PROMPTS.sourceLineInvalid(1));
+    expect(text).toContain(SETTINGS_PROMPTS.sourceLine(2, "cursor", "/x", undefined));
+    expect(text).not.toContain("combined");
   });
 
   it("the non-TTY dump says when two client directories are combined", async () => {
