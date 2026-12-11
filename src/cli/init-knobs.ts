@@ -515,8 +515,24 @@ export const INIT_PROMPTS = {
   projectsMore: (n: number) =>
     `  …and ${n} more (all includes them; type a path to pick one).`,
   projectsHidden: (n: number, withHint: boolean = true) =>
-    `  Not listed: ${n.toLocaleString("en-GB")} temporary folder${n === 1 ? "" : "s"}.` +
+    `  Not listed: ${n.toLocaleString("en-GB")} folder${n === 1 ? "" : "s"} with only automated runs.` +
     (withHint ? " Type a path to pick one." : ""),
+  wholeHomeFound: (conversations: number, projects: number, automated: number) =>
+    `Found ${conversations.toLocaleString("en-GB")} conversation${conversations === 1 ? "" : "s"} ` +
+    `in ${projects.toLocaleString("en-GB")} project${projects === 1 ? "" : "s"}` +
+    (automated > 0
+      ? ` (${automated.toLocaleString("en-GB")} automated run${automated === 1 ? "" : "s"} skipped)`
+      : "") +
+    ".",
+  wholeHomeMore: (n: number) => `  …and ${n.toLocaleString("en-GB")} more`,
+  wholeHomeOneStore:
+    "Everything in this Claude home goes into this store. Keep work and personal in separate Claude homes, each with its own store.",
+  wholeHomeAsk:
+    "Copy all of them, including projects you start later? Y = all, pick = choose projects, n = skip copy  [Y]: ",
+  wholeHomeInvalid: "Answer Y (all), pick (choose projects) or n (skip copy).",
+  wholeHomeChosen: (home: string) =>
+    `Copying every project in ${home}, and new ones as they appear.`,
+  wholeHomeSkip: "Leaving copy off (sources stays empty).",
   projectsPick: (shown: string) =>
     `Numbers (1,3 or 1-3), all, a folder path, or skip  [${shown}]: `,
   projectsPickInvalid:

@@ -18,6 +18,7 @@ import {
   PROJECT_LIST_CLIENTS,
   PROJECT_LIST_MAX_ROWS,
   formatProjectList,
+  formatProjectPreview,
   listProjects,
   parseProjectPick,
   projectChosenLabel,
@@ -235,6 +236,17 @@ async function askCapture(
     if (listing && listing.rows.length === 0) listing = null;
   }
   if (listing) {
+    const scope = await askWholeHome(io, listing);
+    if (scope === "skip") {
+      io.write(INIT_PROMPTS.wholeHomeSkip);
+      return "cwd-skipped";
+    }
+    if (scope === "all") {
+      // No cwd: every project in the home, and any started later.
+      overlay.sources = [{ kind, home }];
+      io.write(INIT_PROMPTS.wholeHomeChosen(home));
+      return "copy";
+    }
     return await askProjectPick(io, deps, overlay, { kind, home, homeAbs, listing });
   }
 
@@ -258,6 +270,25 @@ async function askCapture(
   }
   overlay.sources = [typedCwdSource(io, deps, { kind, home, homeAbs, homeOk }, stored)];
   return "copy";
+}
+
+/**
+ * Whole home or choose: what was found, one line on what goes where, then
+ * Y (every project, now and later), pick (the numbered list) or n (copy off).
+ */
+async function askWholeHome(
+  io: InitIo,
+  listing: ProjectListing,
+): Promise<"all" | "pick" | "skip"> {
+  io.write(formatProjectPreview(listing));
+  io.write(INIT_PROMPTS.wholeHomeOneStore);
+  for (;;) {
+    const answer = (await io.question(INIT_PROMPTS.wholeHomeAsk)).trim().toLowerCase();
+    if (answer === "" || answer === "y" || answer === "yes" || answer === "all") return "all";
+    if (answer === "pick" || answer === "p") return "pick";
+    if (answer === "n" || answer === "no" || answer === "skip" || answer === "-") return "skip";
+    io.write(INIT_PROMPTS.wholeHomeInvalid);
+  }
 }
 
 /**

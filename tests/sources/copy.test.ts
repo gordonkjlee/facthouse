@@ -113,6 +113,7 @@ describe("copySources", () => {
       files: 0,
       events_inserted: 0,
       events_skipped: 0,
+      runs_skipped_automated: 0,
     });
     expect(await events(db)).toHaveLength(0);
   });
@@ -490,7 +491,7 @@ describe("createCopyHeartbeat", () => {
       copy: async () => {
         walks += 1;
         await gate;
-        return { sources: 1, files: 1, events_inserted: 2, events_skipped: 0 };
+        return { sources: 1, files: 1, events_inserted: 2, events_skipped: 0, runs_skipped_automated: 0 };
       },
     });
     const first = hb.copyIfGrown();
@@ -513,7 +514,7 @@ describe("createCopyHeartbeat", () => {
       copy: async () => {
         walks += 1;
         t = 3000;
-        return { sources: 1, files: 1, events_inserted: 0, events_skipped: 0 };
+        return { sources: 1, files: 1, events_inserted: 0, events_skipped: 0, runs_skipped_automated: 0 };
       },
     });
     await hb.copyIfGrown();
@@ -534,7 +535,7 @@ describe("createCopyHeartbeat", () => {
       now: () => t,
       copy: async () => {
         calls++;
-        return { sources: 1, files: 1, events_inserted: 1, events_skipped: 0 };
+        return { sources: 1, files: 1, events_inserted: 1, events_skipped: 0, runs_skipped_automated: 0 };
       },
     });
     await hb.copyIfGrown();
@@ -555,7 +556,7 @@ describe("createCopyHeartbeat", () => {
       debounceMs: 2000,
       copy: async () => {
         walks += 1;
-        return { sources: 1, files: 1, events_inserted: 0, events_skipped: 0 };
+        return { sources: 1, files: 1, events_inserted: 0, events_skipped: 0, runs_skipped_automated: 0 };
       },
     });
     await hb.copyIfGrown();

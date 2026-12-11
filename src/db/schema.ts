@@ -125,6 +125,9 @@ export async function applySchema(db: Db): Promise<void> {
   if (version < 33) {
     await applyV33(db, version);
   }
+  if (version < 34) {
+    await applyV34(db);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1285,4 +1288,22 @@ async function applyV33(db: Db, from: number): Promise<void> {
     .all(...needed)) as Array<{ name: string }>;
   if (from > 0 && present.length === needed.length) await backfillSaidAt(db);
   await pragmaWrite(db, "user_version = 33");
+}
+
+/**
+ * v34: copy_skips — transcript files the copy step decided not to copy
+ * (an automated run: a one-off `claude -p` / SDK session, or a spoken line
+ * with no marker in a temp folder). Keyed like source_watermarks. A skipped
+ * file is never read again unless the source sets include_automated.
+ */
+async function applyV34(db: Db): Promise<void> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS copy_skips (
+      path TEXT PRIMARY KEY,
+      reason TEXT NOT NULL CHECK (reason IN ('entrypoint', 'temp-folder')),
+      marker TEXT,
+      checked_at TEXT NOT NULL
+    );
+  `);
+  await pragmaWrite(db, "user_version = 34");
 }

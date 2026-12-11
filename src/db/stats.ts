@@ -5,6 +5,7 @@
  * can never disagree about what the store contains.
  */
 
+import { countCopySkips } from "./copy-skips.js";
 import { composeBriefing, DEFAULT_BRIEFING_TOKENS, estimateTokens } from "../tools/briefing.js";
 import { checkCounts } from "./fact-checks.js";
 import { openConflictCount } from "./open-conflicts.js";
@@ -101,6 +102,11 @@ export interface KnowledgeStats {
     reclaimable: { events: number; bytes: number };
   };
   /**
+   * Transcript files the copy step skipped as automated runs (one-off
+   * `claude -p` / Agent SDK sessions). Present only when there are any.
+   */
+  copy?: { automated_runs_skipped: number };
+  /**
    * Main store size (SQLite pages, or Postgres database size) and the
    * optional disk budget. Omitted fields mean unknown or unset.
    */
@@ -173,6 +179,11 @@ async function quarantineField(
 ): Promise<{ quarantined?: { chunks: number; lines: number } }> {
   const held = await quarantineCounts(db);
   return held.chunks > 0 ? { quarantined: held } : {};
+}
+
+async function copyField(db: Db): Promise<{ copy?: { automated_runs_skipped: number } }> {
+  const n = await countCopySkips(db);
+  return n > 0 ? { copy: { automated_runs_skipped: n } } : {};
 }
 
 /** Snapshot of what the knowledge base currently holds. */
@@ -250,6 +261,7 @@ export async function getStats(
     embeddings: embeddingCoverage,
     ...(semantic ? { semantic } : {}),
     events: { ...eventVolume, reclaimable },
+    ...(await copyField(db)),
     store,
     extract: {
       watermark: await extractWatermark(db),

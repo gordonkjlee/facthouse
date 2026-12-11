@@ -93,7 +93,7 @@ On a copy store, capture_fact is a correction for every MCP client, not only the
 facthouse init
 ```
 
-Pick copy, then the projects to copy logs from. For Claude Code, init lists the folders it has logs for (this folder first, then most recent; temporary folders left out) and takes one or several by number (`1,3`, `1-3`, `all`) or a typed folder; Cursor and Grok Build ask for the folder. Init asks whether to copy existing logs, then whether to extract and integrate (Enter = all copied lines; a selection of 500 or more asks you to type the choice again). Decline extract to do that later with `facthouse consolidate` (`--all` takes remaining unexamined lines, not ones skipped as outside a 7-day or 30-day window). After that, the server copies new lines when it handles a Facthouse call. Extract and integrate follow the table in [How it works](#how-it-works).
+Pick copy, then what to copy. For Claude Code, init says how many conversations it found in how many projects, and asks whether to copy all of them, including projects you start later (Enter = yes: one source for the whole Claude home, no `cwd`). Everything in that home goes into this store, so keep work and personal in separate Claude homes. Type `pick` for the list of folders it has logs for (this folder first, then most recent) and take one or several by number (`1,3`, `1-3`, `all`) or a typed folder; `n` leaves copy off. Cursor and Grok Build ask for the folder. Init asks whether to copy existing logs, then whether to extract and integrate (Enter = all copied lines; a selection of 500 or more asks you to type the choice again). Decline extract to do that later with `facthouse consolidate` (`--all` takes remaining unexamined lines, not ones skipped as outside a 7-day or 30-day window). After that, the server copies new lines when it handles a Facthouse call. Extract and integrate follow the table in [How it works](#how-it-works).
 
 Compact (recommended): `facthouse notify compaction` — we do not install the hook. Not a turn-end Stop hook.
 
@@ -241,7 +241,7 @@ facthouse consolidate --limit 200       # extract the oldest 200
 #   --data           Data directory (default: FACTHOUSE_DATA, a .facthouse store in this project, or ~/.facthouse)
 ```
 
-Honours the configured provider (by default `claude -p`). Empty `sources` makes the copy step a no-op. Set `cwd` on the source unless you intend to copy every project group. Do not also run `record` hooks on a store with named sources.
+Honours the configured provider (by default `claude -p`). Empty `sources` makes the copy step a no-op. A source with no `cwd` copies every project in that home; set `cwd` to copy one project. Do not also run `record` hooks on a store with named sources.
 
 #### `facthouse notify <moment>`
 
@@ -357,7 +357,7 @@ Example — placeholders only; do not put a real password in a committed file:
 
 Choose one mechanism per store.
 
-**Recommended — copy.** Name a `claude-code`, `cursor` or `grok` source (set `cwd`) and run `facthouse consolidate` from the CLI first. The MCP server also copies at session start and when it handles a call. Codex is a later adapter. Unknown `kind` values are rejected.
+**Recommended — copy.** Name a `claude-code`, `cursor` or `grok` source and run `facthouse consolidate` from the CLI first. With no `cwd` it copies every project in the home, including ones started later; with `cwd` only that project. The MCP server also copies at session start and when it handles a call. Codex is a later adapter. Unknown `kind` values are rejected.
 
 ```json
 {
@@ -370,6 +370,8 @@ Choose one mechanism per store.
   ]
 }
 ```
+
+Automated Claude Code runs are skipped: a one-off `claude -p`, an Agent SDK program or the GitHub action writes a transcript too, but its user turns are text a program wrote, and copying them would store that text as things you said. Claude Code marks those sessions in the log itself; logs too old to carry the mark are skipped only when they ran in a temporary folder. A conversation this store had already started copying carries on. `facthouse stats` counts the skipped runs. To copy them as well, add `"include_automated": true` to the source. Cursor and Grok Build logs carry no such mark and are copied as before.
 
 `home` is the client config dir (`~/.claude` or `~/.cursor` — path examples, not extra discovery). Cursor is `"kind": "cursor"` and `home/projects/*/agent-transcripts/**/*.jsonl` only — not Composer SQLite. Cursor encodes `C:\\dev\\app` as `c-dev-app` (Claude Code uses `C--dev-app`). A first backfill of more than 50 lines takes several runs, or one `facthouse consolidate --all`.
 
@@ -535,7 +537,7 @@ Facthouse's tool descriptions tell assistants when to search and when a correcti
 
 ### Without configuration
 
-Claude Code, Cursor or Grok Build: name a `sources` entry (set `cwd`) and run `facthouse consolidate` from the CLI first. MCP session start also copies. `capture_fact` is there if the assistant needs to correct or add something copy-plus-extraction will not produce.
+Claude Code, Cursor or Grok Build: name a `sources` entry (a whole home, or one project with `cwd`) and run `facthouse consolidate` from the CLI first. MCP session start also copies. `capture_fact` is there if the assistant needs to correct or add something copy-plus-extraction will not produce.
 
 Clients with no copy adapter still rely on `log_event` / `capture_fact` until their adapter exists.
 

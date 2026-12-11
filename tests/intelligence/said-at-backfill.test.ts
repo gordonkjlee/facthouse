@@ -262,7 +262,7 @@ describe.each(engines)("said-time backfill on %s", (_name, open) => {
     }
     expect(await getSchemaVersion(db)).toBe(32);
     await applySchema(db);
-    expect(await getSchemaVersion(db)).toBe(33);
+    expect(await getSchemaVersion(db)).toBe(34);
     expect(await candidateSaid(c)).toBe(JUNE);
     expect(await factSaid(f)).toBe(JUNE);
 

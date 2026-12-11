@@ -15,6 +15,7 @@
  */
 
 import { readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Db } from "../db/connection.js";
 import { speakerNameOf } from "../db/session-facts.js";
@@ -26,6 +27,9 @@ import {
   type JsonlFileCopy,
 } from "./jsonl-copy.js";
 import { encodeProjectDir, type ResolvedCaptureSource } from "./resolve.js";
+import { classifyClaudeCodeHead } from "./automated.js";
+import { clearCopySkip, getCopySkip, recordCopySkip } from "../db/copy-skips.js";
+import { getWatermark } from "../db/watermarks.js";
 
 const SKIP_TYPES = new Set([
   "system",
@@ -84,8 +88,41 @@ export function listClaudeCodeGroupFiles(group: string): string[] {
   return files;
 }
 
-/** Tail one Claude Code JSONL file into session_events. */
-export async function copyClaudeCodeFile(db: Db, filePath: string): Promise<JsonlFileCopy> {
+/** What one Claude Code file did on this pass. */
+export interface ClaudeCodeFileCopy extends JsonlFileCopy {
+  /** Newly found to be an automated run this pass, and recorded as skipped. */
+  skippedAutomated?: boolean;
+}
+
+/**
+ * Tail one Claude Code JSONL file into session_events, unless it is an
+ * automated run (see automated.ts). A file this store already started
+ * copying carries on as before; a new file is decided once from its head,
+ * before any line is inserted, and a skip is recorded so it is not read
+ * again. `includeAutomated` on the source copies automated runs too.
+ */
+export async function copyClaudeCodeFile(
+  db: Db,
+  filePath: string,
+  source?: Pick<ResolvedCaptureSource, "includeAutomated">,
+  opts: { tmpDirs?: string[] } = {},
+): Promise<ClaudeCodeFileCopy> {
+  const abs = path.resolve(filePath);
+  const nothing: ClaudeCodeFileCopy = { path: abs, inserted: 0, skipped: 0 };
+  const started = (await getWatermark(db, abs)) !== null;
+  if (!started) {
+    if (source?.includeAutomated) {
+      await clearCopySkip(db, abs);
+    } else {
+      if ((await getCopySkip(db, abs)) !== null) return nothing;
+      const verdict = classifyClaudeCodeHead(abs, { tmpDirs: opts.tmpDirs ?? [tmpdir()] });
+      if (verdict.kind === "undecided") return nothing;
+      if (verdict.kind === "automated") {
+        await recordCopySkip(db, { path: abs, reason: verdict.reason, marker: verdict.marker });
+        return { ...nothing, skippedAutomated: true };
+      }
+    }
+  }
   return await copyJsonlFile(db, filePath, {
     sourceTool: "claude-code",
     mapLine: mapTranscriptLine,

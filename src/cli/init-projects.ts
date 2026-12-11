@@ -2,10 +2,11 @@
  * Projects a client has logs for, read from the client's own home, for the
  * TTY init question "Which projects should Facthouse copy logs from?".
  *
- * Read-only and bounded: one directory listing, a stat per file, and at most
- * PROJECT_CWD_FILES × PROJECT_CWD_MAX_BYTES read per project folder to find
- * the real working folder (`cwd`) the client wrote on its lines. Nothing is
- * copied and nothing is written.
+ * Read-only and bounded: one directory listing, a stat per file, the head of
+ * each file once (the copy step's automated-run check, so the list counts
+ * what copy will read), and at most PROJECT_CWD_FILES × PROJECT_CWD_MAX_BYTES
+ * per project folder to find the real working folder (`cwd`) the client
+ * wrote on its lines. Nothing is copied and nothing is written.
  *
  * Only Claude Code is listed. Its folder names are lossy (`C--dev-app` could
  * be `C:\dev\app` or `C:\dev-app`) but every line carries the real cwd.
@@ -17,6 +18,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
 import { listClaudeCodeGroupFiles } from "../sources/claude-code.js";
+import { classifyClaudeCodeHead, type HeadVerdict } from "../sources/automated.js";
 import { encodeProjectDir } from "../sources/resolve.js";
 import type { CaptureSourceKind } from "../types/config.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
@@ -43,8 +45,10 @@ export interface ProjectRow {
 
 export interface ProjectListing {
   rows: ProjectRow[];
-  /** Project folders not listed because they sit in a temporary directory. */
-  hiddenTemp: number;
+  /** Project folders not listed because every run in them is automated. */
+  hiddenAutomated: number;
+  /** Transcript files that are automated runs, across the whole home (copy skips them). */
+  automatedRuns: number;
 }
 
 export interface ListProjectsOptions {
@@ -59,6 +63,8 @@ export interface ListProjectsOptions {
   platform?: NodeJS.Platform;
   /** The per-folder file walk. Defaults to the copy step's own. Tests inject failures. */
   listGroupFiles?: (groupDir: string) => string[];
+  /** The automated-run check. Defaults to the copy step's own. */
+  classify?: (file: string) => HeadVerdict;
 }
 
 /** Display name of the clients that have a project list. */
@@ -80,37 +86,11 @@ export function listProjects(
 }
 
 /**
- * Comparison key for one folder across spellings: drive letter and
- * separators folded, Git Bash `/c/…` and Cygwin `/cygdrive/c/…` read as
- * `c:/…`, trailing separators dropped. Not a path to open.
+ * One folder across spellings, and the temp-folder test: shared with the
+ * copy step's automated-run check so the list and copy agree.
  */
-export function projectKey(p: string): string {
-  let s = p.replace(/\\/g, "/").replace(/\/+$/, "");
-  const cyg = /^\/cygdrive\/([a-zA-Z])(\/.*)?$/.exec(s);
-  const msys = /^\/([a-zA-Z])(\/.*)?$/.exec(s);
-  const m = cyg ?? msys;
-  if (m) s = `${m[1]}:${m[2] ?? ""}`;
-  if (/^[a-zA-Z]:/.test(s)) return s.toLowerCase();
-  return s;
-}
-
-/**
- * A temporary folder: under one of `tmpDirs`, under macOS `/var/folders/`,
- * or with a whole path segment `tmp` or `temp` (any case).
- */
-export function isTempPath(p: string, tmpDirs: string[]): boolean {
-  const key = projectKey(p);
-  for (const dir of tmpDirs) {
-    const t = projectKey(dir);
-    if (t && (key === t || key.startsWith(`${t}/`))) return true;
-  }
-  if (key.startsWith("/var/folders/") || key.startsWith("/private/var/folders/")) {
-    return true;
-  }
-  return key
-    .split("/")
-    .some((segment) => /^(tmp|temp)$/i.test(segment));
-}
+export { folderKey as projectKey, isTempPath } from "../sources/automated.js";
+import { folderKey as projectKey } from "../sources/automated.js";
 
 /** First string `cwd` on a line within the first `maxBytes` of a JSONL file. */
 export function readCwdFromFile(
@@ -181,7 +161,7 @@ export function listClaudeCodeProjects(
   try {
     entries = readdirSync(projectsRoot, { withFileTypes: true });
   } catch {
-    return { rows: [], hiddenTemp: 0 };
+    return { rows: [], hiddenAutomated: 0, automatedRuns: 0 };
   }
   const tmpDirs = opts.tmpDirs ?? [tmpdir()];
   const platform = opts.platform ?? process.platform;
@@ -193,11 +173,13 @@ export function listClaudeCodeProjects(
   const keyOf = (p: string) => (caseless ? projectKey(p).toLowerCase() : projectKey(p));
   const terminalKey = keyOf(opts.terminalCwd);
   const terminalGroup = encodeProjectDir(opts.terminalCwd);
-  // A group named for a temp dir is temporary before any file is read.
-  const tmpPrefixes = tmpDirs.map(encodeProjectDir).filter((p) => p !== "");
+  // The copy step's own check, so the list counts what copy will read.
+  const classify =
+    opts.classify ?? ((file: string) => classifyClaudeCodeHead(file, { tmpDirs }));
 
   const byKey = new Map<string, ProjectRow>();
-  const hidden = new Set<string>();
+  let hiddenAutomated = 0;
+  let automatedRuns = 0;
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
@@ -212,15 +194,22 @@ export function listClaudeCodeProjects(
     }
     if (files.length === 0) continue;
 
-    if (
-      !sameName(name, terminalGroup) &&
-      tmpPrefixes.some((p) => name === p || name.startsWith(`${p}-`))
-    ) {
-      hidden.add(`name:${name}`);
+    // A person's conversations only: automated runs are what copy skips,
+    // and a file with nothing spoken yet has nothing to copy.
+    let automatedHere = 0;
+    const spoken: string[] = [];
+    for (const file of files) {
+      const verdict = classify(file);
+      if (verdict.kind === "automated") automatedHere += 1;
+      else if (verdict.kind === "interactive") spoken.push(file);
+    }
+    automatedRuns += automatedHere;
+    if (spoken.length === 0) {
+      if (automatedHere > 0) hiddenAutomated += 1;
       continue;
     }
 
-    const timed = files
+    const timed = spoken
       .map((file) => ({ file, mtime: mtimeOf(file) }))
       .filter((f): f is { file: string; mtime: number } => f.mtime !== null);
     if (timed.length === 0) continue;
@@ -238,10 +227,6 @@ export function listClaudeCodeProjects(
 
     const key = cwd ? keyOf(cwd) : `name:${caseless ? name.toLowerCase() : name}`;
     const isTerminal = cwd ? key === terminalKey : sameName(name, terminalGroup);
-    if (cwd && !isTerminal && isTempPath(cwd, tmpDirs)) {
-      hidden.add(key);
-      continue;
-    }
 
     // With no usable cwd the folder name stands in, which only works when
     // the copy step's encoding maps the name back onto itself.
@@ -273,7 +258,7 @@ export function listClaudeCodeProjects(
       b.lastActive - a.lastActive ||
       a.label.localeCompare(b.label, undefined, { numeric: true }),
   );
-  return { rows, hiddenTemp: hidden.size };
+  return { rows, hiddenAutomated, automatedRuns };
 }
 
 export type ProjectPick =
@@ -336,6 +321,37 @@ export function projectChosenLabel(row: ProjectRow): string {
     : row.label;
 }
 
+/** Rows previewed before the whole-home question; the full list is `pick`. */
+export const PROJECT_PREVIEW_ROWS = 3;
+
+/**
+ * The whole-home summary: what was found, the newest few projects, how many
+ * more. Unnumbered: numbers belong to the picker.
+ */
+export function formatProjectPreview(listing: ProjectListing): string {
+  const conversations = listing.rows.reduce((n, r) => n + r.conversations, 0);
+  const lines = [
+    INIT_PROMPTS.wholeHomeFound(conversations, listing.rows.length, listing.automatedRuns),
+  ];
+  const shown = listing.rows.slice(0, PROJECT_PREVIEW_ROWS);
+  const labelWidth = Math.min(48, Math.max(...shown.map((r) => r.label.length)));
+  const convWidth = Math.max(
+    ...shown.map((r) => INIT_PROMPTS.projectsConversations(r.conversations).length),
+  );
+  for (const row of shown) {
+    const parts = [
+      `  ${row.label.padEnd(labelWidth)}`,
+      INIT_PROMPTS.projectsConversations(row.conversations).padEnd(convWidth),
+      INIT_PROMPTS.projectsLast(formatProjectDay(row.lastActive)),
+    ];
+    if (row.isTerminal) parts.push(INIT_PROMPTS.projectsThisFolder);
+    lines.push(parts.join("  "));
+  }
+  const more = listing.rows.length - shown.length;
+  if (more > 0) lines.push(INIT_PROMPTS.wholeHomeMore(more));
+  return lines.join("\n");
+}
+
 /** The list block printed above the question. */
 export function formatProjectList(
   client: string,
@@ -367,8 +383,8 @@ export function formatProjectList(
   const more = listing.rows.length - shown.length;
   if (more > 0) lines.push(INIT_PROMPTS.projectsMore(more));
   // "Type a path to pick one" once: the more line already says it.
-  if (listing.hiddenTemp > 0) {
-    lines.push(INIT_PROMPTS.projectsHidden(listing.hiddenTemp, more === 0));
+  if (listing.hiddenAutomated > 0) {
+    lines.push(INIT_PROMPTS.projectsHidden(listing.hiddenAutomated, more === 0));
   }
   return lines.join("\n");
 }

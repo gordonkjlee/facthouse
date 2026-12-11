@@ -30,17 +30,26 @@ export interface CopyResult {
   events_inserted: number;
   /** Complete lines that could not be mapped honestly (system/meta/empty). */
   events_skipped: number;
+  /**
+   * Transcript files newly found to be automated runs (`claude -p`, Agent
+   * SDK) this pass and skipped. Earlier skips are not counted again.
+   */
+  runs_skipped_automated: number;
 }
 
 interface SourceAdapter {
   discover: (source: ResolvedCaptureSource) => string[];
-  copy: (db: Db, filePath: string) => Promise<JsonlFileCopy>;
+  copy: (
+    db: Db,
+    filePath: string,
+    source: ResolvedCaptureSource,
+  ) => Promise<JsonlFileCopy & { skippedAutomated?: boolean }>;
 }
 
 const adapters: Record<CaptureSourceKind, SourceAdapter> = {
   "claude-code": {
     discover: discoverClaudeCodeFiles,
-    copy: copyClaudeCodeFile,
+    copy: (db, filePath, source) => copyClaudeCodeFile(db, filePath, source),
   },
   cursor: {
     discover: discoverCursorFiles,
@@ -60,6 +69,7 @@ const EMPTY_COPY: CopyResult = {
   files: 0,
   events_inserted: 0,
   events_skipped: 0,
+  runs_skipped_automated: 0,
 };
 
 export interface CopyHeartbeat {
@@ -139,6 +149,7 @@ export async function copySources(db: Db, sources: unknown): Promise<CopyResult>
     files: 0,
     events_inserted: 0,
     events_skipped: 0,
+    runs_skipped_automated: 0,
   };
 
   for (const source of resolved) {
@@ -146,9 +157,10 @@ export async function copySources(db: Db, sources: unknown): Promise<CopyResult>
     const files = adapter.discover(source);
     result.files += files.length;
     for (const file of files) {
-      const fileResult = await adapter.copy(db, file);
+      const fileResult = await adapter.copy(db, file, source);
       result.events_inserted += fileResult.inserted;
       result.events_skipped += fileResult.skipped;
+      if (fileResult.skippedAutomated) result.runs_skipped_automated += 1;
     }
   }
 
