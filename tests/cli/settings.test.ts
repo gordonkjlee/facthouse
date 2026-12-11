@@ -63,6 +63,21 @@ describe("SETTINGS_PROMPTS", () => {
         "needTty",
         "noChanges",
         "notObject",
+        "sourceAlready",
+        "sourceCovered",
+        "sourceKeptHandSet",
+        "sourceLine",
+        "sourceLineInvalid",
+        "sourceNothingAdded",
+        "sourceRemoved",
+        "sourcesAsk",
+        "sourcesAskEmpty",
+        "sourcesAskInvalid",
+        "sourcesCombined",
+        "sourcesHeader",
+        "sourcesNone",
+        "sourcesNowOff",
+        "sourcesReplaced",
         "wrote",
       ].sort(),
     );
@@ -264,7 +279,7 @@ describe("runSettings", () => {
   it("Enter-through on a default store writes nothing", async () => {
     let wrote = false;
     const stdout = { chunks: [] as string[] };
-    const io = fakeIo(["", "", "", "n"]);
+    const io = fakeIo(["", "", "", "", "n"]);
     const doc = defaultServerConfig() as unknown as Record<string, unknown>;
     const code = await runSettings({
       dataDir: "/tmp/alex-store",
@@ -286,7 +301,7 @@ describe("runSettings", () => {
 
   it("writes timeout and reports JSON paths", async () => {
     const stdout = { chunks: [] as string[] };
-    const io = fakeIo(["", "", "60000", "n"]);
+    const io = fakeIo(["", "", "", "60000", "n"]);
     const doc: Record<string, unknown> = { consolidation: { threshold: 99 } };
     let saved: Record<string, unknown> | undefined;
     const code = await runSettings({
@@ -313,7 +328,7 @@ describe("runSettings", () => {
 
   it("EACCES is exit 1 with the eacces prompt", async () => {
     const stderr = { chunks: [] as string[] };
-    const io = fakeIo(["", "", "60000", "n"]);
+    const io = fakeIo(["", "", "", "60000", "n"]);
     const err = new Error("denied") as NodeJS.ErrnoException;
     err.code = "EACCES";
     const code = await runSettings({
@@ -335,7 +350,7 @@ describe("runSettings", () => {
 
   it("patches timeout on a postgres file without connecting", async () => {
     const stdout = { chunks: [] as string[] };
-    const io = fakeIo(["", "", "60000", "n"]);
+    const io = fakeIo(["", "", "", "60000", "n"]);
     let saved: Record<string, unknown> | undefined;
     const code = await runSettings({
       dataDir: "/tmp/alex-pg",

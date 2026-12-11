@@ -182,19 +182,27 @@ function parseTimeoutMs(raw: string): number | "empty" | "invalid" {
   return n;
 }
 
-type CaptureOutcome = "copy" | "record" | "cwd-skipped";
+export type CaptureOutcome = "copy" | "record" | "cwd-skipped";
 
-async function askCapture(
+/**
+ * Init's capture walk: copy or record, then client, home, and the project list
+ * (or the typed folder). `facthouse settings` adds a directory with the same
+ * walk from the client question on (`askMode: false`), so the two never ask
+ * different questions. Writes `overlay.sources` when copy is chosen.
+ */
+export async function askCapture(
   io: InitIo,
   deps: InitWizardDeps,
   overlay: InitOverlay,
+  opts: { askMode?: boolean } = {},
 ): Promise<CaptureOutcome> {
-  for (;;) {
+  for (; opts.askMode !== false;) {
     const choice = copyOrRecord(await io.question(INIT_PROMPTS.capture));
     if (choice === "retry") continue;
     if (choice === "record") return "record";
     break;
   }
+  const quiet = opts.askMode === false;
 
   let kind: CaptureSourceKind;
   for (;;) {
@@ -245,16 +253,17 @@ async function askCapture(
   if (listing) {
     const scope = await askWholeHome(io, listing);
     if (scope === "skip") {
-      io.write(INIT_PROMPTS.wholeHomeSkip);
+      // Settings' "add" says "Nothing added" itself; copy is not turned off.
+      if (!quiet) io.write(INIT_PROMPTS.wholeHomeSkip);
       return "cwd-skipped";
     }
     if (scope === "all") {
       // No cwd: every project in the home, and any started later.
       overlay.sources = [{ kind, home }];
-      io.write(INIT_PROMPTS.wholeHomeChosen(home));
+      if (!quiet) io.write(INIT_PROMPTS.wholeHomeChosen(home));
       return "copy";
     }
-    return await askProjectPick(io, deps, overlay, { kind, home, homeAbs, listing });
+    return await askProjectPick(io, deps, overlay, { kind, home, homeAbs, listing, quiet });
   }
 
   let cwdRaw: string;
@@ -272,7 +281,7 @@ async function askCapture(
   }
   const stored = storeCwdAnswer(cwdRaw, deps.cwd());
   if (stored === "skip") {
-    io.write(INIT_PROMPTS.cwdSkip);
+    if (!quiet) io.write(INIT_PROMPTS.cwdSkip);
     return "cwd-skipped";
   }
   overlay.sources = [typedCwdSource(io, deps, { kind, home, homeAbs, homeOk }, stored)];
@@ -312,9 +321,11 @@ async function askProjectPick(
     home: string;
     homeAbs: string;
     listing: ProjectListing;
+    /** Settings' "add": no "leaving copy off" line on a skip. */
+    quiet?: boolean;
   },
 ): Promise<CaptureOutcome> {
-  const { kind, home, homeAbs, listing } = ctx;
+  const { kind, home, homeAbs, listing, quiet } = ctx;
   const client = PROJECT_LIST_CLIENTS[kind] ?? kind;
   io.write(formatProjectList(client, home, listing));
   const terminalListed = listing.rows[0]?.isTerminal === true;
@@ -339,14 +350,14 @@ async function askProjectPick(
       continue;
     }
     if (pick.kind === "skip") {
-      io.write(INIT_PROMPTS.cwdSkip);
+      if (!quiet) io.write(INIT_PROMPTS.cwdSkip);
       return "cwd-skipped";
     }
     let rows: ProjectRow[];
     if (pick.kind === "all") {
       // One meaning for "all": the whole home, as Y at the question before.
       overlay.sources = [{ kind, home }];
-      io.write(INIT_PROMPTS.wholeHomeChosen(home));
+      if (!quiet) io.write(INIT_PROMPTS.wholeHomeChosen(home));
       return "copy";
     } else if (pick.kind === "rows") {
       rows = pick.rows.map((n) => listing.rows[n - 1]!);
@@ -360,7 +371,7 @@ async function askProjectPick(
       }
       const stored = storeCwdAnswer(raw, deps.cwd());
       if (stored === "skip") {
-        io.write(INIT_PROMPTS.cwdSkip);
+        if (!quiet) io.write(INIT_PROMPTS.cwdSkip);
         return "cwd-skipped";
       }
       overlay.sources = [
@@ -371,7 +382,7 @@ async function askProjectPick(
     overlay.sources = rows.flatMap((row) =>
       row.cwds.map((cwd) => ({ kind, home, cwd })),
     );
-    io.write(INIT_PROMPTS.projectsChosen(rows.map(projectChosenLabel)));
+    if (!quiet) io.write(INIT_PROMPTS.projectsChosen(rows.map(projectChosenLabel)));
     return "copy";
   }
 }

@@ -122,6 +122,8 @@ export function listClaudeCodeGroupFiles(group: string): string[] {
 export interface ClaudeCodeFileCopy extends JsonlFileCopy {
   /** Newly found to be an automated run this pass, and recorded as skipped. */
   skippedAutomated?: boolean;
+  /** Skipped as an automated run on an earlier pass (not counted again in stats). */
+  skippedAutomatedBefore?: boolean;
   /** Could not be read this pass (locked, gone): ask again next pass. */
   retry?: boolean;
 }
@@ -180,7 +182,7 @@ export async function copyClaudeCodeFile(
       const skipped = opts.pass
         ? opts.pass.skipped.has(key)
         : (await getCopySkip(db, kind, key)) !== null;
-      if (skipped) return nothing;
+      if (skipped) return { ...nothing, skippedAutomatedBefore: true };
       const verdict = classifyClaudeCodeHead(abs, { tmpDirs: opts.tmpDirs ?? [tmpdir()] });
       if (verdict.kind === "undecided") return verdict.retry ? { ...nothing, retry: true } : nothing;
       if (verdict.kind === "automated") {

@@ -191,6 +191,8 @@ The generated `config.json` is where you change consolidation behaviour — most
 
 Change extra knobs on an existing `config.json` (CLI model, timeout, optional local extract). Does not reset the rest of the file. Refuses if there is no `config.json` (this command does not create a store). `--json` / not a terminal prints the current knobs and does not write. `--web` is the same knobs on a local page (print URL, no auto-open).
 
+On a terminal, settings first lists the directories this store copies from and asks whether to add another, remove one, or keep them. Adding one asks init's own questions (client, home, which projects). When a store copies from more than one client directory, settings says the conversations are combined in this store: add a second directory only when you want that, and only your own conversations (the person typing in each is treated as you). Removing a directory stops copying from it; lines already copied stay. `--json` includes `sources`. The `--web` page does not edit directories.
+
 ```bash
 facthouse settings
 ```
@@ -198,6 +200,17 @@ facthouse settings
 ```bash
 facthouse settings --data ~/my-memory
 ```
+
+#### `facthouse import`
+
+Copies a client directory into the store once: an old profile, a backup, another machine's Claude Code, Cursor or Grok Build directory. It copies lines only (no model calls) and saves nothing in `config.json`, so the directory is not read again unless you also add it with `facthouse settings`. A conversation already in the store, through a source or an earlier import, is not copied twice, so running the same import again copies only what is new, and resumes one that was stopped with Ctrl+C.
+
+```bash
+facthouse import --from ~/.claude-old --data ~/.facthouse
+facthouse import --from ~/.claude-old --since 30d --data ~/.facthouse
+```
+
+The client is detected from the directory (`--kind claude-code|cursor|grok` when it holds more than one). Point `--from` at the client's own directory (the one holding `projects/` or `sessions/`), not at a Facthouse store. `--since 30d` keeps conversations whose file changed in the last 30 days (whole conversations, by file time, not by the time each line was said); a backup tool that resets file times makes every conversation look recent, so more is copied, not less. On a terminal with no `--since`, import asks. Import only your own conversations: the person typing in them is treated as you. Then run `facthouse consolidate --all` with the same `--data` to turn the lines into knowledge; until you do, Facthouse reads the imported lines up to 50 per run (on start, threshold and compaction), after lines already waiting and ahead of conversations copied later. Automated runs (`claude -p`, Agent SDK) are skipped as they are for a source, and counted.
 
 #### `facthouse record`
 
@@ -323,7 +336,7 @@ A non-default data directory prints a distinct MCP server name so two stores can
 ```
 <!-- x-release-please-end -->
 
-Point each store's `sources.cwd` (or hook `--data`) at that store only. Two directories do not isolate anything if both copy the same home.
+Point each store's `sources.cwd` (or hook `--data`) at that store only. Two directories do not isolate anything if both copy the same home. The reverse is deliberate too: one store can copy from several client directories (`facthouse settings`, add another), and their conversations are then combined in that store.
 
 ### Postgres (optional)
 

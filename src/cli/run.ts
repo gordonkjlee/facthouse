@@ -40,6 +40,7 @@ import {
   stdinCanAskHistoric,
 } from "./init-backfill.js";
 import { runSettings } from "./settings.js";
+import { IMPORT_PROMPTS, runImport } from "./import.js";
 import { collectInitWebAnswers } from "./web.js";
 import {
   CLI_NAME,
@@ -94,6 +95,8 @@ import {
   ABORT_SECOND_KEYPRESS_MS,
   CLI_HISTORIC_TIMEOUT_MS,
   DEFAULT_CONFIG,
+  isCaptureSourceKind,
+  type CaptureSourceKind,
   type ServerConfig,
 } from "../types/config.js";
 import { reapCliChildren } from "../intelligence/cli.js";
@@ -188,6 +191,8 @@ async function main() {
     await runSettingsCmd();
   } else if (subcommand === "record") {
     await runRecord();
+  } else if (subcommand === "import") {
+    await runImportCmd();
   } else if (subcommand === "notify") {
     await runNotify();
   } else if (subcommand === "consolidate") {
@@ -217,6 +222,8 @@ function usageText(): string {
     ``,
     `Feed`,
     `  record          Record one session line (used by hooks; reads stdin)`,
+    `  import <dir>    Copy a client directory once (no model calls; saves`,
+    `                  nothing in config.json; --from, --kind, --since 30d)`,
     `  notify <moment> Tell the running MCP server a moment happened`,
     `                  (${NOTIFIABLE_MOMENTS.join(", ")})`,
     ``,
@@ -236,6 +243,83 @@ function usageText(): string {
     ``,
     `--data defaults to ${CLI_STORE_DEFAULT_HELP}.`,
   ].join("\n");
+}
+
+/**
+ * `import`: copy a client directory once. Ctrl+C stops between files (each
+ * file is its own transaction); a second Ctrl+C exits at once.
+ */
+async function runImportCmd() {
+  const { values, positionals } = parseArgs({
+    args: process.argv.slice(3),
+    options: {
+      data: { type: "string", default: cliStoreDir() },
+      from: { type: "string" },
+      kind: { type: "string" },
+      since: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  const fromRaw = (values.from as string | undefined) ?? positionals[0];
+  if (!fromRaw) {
+    console.error(IMPORT_PROMPTS.usage);
+    process.exit(1);
+  }
+  const kindRaw = values.kind as string | undefined;
+  if (kindRaw !== undefined && !isCaptureSourceKind(kindRaw)) {
+    console.error(INIT_PROMPTS.unknownKind());
+    process.exit(1);
+  }
+  const dataDir = resolveUserPath(values.data as string);
+  // First Ctrl+C: stop between files (each file is its own transaction).
+  // A second one exits, but it too is handled at the next file boundary:
+  // copying a file is synchronous I/O, so no handler runs inside one. At the
+  // history question, Ctrl+C exits at once.
+  let stop = false;
+  const onSigint = () => {
+    if (stop) process.exit(130);
+    stop = true;
+  };
+  process.on("SIGINT", onSigint);
+  let rl: ReturnType<typeof createInterface> | undefined;
+  try {
+    const code = await runImport({
+      from: resolveUserPath(fromRaw),
+      dataDir,
+      kind: kindRaw as CaptureSourceKind | undefined,
+      since: values.since as string | undefined,
+      json: values.json as boolean,
+      io: {
+        isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        question: async (prompt) => {
+          if (!rl) {
+            rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+            rl.on("SIGINT", () => {
+              rl?.close();
+              process.exit(130);
+            });
+          }
+          const answer = await rl.question(prompt);
+          // Closed before the copy, so the walk's Ctrl+C reaches onSigint.
+          rl.close();
+          rl = undefined;
+          return answer;
+        },
+        out: process.stdout,
+        err: process.stderr,
+      },
+      checkStore: () => storeMissingMessage(dataDir),
+      withDb: (fn) => withDbAsync(dataDir, fn),
+      stopped: () => stop,
+    });
+    process.exitCode = code;
+  } finally {
+    rl?.close();
+    process.off("SIGINT", onSigint);
+  }
+  process.exit(process.exitCode ?? 0);
 }
 
 async function runInit() {
@@ -609,21 +693,28 @@ async function runSettingsCmd() {
  * than surfacing a raw SQLite error. Postgres stores have no memory.db;
  * the URL is the database, checked by loadShippedStoreConfig / openStore.
  */
+/** The refusal for a `--data` with no SQLite database yet, or null. */
+function storeMissingMessage(dataDir: string): string | null {
+  const config = loadShippedStoreConfig(dataDir);
+  if (configuredStorageProvider(config) === "sqlite" && !existsSync(sqliteMemoryPath(dataDir))) {
+    return (
+      `No database at ${dataDir}. Run ${CLI_NAME} init ${cliDataArg(dataDir)} first, ` +
+      `or point at another directory with --data.`
+    );
+  }
+  return null;
+}
+
 async function withDb<T>(
   dataDir: string,
   fn: (db: Db) => T | Promise<T>,
 ): Promise<T> {
-  const config = loadShippedStoreConfig(dataDir);
-  if (
-    configuredStorageProvider(config) === "sqlite" &&
-    !existsSync(sqliteMemoryPath(dataDir))
-  ) {
-    console.error(
-      `No database at ${dataDir}. Run ${CLI_NAME} init ${cliDataArg(dataDir)} first, ` +
-        `or point at another directory with --data.`,
-    );
+  const missing = storeMissingMessage(dataDir);
+  if (missing) {
+    console.error(missing);
     process.exit(1);
   }
+  const config = loadShippedStoreConfig(dataDir);
   const db = await openStore(dataDir, config);
   try {
     await applySchema(db);

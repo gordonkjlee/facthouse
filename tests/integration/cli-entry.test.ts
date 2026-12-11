@@ -76,6 +76,7 @@ describe.skipIf(!runnable)("cli entry — dispatch and usage", () => {
     "init",
     "settings",
     "record",
+    "import",
     "notify",
     "consolidate",
     "search",

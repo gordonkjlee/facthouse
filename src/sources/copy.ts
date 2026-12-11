@@ -75,7 +75,7 @@ export function createCopyPassCache(now: () => number = Date.now): CopyPassCache
   return { groups: new Map(), files: new Map(), passes: 0, relistedAt: now(), now };
 }
 
-interface PassContext {
+export interface PassContext {
   cache?: CopyPassCache;
   claudeCode?: ClaudeCodePassState;
 }
@@ -87,7 +87,13 @@ interface SourceAdapter {
     filePath: string,
     source: ResolvedCaptureSource,
     ctx: PassContext,
-  ) => Promise<JsonlFileCopy & { skippedAutomated?: boolean; retry?: boolean }>;
+  ) => Promise<
+    JsonlFileCopy & {
+      skippedAutomated?: boolean;
+      skippedAutomatedBefore?: boolean;
+      retry?: boolean;
+    }
+  >;
 }
 
 const adapters: Record<CaptureSourceKind, SourceAdapter> = {
@@ -204,32 +210,140 @@ export async function copySources(
       cache.relistedAt = now;
     }
   }
+  const walk = await copyResolvedSources(db, resolved, { cache });
+  return {
+    sources: walk.sources,
+    files: walk.files,
+    events_inserted: walk.events_inserted,
+    events_skipped: walk.events_skipped,
+    runs_skipped_automated: walk.runs_skipped_automated,
+  };
+}
+
+/** The transcript files a source's own adapter would copy. Reads no file. */
+export function discoverSourceFiles(
+  source: ResolvedCaptureSource,
+  ctx: PassContext = {},
+): string[] {
+  return adapters[source.kind].discover(source, ctx);
+}
+
+export interface CopyWalkOptions {
+  /**
+   * The MCP server's between-pass cache (`copySources` only). A one-off
+   * import never passes one: it reads its directory once, and its files must
+   * not be remembered as handled for the server's own sources.
+   */
+  cache?: CopyPassCache;
+  /** Keep only these files (an import's history window). */
+  fileFilter?: (filePath: string) => boolean;
+  /** After each file: files done, files to copy, that file's new lines. */
+  onFile?: (done: number, total: number, inserted: number) => void;
+  /**
+   * Checked between files, after yielding to the event loop so a Ctrl+C
+   * handler can run (copy itself is synchronous I/O). Each file is its own
+   * transaction, so a stop keeps whole files.
+   */
+  stopped?: () => boolean;
+}
+
+export interface CopyWalkResult extends CopyResult {
+  /** Files handled before a stop (all of them when not stopped). */
+  files_done: number;
+  /** Files handled that gave no new line and were not skipped as automated. */
+  files_unchanged: number;
+  /**
+   * Automated runs among the files handled, skipped now or on an earlier pass.
+   * (`runs_skipped_automated` counts only the new ones, as stats does.)
+   */
+  automated_runs: number;
+  /** Files that could not be read this pass (locked, gone mid-run); tried again next time. */
+  files_unread: number;
+  stopped: boolean;
+}
+
+/**
+ * The one copy walk: discover each source's files with its own adapter, then
+ * copy them one at a time. `copySources` (config sources) and `facthouse
+ * import` (a directory read once, never saved) both run it, so a conversation
+ * reached through both is keyed, deduplicated and skipped (automated runs)
+ * the same way.
+ */
+export async function copyResolvedSources(
+  db: Db,
+  resolved: readonly ResolvedCaptureSource[],
+  opts: CopyWalkOptions = {},
+): Promise<CopyWalkResult> {
+  const { cache } = opts;
   const ctx: PassContext = { cache };
   if (resolved.some((s) => s.kind === "claude-code")) {
     ctx.claudeCode = await loadClaudeCodePassState(db);
   }
-  const result: CopyResult = {
+  const result: CopyWalkResult = {
     sources: resolved.length,
     files: 0,
     events_inserted: 0,
     events_skipped: 0,
     runs_skipped_automated: 0,
+    files_done: 0,
+    files_unchanged: 0,
+    automated_runs: 0,
+    files_unread: 0,
+    stopped: false,
   };
 
+  const work: Array<{ adapter: SourceAdapter; source: ResolvedCaptureSource; file: string }> =
+    [];
   for (const source of resolved) {
     const adapter = adapters[source.kind];
-    const files = adapter.discover(source, ctx);
-    result.files += files.length;
-    for (const file of files) {
-      const stamp = cache ? fileStamp(file) : null;
-      if (stamp !== null && cache!.files.get(file) === stamp) continue;
-      const fileResult = await adapter.copy(db, file, source, ctx);
-      result.events_inserted += fileResult.inserted;
-      result.events_skipped += fileResult.skipped;
-      if (fileResult.skippedAutomated) result.runs_skipped_automated += 1;
-      // A file that could not be read is asked about again, not remembered.
-      if (stamp !== null && !fileResult.retry) cache!.files.set(file, stamp);
+    for (const file of adapter.discover(source, ctx)) {
+      if (opts.fileFilter && !opts.fileFilter(file)) continue;
+      work.push({ adapter, source, file });
     }
+  }
+  result.files = work.length;
+
+  for (const { adapter, source, file } of work) {
+    if (opts.stopped) {
+      // Copy is synchronous I/O; without a turn of the event loop a Ctrl+C
+      // handler never runs and the walk cannot be stopped.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (opts.stopped()) {
+        result.stopped = true;
+        break;
+      }
+    }
+    const stamp = cache ? fileStamp(file) : null;
+    if (stamp !== null && cache!.files.get(file) === stamp) {
+      result.files_done += 1;
+      result.files_unchanged += 1;
+      opts.onFile?.(result.files_done, work.length, 0);
+      continue;
+    }
+    let fileResult: Awaited<ReturnType<SourceAdapter["copy"]>>;
+    try {
+      fileResult = await adapter.copy(db, file, source, ctx);
+    } catch (err) {
+      // Gone between listing and reading (a client rotated or deleted it):
+      // unread this pass, tried again on the next. Anything else is an error.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      fileResult = { path: file, inserted: 0, skipped: 0, duplicates: 0, retry: true };
+    }
+    result.events_inserted += fileResult.inserted;
+    result.events_skipped += fileResult.skipped;
+    if (fileResult.skippedAutomated) result.runs_skipped_automated += 1;
+    if (fileResult.skippedAutomated || fileResult.skippedAutomatedBefore) {
+      result.automated_runs += 1;
+    } else if (fileResult.retry) {
+      // Could not be read this pass: not "nothing new".
+      result.files_unread += 1;
+    } else if (fileResult.inserted === 0) {
+      result.files_unchanged += 1;
+    }
+    // A file that could not be read is asked about again, not remembered.
+    if (stamp !== null && !fileResult.retry) cache!.files.set(file, stamp);
+    result.files_done += 1;
+    opts.onFile?.(result.files_done, work.length, fileResult.inserted);
   }
 
   return result;
