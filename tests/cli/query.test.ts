@@ -705,6 +705,11 @@ describe("formatConsolidate", () => {
     };
   }
 
+  it("says how long the run took when the caller timed it, and nothing when it did not", () => {
+    expect(query.formatConsolidate(run(), STORE, 8_460_000)).toContain("  Took               2h 21m");
+    expect(formatConsolidate(run())).not.toContain("Took");
+  });
+
   it("says semantic search already complete when integrate wrote no vectors", () => {
     const out = formatConsolidate(
       run({

@@ -1,16 +1,58 @@
 /**
- * One TTY progress line plus idle heartbeat. No bytes when json.
+ * The progress screen for an import or `facthouse consolidate`.
+ *
+ * Terminal: a header (models, what Ctrl+C does), then a live line — step,
+ * bar, count, whole-run clock, time left in this step — and a tip line under
+ * it. The clock repaints every second, which is how a long quiet model call
+ * shows the run is alive. Piped: the model line and one plain line per 10% of
+ * a step. `json`: nothing at all.
  */
 
-import { EXTRACT_IDLE_HEARTBEAT_MS } from "../types/config.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
-import { ChunkEta } from "./eta.js";
+import { ChunkEta, RateEta } from "./eta.js";
+import {
+  cellWidth,
+  createLiveRegion,
+  formatClock,
+  renderProgressLine,
+  type LiveRegion,
+} from "./progress-screen.js";
+import type { IntegrateProgressStep } from "../intelligence/consolidate.js";
+import { stageModelLabel } from "../intelligence/stage-router.js";
+import type { ConsolidateSteps } from "../intelligence/steps.js";
+import type { IntelligenceConfig } from "../types/config.js";
 
-export function createTtyProgress(opts: { json?: boolean } = {}): {
+const TICK_MS = 1000;
+/** A tip stays long enough to read and to stop noticing. */
+const TIP_EVERY_MS = 60_000;
+const TIP_PREFIX = "Tip: ";
+/** Piped output with no milestone for this long prints a still-working line. */
+const QUIET_MS = 150_000;
+
+type StepKey =
+  | "extract"
+  | "prepare"
+  | IntegrateProgressStep
+  | "embedCheck"
+  | "embed";
+
+export interface ProgressStart {
+  /** Model label per step this run uses (`cli/haiku`); omitted steps do not run. */
+  models: { extract?: string; integrate?: string };
+  /** Store the run works on: tips name it in any command they show. */
+  dataDir: string;
+}
+
+export interface TtyProgress {
+  start: (info: ProgressStart) => void;
   onExtractProgress: (done: number, total: number) => void;
   onModelChunk: (lines: number, durationMs: number) => void;
   onIntegrateStart: (pendingI: number) => void;
-  onIntegrateProgress: (done: number, total: number) => void;
+  onIntegrateProgress: (
+    done: number,
+    total: number,
+    step?: IntegrateProgressStep,
+  ) => void;
   onEmbedStart: () => void;
   onEmbedProgress: (
     done: number,
@@ -18,110 +60,310 @@ export function createTtyProgress(opts: { json?: boolean } = {}): {
     batch?: { durationMs: number; factCount: number },
   ) => void;
   onEmbedEnd: () => void;
+  /** A finished message during the run, printed above the live line. */
+  log: (text: string) => void;
+  /** Milliseconds since `start`; undefined when the run was never started. */
+  elapsedMs: () => number | undefined;
+  /** One clock tick: repaint (terminal) or the still-working check (piped). */
+  tick: () => void;
   stop: () => void;
-} {
-  const eta = new ChunkEta();
-  let last = "";
-  let phase: "extract" | "integrate" | "embed" = "extract";
-  let lastDone = 0;
-  let lastTotal = 0;
-  let idle: ReturnType<typeof setInterval> | undefined;
+}
 
-  const rewrite = (line: string) => {
-    if (opts.json) return;
-    if (process.stdout.isTTY) {
-      process.stdout.write(`\r${line.padEnd(Math.max(last.length, line.length))}`);
-      last = line;
-    } else {
-      process.stdout.write(line.endsWith("\n") ? line : `${line}\n`);
+/**
+ * The model each step of this run uses, for the header. Integrate runs three
+ * stages; when they differ (an HTTP summarise beside a CLI supersede) each
+ * distinct label is shown.
+ */
+export function progressModels(
+  intel: IntelligenceConfig,
+  steps: Pick<ConsolidateSteps, "extract" | "integrate">,
+  env: NodeJS.ProcessEnv = process.env,
+): ProgressStart["models"] {
+  // On the CLI there is no MCP client to sample from: sampling runs as the
+  // heuristic, so the header names what runs.
+  const label = (stage: Parameters<typeof stageModelLabel>[1]) => {
+    const shown = stageModelLabel(intel, stage, env);
+    return shown === "sampling" ? "heuristic" : shown;
+  };
+  const integrate = [
+    ...new Set((["reconcile", "supersede", "summarise"] as const).map(label)),
+  ].join(" + ");
+  return {
+    extract: steps.extract ? label("extract") : undefined,
+    integrate: steps.integrate ? integrate : undefined,
+  };
+}
+
+/**
+ * Everything a consolidate run hands the progress screen, in one place so the
+ * init import and `facthouse consolidate` wire it the same way: the step
+ * callbacks, the clock for "Took", and `beforeOutput`, which ends the live line
+ * before the run prints a summary, an error or a stop line.
+ */
+export function progressCallbacks(progress: TtyProgress) {
+  return {
+    elapsedMs: progress.elapsedMs,
+    beforeOutput: progress.stop,
+    onExtractProgress: progress.onExtractProgress,
+    onModelChunk: progress.onModelChunk,
+    onIntegrateStart: progress.onIntegrateStart,
+    onIntegrateProgress: progress.onIntegrateProgress,
+    onEmbedStart: progress.onEmbedStart,
+    onEmbedProgress: progress.onEmbedProgress,
+    onEmbedEnd: progress.onEmbedEnd,
+  };
+}
+
+/**
+ * A `consolidate` the user stopped: end the live line, then say what is still
+ * waiting and the exact command that continues on this store. Returns whether
+ * the run was stopped (the caller exits 130).
+ */
+export function reportStoppedRun(
+  result: { aborted?: boolean; eventsRemaining: number } | undefined,
+  opts: { progress: TtyProgress; json: boolean; dataDir: string; write: (line: string) => void },
+): boolean {
+  if (!result?.aborted) return false;
+  opts.progress.stop();
+  if (!opts.json) opts.write(INIT_PROMPTS.extractInterrupted(result.eventsRemaining, opts.dataDir));
+  return true;
+}
+
+export function createTtyProgress(
+  opts: {
+    json?: boolean;
+    out?: NodeJS.WriteStream;
+    /** The other stream on the same terminal; its writes are kept off the live line. */
+    err?: NodeJS.WriteStream;
+    now?: () => number;
+    /** Clock interval; tests pass 0 and call tick() themselves. */
+    tickMs?: number;
+    quietMs?: number;
+  } = {},
+): TtyProgress {
+  const out = opts.out ?? process.stdout;
+  const err = opts.err ?? process.stderr;
+  const quietMs = opts.quietMs ?? QUIET_MS;
+  // Taken before any wrapping: the region's own bytes must not route back
+  // through the wrapper that clears the region.
+  const rawOut = out.write.bind(out) as (text: string) => boolean;
+  const now = opts.now ?? Date.now;
+  const silent = Boolean(opts.json);
+  const tty = !silent && Boolean(out.isTTY);
+  const tickMs = opts.tickMs ?? TICK_MS;
+
+  let startedAt: number | null = null;
+  let tips: string[] = [];
+  let region: LiveRegion | null = null;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let onResize: (() => void) | undefined;
+  let stopped = false;
+  let lastPlainAt = 0;
+  const restores: Array<() => void> = [];
+
+  let step: StepKey | null = null;
+  let label = "";
+  let done = 0;
+  let total = 0;
+  /** Piped output: the last 10% band printed for this step (0 = none yet). */
+  let band = 0;
+  const chunkEta = new ChunkEta();
+  const rateEta = new RateEta();
+
+  const elapsedMs = () => (startedAt === null ? undefined : now() - startedAt);
+  const elapsedOrZero = () => elapsedMs() ?? 0;
+
+  const plain = (text: string) => {
+    out.write(`${text}\n`);
+    lastPlainAt = now();
+  };
+
+  /**
+   * While the live line is on screen it owns the terminal: a write from
+   * anywhere else (a provider's console.error, a warning) clears the region,
+   * lands on its own rows, and the region repaints under it.
+   */
+  const guard = (stream: NodeJS.WriteStream) => {
+    if (restores.some((r) => (r as { stream?: unknown }).stream === stream)) return;
+    const original = stream.write;
+    const wrapped = function (this: unknown, ...args: unknown[]) {
+      if (!region || stopped) {
+        return (original as (...a: unknown[]) => boolean).apply(stream, args);
+      }
+      const chunk = args[0];
+      const text = typeof chunk === "string" ? chunk : String(chunk ?? "");
+      let result = true;
+      region.around(() => {
+        result = (original as (...a: unknown[]) => boolean).apply(stream, args);
+      }, text.endsWith("\n"));
+      return result;
+    };
+    stream.write = wrapped as typeof stream.write;
+    const restore = Object.assign(
+      () => {
+        if (stream.write === (wrapped as typeof stream.write)) stream.write = original;
+      },
+      { stream },
+    );
+    restores.push(restore);
+  };
+
+  const etaText = (): string | null => {
+    if (total <= 0 || step === "prepare" || step === "embedCheck") return null;
+    const left = total - done;
+    if (left <= 0) return null;
+    const ms =
+      step === "extract" || step === "embed"
+        ? chunkEta.etaMs(left)
+        : rateEta.etaMs(left, now());
+    return ms == null ? INIT_PROMPTS.progressEstimating : INIT_PROMPTS.progressLeft(ms);
+  };
+
+  const tipLine = (columns: number): string | null => {
+    // Tips with a command must not be cut: a truncated path is worse than none.
+    const fits = tips.filter((t) => cellWidth(TIP_PREFIX + t) <= columns - 1);
+    if (fits.length === 0) return null;
+    const i = Math.floor(elapsedOrZero() / TIP_EVERY_MS) % fits.length;
+    return `${TIP_PREFIX}${fits[i]}`;
+  };
+
+  const repaint = () => {
+    if (!tty || stopped || step === null) return;
+    if (!region) {
+      region = createLiveRegion(out, (text) => {
+        rawOut(text);
+      });
+      guard(out);
+      if (err !== out) guard(err);
+    }
+    const columns = region.columns();
+    region.paint(
+      renderProgressLine(
+        { label, done, total, elapsedMs: elapsedOrZero(), eta: etaText() },
+        columns,
+      ),
+      tipLine(columns),
+    );
+  };
+
+  /** Piped: a plain line when a step has been quiet for a while. */
+  const quietCheck = () => {
+    if (tty || silent || stopped || step === null) return;
+    if (now() - lastPlainAt < quietMs) return;
+    plain(INIT_PROMPTS.progressStillWorking(label, formatClock(elapsedOrZero())));
+  };
+
+  const tick = () => {
+    if (tty) repaint();
+    else quietCheck();
+  };
+
+  const ensureClock = () => {
+    if (startedAt === null) startedAt = now();
+    if (lastPlainAt === 0) lastPlainAt = now();
+    if (silent || timer || tickMs <= 0) return;
+    timer = setInterval(tick, tty ? tickMs : Math.min(tickMs * 15, quietMs));
+    timer.unref?.();
+    if (tty) {
+      onResize = () => repaint();
+      out.on?.("resize", onResize);
     }
   };
 
-  const armIdle = () => {
-    if (opts.json || idle) return;
-    idle = setInterval(() => {
-      rewrite(last || INIT_PROMPTS.extractIdle);
-    }, EXTRACT_IDLE_HEARTBEAT_MS);
-  };
-
-  const clearIdle = () => {
-    if (idle) {
-      clearInterval(idle);
-      idle = undefined;
+  const enterStep = (next: StepKey, nextLabel: string, nextTotal: number) => {
+    ensureClock();
+    if (step !== next || total !== nextTotal) {
+      // A model chunk can be timed before the first extract count arrives;
+      // only a move between steps drops the samples.
+      if (step !== null && step !== next && next !== "embed") chunkEta.reset();
+      step = next;
+      label = nextLabel;
+      total = nextTotal;
+      done = 0;
+      band = 0;
+      rateEta.reset();
+      if (!tty && !silent && nextTotal === 0 && next !== "extract") {
+        plain(`${nextLabel}…`);
+      }
     }
   };
 
-  const finishLine = () => {
-    if (opts.json) return;
-    if (process.stdout.isTTY && last) process.stdout.write("\n");
-    last = "";
+  const advance = (nextDone: number) => {
+    // A lower count for the same step is a late or repeated report, not news.
+    if (nextDone < done) return;
+    done = nextDone;
+    if (step !== "extract" && step !== "embed") rateEta.note(done, now());
+    if (!tty && !silent && total > 0) {
+      const nextBand = Math.floor((done / total) * 10);
+      if (nextBand > band) {
+        band = nextBand;
+        plain(INIT_PROMPTS.progressMilestone(label, done, total));
+      }
+    }
+    repaint();
   };
 
   return {
-    onExtractProgress(done, total) {
-      phase = "extract";
-      lastDone = done;
-      lastTotal = total;
-      clearIdle();
-      rewrite(INIT_PROMPTS.extractProgress(done, total, eta.etaMs(total - done)));
-      armIdle();
+    start(info) {
+      if (silent) return;
+      startedAt = now();
+      lastPlainAt = startedAt;
+      tips = INIT_PROMPTS.waitTips(info.dataDir, {
+        integrate: Boolean(info.models.integrate),
+      });
+      const lines = [INIT_PROMPTS.progressModels(info.models)];
+      if (tty) {
+        if (info.models.extract && info.models.integrate) {
+          lines.push(INIT_PROMPTS.progressPerStep);
+        }
+        lines.push(INIT_PROMPTS.progressStopHint, INIT_PROMPTS.progressCopyHint);
+      }
+      out.write(`${lines.join("\n")}\n`);
+    },
+    onExtractProgress(d, t) {
+      enterStep("extract", INIT_PROMPTS.progressStep.extract, t);
+      advance(d);
     },
     onModelChunk(lines, durationMs) {
-      eta.noteModelChunk(durationMs, lines);
-      if (phase === "extract" && lastTotal > 0) {
-        rewrite(
-          INIT_PROMPTS.extractProgress(
-            lastDone,
-            lastTotal,
-            eta.etaMs(lastTotal - lastDone),
-          ),
-        );
-      }
+      chunkEta.noteModelChunk(durationMs, lines);
+      repaint();
     },
     onIntegrateStart(pendingI) {
-      finishLine();
-      eta.reset();
-      phase = "integrate";
-      lastDone = 0;
-      lastTotal = pendingI;
-      if (!opts.json) {
-        process.stdout.write(`${INIT_PROMPTS.integratingNow(pendingI)}\n`);
-      }
-      clearIdle();
-      armIdle();
+      enterStep("prepare", INIT_PROMPTS.progressStep.prepare(pendingI), 0);
+      repaint();
     },
-    onIntegrateProgress(done, total) {
-      lastDone = done;
-      lastTotal = total;
-      clearIdle();
-      rewrite(INIT_PROMPTS.extractProgress(done, total, eta.etaMs(total - done)));
-      armIdle();
+    onIntegrateProgress(d, t, which = "reconcile") {
+      enterStep(which, INIT_PROMPTS.progressStep[which], t);
+      advance(d);
     },
     onEmbedStart() {
-      finishLine();
-      eta.reset();
-      phase = "embed";
-      lastDone = 0;
-      lastTotal = 0;
-      rewrite(INIT_PROMPTS.embeddingNow);
-      clearIdle();
-      armIdle();
+      chunkEta.reset();
+      enterStep("embedCheck", INIT_PROMPTS.progressStep.embedCheck, 0);
+      repaint();
     },
-    onEmbedProgress(done, total, batch) {
-      lastDone = done;
-      lastTotal = total;
-      if (batch) eta.noteBatch(batch.durationMs, batch.factCount);
-      clearIdle();
-      rewrite(INIT_PROMPTS.embedProgress(done, total, eta.etaMs(total - done)));
-      armIdle();
+    onEmbedProgress(d, t, batch) {
+      if (batch) chunkEta.noteBatch(batch.durationMs, batch.factCount);
+      enterStep("embed", INIT_PROMPTS.progressStep.embed, t);
+      advance(d);
     },
     onEmbedEnd() {
-      clearIdle();
-      finishLine();
+      repaint();
     },
+    log(text) {
+      if (silent) return;
+      if (tty && region && !stopped) region.log(text);
+      else plain(text);
+    },
+    elapsedMs,
+    tick,
     stop() {
-      clearIdle();
-      finishLine();
+      if (stopped) return;
+      stopped = true;
+      if (timer) clearInterval(timer);
+      timer = undefined;
+      if (onResize) out.off?.("resize", onResize);
+      for (const restore of restores) restore();
+      region?.finish();
     },
   };
 }

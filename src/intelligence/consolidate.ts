@@ -219,7 +219,16 @@ export interface ConsolidateCaller {
   onExtractProgress?: (examined: number, total: number) => void;
   onModelChunk?: (lines: number, durationMs: number) => void;
   onIntegrateStart?: (pendingI: number) => void;
-  onIntegrateProgress?: (done: number, total: number) => void;
+  /**
+   * Integrate progress. `step` names the loop (omitted means reconcile), so a
+   * screen can label the long replaced-fact check instead of sitting on the
+   * last reconcile count. Observation only: no step waits on its caller.
+   */
+  onIntegrateProgress?: (
+    done: number,
+    total: number,
+    step?: IntegrateProgressStep,
+  ) => void;
   /** Fired only when extract degraded because the CLI subprocess timed out. */
   onExtractTimeout?: () => void;
   onEmbedStart?: () => void;
@@ -230,6 +239,9 @@ export interface ConsolidateCaller {
   ) => void;
   onEmbedEnd?: () => void;
 }
+
+/** Integrate loops that report progress, in the order they run. */
+export type IntegrateProgressStep = "reconcile" | "supersede" | "summarise";
 
 export interface ConsolidationRelation {
   kind: FactRelationKind;
@@ -1237,10 +1249,13 @@ export async function consolidate(
         );
       });
     };
+    let supersedeSeen = 0;
     for (const [itemIndex, item] of toIntegrate.entries()) {
       // One provider call per fact (or per batch) once anything is
       // comparable: a long run must still stop when asked.
       throwIfAborted(caller.abort);
+      caller.onIntegrateProgress?.(supersedeSeen, toIntegrate.length, "supersede");
+      supersedeSeen += 1;
       const sessionFact = sessionFactMap.get(item.sessionFactId);
       const stored = await getDomainFacts(item.domain);
       const candidates = [
@@ -1442,6 +1457,9 @@ export async function consolidate(
         runFactIds.add(item.sessionFactId);
         runFacts.push(runFactOf(item, sessionFact));
       }
+    }
+    if (toIntegrate.length > 0) {
+      caller.onIntegrateProgress?.(toIntegrate.length, toIntegrate.length, "supersede");
     }
     let supersessionCount = supersessionMap.size;
 
@@ -1848,12 +1866,14 @@ export async function consolidate(
           effectiveWatermark,
         );
         const closed = closedGistsFor(extractPending, recordSessionId);
+        caller.onIntegrateProgress?.(0, 1, "summarise");
         const summaryResult = await intelligence.summarise(
           sessionFacts,
           integratedFacts,
           priorSessionSummary,
           closed,
         );
+        caller.onIntegrateProgress?.(1, 1, "summarise");
         summaryText = summaryResult.summary;
         threads = summaryResult.openThreads;
         await db.prepare(
@@ -1870,7 +1890,10 @@ export async function consolidate(
         extractPending,
         effectiveWatermark,
       );
+      let summarised = 0;
       for (const sessionId of uniqueSessionIds) {
+        caller.onIntegrateProgress?.(summarised, uniqueSessionIds.size, "summarise");
+        summarised += 1;
         const factsFor = sessionFacts.filter((f) => f.session_id === sessionId);
         const integratedFor = integratedFacts.filter(
           (f) => f.session_id === sessionId,
@@ -1914,6 +1937,9 @@ export async function consolidate(
           // Satellite summary is non-critical — the run row already advanced
           // the watermark and the facts are integrated.
         }
+      }
+      if (uniqueSessionIds.size > 0) {
+        caller.onIntegrateProgress?.(uniqueSessionIds.size, uniqueSessionIds.size, "summarise");
       }
     }
 

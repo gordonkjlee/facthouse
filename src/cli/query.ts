@@ -193,7 +193,11 @@ export function retryQuarantineCommand(dataDir: string): string {
  * Human summary of one consolidate run. `--json` prints the result object
  * instead; this is what a person reads at the terminal.
  */
-export function formatConsolidate(r: ConsolidationResult, dataDir: string): string {
+export function formatConsolidate(
+  r: ConsolidationResult,
+  dataDir: string,
+  elapsedMs?: number,
+): string {
   const lines: string[] = ["", "Facthouse consolidate", ""];
   if (r.skipped) {
     // Copy runs before the lock, so a skipped run may still have copied.
@@ -212,7 +216,8 @@ export function formatConsolidate(r: ConsolidationResult, dataDir: string): stri
   lines.push(
     `  Entities           ${r.entitiesCreated} created, ${r.entitiesLinked} linked`,
   );
-  if (r.supersessions > 0) lines.push(`  Supersessions      ${r.supersessions}`);
+  // Same word as the progress screen's "Checking for replaced facts".
+  if (r.supersessions > 0) lines.push(`  Replaced           ${r.supersessions}`);
   if (r.keptAlongside > 0) lines.push(`  Kept alongside     ${r.keptAlongside}`);
   if (r.corroborations > 0) lines.push(`  Corroborations     ${r.corroborations}`);
   lines.push(`  Lines remaining    ${r.eventsRemaining}`);
@@ -262,6 +267,7 @@ export function formatConsolidate(r: ConsolidationResult, dataDir: string): stri
       lines.push(`  Semantic           ${e.model} @ ${e.dimensions}d  ${coverage}`);
     }
   }
+  if (elapsedMs != null) lines.push(`  Took               ${INIT_PROMPTS.took(elapsedMs)}`);
   if (r.summary) lines.push("", `  ${r.summary}`);
   return lines.join("\n");
 }

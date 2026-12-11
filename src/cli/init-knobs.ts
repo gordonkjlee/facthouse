@@ -30,6 +30,7 @@ import { CLI_NAME, cliDataArg, pathFreeCli, storeCommand } from "../identity.js"
 import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import { formatDiskBudget } from "../db/disk-budget.js";
 import { formatEta } from "./eta.js";
+import { formatDuration } from "./progress-screen.js";
 import { defaultServerConfig, mergeConfig } from "../config.js";
 import { httpBaseUrlOf, httpIsOptedIn, httpModelOf } from "../intelligence/http.js";
 import {
@@ -603,19 +604,62 @@ export const INIT_PROMPTS = {
   copiedLines: (n: number) =>
     n === 0 ? "No new transcript lines." : `Copied ${n} line(s).`,
   extractingNow: (n: number) =>
-    `Extracting and integrating ${n} line(s) (model calls). A quiet gap is idle silence, not the whole job dying. Progress prints as chosen work finishes.`,
-  extractProgress: (done: number, total: number, etaMs?: number | null) =>
-    etaMs == null
-      ? `${done} of ${total} line(s)…`
-      : `${done} of ${total} line(s), ~${formatEta(etaMs)} left`,
-  extractIdle:
-    "Still working. A quiet gap is idle silence, not the whole job dying.",
-  integratingNow: (n: number) => `Integrating ${n} candidate(s)…`,
-  embeddingNow: "Checking embeddings…",
-  embedProgress: (done: number, total: number, etaMs?: number | null) =>
-    etaMs == null
-      ? `${done} of ${total} fact(s)…`
-      : `${done} of ${total} fact(s), ~${formatEta(etaMs)} left`,
+    `Extracting and integrating ${n} line(s) (model calls; a large import can take hours).`,
+  /** First line of the progress screen: the model each step runs on. */
+  progressModels: (steps: { extract?: string; integrate?: string }) =>
+    "Models: " +
+    [
+      steps.extract ? `extract ${steps.extract}` : null,
+      steps.integrate ? `integrate ${steps.integrate}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  /** Printed when a run reads and integrates: the time shown is per step. */
+  progressPerStep: "Reading comes first, then integrating; each step shows its own time left.",
+  /**
+   * Terminal only. Ctrl+C kills the in-flight model call; there is no confirm.
+   * Extract keeps what it finished per conversation; integrate is one unit and
+   * runs again next time.
+   */
+  progressStopHint:
+    "Ctrl+C stops the run. Finished conversations are kept; integrating starts over.",
+  /** Terminal only. In some terminals Ctrl+C copies a selection; in others it stops. */
+  progressCopyHint:
+    "To copy text, use your terminal's copy command: Ctrl+C may stop the run instead.",
+  /** Live-line labels, one per step the run reports. */
+  progressStep: {
+    extract: "Reading lines",
+    prepare: (n: number) => `Preparing ${n} fact(s)`,
+    reconcile: "Checking for duplicates",
+    supersede: "Checking for replaced facts",
+    summarise: "Summarising conversations",
+    embedCheck: "Checking embeddings",
+    embed: "Embedding facts",
+  },
+  progressEstimating: "estimating…",
+  progressLeft: (etaMs: number) => `~${formatEta(etaMs)} left in this step`,
+  /** Piped output with no milestone for a while: the run is alive. */
+  progressStillWorking: (label: string, clock: string) => `${label}: still working (${clock})`,
+  /** Piped output: one plain line per 10% of a step. No ANSI, no clock. */
+  progressMilestone: (label: string, done: number, total: number) =>
+    `${label}: ${done} of ${total} (${Math.floor((done / total) * 100)}%)`,
+  /**
+   * Shown one at a time under the live line, terminal only. Every claim here is
+   * something the engine does; commands name the store.
+   */
+  waitTips: (dataDir: string, steps: { integrate: boolean }) => [
+    ...(steps.integrate
+      ? [
+          "Facts reach search once duplicates and replaced facts are checked.",
+          "A fact that corrects or updates an older one replaces it; history is kept.",
+        ]
+      : []),
+    `Later automatic runs read at most ${EXTRACT_CAP_EVENTS} unread lines at a time, oldest first.`,
+    `Browse later: ${storeCommand("inspect", dataDir)}`,
+    `Change models: ${storeCommand("settings", dataDir)}`,
+  ],
+  /** Closing summary row. */
+  took: (ms: number) => formatDuration(ms),
   semanticBackfill: (dataDir: string) =>
     `Not yet embedded. To embed them: ${storeCommand("consolidate --integrate", dataDir)}`,
   embedFailed: (err: string) => `Embedding failed — ${err}`,
@@ -632,10 +676,12 @@ export const INIT_PROMPTS = {
   extractDegradedHeld: (dataDir: string) =>
     `Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${storeCommand("consolidate", dataDir)} when the CLI provider can run.`,
   /** After the init offer ran extract + integrate. Same channel as the prompts. */
-  integrated: (facts: number, remaining: number, dataDir: string) =>
-    remaining > 0
-      ? `Integrated ${facts} fact(s). ${remaining} line(s) remain — ${storeCommand("consolidate --all", dataDir)} takes the lot.`
-      : `Integrated ${facts} fact(s).`,
+  integrated: (facts: number, remaining: number, dataDir: string, elapsedMs?: number) => {
+    const took = elapsedMs != null ? ` in ${formatDuration(elapsedMs)}` : "";
+    return remaining > 0
+      ? `Integrated ${facts} fact(s)${took}. ${remaining} line(s) remain — ${storeCommand("consolidate --all", dataDir)} takes the lot.`
+      : `Integrated ${facts} fact(s)${took}.`;
+  },
   captureDeclined:
     `Capture: copy is off (record). capture_fact is how facts get in; a client hook can pipe into ${CLI_NAME} record.`,
   cwdSkipped: (dataDir: string) =>
