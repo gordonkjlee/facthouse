@@ -23,7 +23,10 @@ import {
   type InitWizardSeed,
 } from "../../src/cli/init-wizard.js";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
-import { discoverClaudeCodeFiles } from "../../src/sources/claude-code.js";
+import {
+  discoverClaudeCodeFiles,
+  listClaudeCodeGroupFiles,
+} from "../../src/sources/claude-code.js";
 import { encodeProjectDir } from "../../src/sources/resolve.js";
 
 // Synthetic machine: a Windows user "alex" whose temp dir is the usual one.
@@ -75,6 +78,12 @@ beforeAll(() => {
   transcript("C--dev-old", "o1.jsonl", line({ type: "summary", summary: "x" }), "2026-10-01");
   // A cwd that does not encode to its folder is not trusted.
   transcript("C--dev-weird", "w1.jsonl", withCwd("C:\\dev\\other"), "2026-09-01");
+  // A lower-case drive letter logged into an upper-case folder (Windows and
+  // macOS file systems ignore case), plus the same folder's Git Bash spelling.
+  transcript("C--dev-caps", "c1.jsonl", withCwd("c:\\dev\\caps"), "2026-08-01");
+  transcript(encodeProjectDir("/c/dev/caps"), "c2.jsonl", withCwd("/c/dev/caps"), "2026-07-01");
+  // A folder name the copy step cannot reach, with no cwd on any line.
+  transcript("not a group", "x1.jsonl", line({ type: "summary", summary: "x" }), "2026-06-01");
   // A folder with no transcripts is not a project.
   mkdirSync(path.join(home, "projects", "C--dev-empty"), { recursive: true });
 });
@@ -83,7 +92,7 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-const opts = { terminalCwd: "C:\\dev\\app", tmpDirs: [ALEX_TEMP] };
+const opts = { terminalCwd: "C:\\dev\\app", tmpDirs: [ALEX_TEMP], platform: "win32" as const };
 
 describe("projectKey", () => {
   it("folds drive, separators and Git Bash spellings of one folder", () => {
@@ -154,6 +163,7 @@ describe("listClaudeCodeProjects", () => {
       "C:\\dev\\notes",
       "C--dev-old",
       "C--dev-weird",
+      "c:\\dev\\caps",
     ]);
     expect(listing.rows[0]!.isTerminal).toBe(true);
     expect(listing.rows.slice(1).every((r) => !r.isTerminal)).toBe(true);
@@ -191,6 +201,58 @@ describe("listClaudeCodeProjects", () => {
     expect(weird.cwds).toEqual(["C--dev-weird"]);
   });
 
+  it("matches a drive letter in either case where the file system ignores case", () => {
+    const caps = listClaudeCodeProjects(home, opts).rows.find((r) => /caps/i.test(r.label))!;
+    expect(caps.cwds).toEqual(["/c/dev/caps", "c:\\dev\\caps"]);
+    for (const cwd of caps.cwds) {
+      expect(discoverClaudeCodeFiles({ kind: "claude-code", home, cwd }).length).toBeGreaterThan(0);
+    }
+    const linux = listClaudeCodeProjects(home, { ...opts, platform: "linux" });
+    expect(linux.rows.some((r) => r.cwds.includes("c:\\dev\\caps"))).toBe(false);
+    expect(linux.rows.some((r) => r.label === "C--dev-caps")).toBe(true);
+  });
+
+  it("skips a folder whose name the copy step cannot reach when no line names a cwd", () => {
+    const listing = listClaudeCodeProjects(home, opts);
+    expect(listing.rows.some((r) => r.label === "not a group")).toBe(false);
+  });
+
+  it("does not hide the terminal folder by its temp-looking name", () => {
+    const terminal = `${ALEX_TEMP}\\vitest-1`;
+    const listing = listClaudeCodeProjects(home, { ...opts, terminalCwd: terminal });
+    expect(listing.rows[0]!.label).toBe(terminal);
+    expect(listing.rows[0]!.isTerminal).toBe(true);
+    expect(listing.hiddenTemp).toBe(1);
+  });
+
+  it("skips one unreadable folder and lists the rest", () => {
+    const listing = listClaudeCodeProjects(home, {
+      ...opts,
+      listGroupFiles: (dir) => {
+        if (dir.endsWith("C--dev-site")) throw new Error("EACCES");
+        return listClaudeCodeGroupFiles(dir);
+      },
+    });
+    expect(listing.rows.some((r) => r.label === "C:\\dev\\site")).toBe(false);
+    expect(listing.rows.some((r) => r.label === "C:\\dev\\notes")).toBe(true);
+  });
+
+  it("orders equal dates by label with numbers read as numbers", () => {
+    const root2 = mkdtempSync(path.join(tmpdir(), "facthouse-tie-"));
+    const h = path.join(root2, ".claude");
+    for (const n of [10, 2, 1]) {
+      const cwd = `C:\\dev\\p${n}`;
+      const dir = path.join(h, "projects", encodeProjectDir(cwd));
+      mkdirSync(dir, { recursive: true });
+      const f = path.join(dir, "s.jsonl");
+      writeFileSync(f, withCwd(cwd));
+      utimesSync(f, day("2026-12-01"), day("2026-12-01"));
+    }
+    const labels = listClaudeCodeProjects(h, { ...opts, terminalCwd: "D:\\x" }).rows.map((r) => r.label);
+    rmSync(root2, { recursive: true, force: true });
+    expect(labels).toEqual(["C:\\dev\\p1", "C:\\dev\\p2", "C:\\dev\\p10"]);
+  });
+
   it("is empty for a home with no projects folder", () => {
     expect(listClaudeCodeProjects(path.join(root, "none"), opts)).toEqual({
       rows: [],
@@ -201,7 +263,7 @@ describe("listClaudeCodeProjects", () => {
   it("lists only Claude Code", () => {
     expect(listProjects("cursor", home, opts)).toBeNull();
     expect(listProjects("grok", home, opts)).toBeNull();
-    expect(listProjects("claude-code", home, opts)?.rows.length).toBe(5);
+    expect(listProjects("claude-code", home, opts)?.rows.length).toBe(6);
   });
 });
 
@@ -233,7 +295,7 @@ describe("formatProjectList", () => {
   it("prints numbered rows, the this-folder mark, counts and dates", () => {
     const text = formatProjectList("Claude Code", "~/.claude", listClaudeCodeProjects(home, opts));
     const lines = text.split("\n");
-    expect(lines[0]).toBe("Which projects should Facthouse learn from?");
+    expect(lines[0]).toBe("Which projects should Facthouse copy logs from?");
     expect(lines[1]).toMatch(/this folder first, then most recent/);
     expect(lines[2]).toMatch(/^\s+1\s+C:\\dev\\app\s+\(this folder\)\s+3 conversations\s+last 10 Dec 2026$/);
     expect(lines[4]).toMatch(/C:\\dev\\notes\s+1 conversation\s+last 14 Nov 2026$/);
@@ -291,7 +353,8 @@ function wizardDeps(terminal = "C:\\dev\\app"): InitWizardDeps {
     exists: existsSync,
     platform: () => "win32",
     env: {},
-    listProjects: (kind, homeAbs, o) => listProjects(kind, homeAbs, { ...o, tmpDirs: [ALEX_TEMP] }),
+    listProjects: (kind, homeAbs, o) =>
+      listProjects(kind, homeAbs, { ...o, tmpDirs: [ALEX_TEMP], platform: "win32" }),
   };
 }
 
@@ -325,7 +388,7 @@ describe("init project question", () => {
   it("all takes every listed project and no temporary one", async () => {
     const result = await collectInitAnswers(fakeIo(walk("all")), seed, wizardDeps());
     const cwds = result.overlay.sources!.map((s) => s.cwd);
-    expect(cwds).toHaveLength(6);
+    expect(cwds).toHaveLength(8);
     expect(cwds.some((c) => /vitest|run-1/.test(c ?? ""))).toBe(false);
   });
 
@@ -350,10 +413,38 @@ describe("init project question", () => {
     expect(result.captureSkippedCwd).toBe(true);
   });
 
-  it("Enter is the terminal folder itself when it has no logs", async () => {
+  it("says it is reading before the list, then copies from the picks", async () => {
+    const io = fakeIo(walk("2"));
+    await collectInitAnswers(io, seed, wizardDeps());
+    const reading = io.writes.indexOf(INIT_PROMPTS.projectsReading("Claude Code"));
+    expect(reading).toBeGreaterThan(-1);
+    expect(io.writes.findIndex((w) => w.startsWith("Which projects"))).toBeGreaterThan(reading);
+    expect(io.writes).toContain(INIT_PROMPTS.projectsChosen(["C:\\dev\\site"]));
+    expect(INIT_PROMPTS.projectsChosen(["a", "b"])).toMatch(/^Copying from 2 projects: a, b$/);
+  });
+
+  it("refuses a number past the rows on screen; all still takes every row", async () => {
+    const rows = Array.from({ length: 25 }, (_, i) => ({
+      label: `C:\\dev\\p${i + 1}`,
+      cwds: [`C:\\dev\\p${i + 1}`],
+      conversations: 1,
+      lastActive: 25 - i,
+      isTerminal: i === 0,
+    }));
+    const many = { ...wizardDeps(), listProjects: () => ({ rows, hiddenTemp: 0 }) };
+    const io = fakeIo(["copy", "", home, "21", "20", "n"]);
+    const picked = await collectInitAnswers(io, seed, many);
+    expect(io.writes).toContain(INIT_PROMPTS.projectsPickInvalid);
+    expect(picked.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: "C:\\dev\\p20" }]);
+    const all = await collectInitAnswers(fakeIo(["copy", "", home, "all", "n"]), seed, many);
+    expect(all.overlay.sources).toHaveLength(25);
+  });
+
+  it("Enter is the terminal folder itself when it has no logs, and says so", async () => {
     const io = fakeIo(walk(""));
     const result = await collectInitAnswers(io, seed, wizardDeps("C:\\Users\\alex"));
     expect(io.prompts).toContain(INIT_PROMPTS.projectsPick("C:\\Users\\alex"));
+    expect(io.writes).toContain(INIT_PROMPTS.projectsThisFolderNoLogs("C:\\Users\\alex", "Claude Code"));
     expect(result.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: "C:\\Users\\alex" }]);
   });
 
@@ -379,9 +470,10 @@ describe("init project question", () => {
     expect(io.prompts).toContain(INIT_PROMPTS.cwd("C:\\dev\\app"));
   });
 
-  it("Cursor keeps the typed question", async () => {
+  it("Cursor keeps the typed question, with no reading line", async () => {
     const io = fakeIo(["copy", "cursor", home, "", "n"]);
     await collectInitAnswers(io, seed, wizardDeps());
     expect(io.prompts).toContain(INIT_PROMPTS.cwd("C:\\dev\\app"));
+    expect(io.writes.some((w) => w.startsWith("Reading"))).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 /**
  * Projects a client has logs for, read from the client's own home, for the
- * TTY init question "Which projects should Facthouse learn from?".
+ * TTY init question "Which projects should Facthouse copy logs from?".
  *
  * Read-only and bounded: one directory listing, a stat per file, and at most
  * PROJECT_CWD_FILES × PROJECT_CWD_MAX_BYTES read per project folder to find
@@ -52,6 +52,13 @@ export interface ListProjectsOptions {
   terminalCwd: string;
   /** Temporary directories. Defaults to the OS temp dir. */
   tmpDirs?: string[];
+  /**
+   * Decides whether a logged cwd may differ in case from its folder name
+   * (Windows and macOS file systems ignore case). Defaults to this machine.
+   */
+  platform?: NodeJS.Platform;
+  /** The per-folder file walk. Defaults to the copy step's own. Tests inject failures. */
+  listGroupFiles?: (groupDir: string) => string[];
 }
 
 /** Display name of the clients that have a project list. */
@@ -177,6 +184,11 @@ export function listClaudeCodeProjects(
     return { rows: [], hiddenTemp: 0 };
   }
   const tmpDirs = opts.tmpDirs ?? [tmpdir()];
+  const platform = opts.platform ?? process.platform;
+  const caseless = platform === "win32" || platform === "darwin";
+  const sameName = (a: string, b: string) =>
+    caseless ? a.toLowerCase() === b.toLowerCase() : a === b;
+  const listGroupFiles = opts.listGroupFiles ?? listClaudeCodeGroupFiles;
   const terminalKey = projectKey(opts.terminalCwd);
   const terminalGroup = encodeProjectDir(opts.terminalCwd);
   // A group named for a temp dir is temporary before any file is read.
@@ -189,7 +201,13 @@ export function listClaudeCodeProjects(
     if (!entry.isDirectory()) continue;
     const name = entry.name;
     const group = path.join(projectsRoot, name);
-    const files = listClaudeCodeGroupFiles(group);
+    let files: string[];
+    try {
+      files = listGroupFiles(group);
+    } catch {
+      // One unreadable folder is not a reason to drop the list.
+      continue;
+    }
     if (files.length === 0) continue;
 
     if (
@@ -210,7 +228,7 @@ export function listClaudeCodeProjects(
     for (const { file } of timed.slice(0, PROJECT_CWD_FILES)) {
       const found = readCwdFromFile(file);
       // Only a cwd that names this folder can be stored as its source.
-      if (found && encodeProjectDir(found) === name) {
+      if (found && sameName(encodeProjectDir(found), name)) {
         cwd = found;
         break;
       }
@@ -223,6 +241,9 @@ export function listClaudeCodeProjects(
       continue;
     }
 
+    // With no usable cwd the folder name stands in, which only works when
+    // the copy step's encoding maps the name back onto itself.
+    if (!cwd && encodeProjectDir(name) !== name) continue;
     const stored = cwd ?? name;
     const row = byKey.get(key);
     if (row) {
@@ -248,7 +269,7 @@ export function listClaudeCodeProjects(
     (a, b) =>
       Number(b.isTerminal) - Number(a.isTerminal) ||
       b.lastActive - a.lastActive ||
-      a.label.localeCompare(b.label),
+      a.label.localeCompare(b.label, undefined, { numeric: true }),
   );
   return { rows, hiddenTemp: hidden.size };
 }

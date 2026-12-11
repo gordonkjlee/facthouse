@@ -89,7 +89,7 @@ On a copy store, capture_fact is a correction for every MCP client, not only the
 facthouse init
 ```
 
-Pick copy, then the projects to learn from. For Claude Code, init lists the folders it has logs for (this folder first, then most recent; temporary folders left out) and takes one or several by number (`1,3`, `1-3`, `all`) or a typed folder; Cursor and Grok Build ask for the folder. Init asks whether to copy existing logs, then whether to extract and integrate (Enter = all copied lines; a selection of 500 or more asks you to type the choice again). Decline extract to do that later with `facthouse consolidate` (`--all` takes remaining unexamined lines, not ones skipped as outside a 7-day or 30-day window). After that, the server copies new lines when it handles a Facthouse call. Extract and integrate follow the table in [How it works](#how-it-works).
+Pick copy, then the projects to copy logs from. For Claude Code, init lists the folders it has logs for (this folder first, then most recent; temporary folders left out) and takes one or several by number (`1,3`, `1-3`, `all`) or a typed folder; Cursor and Grok Build ask for the folder. Init asks whether to copy existing logs, then whether to extract and integrate (Enter = all copied lines; a selection of 500 or more asks you to type the choice again). Decline extract to do that later with `facthouse consolidate` (`--all` takes remaining unexamined lines, not ones skipped as outside a 7-day or 30-day window). After that, the server copies new lines when it handles a Facthouse call. Extract and integrate follow the table in [How it works](#how-it-works).
 
 Compact (recommended): `facthouse notify compaction` — we do not install the hook. Not a turn-end Stop hook.
 

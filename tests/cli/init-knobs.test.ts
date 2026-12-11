@@ -239,7 +239,9 @@ describe("init knobs — one definition", () => {
         "projectsMore",
         "projectsPick",
         "projectsPickInvalid",
+        "projectsReading",
         "projectsThisFolder",
+        "projectsThisFolderNoLogs",
         "unknownKind",
       ].sort(),
     );

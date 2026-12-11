@@ -16,6 +16,7 @@ import {
 } from "../types/config.js";
 import {
   PROJECT_LIST_CLIENTS,
+  PROJECT_LIST_MAX_ROWS,
   formatProjectList,
   listProjects,
   parseProjectPick,
@@ -222,7 +223,10 @@ async function askCapture(
   if (!homeOk) io.write(INIT_PROMPTS.homeMissing(home));
 
   let listing: ProjectListing | null = null;
-  if (homeOk && deps.listProjects) {
+  const listClient = PROJECT_LIST_CLIENTS[kind];
+  if (homeOk && deps.listProjects && listClient) {
+    // The list can take a few seconds on a large home.
+    io.write(INIT_PROMPTS.projectsReading(listClient));
     try {
       listing = deps.listProjects(kind, homeAbs, { terminalCwd: deps.cwd() });
     } catch {
@@ -277,11 +281,14 @@ async function askProjectPick(
   io.write(formatProjectList(client, home, listing));
   const terminalListed = listing.rows[0]?.isTerminal === true;
   const shownDefault = terminalListed ? "1" : deps.cwd();
+  if (!terminalListed) io.write(INIT_PROMPTS.projectsThisFolderNoLogs(deps.cwd(), client));
+  // Numbers address the rows on screen; `all` still takes every row.
+  const shownRows = Math.min(listing.rows.length, PROJECT_LIST_MAX_ROWS);
 
   for (;;) {
     const pick = parseProjectPick(
       await io.question(INIT_PROMPTS.projectsPick(shownDefault)),
-      listing.rows.length,
+      shownRows,
     );
     if (pick.kind === "invalid") {
       io.write(INIT_PROMPTS.projectsPickInvalid);

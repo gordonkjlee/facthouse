@@ -508,7 +508,7 @@ export const INIT_PROMPTS = {
   cwdSkip:
     "A project folder is required to add a source. Leaving copy off (sources stays empty).",
   projectsIntro: (client: string, home: string, thisFolderListed: boolean) =>
-    `Which projects should ${PRODUCT_NAME} learn from?\n` +
+    `Which projects should ${PRODUCT_NAME} copy logs from?\n` +
     `${client} has logs for these folders in ${home} ` +
     `(${thisFolderListed ? "this folder first, then most recent" : "most recent first"}):`,
   projectsMore: (n: number) =>
@@ -521,7 +521,10 @@ export const INIT_PROMPTS = {
     "Use numbers from the list (1,3 or 1-3), all, a folder path, or skip.",
   projectsThisFolder: "(this folder)",
   projectsChosen: (labels: string[]) =>
-    `Learning from ${labels.length} project${labels.length === 1 ? "" : "s"}: ${labels.join(", ")}`,
+    `Copying from ${labels.length} project${labels.length === 1 ? "" : "s"}: ${labels.join(", ")}`,
+  projectsReading: (client: string) => `Reading ${client} projects…`,
+  projectsThisFolderNoLogs: (cwd: string, client: string) =>
+    `This folder (${cwd}) has no ${client} logs yet. Enter adds it anyway; copy picks its logs up once there are some.`,
   projectsLogFolders: (n: number) => `(${n} log folders)`,
   projectsConversations: (n: number) =>
     `${n} conversation${n === 1 ? "" : "s"}`,
