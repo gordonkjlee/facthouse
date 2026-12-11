@@ -35,6 +35,7 @@ import {
   SUPERSESSION_CONTEXT_INSTRUCTION,
   buildSupersessionCandidate,
   noteSupersessionAnswer,
+  supersessionCandidates,
   supersessionPayload,
 } from "./supersession.js";
 import { ConsolidateAbortError } from "./abort.js";
@@ -617,9 +618,7 @@ export function createHttpProvider(
     },
 
     async detectSupersession(newFact, existingFacts, context) {
-      const candidates = existingFacts.filter(
-        (f) => f.domain === newFact.domain && f.status === "active" && f.is_latest,
-      );
+      const candidates = supersessionCandidates(newFact, existingFacts);
       if (candidates.length === 0) return null;
       const payload = supersessionPayload(newFact, candidates, context);
       const json = await runStage(

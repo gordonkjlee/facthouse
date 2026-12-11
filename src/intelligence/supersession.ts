@@ -7,7 +7,11 @@
 
 import type { ContextVerdict, SourceQuality, SupersessionBasis } from "../types/data.js";
 import { SUPERSESSION_BASES } from "../types/data.js";
-import type { SupersessionCandidate, SupersessionContext } from "./types.js";
+import type {
+  SupersessionBatchItem,
+  SupersessionCandidate,
+  SupersessionContext,
+} from "./types.js";
 
 /**
  * Added to every supersession prompt. The counter-instruction is the
@@ -85,5 +89,101 @@ export function supersessionPayload(
       project: context?.projects.get(fact.id) ?? null,
       context: context?.verdicts.get(fact.id) ?? "not_comparable",
     })),
+  };
+}
+
+/** The facts a new fact may be judged against: same domain, active, latest. */
+export function supersessionCandidates<
+  T extends { domain: string; status: string; is_latest: boolean },
+>(newFact: { domain: string }, existing: T[]): T[] {
+  return existing.filter(
+    (f) => f.domain === newFact.domain && f.status === "active" && f.is_latest,
+  );
+}
+
+/**
+ * Added to the supersession prompt when several new facts share one call.
+ * The ids in the body are short aliases; the provider maps them back.
+ */
+export const SUPERSESSION_BATCH_INSTRUCTION =
+  "Several new facts are listed in new, in the order they were said. Judge each one on its own. " +
+  "A new fact may replace a fact in existing, or a new fact listed before it (use that new fact's id as existing_id), " +
+  "never one listed after it. Name an earlier new fact only when this one replaces it on its own terms, " +
+  "as you would an existing fact: being listed in new is no reason to replace. " +
+  "Return at most one entry per new fact. " +
+  "Several new facts may name the same existing fact: judge each new fact as if the new facts after it were not listed.";
+
+export interface SupersessionBatchPayload {
+  /** The body sent: each existing fact once, the new facts in said order. */
+  body: {
+    new: SupersessionPayloadFact[];
+    existing: SupersessionPayloadExisting[];
+  };
+  /** Alias in the body → the real id. */
+  ids: Map<string, string>;
+  /** Per item: its own alias in `new`. */
+  newAlias: string[];
+  /** Per item: the aliases it may name (its own candidates, earlier new facts). */
+  allowed: Array<Set<string>>;
+}
+
+/**
+ * One body for several new facts of one domain and one project. Each
+ * existing fact appears once, under a short alias (`e1`, `e2`, …), with the
+ * same `project` and `context` a single call would send; new facts are
+ * `n1`, `n2`, … in said order. Item k may name an existing fact in its own
+ * list, or a new fact before it that its list carries; nothing else.
+ */
+export function supersessionBatchPayload(
+  items: SupersessionBatchItem[],
+): SupersessionBatchPayload {
+  const ids = new Map<string, string>();
+  const newAlias: string[] = [];
+  const aliasOfNew = new Map<string, { alias: string; index: number }>();
+  items.forEach((item, index) => {
+    const alias = `n${index + 1}`;
+    newAlias.push(alias);
+    ids.set(alias, item.newFact.id);
+    aliasOfNew.set(item.newFact.id, { alias, index });
+  });
+  const aliasOfExisting = new Map<string, string>();
+  const existing: SupersessionPayloadExisting[] = [];
+  const allowed = items.map((item, index) => {
+    const mine = new Set<string>();
+    for (const fact of supersessionCandidates(item.newFact, item.existingFacts)) {
+      const asNew = aliasOfNew.get(fact.id);
+      if (asNew) {
+        if (asNew.index < index) mine.add(asNew.alias);
+        continue;
+      }
+      let alias = aliasOfExisting.get(fact.id);
+      if (!alias) {
+        alias = `e${existing.length + 1}`;
+        aliasOfExisting.set(fact.id, alias);
+        ids.set(alias, fact.id);
+        existing.push({
+          id: alias,
+          content: fact.content,
+          project: item.context.projects.get(fact.id) ?? null,
+          context: item.context.verdicts.get(fact.id) ?? "not_comparable",
+        });
+      }
+      mine.add(alias);
+    }
+    return mine;
+  });
+  return {
+    body: {
+      new: items.map((item, index) => ({
+        id: newAlias[index]!,
+        content: item.newFact.content,
+        domain: item.newFact.domain,
+        project: item.context.project ?? null,
+      })),
+      existing,
+    },
+    ids,
+    newAlias,
+    allowed,
   };
 }

@@ -33,11 +33,20 @@ import { subprocessGuardEnv } from "../identity.js";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { IntelligenceProvider, ExtractedFact, ExtractedEntity, Referent } from "./types.js";
+import type {
+  IntelligenceProvider,
+  ExtractedFact,
+  ExtractedEntity,
+  Referent,
+  SupersessionCandidate,
+} from "./types.js";
 import {
+  SUPERSESSION_BATCH_INSTRUCTION,
   SUPERSESSION_CONTEXT_INSTRUCTION,
   buildSupersessionCandidate,
   noteSupersessionAnswer,
+  supersessionBatchPayload,
+  supersessionCandidates,
   supersessionPayload,
 } from "./supersession.js";
 import {
@@ -169,6 +178,25 @@ export const CLI_FAILURE_SLICE = 300; // same cap as invokeClaude's stderr slice
 export const CLI_TIMEOUT_JOIN_MS = 2_000;
 /** Absolute ceiling per stage, even if the stream keeps ticking. Idle is `timeoutMs`. */
 export const CLI_HARD_TIMEOUT_MS = 15 * 60 * 1000;
+/**
+ * New facts judged per replaced-fact call. Every `claude -p` call pays a
+ * fixed cost before it reads a byte of ours (the client's own system prompt,
+ * about 30k input tokens, and a process start), so one call per new fact
+ * spends most of a large import on overhead. Several per call amortise it;
+ * a handful keeps each judgment a small part of the prompt.
+ */
+export const CLI_SUPERSEDE_BATCH = 6;
+
+/** The replaced-fact job, shared by the single and the batched call. */
+const SUPERSEDE_INSTRUCTION =
+  "You detect whether a new fact supersedes (invalidates and replaces) an existing one. " +
+  "Supersession applies for negations, updates, or replacements — e.g. " +
+  "'I moved to Porto' supersedes 'I live in Lisbon'; " +
+  "'I no longer drink coffee' supersedes 'I prefer coffee'. " +
+  "Paraphrase or additional detail is NOT supersession. " +
+  "Return strictly {supersessions: [{new_id, existing_id, reason, basis}]} — " +
+  "omit entries where no supersession applies. " +
+  SUPERSESSION_CONTEXT_INSTRUCTION;
 
 /**
  * Parse `claude -p --output-format stream-json` (NDJSON) or a single JSON
@@ -930,7 +958,7 @@ export function createCliProvider(
     return result.structured as T;
   }
 
-  return {
+  const provider: IntelligenceProvider = {
     extractConcurrency: CLI_EXTRACT_CONCURRENCY,
     async extractFactsFromEvents(events, workingMemory, sessionSummary, longTermMemory, extras) {
       // Nothing to examine is not a failure — there is no watermark to hold back.
@@ -1197,9 +1225,7 @@ export function createCliProvider(
     },
 
     async detectSupersession(newFact, existingFacts, context) {
-      const candidates = existingFacts.filter(
-        (f) => f.domain === newFact.domain && f.status === "active" && f.is_latest,
-      );
+      const candidates = supersessionCandidates(newFact, existingFacts);
       if (candidates.length === 0) return null;
 
       const payload = supersessionPayload(newFact, candidates, context);
@@ -1212,14 +1238,7 @@ export function createCliProvider(
         }>;
       }>(
         "stage-3-supersede",
-        "You detect whether a new fact supersedes (invalidates and replaces) an existing one. " +
-          "Supersession applies for negations, updates, or replacements — e.g. " +
-          "'I moved to Porto' supersedes 'I live in Lisbon'; " +
-          "'I no longer drink coffee' supersedes 'I prefer coffee'. " +
-          "Paraphrase or additional detail is NOT supersession. " +
-          "Return strictly {supersessions: [{new_id, existing_id, reason, basis}]} — " +
-          "omit entries where no supersession applies. " +
-          SUPERSESSION_CONTEXT_INSTRUCTION,
+        SUPERSEDE_INSTRUCTION,
         {
           new: [payload.incoming],
           existing: payload.existing,
@@ -1238,6 +1257,60 @@ export function createCliProvider(
       const exists = candidates.some((f) => f.id === hit.existing_id);
       if (!exists) return null; // hallucinated id
       return buildSupersessionCandidate(hit.existing_id, hit.reason, hit.basis, "cli");
+    },
+
+    supersessionBatchLimit() {
+      return CLI_SUPERSEDE_BATCH;
+    },
+
+    async detectSupersessionBatch(items) {
+      const results: Array<SupersessionCandidate | null> = items.map(() => null);
+      const built = supersessionBatchPayload(items);
+      if (built.allowed.every((mine) => mine.size === 0)) return results;
+      const result = await runStage<{
+        supersessions: Array<{
+          new_id: string;
+          existing_id: string;
+          reason: string;
+          basis?: string;
+        }>;
+      }>(
+        "stage-3-supersede",
+        `${SUPERSEDE_INSTRUCTION} ${SUPERSESSION_BATCH_INSTRUCTION}`,
+        built.body,
+        STAGE_3_SCHEMA,
+      );
+      for (let index = 0; index < items.length; index++) {
+        const item = items[index]!;
+        const mine = built.allowed[index]!;
+        // Nothing to compare against: no call would have been made for it.
+        if (mine.size === 0) continue;
+        if (!result || !Array.isArray(result.supersessions)) {
+          // One failed call must not hand six decisions to the no-model
+          // check: each fact is asked on its own, and only a fact whose own
+          // call fails too falls back.
+          item.context.judgedAlone = true;
+          results[index] = await provider.detectSupersession(
+            item.newFact,
+            item.existingFacts,
+            item.context,
+          );
+          continue;
+        }
+        noteSupersessionAnswer(item.context, "cli");
+        // The first entry for this new fact counts, as in the single call.
+        const hit = result.supersessions.find(
+          (s) => s.new_id === built.newAlias[index],
+        );
+        if (!hit || !mine.has(hit.existing_id)) continue; // none, or not in its list
+        results[index] = buildSupersessionCandidate(
+          built.ids.get(hit.existing_id)!,
+          hit.reason,
+          hit.basis,
+          "cli",
+        );
+      }
+      return results;
     },
 
     async summarise(sessionFacts, integratedFacts, priorSummary, closedTopics) {
@@ -1287,4 +1360,5 @@ export function createCliProvider(
       return usageAcc.peek();
     },
   };
+  return provider;
 }

@@ -71,6 +71,7 @@ const {
   createCliProvider,
   CLI_TIMEOUT_JOIN_MS,
   CLI_HARD_TIMEOUT_MS,
+  CLI_SUPERSEDE_BATCH,
   parseClaudeCliStdout,
 } = await import("../../src/intelligence/cli.js");
 const {
@@ -1475,6 +1476,340 @@ describe("parseClaudeCliStdout", () => {
   it("throws when stdout is not a JSON object", () => {
     expect(() => parseClaudeCliStdout("[]")).toThrow(/not a JSON object/);
     expect(() => parseClaudeCliStdout("")).toThrow();
+  });
+});
+
+describe("createCliProvider — detectSupersessionBatch", () => {
+  const fact = (id: string, content: string, extra: Record<string, unknown> = {}) =>
+    ({ id, content, domain: "profile", status: "active", is_latest: true, ...extra }) as any;
+  const context = (project: string | null = "app") => ({
+    project,
+    verdicts: new Map<string, any>([["f1", "same"], ["f2", "different"]]),
+    projects: new Map<string, string | null>([["f1", "app"], ["f2", "other"]]),
+  });
+  const SNAPSHOT = [fact("f1", "The user lives in Lisbon."), fact("f2", "Robin drives a Fiat.")];
+  const PORTO = { id: "s1", content: "The user moved to Porto.", domain: "profile" } as any;
+  const BRAGA = { id: "s2", content: "The user moved to Braga.", domain: "profile" } as any;
+  const SKODA = { id: "s3", content: "Robin bought a Skoda.", domain: "profile" } as any;
+  /** Three facts of one batch, each listing the earlier ones as Integrate does. */
+  const batch = () => [
+    { newFact: PORTO, existingFacts: [...SNAPSHOT], context: context() },
+    { newFact: BRAGA, existingFacts: [...SNAPSHOT, fact("s1", PORTO.content)], context: context() },
+    {
+      newFact: SKODA,
+      existingFacts: [...SNAPSHOT, fact("s1", PORTO.content), fact("s2", BRAGA.content)],
+      context: context(),
+    },
+  ];
+
+  it("reports its batch size", () => {
+    expect(createCliProvider().supersessionBatchLimit!()).toBe(CLI_SUPERSEDE_BATCH);
+    expect(CLI_SUPERSEDE_BATCH).toBeGreaterThan(1);
+  });
+
+  it("sends each existing fact once, the new facts in said order, under short ids", async () => {
+    nextMockChildBehaviour = respondWith({ is_error: false, structured_output: { supersessions: [] } });
+    await createCliProvider().detectSupersessionBatch!(batch());
+    expect(spawnCount).toBe(1);
+    const body = JSON.parse(lastStdin.slice(lastStdin.indexOf("INPUT:\n") + "INPUT:\n".length));
+    expect(body.new.map((n: any) => [n.id, n.content])).toEqual([
+      ["n1", PORTO.content],
+      ["n2", BRAGA.content],
+      ["n3", SKODA.content],
+    ]);
+    expect(body.existing).toEqual([
+      { id: "e1", content: "The user lives in Lisbon.", project: "app", context: "same" },
+      { id: "e2", content: "Robin drives a Fiat.", project: "other", context: "different" },
+    ]);
+    // Real ids never reach the prompt.
+    expect(lastStdin).not.toContain('"f1"');
+    expect(lastStdin).not.toContain('"s1"');
+    expect(lastStdin).toContain("Several new facts are listed in new");
+    expect(lastStdin).toContain("a state that cannot hold twice");
+  });
+
+  it("maps answers back, including a later fact replacing an earlier one of the batch", async () => {
+    nextMockChildBehaviour = respondWith({
+      is_error: false,
+      structured_output: {
+        supersessions: [
+          { new_id: "n1", existing_id: "e1", reason: "moved", basis: "change" },
+          { new_id: "n2", existing_id: "n1", reason: "moved again", basis: "change" },
+          { new_id: "n3", existing_id: "e2", reason: "new car", basis: "change" },
+        ],
+      },
+    });
+    const items = batch();
+    const results = await createCliProvider().detectSupersessionBatch!(items);
+    expect(results.map((r) => r?.existingFactId)).toEqual(["f1", "s1", "f2"]);
+    expect(results.map((r) => r?.basis)).toEqual(["change", "change", "change"]);
+    expect(results.every((r) => r?.source_quality === "cli")).toBe(true);
+    expect(items.map((i) => (i.context as any).answeredBy)).toEqual(["cli", "cli", "cli"]);
+  });
+
+  it("drops a later fact, an unknown id, and anything outside the fact's own list", async () => {
+    nextMockChildBehaviour = respondWith({
+      is_error: false,
+      structured_output: {
+        supersessions: [
+          { new_id: "n1", existing_id: "n2", reason: "a later fact", basis: "change" },
+          { new_id: "n2", existing_id: "e9", reason: "no such fact", basis: "change" },
+          { new_id: "n3", existing_id: "f2", reason: "a real id, not an alias", basis: "change" },
+          { new_id: "n7", existing_id: "e1", reason: "no such new fact", basis: "change" },
+        ],
+      },
+    });
+    // Even when a list carries a later fact of the batch, it is not offered.
+    const items = batch();
+    items[0]!.existingFacts.push(fact("s2", BRAGA.content));
+    const results = await createCliProvider().detectSupersessionBatch!(items);
+    expect(results).toEqual([null, null, null]);
+  });
+
+  it("takes the first answer for a fact, as the single call does", async () => {
+    nextMockChildBehaviour = respondWith({
+      is_error: false,
+      structured_output: {
+        supersessions: [
+          { new_id: "n1", existing_id: "e1", reason: "first", basis: "change" },
+          { new_id: "n1", existing_id: "e2", reason: "second", basis: "change" },
+        ],
+      },
+    });
+    const [first] = await createCliProvider().detectSupersessionBatch!(batch());
+    expect(first?.existingFactId).toBe("f1");
+    expect(first?.reason).toBe("first");
+  });
+
+  /** Answers a single-fact call: replaces the first existing fact it is shown. */
+  const singleAnswer = (child: MockChild) => {
+    const body = JSON.parse(lastStdin.slice(lastStdin.lastIndexOf("INPUT:\n") + "INPUT:\n".length));
+    const newId = body.new[0].id;
+    const existingId = body.existing[0].id;
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          is_error: false,
+          structured_output: {
+            supersessions: [{ new_id: newId, existing_id: existingId, reason: "alone", basis: "change" }],
+          },
+        }),
+      ),
+    );
+    child.emit("close", 0);
+  };
+
+  it("asks each fact on its own when the batch call fails", async () => {
+    behaviourQueue = [(child) => child.emit("close", 1), singleAnswer, singleAnswer, singleAnswer];
+    const asked: string[] = [];
+    const fallback = {
+      ...createCliProvider(),
+      async detectSupersession(newFact: any) {
+        asked.push(newFact.id);
+        return null;
+      },
+    };
+    const items = batch();
+    const results = await createCliProvider({}, fallback as any).detectSupersessionBatch!(items);
+    // One failed batch call, then one call per fact; none reached the fallback.
+    expect(spawnCount).toBe(4);
+    expect(asked).toEqual([]);
+    expect(results.map((r) => r?.existingFactId)).toEqual(["f1", "f1", "f1"]);
+    expect(results.every((r) => r?.source_quality === "cli")).toBe(true);
+    expect(items.map((i) => (i.context as any).answeredBy)).toEqual(["cli", "cli", "cli"]);
+  });
+
+  it("falls back only for a fact whose own call fails too", async () => {
+    nextMockChildBehaviour = (child) => child.emit("close", 1);
+    const asked: string[] = [];
+    const fallback = {
+      ...createCliProvider(),
+      async detectSupersession(newFact: any, _existing: any, ctx: any) {
+        asked.push(newFact.id);
+        if (ctx) ctx.answeredBy = "heuristic";
+        return null;
+      },
+    };
+    const provider = createCliProvider({}, fallback as any);
+    const items = batch();
+    const results = await provider.detectSupersessionBatch!(items);
+    expect(spawnCount).toBe(4);
+    expect(results).toEqual([null, null, null]);
+    expect(asked).toEqual(["s1", "s2", "s3"]);
+    expect(items.map((i) => (i.context as any).answeredBy)).toEqual(["heuristic", "heuristic", "heuristic"]);
+  });
+
+  it("makes no call when no fact has anything to compare against", async () => {
+    const lone = [{ newFact: PORTO, existingFacts: [], context: context() }];
+    const results = await createCliProvider().detectSupersessionBatch!(lone);
+    expect(results).toEqual([null]);
+    expect(spawnCount).toBe(0);
+  });
+
+  it("leaves out facts of another domain, retired facts and old versions", async () => {
+    nextMockChildBehaviour = respondWith({ is_error: false, structured_output: { supersessions: [] } });
+    await createCliProvider().detectSupersessionBatch!([
+      {
+        newFact: PORTO,
+        existingFacts: [
+          ...SNAPSHOT,
+          fact("w1", "Alex works at Acme.", { domain: "work" }),
+          fact("x1", "The user lived in Faro.", { status: "superseded" }),
+          fact("x2", "The user lived in Evora.", { is_latest: false }),
+        ],
+        context: context(),
+      },
+    ]);
+    expect(lastStdin).not.toContain("Acme");
+    expect(lastStdin).not.toContain("Faro");
+    expect(lastStdin).not.toContain("Evora");
+  });
+});
+
+describe("integrate through the CLI provider, batched", () => {
+  it("maps the batch's short ids back to the facts integrate writes", async () => {
+    const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+    const { applySchema } = await import("../../src/db/schema.js");
+    const { createSession } = await import("../../src/db/sessions.js");
+    const { insertFact } = await import("../../src/db/facts.js");
+    const { insertSessionFact } = await import("../../src/db/session-facts.js");
+    const { consolidate } = await import("../../src/intelligence/consolidate.js");
+    const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    try {
+      await insertFact(db, { content: "The user lives in Lisbon.", domain: "profile", source_type: "conversation" });
+      await insertFact(db, { content: "Robin drives a blue Fiat.", domain: "profile", source_type: "conversation" });
+      for (let i = 0; i < 20; i++) {
+        await insertFact(db, { content: `The user keeps note ${i} about the rota.`, domain: "profile", source_type: "conversation" });
+      }
+      const session = (await createSession(db, { source_tool: "test", project: "C:/dev/app" })).id;
+      const lines = ["The user enjoys sea walks.", "The user moved to Porto.", "Robin sold the Fiat.", "The user moved to Braga."];
+      for (const [n, content] of lines.entries()) {
+        await insertSessionFact(db, {
+          session_id: session,
+          content,
+          domain_hint: "profile",
+          said_at: new Date(Date.UTC(2026, 0, 2 + n)).toISOString(),
+        });
+      }
+      // A judge working only from the prompt: it reads the aliases it was
+      // sent and answers in them.
+      const bodies: any[] = [];
+      nextMockChildBehaviour = (child) => {
+        const body = JSON.parse(lastStdin.slice(lastStdin.lastIndexOf("INPUT:\n") + "INPUT:\n".length));
+        bodies.push(body);
+        const everything = [...body.existing, ...body.new];
+        const find = (re: RegExp) => everything.find((f: any) => re.test(f.content))?.id;
+        const supersessions = [];
+        for (const fact of body.new) {
+          let target: string | undefined;
+          if (/moved to Porto/.test(fact.content)) target = find(/lives in Lisbon/);
+          if (/moved to Braga/.test(fact.content)) target = find(/moved to Porto/);
+          if (/sold the Fiat/.test(fact.content)) target = find(/blue Fiat/);
+          if (target) supersessions.push({ new_id: fact.id, existing_id: target, reason: "move", basis: "change" });
+        }
+        child.stdout.emit("data", Buffer.from(JSON.stringify({ is_error: false, structured_output: { supersessions } })));
+        child.emit("close", 0);
+      };
+      const cli = createCliProvider();
+      const provider = {
+        ...createHeuristicProvider(),
+        detectSupersession: cli.detectSupersession,
+        supersessionBatchLimit: cli.supersessionBatchLimit,
+        detectSupersessionBatch: cli.detectSupersessionBatch,
+      };
+
+      const result = await consolidate(db, provider as never);
+
+      expect(result.supersessions).toBe(3);
+      const rows = (await db
+        .prepare(
+          `SELECT f.content, n.content AS replaced_by FROM facts f
+           LEFT JOIN facts n ON n.id = f.superseded_by
+           WHERE f.superseded_by IS NOT NULL ORDER BY f.content`,
+        )
+        .all()) as Array<{ content: string; replaced_by: string }>;
+      expect(rows).toEqual([
+        { content: "Robin drives a blue Fiat.", replaced_by: "Robin sold the Fiat." },
+        { content: "The user lives in Lisbon.", replaced_by: "The user moved to Porto." },
+        { content: "The user moved to Porto.", replaced_by: "The user moved to Braga." },
+      ]);
+      // The first call carried all four facts under short ids; no batch
+      // body carries a real id.
+      const batches = bodies.filter((b) => b.new[0].id === "n1");
+      expect(batches[0].new).toHaveLength(4);
+      expect(JSON.stringify(batches)).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+      // The walk, left with nothing while later facts of its batch claimed
+      // from its list, was asked again on its own (real ids: the single call).
+      const alone = bodies.filter((b) => b.new[0].id !== "n1");
+      expect(alone.map((b) => b.new[0].content)).toContain("The user enjoys sea walks.");
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+
+  it("applies an answer that names an earlier new fact of the same batch", async () => {
+    const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+    const { applySchema } = await import("../../src/db/schema.js");
+    const { createSession } = await import("../../src/db/sessions.js");
+    const { insertFact } = await import("../../src/db/facts.js");
+    const { insertSessionFact } = await import("../../src/db/session-facts.js");
+    const { consolidate } = await import("../../src/intelligence/consolidate.js");
+    const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    try {
+      for (let i = 0; i < 10; i++) {
+        await insertFact(db, { content: `Acme ticket ${i} covers the report layout.`, domain: "work", source_type: "conversation" });
+      }
+      const session = (await createSession(db, { source_tool: "test", project: "C:/dev/app" })).id;
+      const lines = ["Alex joined Globex.", "Alex likes the new office plants.", "Alex moved from Globex to Initech."];
+      for (const [n, content] of lines.entries()) {
+        await insertSessionFact(db, {
+          session_id: session,
+          content,
+          domain_hint: "work",
+          said_at: new Date(Date.UTC(2026, 0, 2 + n)).toISOString(),
+        });
+      }
+      const bodies: any[] = [];
+      nextMockChildBehaviour = (child) => {
+        const body = JSON.parse(lastStdin.slice(lastStdin.lastIndexOf("INPUT:\n") + "INPUT:\n".length));
+        bodies.push(body);
+        const joined = body.new.find((f: any) => /joined Globex/.test(f.content));
+        const moved = body.new.find((f: any) => /to Initech/.test(f.content));
+        const supersessions =
+          joined && moved ? [{ new_id: moved.id, existing_id: joined.id, reason: "moved", basis: "change" }] : [];
+        child.stdout.emit("data", Buffer.from(JSON.stringify({ is_error: false, structured_output: { supersessions } })));
+        child.emit("close", 0);
+      };
+      const cli = createCliProvider();
+      const provider = {
+        ...createHeuristicProvider(),
+        detectSupersession: cli.detectSupersession,
+        supersessionBatchLimit: cli.supersessionBatchLimit,
+        detectSupersessionBatch: cli.detectSupersessionBatch,
+      };
+
+      const result = await consolidate(db, provider as never);
+
+      expect(result.supersessions).toBe(1);
+      const row = (await db
+        .prepare(
+          `SELECT n.content AS by FROM facts f JOIN facts n ON n.id = f.superseded_by WHERE f.content = ?`,
+        )
+        .get("Alex joined Globex.")) as { by: string } | undefined;
+      expect(row?.by).toBe("Alex moved from Globex to Initech.");
+      // One batch call, answered in new-fact aliases; nothing asked again.
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0].new.map((f: any) => f.id)).toEqual(["n1", "n2", "n3"]);
+    } finally {
+      await closeDatabase(db);
+    }
   });
 });
 
