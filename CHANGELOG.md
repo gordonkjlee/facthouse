@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.51.0](https://github.com/gordonkjlee/facthouse/compare/v0.50.0...v0.51.0) (2026-12-11)
+
+
+### Features
+
+* **cli:** add copy directories in settings and a one-off import ([#401](https://github.com/gordonkjlee/facthouse/issues/401)) ([c882567](https://github.com/gordonkjlee/facthouse/commit/c882567008f036cb3bc704ca48dccf8784e0310f))
+* **copy:** copy a whole Claude home by default; skip automated runs ([#398](https://github.com/gordonkjlee/facthouse/issues/398)) ([1770842](https://github.com/gordonkjlee/facthouse/commit/17708425bce6006c5b987bfd2efb9db37bc6af92))
+
+
+### Bug Fixes
+
+* **copy:** continue a conversation by its id, not its file path ([#399](https://github.com/gordonkjlee/facthouse/issues/399)) ([2fde84d](https://github.com/gordonkjlee/facthouse/commit/2fde84df6ae3d0667860a5190a650c5252e2ea54))
+
 ## [0.50.0](https://github.com/gordonkjlee/facthouse/compare/v0.49.2...v0.50.0) (2026-12-11)
 
 
