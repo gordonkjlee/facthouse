@@ -1296,7 +1296,8 @@ async function applyV33(db: Db, from: number): Promise<void> {
  * watermark row names its client kind and conversation, read from the row's
  * own path (no transcript is opened), so a moved home or a second copy of a
  * conversation continues instead of being read again. `source_line_ids`
- * holds one 64-bit id per copied line so no line is inserted twice. A partial
+ * holds one 64-bit integer per copied line (the rowid itself), so a line
+ * copied from now on is not inserted twice. A partial
  * store without the watermark table gets only the new table.
  */
 async function applyV34(db: Db): Promise<void> {
@@ -1309,7 +1310,11 @@ async function applyV34(db: Db): Promise<void> {
     }>;
     for (const column of ["source_kind", "conversation_key"]) {
       if (!columns.some((c) => c.name === column)) {
-        await db.exec(`ALTER TABLE source_watermarks ADD COLUMN ${column} TEXT`);
+        // Every row is named just below; the empty default exists only so
+        // SQLite can add a NOT NULL column to a table that has rows.
+        await db.exec(
+          `ALTER TABLE source_watermarks ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`,
+        );
       }
     }
     await placeWatermarks(db);
@@ -1319,7 +1324,7 @@ async function applyV34(db: Db): Promise<void> {
     );
   }
   await db.exec(
-    `CREATE TABLE IF NOT EXISTS source_line_ids (id TEXT PRIMARY KEY) WITHOUT ROWID`,
+    `CREATE TABLE IF NOT EXISTS source_line_ids (id INTEGER PRIMARY KEY)`,
   );
   await pragmaWrite(db, "user_version = 34");
 }

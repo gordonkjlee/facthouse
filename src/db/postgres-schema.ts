@@ -87,8 +87,8 @@ export async function applyPostgresSchema(db: Db): Promise<void> {
   if (version > 0 && version < 34) {
     // Copy progress by conversation: name each existing row from its path.
     await db.exec(`
-      ALTER TABLE source_watermarks ADD COLUMN IF NOT EXISTS source_kind TEXT;
-      ALTER TABLE source_watermarks ADD COLUMN IF NOT EXISTS conversation_key TEXT;
+      ALTER TABLE source_watermarks ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT '';
+      ALTER TABLE source_watermarks ADD COLUMN IF NOT EXISTS conversation_key TEXT NOT NULL DEFAULT '';
     `);
     await placeWatermarks(db);
   }
@@ -397,12 +397,12 @@ CREATE TABLE IF NOT EXISTS source_watermarks (
   line_number INTEGER NOT NULL,
   fingerprint TEXT NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL,
-  source_kind TEXT,
-  conversation_key TEXT
+  source_kind TEXT NOT NULL DEFAULT '',
+  conversation_key TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS source_line_ids (
-  id TEXT PRIMARY KEY
+  id BIGINT PRIMARY KEY
 );
 
 CREATE TABLE IF NOT EXISTS extract_watermarks (

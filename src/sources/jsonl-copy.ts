@@ -98,7 +98,8 @@ export async function copyJsonlFile(
         peers.find(
           (peer) =>
             peer.byte_offset <= size &&
-            shouldResumeFromWatermark(fd, peer.fingerprint, peer.byte_offset, current),
+            shouldResumeFromWatermark(fd, peer.fingerprint, peer.byte_offset, current) &&
+            sameCopiedBytes(fd, peer),
         ) ?? null;
       if (!resume) {
         const covered = olderCopyOf(fd, size, abs, peers);
@@ -194,10 +195,17 @@ export async function copyJsonlFile(
 }
 
 /**
- * The identity of one copied line within its conversation: the line's own
- * `uuid` when it is a JSON object that has one (recognised wherever it sits),
- * otherwise its line number and text (a repeated short message at another
- * line is a different line). 64 bits of SHA-256, hex.
+ * The identity of one copied line within its conversation and client.
+ *
+ * - A JSON object with a top-level `uuid`: that uuid plus the line's text.
+ *   The same record is recognised at any position in any copy; a record
+ *   that keeps its uuid but changes its text is a new line.
+ * - Anything else: its line number plus its text. A repeated short message
+ *   at another line is a different line; a line that moves is copied again
+ *   rather than lost.
+ *
+ * 64 bits of SHA-256 as a signed integer in decimal (one integer key in
+ * SQLite and Postgres). Collisions: about 3 in 100 million at a million lines.
  */
 export function lineIdentity(
   sourceKind: string,
@@ -211,17 +219,42 @@ export function lineIdentity(
       const parsed = JSON.parse(raw) as unknown;
       if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
         const uuid = (parsed as Record<string, unknown>).uuid;
-        if (typeof uuid === "string" && uuid) basis = `u\u0000${uuid}`;
+        if (typeof uuid === "string" && uuid) basis = `u\u0000${uuid}\u0000${raw}`;
       }
     } catch {
       // Not JSON: identified by position and text below.
     }
   }
   if (basis === null) basis = `n\u0000${lineNumber}\u0000${raw}`;
-  return createHash("sha256")
+  const digest = createHash("sha256")
     .update(`${sourceKind}\u0000${conversationKey}\u0000${basis}`)
-    .digest("hex")
-    .slice(0, 16);
+    .digest();
+  return digest.readBigInt64BE(0).toString();
+}
+
+/**
+ * When the other copy of this conversation is still on disk and unchanged
+ * since it was copied, true only if its copied bytes [0, offset) equal this
+ * file's: a borrowed offset must cover exactly what was copied, not just a
+ * matching head and tail. When it is gone (a moved home) the head-and-tail
+ * test already passed is the evidence there is. Reads each file's prefix once,
+ * the first time this path is seen.
+ */
+function sameCopiedBytes(fd: number, peer: SourceWatermark): boolean {
+  if (peer.byte_offset === 0 || !existsSync(peer.path)) return true;
+  let peerFd: number;
+  try {
+    peerFd = openSync(peer.path, "r");
+  } catch {
+    return true;
+  }
+  try {
+    const peerSize = fstatSync(peerFd).size;
+    if (peerSize < peer.byte_offset) return true;
+    return hashWindow(fd, 0, peer.byte_offset) === hashWindow(peerFd, 0, peer.byte_offset);
+  } finally {
+    closeSync(peerFd);
+  }
 }
 
 /**

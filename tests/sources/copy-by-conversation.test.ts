@@ -21,9 +21,11 @@ import path from "node:path";
 import { closeDatabase, openDatabase, pragmaWrite, type Db } from "../../src/db/connection.js";
 import { applySchema, getSchemaVersion, SCHEMA_VERSION } from "../../src/db/schema.js";
 import {
+  claimLine,
   conversationWatermarks,
   getWatermark,
   placeWatermarks,
+  upsertWatermark,
   watermarkKeyForPath,
 } from "../../src/db/watermarks.js";
 import { copySources } from "../../src/sources/copy.js";
@@ -168,7 +170,7 @@ describe("a store copied before this version", () => {
   /** Make the store look like one written by the previous version. */
   async function forgetConversations(target: Db): Promise<void> {
     await target.exec(`DELETE FROM source_line_ids`);
-    await target.exec(`UPDATE source_watermarks SET source_kind = NULL, conversation_key = NULL`);
+    await target.exec(`UPDATE source_watermarks SET source_kind = '', conversation_key = ''`);
   }
 
   it("skips a backup that is an older copy, without line ids to go on", async () => {
@@ -246,7 +248,100 @@ describe("conversation keys", () => {
     expect(lineIdentity("claude-code", SESSION, withUuid, 1)).not.toBe(
       lineIdentity("claude-code", "other-session", withUuid, 1),
     );
-    expect(lineIdentity("claude-code", SESSION, withUuid, 1)).toMatch(/^[0-9a-f]{16}$/);
+    // A signed 64-bit integer in decimal.
+    const id = lineIdentity("claude-code", SESSION, withUuid, 1);
+    expect(id).toMatch(/^-?\d+$/);
+    expect(BigInt.asIntN(64, BigInt(id))).toBe(BigInt(id));
+  });
+});
+
+describe("line identity and borrowed progress", () => {
+  it("a line that keeps its uuid but changes its text is copied", async () => {
+    const home = path.join(root, "claude-alex");
+    const file = transcript(home);
+    writeLines(file, [line(1, "Alex works at Acme.")]);
+    await copySources(db, [{ kind: "claude-code", home }]);
+    // Rewritten in place: same uuid, new text.
+    writeLines(file, [line(1, "Alex works at Globex.")]);
+    const again = await copySources(db, [{ kind: "claude-code", home }]);
+    expect(again.events_inserted).toBe(1);
+    expect(await contents(db)).toEqual(["Alex works at Acme.", "Alex works at Globex."]);
+  });
+
+  it("copies an edit in the middle of a second copy, even when head and tail match", async () => {
+    const live = path.join(root, "claude-live");
+    const pad = "x".repeat(300);
+    writeLines(transcript(live), [
+      line(1, `Alex works at Acme. ${pad}`),
+      line(2, "Robin likes tea."),
+      line(3, `Noted. ${pad}`, "assistant"),
+    ]);
+    await copySources(db, [{ kind: "claude-code", home: live }]);
+    // Same length, same first and last 256 bytes, one line changed between.
+    const other = path.join(root, "claude-other");
+    writeLines(transcript(other), [
+      line(1, `Alex works at Acme. ${pad}`),
+      line(2, "Robin likes ale."),
+      line(3, `Noted. ${pad}`, "assistant"),
+    ]);
+    const result = await copySources(db, [{ kind: "claude-code", home: other }]);
+    expect(result.events_inserted).toBe(1);
+    expect(await contents(db)).toContain("Robin likes ale.");
+  });
+
+  it("two equal copies of a conversation without uuids grow once", async () => {
+    const said = (text: string) => JSON.stringify({ role: "user", message: { content: text } });
+    const fileIn = (home: string) =>
+      path.join(home, "projects", "c-dev-app", "agent-transcripts", "conv-1.jsonl");
+    const a = path.join(root, "cursor-a");
+    const b = path.join(root, "cursor-b");
+    writeLines(fileIn(a), [said("Alex prefers tea."), said("continue")]);
+    writeLines(fileIn(b), [said("Alex prefers tea."), said("continue")]);
+    const sources = [{ kind: "cursor", home: a }, { kind: "cursor", home: b }];
+    expect((await copySources(db, sources)).events_inserted).toBe(2);
+    appendFileSync(fileIn(a), said("continue") + "\n");
+    appendFileSync(fileIn(b), said("continue") + "\n");
+    expect((await copySources(db, sources)).events_inserted).toBe(1);
+    expect((await copySources(db, sources)).events_inserted).toBe(0);
+    expect(await eventCount(db)).toBe(3);
+  });
+
+  it("a moved Grok home continues end to end", async () => {
+    const fileIn = (home: string) =>
+      path.join(home, "sessions", "C%3A%5Cdev%5Capp", "grok-sess-1", "chat_history.jsonl");
+    const said = (text: string) => JSON.stringify({ type: "user", content: [{ type: "text", text }] });
+    const home = path.join(root, "grok-alex");
+    writeLines(fileIn(home), [said("Alex prefers tea."), said("Robin likes ale.")]);
+    expect((await copySources(db, [{ kind: "grok", home }])).events_inserted).toBe(2);
+    const moved = path.join(root, "grok-moved");
+    renameSync(home, moved);
+    expect((await copySources(db, [{ kind: "grok", home: moved }])).events_inserted).toBe(0);
+    appendFileSync(fileIn(moved), said("Alex moved to Porto.") + "\n");
+    expect((await copySources(db, [{ kind: "grok", home: moved }])).events_inserted).toBe(1);
+  });
+
+  it("claimLine is true once per id", async () => {
+    expect(await claimLine(db, "42")).toBe(true);
+    expect(await claimLine(db, "42")).toBe(false);
+    expect(await claimLine(db, "-42")).toBe(true);
+  });
+
+  it("conversationWatermarks lists one conversation's files, furthest first", async () => {
+    const row = (p: string, offset: number, key: string) =>
+      upsertWatermark(db, {
+        path: p,
+        byte_offset: offset,
+        line_number: 1,
+        fingerprint: "a:b:1",
+        source_kind: "claude-code",
+        conversation_key: key,
+      });
+    await row("/alex/a.jsonl", 10, "conv-1");
+    await row("/alex/b.jsonl", 30, "conv-1");
+    await row("/alex/c.jsonl", 20, "conv-2");
+    const rows = await conversationWatermarks(db, "claude-code", "conv-1");
+    expect(rows.map((r) => r.path)).toEqual(["/alex/b.jsonl", "/alex/a.jsonl"]);
+    expect(await conversationWatermarks(db, "cursor", "conv-1")).toEqual([]);
   });
 });
 
@@ -293,7 +388,7 @@ describe("schema v34", () => {
         expect([byPath.get(p)!.source_kind, byPath.get(p)!.conversation_key]).toEqual(EXPECTED[i]);
         expect(byPath.get(p)!.byte_offset).toBe(10);
       });
-      await old.prepare(`INSERT INTO source_line_ids (id) VALUES ('00ff')`).run();
+      await old.prepare(`INSERT INTO source_line_ids (id) VALUES (?)`).run("-9223372036854775808");
     } finally {
       await closeDatabase(old);
     }
@@ -325,8 +420,8 @@ describe("schema v34", () => {
         expect([row.source_kind, row.conversation_key]).toEqual(EXPECTED[i]);
       }
       // The line table exists and refuses a second copy of a line.
-      const first = await pg.prepare(`INSERT INTO source_line_ids (id) VALUES (?) ON CONFLICT DO NOTHING`).run("ab");
-      const second = await pg.prepare(`INSERT INTO source_line_ids (id) VALUES (?) ON CONFLICT DO NOTHING`).run("ab");
+      const first = await pg.prepare(`INSERT INTO source_line_ids (id) VALUES (?) ON CONFLICT DO NOTHING`).run("9223372036854775807");
+      const second = await pg.prepare(`INSERT INTO source_line_ids (id) VALUES (?) ON CONFLICT DO NOTHING`).run("9223372036854775807");
       expect(Number(first.changes)).toBe(1);
       expect(Number(second.changes)).toBe(0);
     } finally {

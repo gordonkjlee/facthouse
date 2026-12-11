@@ -9,7 +9,16 @@
  * and the conversation the file holds, so a file seen at a new path (a moved
  * home, a backup copy) can continue from where that conversation already got
  * to instead of being read again. `source_line_ids` remembers each copied
- * line, so two copies of one conversation never insert a line twice.
+ * line, so a line copied since schema 34 is not inserted twice, from this
+ * file or another copy of it. A line with its own top-level `uuid` is
+ * identified by that uuid and its text; a line without one by its position
+ * and text. Copy is idempotent by line identity — the same physical record,
+ * never "similar" records — so this is not deduplication of meaning.
+ *
+ * Neither table is pruned: a line whose events were pruned is never copied
+ * back in. `source_line_ids` holds one 64-bit integer per copied line (about
+ * ten bytes in SQLite), which counts towards the store's disk budget like
+ * every other table.
  */
 
 import path from "node:path";
@@ -22,11 +31,10 @@ export interface SourceWatermark {
   line_number: number;
   fingerprint: string;
   updated_at: string;
-  /** Client kind (`claude-code`, `cursor`, `grok`). Null only on a row the
-   *  migration could not place. */
-  source_kind: string | null;
+  /** Client kind (`claude-code`, `cursor`, `grok`). */
+  source_kind: string;
   /** The conversation the file holds, as the copier names it. */
-  conversation_key: string | null;
+  conversation_key: string;
 }
 
 const COLUMNS =
@@ -94,7 +102,8 @@ export async function upsertWatermark(
 /**
  * Record a copied line. True when it is new to the store; false when the
  * same line of the same conversation was already copied (from this file or
- * another copy of it), so its events must not be inserted again.
+ * another copy of it), so its events must not be inserted again. `lineId` is
+ * a signed 64-bit integer written in decimal (see `lineIdentity`).
  */
 export async function claimLine(db: Db, lineId: string): Promise<boolean> {
   const result = await db
@@ -136,7 +145,7 @@ export function watermarkKeyForPath(filePath: string): {
  */
 export async function placeWatermarks(db: Db): Promise<number> {
   const rows = (await db
-    .prepare(`SELECT path FROM source_watermarks WHERE conversation_key IS NULL`)
+    .prepare(`SELECT path FROM source_watermarks WHERE conversation_key = ''`)
     .all()) as Array<{ path: string }>;
   if (rows.length === 0) return 0;
   const update = db.prepare(
