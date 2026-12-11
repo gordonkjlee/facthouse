@@ -1200,6 +1200,7 @@ export function createCliProvider(
           // One failed call must not hand six decisions to the no-model
           // check: each fact is asked on its own, and only a fact whose own
           // call fails too falls back.
+          item.context.judgedAlone = true;
           results[index] = await provider.detectSupersession(
             item.newFact,
             item.existingFacts,

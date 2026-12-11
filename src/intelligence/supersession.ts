@@ -108,7 +108,9 @@ export function supersessionCandidates<
 export const SUPERSESSION_BATCH_INSTRUCTION =
   "Several new facts are listed in new, in the order they were said. Judge each one on its own. " +
   "A new fact may replace a fact in existing, or a new fact listed before it (use that new fact's id as existing_id), " +
-  "never one listed after it. Return at most one entry per new fact. " +
+  "never one listed after it. Name an earlier new fact only when this one replaces it on its own terms, " +
+  "as you would an existing fact: being listed in new is no reason to replace. " +
+  "Return at most one entry per new fact. " +
   "Several new facts may name the same existing fact: judge each new fact as if the new facts after it were not listed.";
 
 export interface SupersessionBatchPayload {

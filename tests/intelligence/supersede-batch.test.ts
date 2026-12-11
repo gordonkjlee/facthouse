@@ -120,12 +120,14 @@ function batchJudge(
   const sizes: number[] = [];
   const projectsPerBatch: Array<Set<string | null>> = [];
   let singles = 0;
+  const alone: string[] = [];
   const provider = {
     ...createHeuristicProvider(),
     async detectSupersession(newFact: ClassifiedFact, existing: Fact[], context?: SupersessionContext) {
       const list = supersessionCandidates(newFact, existing);
       if (list.length === 0) return null;
       singles += 1;
+      alone.push(newFact.content);
       if (context) context.answeredBy = "heuristic";
       seen.push({ content: newFact.content, shown: list.map((f) => f.content).sort() });
       return pick(newFact, list);
@@ -146,7 +148,7 @@ function batchJudge(
       });
     },
   };
-  return { provider: provider as never, seen, sizes, projectsPerBatch, singles: () => singles };
+  return { provider: provider as never, seen, sizes, projectsPerBatch, alone, singles: () => singles };
 }
 
 /** The last list each statement was judged against. */
@@ -310,6 +312,73 @@ describe("batched replaced-fact checks", () => {
     expect(single.singles()).toBe(SAID.length);
   });
 
+  /** Both Fiat lines want the Fiat; the judge gives it to the later one only. */
+  const fiatToLater = (basis: string, alone = false) =>
+    (items: SupersessionBatchItem[], lists: Fact[][]): Answer[] =>
+      items.map((item, index) => {
+        if (alone) item.context.judgedAlone = true;
+        const answer = oracle(item.newFact, lists[index]!);
+        if (!answer) return null;
+        if (item.newFact.content === "Robin sold the Fiat.") return null;
+        if (item.newFact.content === "Robin bought a green Skoda.") return { ...answer, basis } as Answer;
+        return answer;
+      });
+
+  it("does not re-ask when the later claim says the two coexist or it cannot tell", async () => {
+    for (const basis of ["coexists", "uncertain"]) {
+      const db = openDatabase(":memory:");
+      await applySchema(db);
+      await seed(db);
+      const batched = batchJudge(6, oracle, fiatToLater(basis));
+      await consolidate(db, batched.provider);
+      expect(batched.alone).not.toContain("Robin sold the Fiat.");
+      await closeDatabase(db);
+    }
+  });
+
+  it("does not re-ask a fact that was already judged on its own", async () => {
+    const batched = batchJudge(6, oracle, fiatToLater("change", true));
+    await consolidate(many, batched.provider);
+    expect(batched.alone).toEqual([]);
+  });
+
+  it("does not re-ask when the later claim names a new fact of the same batch", async () => {
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    try {
+      for (let i = 0; i < 30; i++) {
+        await insertFact(db, { content: `Acme ticket ${i} covers the report layout.`, domain: "work", source_type: "conversation" });
+      }
+      const session = (await createSession(db, { source_tool: "test", project: "C:/dev/app" })).id;
+      const joined = "Alex joined Globex.";
+      const office = "Alex likes the new office plants.";
+      const moved = "Alex moved from Globex to Initech.";
+      for (const [n, content] of [joined, office, moved].entries()) {
+        await insertSessionFact(db, { session_id: session, content, domain_hint: "work", said_at: day(n) });
+      }
+      const pick = (newFact: { content: string }, existing: Fact[]) => {
+        if (newFact.content !== moved) return null;
+        const hit = existing.find((f) => f.content === joined);
+        return hit
+          ? { existingFactId: hit.id, reason: "moved", basis: "change" as const, source_quality: "heuristic" as const }
+          : null;
+      };
+      const batched = batchJudge(6, pick);
+      await consolidate(db, batched.provider);
+      // "moved" claims "joined", a fact of the same batch that is on the
+      // office line's list too. Nothing was taken from the office line, so
+      // it is not asked again.
+      expect(batched.singles()).toBe(0);
+      expect(batched.sizes).toEqual([3]);
+      const row = (await db
+        .prepare(`SELECT n.content AS by FROM facts f JOIN facts n ON n.id = f.superseded_by WHERE f.content = ?`)
+        .get(joined)) as { by: string } | undefined;
+      expect(row?.by).toBe(moved);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+
   it("re-asks a fact alone when a later fact of its batch took what it would have taken", async () => {
     // A judge that is not independent: it gives each old fact to at most one
     // new fact of the batch, the last that wants it. "Robin sold the Fiat."
@@ -332,6 +401,7 @@ describe("batched replaced-fact checks", () => {
     expect(await shape(many)).toEqual(await shape(one));
     const { facts } = await shape(many);
     expect(facts.find((f) => f.content === ROBIN_CAR)!.replaced_by).toBe("Robin sold the Fiat.");
+    expect(batched.alone).toContain("Robin sold the Fiat.");
     // Bounded: only facts left with nothing while a later one claimed from
     // their list were asked again.
     expect(batched.singles()).toBeGreaterThan(0);

@@ -153,6 +153,11 @@ export interface SupersessionContext {
   verdicts: ReadonlyMap<string, ContextVerdict>;
   projects: ReadonlyMap<string, string | null>;
   answeredBy?: SourceQuality;
+  /**
+   * Set by a batching provider when this fact was decided by a call of its
+   * own (its batch call failed), so integrate does not ask it alone again.
+   */
+  judgedAlone?: boolean;
 }
 
 /** One new fact of a batched supersession call, with what it is judged against. */

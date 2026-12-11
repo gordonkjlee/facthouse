@@ -1555,4 +1555,65 @@ describe("integrate through the CLI provider, batched", () => {
       await closeDatabase(db);
     }
   });
+
+  it("applies an answer that names an earlier new fact of the same batch", async () => {
+    const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+    const { applySchema } = await import("../../src/db/schema.js");
+    const { createSession } = await import("../../src/db/sessions.js");
+    const { insertFact } = await import("../../src/db/facts.js");
+    const { insertSessionFact } = await import("../../src/db/session-facts.js");
+    const { consolidate } = await import("../../src/intelligence/consolidate.js");
+    const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    try {
+      for (let i = 0; i < 10; i++) {
+        await insertFact(db, { content: `Acme ticket ${i} covers the report layout.`, domain: "work", source_type: "conversation" });
+      }
+      const session = (await createSession(db, { source_tool: "test", project: "C:/dev/app" })).id;
+      const lines = ["Alex joined Globex.", "Alex likes the new office plants.", "Alex moved from Globex to Initech."];
+      for (const [n, content] of lines.entries()) {
+        await insertSessionFact(db, {
+          session_id: session,
+          content,
+          domain_hint: "work",
+          said_at: new Date(Date.UTC(2026, 0, 2 + n)).toISOString(),
+        });
+      }
+      const bodies: any[] = [];
+      nextMockChildBehaviour = (child) => {
+        const body = JSON.parse(lastStdin.slice(lastStdin.lastIndexOf("INPUT:\n") + "INPUT:\n".length));
+        bodies.push(body);
+        const joined = body.new.find((f: any) => /joined Globex/.test(f.content));
+        const moved = body.new.find((f: any) => /to Initech/.test(f.content));
+        const supersessions =
+          joined && moved ? [{ new_id: moved.id, existing_id: joined.id, reason: "moved", basis: "change" }] : [];
+        child.stdout.emit("data", Buffer.from(JSON.stringify({ is_error: false, structured_output: { supersessions } })));
+        child.emit("close", 0);
+      };
+      const cli = createCliProvider();
+      const provider = {
+        ...createHeuristicProvider(),
+        detectSupersession: cli.detectSupersession,
+        supersessionBatchLimit: cli.supersessionBatchLimit,
+        detectSupersessionBatch: cli.detectSupersessionBatch,
+      };
+
+      const result = await consolidate(db, provider as never);
+
+      expect(result.supersessions).toBe(1);
+      const row = (await db
+        .prepare(
+          `SELECT n.content AS by FROM facts f JOIN facts n ON n.id = f.superseded_by WHERE f.content = ?`,
+        )
+        .get("Alex joined Globex.")) as { by: string } | undefined;
+      expect(row?.by).toBe("Alex moved from Globex to Initech.");
+      // One batch call, answered in new-fact aliases; nothing asked again.
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0].new.map((f: any) => f.id)).toEqual(["n1", "n2", "n3"]);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
 });

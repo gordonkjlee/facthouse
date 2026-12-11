@@ -1169,6 +1169,8 @@ export async function consolidate(
         context: SupersessionContext;
         /** Ids of the facts this one was judged against. */
         listed: Set<string>;
+        /** Ids of the new facts of its batch. */
+        batch: Set<string>;
       }
     >();
     // sessionFactId → the later facts of its batch. When a fact of a batch
@@ -1216,11 +1218,13 @@ export async function consolidate(
         if (sessionFact) earlier.push(runFactOf(member, sessionFact));
       }
       const results = await intelligence.detectSupersessionBatch!(items);
+      const batch = new Set(members.map((m) => m.sessionFactId));
       members.forEach((member, index) => {
         decided.set(member.sessionFactId, {
           result: results[index] ?? null,
           context: items[index]!.context,
           listed: new Set(items[index]!.existingFacts.map((f) => f.id)),
+          batch,
         });
         laterInBatch.set(
           member.sessionFactId,
@@ -1293,13 +1297,19 @@ export async function consolidate(
         // fact to the later of two facts that both replace it ("sold the
         // Fiat", "bought a Skoda") and leave the earlier with nothing. One at
         // a time, the earlier would have taken it. So when this fact got
-        // nothing and a later fact of its batch claims something from this
-        // fact's list, this fact is asked again on its own. At most one
-        // extra call per fact.
-        if (!result) {
+        // nothing and a later fact of its batch claims to replace a fact on
+        // this fact's list (not a new fact of the batch, and not a claim
+        // that the two coexist or that it cannot tell), this fact is asked
+        // again on its own. At most one extra call per fact, and none for a
+        // fact already decided by a call of its own. This repairs only the
+        // empty result; other ways a batch can change a decision are
+        // accepted.
+        if (!result && !cached.context.judgedAlone) {
           const claimedLater = (laterInBatch.get(item.sessionFactId) ?? []).some((later) => {
-            const named = decided.get(later)?.result?.existingFactId;
-            return named !== undefined && cached.listed.has(named);
+            const claim = decided.get(later)?.result;
+            if (!claim) return false;
+            if (claim.basis === "coexists" || claim.basis === "uncertain") return false;
+            return cached.listed.has(claim.existingFactId) && !cached.batch.has(claim.existingFactId);
           });
           if (claimedLater) {
             result = await intelligence.detectSupersession(candidate, shown, context);
