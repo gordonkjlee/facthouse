@@ -260,7 +260,7 @@ export async function askCapture(
     if (scope === "all") {
       // No cwd: every project in the home, and any started later.
       overlay.sources = [{ kind, home }];
-      io.write(INIT_PROMPTS.wholeHomeChosen(home));
+      if (!quiet) io.write(INIT_PROMPTS.wholeHomeChosen(home));
       return "copy";
     }
     return await askProjectPick(io, deps, overlay, { kind, home, homeAbs, listing, quiet });
@@ -357,7 +357,7 @@ async function askProjectPick(
     if (pick.kind === "all") {
       // One meaning for "all": the whole home, as Y at the question before.
       overlay.sources = [{ kind, home }];
-      io.write(INIT_PROMPTS.wholeHomeChosen(home));
+      if (!quiet) io.write(INIT_PROMPTS.wholeHomeChosen(home));
       return "copy";
     } else if (pick.kind === "rows") {
       rows = pick.rows.map((n) => listing.rows[n - 1]!);
@@ -382,7 +382,7 @@ async function askProjectPick(
     overlay.sources = rows.flatMap((row) =>
       row.cwds.map((cwd) => ({ kind, home, cwd })),
     );
-    io.write(INIT_PROMPTS.projectsChosen(rows.map(projectChosenLabel)));
+    if (!quiet) io.write(INIT_PROMPTS.projectsChosen(rows.map(projectChosenLabel)));
     return "copy";
   }
 }

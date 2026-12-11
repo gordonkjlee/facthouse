@@ -17,11 +17,14 @@ import { INIT_PROMPTS, KIND_LABEL } from "./init-knobs.js";
 import { createLiveRegion, formatClock, renderProgressLine } from "./progress-screen.js";
 
 /** "Claude Code, Cursor or Grok Build", from the one label map. */
-function clientNames(kinds: readonly CaptureSourceKind[] = Object.keys(KIND_LABEL) as CaptureSourceKind[]): string {
+function clientNames(
+  kinds: readonly CaptureSourceKind[] = Object.keys(KIND_LABEL) as CaptureSourceKind[],
+  joiner: "or" | "and" = "or",
+): string {
   const names = kinds.map((k) => KIND_LABEL[k]);
   return names.length < 2
     ? names.join("")
-    : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+    : `${names.slice(0, -1).join(", ")} ${joiner} ${names[names.length - 1]}`;
 }
 
 function plural(n: number, one: string, many: string): string {
@@ -74,11 +77,11 @@ export const IMPORT_PROMPTS = {
   emptyKind: (from: string, kind: CaptureSourceKind) =>
     `No ${KIND_LABEL[kind]} conversations found in ${from} (looked in ${CLIENT_FOLDER[kind]}).`,
   otherKinds: (kinds: readonly CaptureSourceKind[]) =>
-    `It has ${clientNames(kinds)} conversations: pass --kind ${kinds.join(" or --kind ")}.`,
+    `It has ${clientNames(kinds, "and")} conversations: pass --kind ${kinds.join(" or --kind ")}.`,
   projectFolder: (parent: string) =>
     `That looks like one project's folder. Import the client directory above it: ${parent}`,
   ambiguous: (from: string, kinds: readonly CaptureSourceKind[]) =>
-    `${from} has conversations from more than one client (${clientNames(kinds)}). Pass --kind ${kinds.join(" or --kind ")}.`,
+    `${from} has conversations from more than one client (${clientNames(kinds, "and")}). Pass --kind ${kinds.join(" or --kind ")}.`,
   nothingInWindow: (days: number) =>
     `No conversation changed in the last ${plural(days, "day", "days")}. Nothing copied.`,
   done: (r: CopyWalkResult) =>

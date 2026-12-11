@@ -98,6 +98,8 @@ describe("askSourcesEdit", () => {
     const io = fakeIo(["add", "", OLD, "pick", "2", ""]);
     const next = await askSourcesEdit(io, listDeps, [WHOLE]);
     expect(next).toEqual([WHOLE, { kind: "claude-code", home: OLD, cwd: "C:\\dev\\site" }]);
+    // Settings re-lists its directories; init's own confirmation is not repeated.
+    expect(io.writes.some((w) => w.startsWith("Copying from"))).toBe(false);
   });
 
   it("declining the whole home adds nothing and does not say copy is off", async () => {
