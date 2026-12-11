@@ -441,6 +441,14 @@ export interface CaptureSource {
    * copy of a shared home can be thousands of files.
    */
   cwd?: string;
+  /**
+   * Claude Code only (refused on other kinds). Copy automated runs too: one-off `claude -p` and
+   * Agent SDK sessions (their `entrypoint` starts `sdk-`) and the GitHub
+   * action. Default false: their user turns are text a program wrote, and
+   * copy would credit it to the store's owner. Skipped runs are counted by
+   * `facthouse stats`. Not asked by init; set it here by hand.
+   */
+  include_automated?: boolean;
 }
 
 /** Top-level server configuration (loaded from config.json in data dir). */

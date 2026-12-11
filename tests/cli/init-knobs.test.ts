@@ -250,8 +250,17 @@ describe("init knobs — one definition", () => {
         "projectsPickInvalid",
         "projectsReading",
         "projectsThisFolder",
+        "projectsOnlyAutomated",
+        "projectsThisFolderAutomated",
         "projectsThisFolderNoLogs",
         "unknownKind",
+        "wholeHomeAsk",
+        "wholeHomeChosen",
+        "wholeHomeFound",
+        "wholeHomeInvalid",
+        "wholeHomeMore",
+        "wholeHomeOneStore",
+        "wholeHomeSkip",
       ].sort(),
     );
     expect(Object.keys(SETTINGS_PROMPTS).sort()).toEqual(

@@ -129,6 +129,9 @@ export async function applySchema(db: Db): Promise<void> {
   if (version < 34) {
     await applyV34(db);
   }
+  if (version < 35) {
+    await applyV35(db);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1327,4 +1330,27 @@ async function applyV34(db: Db): Promise<void> {
     `CREATE TABLE IF NOT EXISTS source_line_ids (id INTEGER PRIMARY KEY)`,
   );
   await pragmaWrite(db, "user_version = 34");
+}
+
+/**
+ * v35: copy_skips — Claude Code conversations the copy step decided not to
+ * copy (automated runs: a one-off `claude -p`, an Agent SDK program, the
+ * GitHub action, or an old log with no marker that ran in a temp folder).
+ * Keyed like copy progress (client kind + conversation), with the path it
+ * was decided from as a hint, so a moved or duplicated home is not read
+ * again or counted twice.
+ */
+async function applyV35(db: Db): Promise<void> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS copy_skips (
+      source_kind TEXT NOT NULL,
+      conversation_key TEXT NOT NULL,
+      path TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK (reason IN ('entrypoint', 'temp-folder')),
+      marker TEXT,
+      checked_at TEXT NOT NULL,
+      PRIMARY KEY (source_kind, conversation_key)
+    );
+  `);
+  await pragmaWrite(db, "user_version = 35");
 }

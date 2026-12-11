@@ -26,8 +26,8 @@ afterEach(async () => {
 describe("schema v26", () => {
   it("is the current version and a fresh store has heartbeat_at", async () => {
     await applySchema(db);
-    expect(SCHEMA_VERSION).toBe(34);
-    expect(await getSchemaVersion(db)).toBe(34);
+    expect(SCHEMA_VERSION).toBe(35);
+    expect(await getSchemaVersion(db)).toBe(35);
     const cols = (await db.prepare(`PRAGMA table_info(consolidation_lock)`).all()) as Array<{
       name: string;
     }>;
@@ -42,7 +42,7 @@ describe("schema v26", () => {
       `INSERT INTO consolidation_lock (id, holder, started_at) VALUES (1, ?, ?)`,
     ).run("prior", "2020-01-01T00:00:00.000Z");
     await applySchema(db);
-    expect(await getSchemaVersion(db)).toBe(34);
+    expect(await getSchemaVersion(db)).toBe(35);
     const row = (await db
       .prepare(`SELECT heartbeat_at FROM consolidation_lock WHERE id = 1`)
       .get()) as { heartbeat_at: string };

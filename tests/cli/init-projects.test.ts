@@ -49,12 +49,22 @@ function transcript(group: string, file: string, body: string, when: string): vo
   utimesSync(p, day(when), day(when));
 }
 
-function withCwd(cwd: string): string {
+function withCwd(cwd: string, entrypoint?: string): string {
   return (
     line({ type: "summary", summary: "no cwd on this line" }) +
-    line({ type: "user", cwd, message: { role: "user", content: "hello" } })
+    line({
+      type: "user",
+      cwd,
+      ...(entrypoint ? { entrypoint } : {}),
+      message: { role: "user", content: "hello" },
+    })
   );
 }
+
+/** A spoken line with no cwd: only the folder name can stand in. */
+const NO_CWD =
+  line({ type: "summary", summary: "x" }) +
+  line({ type: "user", message: { role: "user", content: "hello" } });
 
 beforeAll(() => {
   root = mkdtempSync(path.join(tmpdir(), "facthouse-projects-"));
@@ -66,6 +76,10 @@ beforeAll(() => {
   // Older project, nested sessions layout.
   transcript(encodeProjectDir("C:\\dev\\notes"), "sessions/n1.jsonl", withCwd("C:\\dev\\notes"), "2026-11-14");
   transcript(encodeProjectDir("C:\\dev\\site"), "s1.jsonl", withCwd("C:\\dev\\site"), "2026-12-02");
+  // A script run in a real project: automated, not counted, newer than s1.
+  transcript(encodeProjectDir("C:\\dev\\site"), "s2.jsonl", withCwd("C:\\dev\\site", "sdk-cli"), "2026-12-09");
+  // A folder of nothing but SDK runs: not listed.
+  transcript(encodeProjectDir("C:\\dev\\tools"), "k1.jsonl", withCwd("C:\\dev\\tools", "sdk-ts"), "2026-12-11");
   // Temporary: found by name (under the OS temp dir) and by cwd segment.
   transcript(
     encodeProjectDir(`${ALEX_TEMP}\\vitest-1`),
@@ -75,7 +89,7 @@ beforeAll(() => {
   );
   transcript(encodeProjectDir("/tmp/run-1"), "t2.jsonl", withCwd("/tmp/run-1"), "2026-12-11");
   // No line names a cwd: the folder name stands in.
-  transcript("C--dev-old", "o1.jsonl", line({ type: "summary", summary: "x" }), "2026-10-01");
+  transcript("C--dev-old", "o1.jsonl", NO_CWD, "2026-10-01");
   // A cwd that does not encode to its folder is not trusted.
   transcript("C--dev-weird", "w1.jsonl", withCwd("C:\\dev\\other"), "2026-09-01");
   // A lower-case drive letter logged into an upper-case folder (Windows and
@@ -83,7 +97,9 @@ beforeAll(() => {
   transcript("C--dev-caps", "c1.jsonl", withCwd("c:\\dev\\caps"), "2026-08-01");
   transcript(encodeProjectDir("/c/dev/caps"), "c2.jsonl", withCwd("/c/dev/caps"), "2026-07-01");
   // A folder name the copy step cannot reach, with no cwd on any line.
-  transcript("not a group", "x1.jsonl", line({ type: "summary", summary: "x" }), "2026-06-01");
+  transcript("not a group", "x1.jsonl", NO_CWD, "2026-06-01");
+  // Nothing spoken yet: nothing to copy, not a project.
+  transcript("C--dev-quiet", "q1.jsonl", line({ type: "summary", summary: "x" }), "2026-12-11");
   // A folder with no transcripts is not a project.
   mkdirSync(path.join(home, "projects", "C--dev-empty"), { recursive: true });
 });
@@ -179,17 +195,33 @@ describe("listClaudeCodeProjects", () => {
     expect(formatProjectDay(app.lastActive)).toBe("10 Dec 2026");
   });
 
-  it("hides temporary folders, by name and by logged cwd, and counts them", () => {
+  it("leaves out folders with only automated runs, and counts the runs", () => {
     const listing = listClaudeCodeProjects(home, opts);
-    expect(listing.hiddenTemp).toBe(2);
-    expect(listing.rows.some((r) => /vitest|run-1/.test(r.label))).toBe(false);
+    // tools (sdk-ts), and two temp folders whose logs carry no marker.
+    expect(listing.hiddenAutomated).toBe(3);
+    // Those three, plus the script run inside C:\dev\site.
+    expect(listing.automatedRuns).toBe(4);
+    expect(listing.rows.some((r) => /vitest|run-1|tools|quiet/.test(r.label))).toBe(false);
   });
 
-  it("never hides the terminal folder, even inside a temp dir", () => {
-    const listing = listClaudeCodeProjects(home, { ...opts, terminalCwd: "/tmp/run-1" });
-    expect(listing.rows[0]!.label).toBe("/tmp/run-1");
-    expect(listing.rows[0]!.isTerminal).toBe(true);
-    expect(listing.hiddenTemp).toBe(1);
+  it("counts only a person's conversations in a folder that also has script runs", () => {
+    const site = listClaudeCodeProjects(home, opts).rows.find((r) => r.label === "C:\\dev\\site")!;
+    expect(site.conversations).toBe(1);
+    // The newer script run does not make the folder look newer.
+    expect(formatProjectDay(site.lastActive)).toBe("2 Dec 2026");
+  });
+
+  it("lists a person's conversation in a temp folder when its log says so", () => {
+    const root4 = mkdtempSync(path.join(tmpdir(), "facthouse-scratch-"));
+    const h = path.join(root4, ".claude");
+    const scratch = `${ALEX_TEMP}\\scratch`;
+    const dir = path.join(h, "projects", encodeProjectDir(scratch));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "s.jsonl"), withCwd(scratch, "cli"));
+    const listing = listClaudeCodeProjects(h, { ...opts, terminalCwd: "D:\\x" });
+    rmSync(root4, { recursive: true, force: true });
+    expect(listing.rows.map((r) => r.label)).toEqual([scratch]);
+    expect(listing.automatedRuns).toBe(0);
   });
 
   it("stores only cwds the copy step resolves to the same folder", () => {
@@ -245,12 +277,22 @@ describe("listClaudeCodeProjects", () => {
     expect(listing.rows.some((r) => r.label === "not a group")).toBe(false);
   });
 
-  it("does not hide the terminal folder by its temp-looking name", () => {
+  it("does not list the terminal folder when every run in it is automated", () => {
     const terminal = `${ALEX_TEMP}\\vitest-1`;
     const listing = listClaudeCodeProjects(home, { ...opts, terminalCwd: terminal });
-    expect(listing.rows[0]!.label).toBe(terminal);
-    expect(listing.rows[0]!.isTerminal).toBe(true);
-    expect(listing.hiddenTemp).toBe(1);
+    expect(listing.rows.some((r) => r.isTerminal)).toBe(false);
+    expect(listing.hiddenAutomated).toBe(3);
+    expect(listing.terminalAutomated).toBe(true);
+    expect(listClaudeCodeProjects(home, opts).terminalAutomated).toBeUndefined();
+  });
+
+  it("says so when the folder init runs from has only automated runs", async () => {
+    const terminal = `${ALEX_TEMP}\\vitest-1`;
+    const io = fakeIo(walk(""));
+    const result = await collectInitAnswers(io, seed, wizardDeps(terminal));
+    expect(io.writes).toContain(INIT_PROMPTS.projectsThisFolderAutomated(terminal, "Claude Code"));
+    expect(io.writes).not.toContain(INIT_PROMPTS.projectsThisFolderNoLogs(terminal, "Claude Code"));
+    expect(result.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: terminal }]);
   });
 
   it("skips one unreadable folder and lists the rest", () => {
@@ -284,7 +326,8 @@ describe("listClaudeCodeProjects", () => {
   it("is empty for a home with no projects folder", () => {
     expect(listClaudeCodeProjects(path.join(root, "none"), opts)).toEqual({
       rows: [],
-      hiddenTemp: 0,
+      hiddenAutomated: 0,
+      automatedRuns: 0,
     });
   });
 
@@ -327,7 +370,7 @@ describe("formatProjectList", () => {
     expect(lines[1]).toMatch(/this folder first, then most recent/);
     expect(lines[2]).toMatch(/^\s+1\s+C:\\dev\\app\s+\(this folder\)\s+3 conversations\s+last 10 Dec 2026$/);
     expect(lines[4]).toMatch(/C:\\dev\\notes\s+1 conversation\s+last 14 Nov 2026$/);
-    expect(text).toContain(INIT_PROMPTS.projectsHidden(2));
+    expect(text).toContain(INIT_PROMPTS.projectsHidden(3));
   });
 
   it("caps the rows and says how many more", () => {
@@ -340,9 +383,10 @@ describe("formatProjectList", () => {
     });
     const listing: ProjectListing = {
       rows: Array.from({ length: PROJECT_LIST_MAX_ROWS + 7 }, (_, i) => row(i)),
-      hiddenTemp: 0,
+      hiddenAutomated: 0,
+      automatedRuns: 0,
     };
-    const text = formatProjectList("Claude Code", "~/.claude", { ...listing, hiddenTemp: 3 });
+    const text = formatProjectList("Claude Code", "~/.claude", { ...listing, hiddenAutomated: 3 });
     expect(text).toContain(INIT_PROMPTS.projectsMore(7));
     expect(text.match(/type a path to pick one/gi)).toHaveLength(1);
     expect(text).not.toContain(`p${PROJECT_LIST_MAX_ROWS}\\`);
@@ -387,8 +431,48 @@ function wizardDeps(terminal = "C:\\dev\\app"): InitWizardDeps {
   };
 }
 
-/** copy → claude-code → home → <pick> → More N */
-const walk = (pick: string) => ["copy", "", home, pick, "n"];
+/** copy → claude-code → home → pick → <pick> → More N */
+const walk = (pick: string) => ["copy", "", home, "pick", pick, "n"];
+
+describe("init whole-home question", () => {
+  it("Enter copies every project in the home, now and later", async () => {
+    const io = fakeIo(["copy", "", home, "", "n"]);
+    const result = await collectInitAnswers(io, seed, wizardDeps());
+    expect(io.prompts).toContain(INIT_PROMPTS.wholeHomeAsk);
+    expect(result.overlay.sources).toEqual([{ kind: "claude-code", home }]);
+    expect(io.writes).toContain(INIT_PROMPTS.wholeHomeChosen(home));
+    expect(io.writes).toContain(INIT_PROMPTS.wholeHomeOneStore);
+    expect(result.captureSkippedCwd).toBeFalsy();
+  });
+
+  it("says what it found: a person's conversations, projects, and automated runs skipped", async () => {
+    const io = fakeIo(["copy", "", home, "y", "n"]);
+    await collectInitAnswers(io, seed, wizardDeps());
+    // app 3 + site 1 + notes 1 + old 1 + weird 1 + caps 2 = 9 in 6 projects; 4 automated.
+    expect(io.writes.join("\n")).toContain(INIT_PROMPTS.wholeHomeFound(9, 6, 4));
+    expect(INIT_PROMPTS.wholeHomeFound(9, 6, 4)).toBe(
+      "Found 9 conversations in 6 projects (4 automated runs will be left out).",
+    );
+    expect(INIT_PROMPTS.wholeHomeFound(1, 1, 0)).toBe("Found 1 conversation in 1 project.");
+    expect(io.writes.join("\n")).toContain(INIT_PROMPTS.wholeHomeMore(3));
+  });
+
+  it("n leaves copy off; anything else asks again", async () => {
+    const io = fakeIo(["copy", "", home, "maybe", "n", "n"]);
+    const result = await collectInitAnswers(io, seed, wizardDeps());
+    expect(io.writes).toContain(INIT_PROMPTS.wholeHomeInvalid);
+    expect(io.writes).toContain(INIT_PROMPTS.wholeHomeSkip);
+    expect(result.overlay.sources).toBeUndefined();
+    expect(result.captureSkippedCwd).toBe(true);
+  });
+
+  it("pick opens the numbered list", async () => {
+    const io = fakeIo(walk("2"));
+    const result = await collectInitAnswers(io, seed, wizardDeps());
+    expect(io.prompts).toContain(INIT_PROMPTS.projectsPick("1"));
+    expect(result.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: "C:\\dev\\site" }]);
+  });
+});
 
 describe("init project question", () => {
   it("Enter takes this folder's row, both log folders", async () => {
@@ -414,15 +498,15 @@ describe("init project question", () => {
     expect(result.captureAskedAndEmpty).toBe(false);
   });
 
-  it("all takes every listed project and no temporary one", async () => {
-    const result = await collectInitAnswers(fakeIo(walk("all")), seed, wizardDeps());
-    const cwds = result.overlay.sources!.map((s) => s.cwd);
-    expect(cwds).toHaveLength(8);
-    expect(cwds.some((c) => /vitest|run-1/.test(c ?? ""))).toBe(false);
+  it("all in the list means the whole home, as Y does at the question before", async () => {
+    const io = fakeIo(walk("all"));
+    const result = await collectInitAnswers(io, seed, wizardDeps());
+    expect(result.overlay.sources).toEqual([{ kind: "claude-code", home }]);
+    expect(io.writes).toContain(INIT_PROMPTS.wholeHomeChosen(home));
   });
 
   it("re-asks on a number outside the list", async () => {
-    const io = fakeIo(["copy", "", home, "9", "1", "n"]);
+    const io = fakeIo(["copy", "", home, "pick", "9", "1", "n"]);
     const result = await collectInitAnswers(io, seed, wizardDeps());
     expect(io.writes).toContain(INIT_PROMPTS.projectsPickInvalid);
     expect(result.overlay.sources).toHaveLength(2);
@@ -452,7 +536,7 @@ describe("init project question", () => {
     expect(INIT_PROMPTS.projectsChosen(["a", "b"])).toMatch(/^Copying from 2 projects: a, b$/);
   });
 
-  it("refuses a number past the rows on screen; all still takes every row", async () => {
+  it("refuses a number past the rows on screen; all is the whole home", async () => {
     const rows = Array.from({ length: 25 }, (_, i) => ({
       label: `C:\\dev\\p${i + 1}`,
       cwds: [`C:\\dev\\p${i + 1}`],
@@ -460,13 +544,13 @@ describe("init project question", () => {
       lastActive: 25 - i,
       isTerminal: i === 0,
     }));
-    const many = { ...wizardDeps(), listProjects: () => ({ rows, hiddenTemp: 0 }) };
-    const io = fakeIo(["copy", "", home, "21", "20", "n"]);
+    const many = { ...wizardDeps(), listProjects: () => ({ rows, hiddenAutomated: 0, automatedRuns: 0 }) };
+    const io = fakeIo(["copy", "", home, "pick", "21", "20", "n"]);
     const picked = await collectInitAnswers(io, seed, many);
     expect(io.writes).toContain(INIT_PROMPTS.projectsPickInvalid);
     expect(picked.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: "C:\\dev\\p20" }]);
-    const all = await collectInitAnswers(fakeIo(["copy", "", home, "all", "n"]), seed, many);
-    expect(all.overlay.sources).toHaveLength(25);
+    const all = await collectInitAnswers(fakeIo(["copy", "", home, "pick", "all", "n"]), seed, many);
+    expect(all.overlay.sources).toEqual([{ kind: "claude-code", home }]);
   });
 
   it("Enter is the terminal folder itself when it has no logs, and says so", async () => {
@@ -475,6 +559,23 @@ describe("init project question", () => {
     expect(io.prompts).toContain(INIT_PROMPTS.projectsPick("C:\\Users\\alex"));
     expect(io.writes).toContain(INIT_PROMPTS.projectsThisFolderNoLogs("C:\\Users\\alex", "Claude Code"));
     expect(result.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: "C:\\Users\\alex" }]);
+  });
+
+  it("says a home of only automated runs has nothing to copy, and asks the typed question", async () => {
+    const bots = path.join(root, "bots-home");
+    for (const n of [1, 2]) {
+      const cwd = `C:\\dev\\tool${n}`;
+      const dir = path.join(bots, "projects", encodeProjectDir(cwd));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "r.jsonl"), withCwd(cwd, "sdk-cli"));
+    }
+    const io = fakeIo(["copy", "", bots, "skip", "n"]);
+    const result = await collectInitAnswers(io, seed, wizardDeps());
+    const said = io.writes.indexOf(INIT_PROMPTS.projectsOnlyAutomated(2, "Claude Code"));
+    expect(said).toBeGreaterThan(-1);
+    expect(io.prompts).toContain(INIT_PROMPTS.cwd("C:\\dev\\app"));
+    expect(result.captureSkippedCwd).toBe(true);
+    expect(INIT_PROMPTS.projectsOnlyAutomated(1, "Claude Code")).toMatch(/^Found 1 automated Claude Code run \(/);
   });
 
   it("falls back to the typed question when the home has no projects", async () => {

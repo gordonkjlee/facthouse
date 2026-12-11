@@ -367,7 +367,7 @@ describe("copySources with kind grok", () => {
 
   it("is a successful no-op when the Grok home does not exist", async () => {
     const result = await copySources(db, [{ kind: "grok", home: path.join(root, "nope"), cwd: CWD }]);
-    expect(result).toEqual({ sources: 1, files: 0, events_inserted: 0, events_skipped: 0 });
+    expect(result).toEqual({ sources: 1, files: 0, events_inserted: 0, events_skipped: 0, runs_skipped_automated: 0 });
   });
 
   it("copies Claude Code and Grok into one store, and capture_fact stays a correction", async () => {
