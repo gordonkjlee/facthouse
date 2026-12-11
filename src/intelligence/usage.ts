@@ -16,6 +16,13 @@ export type IntelligenceRunKind = "consolidate" | "capture";
 export interface StageUsage {
   provider: string;
   model?: string;
+  /**
+   * `--effort` every call of this stage requested (CLI provider). It is the
+   * level asked for, not a measurement: a model may round it to a level it
+   * offers or ignore it. Absent when the flag was not passed, or when calls
+   * asked for different levels.
+   */
+  effort?: string;
   calls: number;
   input_tokens?: number;
   output_tokens?: number;
@@ -134,6 +141,7 @@ export class UsageAccumulator {
     call: {
       provider?: string;
       model?: string;
+      effort?: string;
       input_tokens?: number;
       output_tokens?: number;
       elapsed_ms: number;
@@ -149,6 +157,10 @@ export class UsageAccumulator {
       elapsed_ms: (prev?.elapsed_ms ?? 0) + Math.max(0, call.elapsed_ms),
     };
     if (model) next.model = model;
+    // Same requested effort on every call, or none recorded: a stage line must
+    // not name a level some of its calls did not ask for.
+    const effort = prev ? (prev.effort === call.effort ? prev.effort : undefined) : call.effort;
+    if (effort) next.effort = effort;
     const input = addOptional(prev?.input_tokens, call.input_tokens);
     const output = addOptional(prev?.output_tokens, call.output_tokens);
     if (input != null) next.input_tokens = input;
@@ -302,6 +314,7 @@ export function parseStoredUsage(raw: string): IntelligenceUsage | null {
       elapsed_ms: typeof s.elapsed_ms === "number" ? s.elapsed_ms : 0,
     };
     if (typeof s.model === "string") stage.model = s.model;
+    if (typeof s.effort === "string") stage.effort = s.effort;
     if (typeof s.input_tokens === "number") stage.input_tokens = s.input_tokens;
     if (typeof s.output_tokens === "number") stage.output_tokens = s.output_tokens;
     stages[name] = stage;

@@ -44,7 +44,9 @@ describe("listing surfaces — one inventory", () => {
     expect(pagesMeta?.sources).toEqual([".github/scripts/build_pages.py"]);
     const mcpservers = LISTING_SURFACES.find((s) => s.id === "mcpservers-org");
     expect(mcpservers?.dump).toMatch(/npx -y @facthouse\/mcp/);
-    expect(mcpservers?.dump).not.toMatch(/npm install -g/);
+    // The scrape still finds the server command; the terminal step is init.
+    expect(mcpservers?.dump).toMatch(/facthouse init/);
+    expect(mcpservers?.dump).toMatch(/installs the CLI globally/);
   });
 
   it("only Cursor Directory has a client overlay", () => {

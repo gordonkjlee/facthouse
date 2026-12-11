@@ -160,8 +160,40 @@ export interface ExtractionConfig {
 export const CLI_DEFAULT_MODEL = "haiku";
 /** Default CLI model for the integrate step. One definition. Extract stays `CLI_DEFAULT_MODEL`. */
 export const CLI_DEFAULT_INTEGRATE_MODEL = "sonnet";
+/** Values `claude -p --effort` accepts. */
+export const CLI_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type CliEffort = (typeof CLI_EFFORT_LEVELS)[number];
+/**
+ * `--effort` for extract (and classify / entities). Pinned so the user's own
+ * interactive `effortLevel` (read through `--setting-sources user`) does not
+ * decide how hard every background call thinks. Extract is high-volume,
+ * schema-shaped transcription; integrate judges it afterwards. One definition.
+ */
+export const CLI_EXTRACT_EFFORT: CliEffort = "low";
+/** `--effort` for the integrate step: reconcile, supersede, summarise. One definition. */
+export const CLI_INTEGRATE_EFFORT: CliEffort = "medium";
+/**
+ * Canonical stage names that run at `CLI_INTEGRATE_EFFORT`. Must equal
+ * `INTEGRATE_STAGE_NAMES` in `src/intelligence/stage-router.ts` (a test holds
+ * them together; importing from there would be a cycle).
+ */
+export const CLI_INTEGRATE_EFFORT_STAGES = ["reconcile", "supersede", "summarise"] as const;
+
+/** Effort for one canonical stage name (`canonicalStage` in usage.ts). */
+export function cliEffortForStage(stage: string): CliEffort {
+  return (CLI_INTEGRATE_EFFORT_STAGES as readonly string[]).includes(stage)
+    ? CLI_INTEGRATE_EFFORT
+    : CLI_EXTRACT_EFFORT;
+}
 /** Default idle silence on the CLI subprocess pipes (ms). One definition. Automatic runs. */
 export const CLI_DEFAULT_TIMEOUT_MS = 45_000;
+/**
+ * Conversations whose extract calls the CLI provider runs at once. One
+ * definition. Total tokens are the same at any value; only wall time changes.
+ * HTTP, sampling and heuristic extract stay at 1, and a billed token budget on
+ * extract forces 1 so the cap is never overshot by calls already in flight.
+ */
+export const CLI_EXTRACT_CONCURRENCY = 3;
 /** Init historic extract/integrate idle overlay. Automatic session_start stays `CLI_DEFAULT_TIMEOUT_MS`. */
 export const CLI_HISTORIC_TIMEOUT_MS = 180_000;
 /** Same Ctrl+C can fire process SIGINT and readline SIGINT. Hard-exit only after this. */

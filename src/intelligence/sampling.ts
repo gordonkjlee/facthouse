@@ -29,6 +29,7 @@ import {
   SUPERSESSION_CONTEXT_INSTRUCTION,
   buildSupersessionCandidate,
   noteSupersessionAnswer,
+  supersessionCandidates,
   supersessionPayload,
 } from "./supersession.js";
 import { ConsolidateAbortError } from "./abort.js";
@@ -341,9 +342,7 @@ export function createSamplingProvider(
     async detectSupersession(newFact, existingFacts, context) {
       if (existingFacts.length === 0) return null;
       // Filter to same-domain active candidates before sampling — cuts payload.
-      const candidates = existingFacts.filter(
-        (f) => f.domain === newFact.domain && f.status === "active" && f.is_latest,
-      );
+      const candidates = supersessionCandidates(newFact, existingFacts);
       if (candidates.length === 0) return null;
       return withFallback<SupersessionCandidate | null>(
         async () => {

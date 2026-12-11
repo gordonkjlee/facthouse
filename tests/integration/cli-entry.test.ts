@@ -96,6 +96,8 @@ describe.skipIf(!runnable)("cli entry — dispatch and usage", () => {
     // Hidden aliases are not advertised.
     expect(r.stdout).not.toMatch(/^  (pull|signal)\b/m);
     expect(r.stdout).not.toMatch(/\b(tick|flush|graduate)\b/);
+    // A D row is a "line" in human output, never an "event".
+    expect(r.stdout).not.toMatch(/\bevents?\b/i);
     expect(r.stdout).toContain(`--data defaults to ${CLI_STORE_DEFAULT_HELP}.`);
   });
 
@@ -1029,7 +1031,8 @@ describe.skipIf(!runnable)("cli entry — notify", () => {
     expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual({ delivered: false, moment: "compaction" });
     expect(r.stderr).toMatch(/No MCP server is listening/);
-    expect(r.stderr).toMatch(/facthouse consolidate/);
+    expect(r.stderr).toMatch(/To consolidate now: facthouse consolidate --data /);
+    expect(r.stderr).not.toMatch(/\bprocess\b/);
   });
 
   it("rejects a moment the server does not accept", () => {

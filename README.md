@@ -12,12 +12,16 @@ Facthouse is a local memory engine for AI tools. Most “memory” products inde
 
 ## Quick Start
 
-Needs Node 22.5 or 24+.
+Needs Node 22.5 or 24+. Your AI client starts the server itself with `npx -y @facthouse/mcp` — init prints that snippet. In a terminal, install the `facthouse` command and run init:
 
+<!-- x-release-please-start-version -->
 ```bash
-npx -y @facthouse/mcp
+npm install -g @facthouse/mcp@0.49.2
 facthouse init
 ```
+<!-- x-release-please-end -->
+
+If npm install -g fails because a command named mcp already exists, remove that leftover command and retry.
 
 `facthouse init --web` is the same setup as a browser form — it prints a 127.0.0.1 URL and does not open a browser.
 
@@ -422,7 +426,7 @@ PreCompact `notify compaction` is the useful one: when the client is about to co
 
 PreCompact `notify compaction` asks the running server to consolidate: copy the newest JSONL lines, extract, integrate. The hook returns at once; the server does the work. We do not install a turn-end Stop hook. On Windows the `--data` path is the same absolute directory you put in `FACTHOUSE_DATA` (for example `C:\\Users\\alex\\AppData\\Local\\Temp\\facthouse-try`).
 
-Frequent incremental copying interleaves conversations on the global sequence: a long chat kept open is sliced between other chats. Extract progress is per conversation, so a timeout in one chat does not discard another. Shrinking `extraction.batch_size` means more extract calls (more chances of a timeout), not a store-wide hold-all. `facthouse stats` reports unextracted events against that extract watermark. A chunk that fails in two runs in a row, while other calls in those runs succeed, is skipped so its conversation carries on; its lines are kept, `stats` and `consolidate` report it, and `facthouse consolidate --retry-quarantine` reads it again.
+Frequent incremental copying interleaves conversations on the global sequence: a long chat kept open is sliced between other chats. Extract progress is per conversation, so a timeout in one chat does not discard another. Shrinking `extraction.batch_size` means more extract calls (more chances of a timeout), not a store-wide hold-all. `facthouse stats` reports unextracted lines against that extract watermark. A chunk that fails in two runs in a row, while other calls in those runs succeed, is skipped so its conversation carries on; its lines are kept, `stats` and `consolidate` report it, and `facthouse consolidate --retry-quarantine` reads it again.
 
 If the MCP server does not start, or lists no tools, check the package version the client actually spawned. A global `facthouse` on PATH can be years behind the pin in this README. Diagnose with `facthouse stats --data <dir>` (the CLI prints whether the scheduler is listening) and by inspecting `serverInfo.version` from `initialize` plus `tools/list` over stdio. `0.2.x` answers `initialize` then throws on `tools/list`.
 

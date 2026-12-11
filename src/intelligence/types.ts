@@ -153,6 +153,18 @@ export interface SupersessionContext {
   verdicts: ReadonlyMap<string, ContextVerdict>;
   projects: ReadonlyMap<string, string | null>;
   answeredBy?: SourceQuality;
+  /**
+   * Set by a batching provider when this fact was decided by a call of its
+   * own (its batch call failed), so integrate does not ask it alone again.
+   */
+  judgedAlone?: boolean;
+}
+
+/** One new fact of a batched supersession call, with what it is judged against. */
+export interface SupersessionBatchItem {
+  newFact: ClassifiedFact;
+  existingFacts: Fact[];
+  context: SupersessionContext;
 }
 
 /** Result of reconciling a candidate against existing knowledge.
@@ -222,6 +234,26 @@ export interface IntelligenceProvider {
     context?: SupersessionContext,
   ): Promise<SupersessionCandidate | null>;
 
+  /**
+   * How many new facts one `detectSupersessionBatch` call may judge. A
+   * provider without batching omits both methods (or reports 1), and
+   * integrate makes one `detectSupersession` call per fact.
+   */
+  supersessionBatchLimit?(): number;
+
+  /**
+   * Judge several new facts in one call. Result k aims to return what
+   * `detectSupersession(items[k].newFact, items[k].existingFacts,
+   * items[k].context)` would: same list, same validation, though the prompt
+   * also shows the batch's other new facts. Integrate guarantees: items are in said
+   * order, in one domain, recorded in one project; item k's `existingFacts`
+   * is one shared list plus items 0..k-1 as would-be facts, so a later fact
+   * may replace an earlier one of the same batch.
+   */
+  detectSupersessionBatch?(
+    items: SupersessionBatchItem[],
+  ): Promise<Array<SupersessionCandidate | null>>;
+
   /** Reconcile candidate against existing knowledge: 'add' if new, 'noop' if
    *  duplicate. Supersession is a separate mechanism via detectSupersession. */
   reconcile(
@@ -255,4 +287,11 @@ export interface IntelligenceProvider {
    * and still persist the same envelope at the end of the run.
    */
   peekUsage?(): IntelligenceUsage | null;
+
+  /**
+   * How many conversations' extract calls this provider can run side by side.
+   * Absent means 1. Chunks inside one conversation always run in order (each
+   * carries the previous chunk's situation); this is across conversations.
+   */
+  readonly extractConcurrency?: number;
 }

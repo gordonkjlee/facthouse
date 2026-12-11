@@ -39,6 +39,8 @@ import type {
   ExtractedEntity,
   ExtractedFact,
   ExtractionOutcome,
+  SupersessionBatchItem,
+  SupersessionCandidate,
   SupersessionContext,
 } from "./types.js";
 import {
@@ -58,6 +60,7 @@ import {
 } from "./extract-prompt.js";
 import { lineTimeMs, saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
+import { LOG_PREFIX } from "../identity.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
   latestConversationSituation,
@@ -170,6 +173,7 @@ import {
   loadRunsForBudget,
   parseIntelligenceTokenBudget,
   verdictForProvider,
+  type ParsedTokenBudget,
   type TokenBudgetBreach,
   type TokenWindow,
 } from "./token-budget.js";
@@ -652,11 +656,14 @@ export async function consolidate(
         caller.abort,
         caller.progressTotal,
         caller.onModelChunk,
-        parsedBudget
+        // Only a cap on the provider extract bills against can stop extract.
+        // Local HTTP is not billed, and a cap on another provider (an
+        // integrate-only CLI cap beside HTTP extract) never breaches here.
+        // Absent, extract may run conversations side by side; present, it
+        // runs one at a time so calls in flight cannot overshoot the cap.
+        extractCapped(parsedBudget, resolveStageProviderType(intel, "extract"))
           ? async () => {
               const extractType = resolveStageProviderType(intel, "extract");
-              // Local HTTP is not a billed provider. Its tokens must not stop
-              // the run, including when a CLI cap is set beside it.
               if (!isBilledProvider(extractType)) return null;
               return liveBreach(extractType);
             }
@@ -1135,10 +1142,117 @@ export async function consolidate(
     // The candidate pool is the domain scan. The project each fact was
     // recorded in is evidence on the decision, not a filter on that pool.
     const conditionsByDomain = new Map<string, Map<string, string>>();
+    // A fact of this run, as later candidates see it before it is written.
+    const runFactOf = (item: (typeof toIntegrate)[number], sessionFact: SessionFact): Fact => ({
+      id: item.sessionFactId,
+      content: item.content,
+      domain: item.domain,
+      subdomain: item.subdomain,
+      confidence: item.confidence,
+      importance: item.importance,
+      source_type: "conversation",
+      source_tool: sessionFact.source_tool,
+      source_id: null,
+      status: "active",
+      superseded_by: null,
+      is_latest: true,
+      created_at: sessionFact.created_at,
+      valid_from: sessionFact.valid_from_hint ?? null,
+      valid_until: null,
+      system_retired_at: null,
+      session_id: sessionFact.session_id,
+      capture_context: sessionFact.capture_context ?? null,
+      access_count: 0,
+      source_quality: sessionFact.source_quality,
+      speaker_role: sessionFact.speaker_role,
+      speaker: sessionFact.speaker,
+      said_at: sessionFact.said_at,
+    });
+    // Batched decisions. A provider that judges several facts per call is
+    // asked for the next facts of the same domain and project, in said
+    // order. Each fact is judged against the same candidate list a
+    // one-at-a-time run would build for it (the candidates of the first,
+    // plus the batch's earlier facts); the prompt also shows the batch's
+    // other new facts. Only the call moves earlier; every decision below is
+    // still applied one fact at a time in said order. Facts of other domains
+    // are skipped over: a decision reads only its own domain's state.
+    const batchLimit = intelligence.detectSupersessionBatch
+      ? Math.max(1, Math.floor(intelligence.supersessionBatchLimit?.() ?? 1))
+      : 1;
+    const decided = new Map<
+      string,
+      {
+        result: SupersessionCandidate | null;
+        context: SupersessionContext;
+        /** Ids of the facts this one was judged against. */
+        listed: Set<string>;
+        /** Ids of the new facts of its batch. */
+        batch: Set<string>;
+      }
+    >();
+    // sessionFactId → the later facts of its batch. When a fact of a batch
+    // replaces something, those were judged against a list that still held
+    // it; their decisions are dropped and they are asked again, so each is
+    // judged against the list a one-fact-at-a-time run would build.
+    const laterInBatch = new Map<string, string[]>();
+    const decideBatch = async (
+      start: number,
+      firstShown: Fact[],
+      firstProject: string | null,
+    ): Promise<void> => {
+      const first = toIntegrate[start]!;
+      const members: Array<(typeof toIntegrate)[number]> = [];
+      for (let j = start; j < toIntegrate.length && members.length < batchLimit; j++) {
+        const next = toIntegrate[j]!;
+        if (next.domain !== first.domain) continue;
+        const nextProject = recordedProject(sessionFactMap.get(next.sessionFactId)?.session_id);
+        if (projectKey(nextProject) !== projectKey(firstProject)) break;
+        members.push(next);
+      }
+      const items: SupersessionBatchItem[] = [];
+      const earlier: Fact[] = [];
+      for (const member of members) {
+        const sessionFact = sessionFactMap.get(member.sessionFactId);
+        const memberProject = recordedProject(sessionFact?.session_id);
+        const existingFacts = [...firstShown, ...earlier];
+        const verdicts = new Map<string, ContextVerdict>();
+        const projects = new Map<string, string | null>();
+        for (const existing of existingFacts) {
+          const existingProject = recordedProject(existing.session_id);
+          verdicts.set(existing.id, projectRelation(memberProject, existingProject));
+          projects.set(existing.id, projectKey(existingProject));
+        }
+        items.push({
+          newFact: {
+            id: member.sessionFactId,
+            content: member.content,
+            domain: member.domain,
+            subdomain: member.subdomain,
+          },
+          existingFacts,
+          context: { project: projectKey(memberProject), verdicts, projects },
+        });
+        if (sessionFact) earlier.push(runFactOf(member, sessionFact));
+      }
+      const results = await intelligence.detectSupersessionBatch!(items);
+      const batch = new Set(members.map((m) => m.sessionFactId));
+      members.forEach((member, index) => {
+        decided.set(member.sessionFactId, {
+          result: results[index] ?? null,
+          context: items[index]!.context,
+          listed: new Set(items[index]!.existingFacts.map((f) => f.id)),
+          batch,
+        });
+        laterInBatch.set(
+          member.sessionFactId,
+          members.slice(index + 1).map((m) => m.sessionFactId),
+        );
+      });
+    };
     let supersedeSeen = 0;
-    for (const item of toIntegrate) {
-      // One provider call per fact once anything is comparable: a long run
-      // must still stop when asked.
+    for (const [itemIndex, item] of toIntegrate.entries()) {
+      // One provider call per fact (or per batch) once anything is
+      // comparable: a long run must still stop when asked.
       throwIfAborted(caller.abort);
       caller.onIntegrateProgress?.(supersedeSeen, toIntegrate.length, "supersede");
       supersedeSeen += 1;
@@ -1189,13 +1303,48 @@ export async function consolidate(
                 ? { ...c, content: withCondition(c.content, conditions!.get(c.id)) }
                 : c,
             );
-      const result = await intelligence.detectSupersession(candidate, shown, context);
+      let result: SupersessionCandidate | null;
+      let decidedContext = context;
+      if (batchLimit > 1) {
+        if (!decided.has(item.sessionFactId)) {
+          await decideBatch(itemIndex, shown, factProject);
+        }
+        const cached = decided.get(item.sessionFactId)!;
+        decided.delete(item.sessionFactId);
+        result = cached.result;
+        decidedContext = cached.context;
+        // Facts in one prompt can sway each other: a judge may give an old
+        // fact to the later of two facts that both replace it ("sold the
+        // Fiat", "bought a Skoda") and leave the earlier with nothing. One at
+        // a time, the earlier would have taken it. So when this fact got
+        // nothing and a later fact of its batch claims to replace a fact on
+        // this fact's list (not a new fact of the batch, and not a claim
+        // that the two coexist or that it cannot tell), this fact is asked
+        // again on its own. At most one extra call per fact, and none for a
+        // fact already decided by a call of its own. This repairs only the
+        // empty result; other ways a batch can change a decision are
+        // accepted.
+        if (!result && !cached.context.judgedAlone) {
+          const claimedLater = (laterInBatch.get(item.sessionFactId) ?? []).some((later) => {
+            const claim = decided.get(later)?.result;
+            if (!claim) return false;
+            if (claim.basis === "coexists" || claim.basis === "uncertain") return false;
+            return cached.listed.has(claim.existingFactId) && !cached.batch.has(claim.existingFactId);
+          });
+          if (claimedLater) {
+            result = await intelligence.detectSupersession(candidate, shown, context);
+            decidedContext = context;
+          }
+        }
+      } else {
+        result = await intelligence.detectSupersession(candidate, shown, context);
+      }
       // Intentional: confidence is NOT compared here. A low-confidence new fact
       // with a clear negation marker ("I no longer prefer X") can supersede a
       // high-confidence prior. The negation signal is itself strong evidence
       // of a belief update; requiring confidence parity would make it impossible
       // for tentative corrections to update stale knowledge.
-      const decidedBy = context.answeredBy ?? result?.source_quality ?? null;
+      const decidedBy = decidedContext.answeredBy ?? result?.source_quality ?? null;
       const proposedId = result?.existingFactId;
       const proposedVerdict = proposedId ? verdicts.get(proposedId) : undefined;
       if (result && proposedId) {
@@ -1231,6 +1380,11 @@ export async function consolidate(
           if (!alreadySuperseded.has(proposedId)) {
             supersessionMap.set(item.sessionFactId, proposedId);
             alreadySuperseded.add(proposedId);
+            // The rest of this fact's batch was judged with proposedId still
+            // in its list: ask again from the list as it now stands.
+            for (const later of laterInBatch.get(item.sessionFactId) ?? []) {
+              decided.delete(later);
+            }
             if (sessionFact) claimedBy.set(proposedId, sessionFact.session_id);
             pendingRelations.push({
               sessionFactId: item.sessionFactId,
@@ -1301,31 +1455,7 @@ export async function consolidate(
 
       if (sessionFact) {
         runFactIds.add(item.sessionFactId);
-        runFacts.push({
-          id: item.sessionFactId,
-          content: item.content,
-          domain: item.domain,
-          subdomain: item.subdomain,
-          confidence: item.confidence,
-          importance: item.importance,
-          source_type: "conversation",
-          source_tool: sessionFact.source_tool,
-          source_id: null,
-          status: "active",
-          superseded_by: null,
-          is_latest: true,
-          created_at: sessionFact.created_at,
-          valid_from: sessionFact.valid_from_hint ?? null,
-          valid_until: null,
-          system_retired_at: null,
-          session_id: sessionFact.session_id,
-          capture_context: sessionFact.capture_context ?? null,
-          access_count: 0,
-          source_quality: sessionFact.source_quality,
-          speaker_role: sessionFact.speaker_role,
-          speaker: sessionFact.speaker,
-          said_at: sessionFact.said_at,
-        });
+        runFacts.push(runFactOf(item, sessionFact));
       }
     }
     if (toIntegrate.length > 0) {
@@ -2239,6 +2369,14 @@ function truncateForPrompt(
   }));
 }
 
+/** A billed cap is set for the provider extract runs on. */
+function extractCapped(
+  budget: ParsedTokenBudget | null | undefined,
+  extractType: string,
+): boolean {
+  return !!budget && isBilledProvider(extractType) && budget[extractType] !== undefined;
+}
+
 function lastSeq(events: SessionEvent[]): number | null {
   if (events.length === 0) return null;
   return Math.max(...events.map((e) => e.sequence));
@@ -2262,11 +2400,13 @@ function prefixIsHonest(examined: SessionEvent[], remaining: SessionEvent[]): bo
 const chunkLinesOf = new WeakMap<ExtractedFact, SessionEvent[]>();
 
 /**
- * Add the domains these facts name to the vocabulary the run's later extract
- * calls are shown. The store's own list is read once, before the walk, and a
- * domain is only written at integrate; without this, each conversation of a
- * first import names its domains unseen by the next, and two statements of
- * one subject land under two spellings where nothing compares them.
+ * Add the domains these facts name to a vocabulary later extract calls are
+ * shown. The store's own list is read once, before the walk, and a domain is
+ * only written at integrate; without this, each conversation of a first import
+ * names its domains unseen by the next. A conversation sees the domains of the
+ * conversations already committed before it, and its own; not those of
+ * conversations still being read beside it, so on a first import those can
+ * still coin a synonym. Integrate normalises spelling only, not synonyms.
  */
 function noteRunDomains(
   vocabulary: DomainDef[],
@@ -2590,55 +2730,102 @@ async function extractFactsFromEvents(
   // Oldest conversations first, bounded by `limit` events across the run. A
   // per-conversation mark advances only through what this run examined, so a
   // truncated tail is simply the next run's work — never a claim to have read it.
+  //
+  // Conversations are planned in order (the line budget is consumed in that
+  // order), walked by a small pool, and committed in order. Chunks inside one
+  // conversation stay sequential: each carries the previous chunk's situation.
+  // A walk makes no store writes; the commit makes exactly the writes the
+  // one-at-a-time loop made, in the same order, so rows, marks and the order
+  // integrate reads are the same at any concurrency. A conversation that
+  // finishes before an earlier one waits for it, so a crash never leaves a
+  // mark past work an earlier, unfinished conversation still had to do.
   let budget = since ? Number.POSITIVE_INFINITY : (limit ?? Number.POSITIVE_INFINITY);
   const sinceMs = since?.getTime();
 
-  for (let convIndex = 0; convIndex < conversations.length; convIndex++) {
-    const conv = conversations[convIndex]!;
-    throwIfAborted(abort);
-    if (await leaseLost()) return lostExtract();
-    if (budget <= 0) break;
-    if (conv.kind === "unkeyed") {
-      await setConversationExtractThrough(db, conv, conv.minSequence);
-      advanced = true;
-      examinedLines += 1;
-      onProgress?.(examinedLines, total);
-      continue;
-    }
-
-    const ref: ConversationRef = { kind: conv.kind, id: conv.id };
-    const through = await conversationExtractThrough(db, ref);
-    const loaded = await loadConversationEventsAfter(db, ref, through, budget);
-    if (loaded.length === 0) continue;
-    const inWindow = sinceMs === undefined
-      ? loaded
-      : loaded.filter((e) => lineTimeMs(e) >= sinceMs);
-    if (sinceMs === undefined) {
-      budget -= loaded.length;
-    } else {
-      budget -= inWindow.length;
-    }
-
-    const eligible = inWindow.filter((e) =>
-      isEligibleEvent(e, eventTypes, roles, minContentLength),
-    );
-    if (eligible.length === 0) {
-      const maxLoaded = lastSeq(loaded);
-      if (maxLoaded != null) {
-        await setConversationExtractThrough(db, ref, maxLoaded);
-        advanced = true;
+  type ConversationPlan =
+    | { kind: "unkeyed"; conv: (typeof conversations)[number] }
+    | {
+        kind: "skip";
+        ref: ConversationRef;
+        maxLoaded: number | null;
+        chosen: number;
       }
-      // Wholly-old skip (inWindow empty) does not move the chosen-work counter.
-      if (inWindow.length > 0) {
-        examinedLines += inWindow.length;
-        onProgress?.(examinedLines, total);
-      }
-      continue;
-    }
+    | {
+        kind: "walk";
+        ref: ConversationRef;
+        through: number;
+        loaded: SessionEvent[];
+        inWindow: SessionEvent[];
+        eligible: SessionEvent[];
+        chunks: SessionEvent[][];
+      };
+  type ConversationWalk = {
+    thisPending: ExtractPending[];
+    /** Write thisPending and add it to `pending`. */
+    keep: boolean;
+    /** Where this conversation's mark moves; null leaves it. */
+    mark: number | null;
+    /** A clean finish: streaks the mark passed are cleared. */
+    clean: boolean;
+    degraded: boolean;
+    /** Lines chosen but not eligible, counted at commit (clean finish only). */
+    remainder: number;
+    /** The token budget cut this conversation short: the run stops after it. */
+    budgetCut: boolean;
+    lockLost: boolean;
+    /** Domains this conversation's facts named, in the order they appeared. */
+    domains: string[];
+  };
 
+  // A billed cap is a promise about tokens: calls already in flight would
+  // overshoot it, so a run under a cap takes one conversation at a time.
+  const concurrency = onTokenBudget
+    ? 1
+    : Math.max(1, Math.floor(intelligence.extractConcurrency ?? 1));
+  // How far planning may run ahead of the oldest uncommitted conversation.
+  // Finished conversations wait here for the ones before them, holding their
+  // loaded lines; a wide window keeps the pool busy behind one long
+  // conversation (measured: 4c kept 1.7× of 3, 16c kept 2.5×).
+  const windowSize = concurrency * 16;
+  // Stops every in-flight call: the caller's Ctrl+C, a lost lock, or an error
+  // in a sibling walk.
+  const stopper = new AbortController();
+  const onCallerAbort = (): void => stopper.abort();
+  if (abort?.aborted) stopper.abort();
+  else abort?.addEventListener("abort", onCallerAbort, { once: true });
+  const walkAbort = stopper.signal;
+  // Wall time each reported chunk added, so a remaining-time estimate made
+  // from these samples stays honest when calls overlap.
+  let lastChunkReport = 0;
+
+  // The domain names each committed conversation's facts used, by index.
+  const committedDomains = new Map<number, string[]>();
+
+  async function walkConversation(
+    plan: Extract<ConversationPlan, { kind: "walk" }>,
+    index: number,
+  ): Promise<ConversationWalk> {
+    const { ref, through, loaded, inWindow, eligible, chunks } = plan;
     const thisPending: ExtractPending[] = [];
-    const truncated = truncateForPrompt(eligible, maxContentLength);
-    const chunks = packEventsForExtract(truncated, batchSize, maxContentLength);
+    // The domains this walk names in its prompts: the store's, plus those
+    // named by the conversations committed so far (always earlier ones:
+    // commits are in order and this one is not committed), refreshed before
+    // each chunk, plus its own as it goes. Never a conversation still being
+    // read beside it, nor a later one. Which earlier ones have committed when
+    // a chunk starts depends on timing; that is accepted so a long
+    // conversation does not hold the others back. One at a time it is every
+    // earlier conversation whose facts were kept; a degraded conversation
+    // whose facts were not kept no longer lends its domains.
+    const walkSeen = new Set<string>();
+    const walkVocabulary = [...vocabulary];
+    let seenThrough = 0;
+    const refreshSeen = (): void => {
+      for (; seenThrough < nextCommit && seenThrough < index; seenThrough++) {
+        for (const name of committedDomains.get(seenThrough) ?? []) walkSeen.add(name);
+      }
+      noteRunDomains(walkVocabulary, [], walkSeen);
+    };
+    const ownDomains: string[] = [];
     let prior = await latestConversationSituation(db, ref.id);
     const priorSummary = await latestSessionSummary(db, ref.id);
     const dbEvidence = truncateForPrompt(
@@ -2646,8 +2833,18 @@ async function extractFactsFromEvents(
       maxContentLength,
     );
     const earlierThisRun: SessionEvent[] = [];
-    let conversationDegraded = false;
     const work = [...chunks];
+    const lost: ConversationWalk = {
+      thisPending,
+      keep: false,
+      mark: null,
+      clean: false,
+      degraded: false,
+      remainder: 0,
+      budgetCut: false,
+      lockLost: true,
+      domains: ownDomains,
+    };
     // The chunk that ended this conversation's walk, for the quarantine count.
     // Recorded at the end of the run, once the run shows the provider works.
     const noteFailure = (chunk: SessionEvent[], kind: string | undefined): void => {
@@ -2662,32 +2859,53 @@ async function extractFactsFromEvents(
         at: calls,
       });
     };
-    // True when this conversation still has chunks the cap said not to start.
-    // The mark must stay on the last finished batch, not the loaded tail.
-    let budgetCut = false;
-
-    async function noteBudgetAfterBatch(): Promise<"ok" | "cut" | "stop-after"> {
+    // A degraded call ends the walk. The batches before it are kept only when
+    // they are an honest prefix of what was loaded.
+    const degradedWalk = (chunk: SessionEvent[], kind: string | undefined): ConversationWalk => {
+      const remaining = [...chunk, ...work.flat()];
+      const examined = thisPending.flatMap((p) => p.group.events);
+      const honest = prefixIsHonest(examined, remaining);
+      noteFailure(chunk, kind);
+      if (kind === "timeout") onTimeout?.();
+      onProgress?.(examinedLines, total);
+      return {
+        thisPending,
+        keep: honest,
+        mark: honest ? lastSeq(examined) : null,
+        clean: false,
+        degraded: true,
+        remainder: 0,
+        budgetCut: false,
+        lockLost: false,
+        domains: ownDomains,
+      };
+    };
+    // After each batch: has the token budget been crossed? Mid-conversation
+    // the walk stops on the last finished batch; on the last batch the
+    // conversation finishes and the run stops before the next one.
+    const noteBudgetAfterBatch = async (): Promise<"ok" | "cut" | "stop-after"> => {
       if (!onTokenBudget) return "ok";
       const breach = await onTokenBudget();
       if (!breach) return "ok";
       tokenBreach = breach;
-      if (work.length > 0) {
-        await persistPending(db, thisPending);
-        const examined = thisPending.flatMap((p) => p.group.events);
-        const maxExamined = lastSeq(examined);
-        if (maxExamined != null) {
-          await setConversationExtractThrough(db, ref, maxExamined);
-          advanced = true;
-        }
-        pending.push(...thisPending);
-        return "cut";
-      }
-      return "stop-after";
-    }
+      return work.length > 0 ? "cut" : "stop-after";
+    };
+    const cutWalk = (): ConversationWalk => ({
+      thisPending,
+      keep: true,
+      mark: lastSeq(thisPending.flatMap((p) => p.group.events)),
+      clean: false,
+      degraded: false,
+      remainder: 0,
+      budgetCut: true,
+      lockLost: false,
+      domains: ownDomains,
+    });
 
     while (work.length > 0) {
-      throwIfAborted(abort);
-      if (await leaseLost()) return lostExtract();
+      throwIfAborted(walkAbort);
+      if (await leaseLost()) return lost;
+      refreshSeen();
       const chunk = work.shift()!;
       const evidence =
         earlierThisRun.length > 0
@@ -2702,9 +2920,9 @@ async function extractFactsFromEvents(
         referents: prior?.referents ?? [],
         segments: prior?.segments ?? [],
         relatedFacts,
-        vocabulary,
+        vocabulary: walkVocabulary,
         entityTypes,
-        abort,
+        abort: walkAbort,
       };
 
       const started = Date.now();
@@ -2715,9 +2933,9 @@ async function extractFactsFromEvents(
         relatedFacts,
         extras,
       );
-      throwIfAborted(abort);
+      throwIfAborted(walkAbort);
       if (outcome.aborted) throw new ConsolidateAbortError();
-      if (await leaseLost()) return lostExtract();
+      if (await leaseLost()) return lost;
       calls += 1;
       if (!outcome.degraded) lastCleanCall = calls;
       if (
@@ -2729,25 +2947,7 @@ async function extractFactsFromEvents(
         work.unshift(chunk.slice(0, mid), chunk.slice(mid));
         continue;
       }
-      if (outcome.degraded) {
-        const remaining = [...chunk, ...work.flat()];
-        const examined = thisPending.flatMap((p) => p.group.events);
-        if (prefixIsHonest(examined, remaining)) {
-          await persistPending(db, thisPending);
-          const maxExamined = lastSeq(examined);
-          if (maxExamined != null) {
-            await setConversationExtractThrough(db, ref, maxExamined);
-            advanced = true;
-          }
-          pending.push(...thisPending);
-        }
-        noteFailure(chunk, outcome.degradedKind);
-        conversationDegraded = true;
-        degraded = true;
-        if (outcome.degradedKind === "timeout") onTimeout?.();
-        onProgress?.(examinedLines, total);
-        break;
-      }
+      if (outcome.degraded) return degradedWalk(chunk, outcome.degradedKind);
       if (needsReread(outcome)) {
         const reminder = truncateForPrompt(
           await loadSessionWindow(
@@ -2772,9 +2972,9 @@ async function extractFactsFromEvents(
             ),
           },
         );
-        throwIfAborted(abort);
+        throwIfAborted(walkAbort);
         if (outcome.aborted) throw new ConsolidateAbortError();
-        if (await leaseLost()) return lostExtract();
+        if (await leaseLost()) return lost;
         calls += 1;
         if (!outcome.degraded) lastCleanCall = calls;
         if (
@@ -2786,25 +2986,7 @@ async function extractFactsFromEvents(
           work.unshift(chunk.slice(0, mid), chunk.slice(mid));
           continue;
         }
-        if (outcome.degraded) {
-          const remaining = [...chunk, ...work.flat()];
-          const examined = thisPending.flatMap((p) => p.group.events);
-          if (prefixIsHonest(examined, remaining)) {
-            await persistPending(db, thisPending);
-            const maxExamined = lastSeq(examined);
-            if (maxExamined != null) {
-              await setConversationExtractThrough(db, ref, maxExamined);
-              advanced = true;
-            }
-            pending.push(...thisPending);
-          }
-          noteFailure(chunk, outcome.degradedKind);
-          conversationDegraded = true;
-          degraded = true;
-          if (outcome.degradedKind === "timeout") onTimeout?.();
-          onProgress?.(examinedLines, total);
-          break;
-        }
+        if (outcome.degraded) return degradedWalk(chunk, outcome.degradedKind);
         if (needsReread(outcome)) {
           mergeChunk(thisPending, {
             group: { ref, events: [...chunk] },
@@ -2816,17 +2998,15 @@ async function extractFactsFromEvents(
           examinedLines += chunk.length;
           onProgress?.(examinedLines, total);
           const rereadBudget = await noteBudgetAfterBatch();
-          if (rereadBudget === "cut") {
-            budgetCut = true;
-            extractStopped = true;
-            break;
-          }
+          if (rereadBudget === "cut") return cutWalk();
           if (rereadBudget === "stop-after") break;
           continue;
         }
       }
 
-      onModelChunk?.(chunk.length, Date.now() - started);
+      const finished = Date.now();
+      onModelChunk?.(chunk.length, finished - Math.max(started, lastChunkReport));
+      lastChunkReport = finished;
       const firstSeq = chunk[0]?.sequence ?? through + 1;
       const built = buildSituation(
         prior,
@@ -2839,7 +3019,12 @@ async function extractFactsFromEvents(
           ? built.situation
           : null;
       if (built.situation) prior = built.situation;
-      noteRunDomains(vocabulary, outcome.facts, runDomains);
+      noteRunDomains(walkVocabulary, outcome.facts, walkSeen);
+      for (const fact of outcome.facts) {
+        if (!fact.domain_hint) continue;
+        const name = normaliseDomainName(fact.domain_hint);
+        if (!ownDomains.includes(name)) ownDomains.push(name);
+      }
       mergeChunk(thisPending, {
         group: { ref, events: [...chunk] },
         facts: outcome.facts,
@@ -2850,42 +3035,227 @@ async function extractFactsFromEvents(
       examinedLines += chunk.length;
       onProgress?.(examinedLines, total);
       const batchBudget = await noteBudgetAfterBatch();
-      if (batchBudget === "cut") {
-        budgetCut = true;
-        extractStopped = true;
-        break;
-      }
+      if (batchBudget === "cut") return cutWalk();
       if (batchBudget === "stop-after") break;
     }
 
-    if (budgetCut) break;
+    return {
+      thisPending,
+      keep: true,
+      mark: lastSeq(loaded),
+      clean: true,
+      degraded: false,
+      remainder: Math.max(0, inWindow.length - eligible.length),
+      budgetCut: false,
+      lockLost: false,
+      domains: ownDomains,
+    };
+  }
 
-    if (!conversationDegraded) {
-      if (await leaseLost()) return lostExtract();
-      await persistPending(db, thisPending);
-      const maxLoaded = lastSeq(loaded);
-      if (maxLoaded != null) {
-        await setConversationExtractThrough(db, ref, maxLoaded);
-        await clearPassedStreaks(db, ref, maxLoaded);
+  // Planning and committing share one queue: both touch the store, and
+  // planning must consume the line budget in conversation order.
+  let queue: Promise<unknown> = Promise.resolve();
+  function serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = queue.then(fn);
+    queue = run.catch(() => undefined);
+    return run;
+  }
+
+  let nextPlan = 0;
+  let nextCommit = 0;
+  let stopped = false;
+  let lockLost = false;
+  let firstError: unknown = null;
+  const finished = new Map<
+    number,
+    { plan: ConversationPlan; walk: ConversationWalk | null }
+  >();
+  let committedWaiters: Array<() => void> = [];
+  const wakeWaiters = (): void => {
+    const waiting = committedWaiters;
+    committedWaiters = [];
+    for (const wake of waiting) wake();
+  };
+
+  async function planNext(): Promise<{ index: number; plan: ConversationPlan } | null> {
+    while (nextPlan < conversations.length) {
+      if (stopped) return null;
+      throwIfAborted(abort);
+      if (await leaseLost()) {
+        lockLost = true;
+        stopped = true;
+        stopper.abort();
+        return null;
+      }
+      if (budget <= 0) return null;
+      const index = nextPlan++;
+      const conv = conversations[index]!;
+      if (conv.kind === "unkeyed") return { index, plan: { kind: "unkeyed", conv } };
+      const ref: ConversationRef = { kind: conv.kind, id: conv.id };
+      const through = await conversationExtractThrough(db, ref);
+      const loaded = await loadConversationEventsAfter(db, ref, through, budget);
+      if (loaded.length === 0) {
+        // Nothing to do here; committed as a no-op so the order holds.
+        return { index, plan: { kind: "skip", ref, maxLoaded: null, chosen: 0 } };
+      }
+      const inWindow = sinceMs === undefined
+        ? loaded
+        : loaded.filter((e) => lineTimeMs(e) >= sinceMs);
+      budget -= sinceMs === undefined ? loaded.length : inWindow.length;
+      const eligible = inWindow.filter((e) =>
+        isEligibleEvent(e, eventTypes, roles, minContentLength),
+      );
+      if (eligible.length === 0) {
+        // A wholly-old skip (inWindow empty) does not move the chosen-work counter.
+        return {
+          index,
+          plan: { kind: "skip", ref, maxLoaded: lastSeq(loaded), chosen: inWindow.length },
+        };
+      }
+      const chunks = packEventsForExtract(
+        truncateForPrompt(eligible, maxContentLength),
+        batchSize,
+        maxContentLength,
+      );
+      return {
+        index,
+        plan: { kind: "walk", ref, through, loaded, inWindow, eligible, chunks },
+      };
+    }
+    return null;
+  }
+
+  /** The writes the one-at-a-time loop made for one conversation. */
+  async function commitOne(index: number, plan: ConversationPlan, walk: ConversationWalk | null): Promise<void> {
+    if (plan.kind === "unkeyed") {
+      await setConversationExtractThrough(db, plan.conv, plan.conv.minSequence);
+      advanced = true;
+      examinedLines += 1;
+      onProgress?.(examinedLines, total);
+      return;
+    }
+    if (plan.kind === "skip") {
+      if (plan.maxLoaded != null) {
+        await setConversationExtractThrough(db, plan.ref, plan.maxLoaded);
         advanced = true;
       }
-      const chosen = inWindow;
-      const remainder = Math.max(0, chosen.length - eligible.length);
-      if (remainder > 0) {
-        examinedLines += remainder;
+      if (plan.chosen > 0) {
+        examinedLines += plan.chosen;
         onProgress?.(examinedLines, total);
       }
-      pending.push(...thisPending);
+      return;
     }
-
+    if (!walk) return;
+    committedDomains.set(index, walk.keep ? walk.domains : []);
+    if (walk.degraded) degraded = true;
+    if (walk.keep) {
+      await persistPending(db, walk.thisPending);
+      if (walk.mark != null) {
+        await setConversationExtractThrough(db, plan.ref, walk.mark);
+        if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
+        advanced = true;
+      }
+      if (walk.remainder > 0) {
+        examinedLines += walk.remainder;
+        onProgress?.(examinedLines, total);
+      }
+      pending.push(...walk.thisPending);
+    }
+    if (walk.budgetCut) {
+      extractStopped = true;
+      stopped = true;
+      return;
+    }
     // The conversation's own chunks are done. Stop before the next
     // conversation's first batch. The last conversation has nothing further
     // to skip — integrate makes its own check.
-    if (tokenBreach && convIndex < conversations.length - 1) {
+    if (tokenBreach && index < conversations.length - 1) {
       extractStopped = true;
-      break;
+      stopped = true;
+      return;
     }
     if (tokenBreach && !extractStopped) tokenBreach = null;
+  }
+
+  /** Commit every finished conversation that is next in order. */
+  async function drainInOrder(): Promise<void> {
+    while (!stopped && finished.has(nextCommit)) {
+      const done = finished.get(nextCommit)!;
+      const needsLease =
+        done.plan.kind !== "walk" || (done.walk !== null && done.walk.keep);
+      if (needsLease && (await leaseLost())) {
+        lockLost = true;
+        stopped = true;
+        stopper.abort();
+        return;
+      }
+      await commitOne(nextCommit, done.plan, done.walk);
+      finished.delete(nextCommit);
+      nextCommit += 1;
+    }
+    wakeWaiters();
+  }
+
+  async function worker(): Promise<void> {
+    try {
+      for (;;) {
+        while (!stopped && nextPlan - nextCommit >= windowSize) {
+          await new Promise<void>((resolve) => committedWaiters.push(resolve));
+        }
+        // Checked before planning, so plans can run up to c - 1 beyond the
+        // window while siblings plan; that only holds a few loaded lines.
+        const next = await serial(planNext);
+        if (!next) return;
+        const walk =
+          next.plan.kind === "walk" ? await walkConversation(next.plan, next.index) : null;
+        if (walk?.lockLost) {
+          lockLost = true;
+          stopped = true;
+          stopper.abort();
+          return;
+        }
+        finished.set(next.index, { plan: next.plan, walk });
+        await serial(drainInOrder);
+      }
+    } catch (err) {
+      // The first failure stops the siblings; theirs are its consequence.
+      if (firstError === null) firstError = err;
+      stopped = true;
+      stopper.abort();
+    } finally {
+      wakeWaiters();
+    }
+  }
+
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, conversations.length) }, () => worker()),
+    );
+    await queue;
+  } finally {
+    abort?.removeEventListener("abort", onCallerAbort);
+  }
+
+  if (lockLost) return lostExtract();
+  if (firstError !== null) {
+    if (abort?.aborted || isConsolidateAbort(firstError)) {
+      // Stopped by the user. Conversations that finished are kept, each up to
+      // its own mark; one still in flight keeps its old mark.
+      if (!(await leaseLost())) {
+        for (const index of [...finished.keys()].sort((a, b) => a - b)) {
+          const done = finished.get(index)!;
+          await commitOne(index, done.plan, done.walk);
+        }
+      }
+      if (firstError instanceof ConsolidateAbortError) throw firstError;
+      // A sibling failed before the stop arrived. The run still ends as a
+      // stop, but that failure is reported, not swallowed.
+      console.error(`${LOG_PREFIX} extract failed before the stop:`, firstError);
+      const stop = new ConsolidateAbortError();
+      (stop as Error & { cause?: unknown }).cause = firstError;
+      throw stop;
+    }
+    throw firstError;
   }
 
   if (failures.length > 0) {
