@@ -16,7 +16,9 @@ import {
   writeConfigDocument,
   honourLegacyConfigKeys,
 } from "../config.js";
-import type { ServerConfig } from "../types/config.js";
+import type { CaptureSource, ServerConfig } from "../types/config.js";
+import { resolveUserPath } from "../paths.js";
+import { resolveSources } from "../sources/resolve.js";
 import {
   INIT_PROMPTS,
   MORE_SETTING_IDS,
@@ -24,11 +26,12 @@ import {
   moreShownFromConfig,
   patchConfigDocument,
   promptLabel,
-  type MoreOverlay,
+  type InitOverlay,
   type MoreShown,
   type OverlayWrittenPath,
 } from "./init-knobs.js";
 import {
+  askCapture,
   askMoreSettings,
   defaultInitWizardDeps,
   silentInitIo,
@@ -44,6 +47,8 @@ export interface RunSettingsOpts {
   web?: boolean;
   io?: InitIo;
   probeHttp?: InitWizardDeps["probeHttp"];
+  /** Tests: the init walk's deps for "add a directory" (project list, cwd, exists). */
+  wizardDeps?: Partial<InitWizardDeps>;
   readDocument?: (dir: string) => Record<string, unknown>;
   writeDocument?: (dir: string, doc: Record<string, unknown>) => void;
   stdout?: { write(chunk: string): void };
@@ -172,9 +177,14 @@ export async function runSettings(opts: RunSettingsOpts): Promise<number> {
     if (opts.json) {
       writeLine(
         stdout,
-        JSON.stringify({ data_dir: opts.dataDir, more: moreDumpJson(shown) }, null, 2),
+        JSON.stringify(
+          { data_dir: opts.dataDir, sources: doc.sources ?? [], more: moreDumpJson(shown) },
+          null,
+          2,
+        ),
       );
     } else {
+      for (const line of sourceListLines(doc.sources)) writeLine(stdout, line);
       for (const line of moreDumpLines(shown)) writeLine(stdout, line);
       writeLine(stdout, SETTINGS_PROMPTS.needTty);
     }
@@ -183,11 +193,17 @@ export async function runSettings(opts: RunSettingsOpts): Promise<number> {
 
   const io = opts.io ?? silentInitIo();
   writeLine(stdout, SETTINGS_PROMPTS.intro(opts.dataDir));
-  const overlay: MoreOverlay = {};
-  await askMoreSettings(io, overlay, {
+  const deps: InitWizardDeps = {
     ...defaultInitWizardDeps,
+    ...opts.wizardDeps,
     probeHttp: opts.probeHttp,
-  }, { gate: false, shown });
+  };
+  const overlay: InitOverlay = {};
+  const current = currentSources(doc.sources, stderr);
+  if (current !== null) {
+    overlay.sources = await askSourcesEdit(io, deps, current);
+  }
+  await askMoreSettings(io, overlay, deps, { gate: false, shown });
 
   return writeOverlay(opts, doc, overlay, stdout, stderr, configPath);
 }
@@ -195,7 +211,7 @@ export async function runSettings(opts: RunSettingsOpts): Promise<number> {
 async function writeOverlay(
   opts: RunSettingsOpts,
   doc: Record<string, unknown>,
-  overlay: MoreOverlay,
+  overlay: InitOverlay,
   stdout: { write(chunk: string): void },
   stderr: { write(chunk: string): void },
   configPath: string,
@@ -226,4 +242,104 @@ async function writeOverlay(
     SETTINGS_PROMPTS.wrote(written as OverlayWrittenPath[], configPath),
   );
   return 0;
+}
+
+/** The stored list, or null (with the reason on stderr) when it does not parse. */
+function currentSources(
+  raw: unknown,
+  stderr: { write(chunk: string): void },
+): CaptureSource[] | null {
+  try {
+    resolveSources(raw);
+  } catch (err) {
+    writeLine(stderr, err instanceof Error ? err.message : String(err));
+    return null;
+  }
+  return Array.isArray(raw) ? (raw as CaptureSource[]).map((s) => ({ ...s })) : [];
+}
+
+function sourceListLines(raw: unknown): string[] {
+  const list = Array.isArray(raw) ? (raw as CaptureSource[]) : [];
+  if (list.length === 0) return [SETTINGS_PROMPTS.sourcesNone];
+  return [
+    SETTINGS_PROMPTS.sourcesHeader(list.length),
+    ...list.map((s, i) => SETTINGS_PROMPTS.sourceLine(i + 1, s.kind, s.home, s.cwd)),
+  ];
+}
+
+function caseless(): boolean {
+  return process.platform === "win32" || process.platform === "darwin";
+}
+
+function homeKey(source: CaptureSource): string {
+  const home = resolveUserPath(source.home).replace(/[\\/]+$/, "");
+  return `${source.kind}\0${caseless() ? home.toLowerCase() : home}`;
+}
+
+function sameSource(a: CaptureSource, b: CaptureSource): boolean {
+  if (homeKey(a) !== homeKey(b)) return false;
+  const cwd = (s: CaptureSource) => {
+    const c = (s.cwd ?? "").replace(/[\\/]+$/, "");
+    return caseless() ? c.toLowerCase() : c;
+  };
+  return cwd(a) === cwd(b);
+}
+
+/** One entry per client directory (kind + home), for the combined-stores line. */
+export function distinctHomes(list: readonly CaptureSource[]): string[] {
+  const seen = new Map<string, string>();
+  for (const source of list) {
+    const key = homeKey(source);
+    if (!seen.has(key)) seen.set(key, source.home);
+  }
+  return [...seen.values()];
+}
+
+/**
+ * The one sources question in `facthouse settings`: keep, add (init's own
+ * capture walk from the client question on), or remove one. Returns the new
+ * list; unchanged when the answer is keep.
+ */
+export async function askSourcesEdit(
+  io: InitIo,
+  deps: InitWizardDeps,
+  current: readonly CaptureSource[],
+): Promise<CaptureSource[]> {
+  let list = [...current];
+  for (;;) {
+    for (const line of sourceListLines(list)) io.write(line);
+    const raw = (await io.question(SETTINGS_PROMPTS.sourcesAsk)).trim().toLowerCase();
+    if (raw === "" || raw === "keep") return list;
+    if (raw === "add") {
+      const wasRecord = list.length === 0;
+      const added: InitOverlay = {};
+      const outcome = await askCapture(io, deps, added, { askMode: false });
+      const picked = outcome === "copy" ? added.sources ?? [] : [];
+      if (picked.length === 0) {
+        io.write(SETTINGS_PROMPTS.sourceNothingAdded);
+        continue;
+      }
+      const fresh = picked.filter((p) => !list.some((s) => sameSource(p, s)));
+      if (fresh.length === 0) {
+        io.write(SETTINGS_PROMPTS.sourceAlready);
+        continue;
+      }
+      list = [...list, ...fresh];
+      if (wasRecord) io.write(INIT_PROMPTS.mixCopyRecord);
+      const homes = distinctHomes(list);
+      if (homes.length > 1) io.write(SETTINGS_PROMPTS.sourcesCombined(homes));
+      continue;
+    }
+    const remove = /^remove\s+([0-9]+)$/.exec(raw);
+    if (remove) {
+      const index = Number.parseInt(remove[1]!, 10);
+      if (index >= 1 && index <= list.length) {
+        list = list.filter((_, i) => i !== index - 1);
+        io.write(SETTINGS_PROMPTS.sourceRemoved(index));
+        if (list.length === 0) io.write(SETTINGS_PROMPTS.sourcesNowOff);
+        continue;
+      }
+    }
+    io.write(SETTINGS_PROMPTS.sourcesAskInvalid);
+  }
 }

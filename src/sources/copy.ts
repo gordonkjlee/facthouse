@@ -133,23 +133,79 @@ export function createCopyHeartbeat(opts: CopyHeartbeatOpts): CopyHeartbeat {
  * like "nothing to copy". An empty list returns zeros and inserts nothing.
  */
 export async function copySources(db: Db, sources: unknown): Promise<CopyResult> {
-  const resolved = resolveSources(sources);
-  const result: CopyResult = {
+  const walk = await copyResolvedSources(db, resolveSources(sources));
+  return {
+    sources: walk.sources,
+    files: walk.files,
+    events_inserted: walk.events_inserted,
+    events_skipped: walk.events_skipped,
+  };
+}
+
+/** The transcript files a source's own adapter would copy. Reads no file. */
+export function discoverSourceFiles(source: ResolvedCaptureSource): string[] {
+  return adapters[source.kind].discover(source);
+}
+
+export interface CopyWalkOptions {
+  /** Keep only these files (an import's history window). */
+  fileFilter?: (filePath: string) => boolean;
+  /** After each file: files done, files to copy, that file's new lines. */
+  onFile?: (done: number, total: number, inserted: number) => void;
+  /** Checked between files. Each file is its own transaction, so a stop keeps whole files. */
+  stopped?: () => boolean;
+}
+
+export interface CopyWalkResult extends CopyResult {
+  /** Files copied before a stop (all of them when not stopped). */
+  files_done: number;
+  /** Files that had no new line. */
+  files_unchanged: number;
+  stopped: boolean;
+}
+
+/**
+ * The one copy walk: discover each source's files with its own adapter, then
+ * copy them one at a time. `copySources` (config sources) and `facthouse
+ * import` (a directory read once, never saved) both run it, so a conversation
+ * reached through both is keyed and deduplicated the same way.
+ */
+export async function copyResolvedSources(
+  db: Db,
+  resolved: readonly ResolvedCaptureSource[],
+  opts: CopyWalkOptions = {},
+): Promise<CopyWalkResult> {
+  const result: CopyWalkResult = {
     sources: resolved.length,
     files: 0,
     events_inserted: 0,
     events_skipped: 0,
+    files_done: 0,
+    files_unchanged: 0,
+    stopped: false,
   };
 
+  const work: Array<{ adapter: SourceAdapter; file: string }> = [];
   for (const source of resolved) {
     const adapter = adapters[source.kind];
-    const files = adapter.discover(source);
-    result.files += files.length;
-    for (const file of files) {
-      const fileResult = await adapter.copy(db, file);
-      result.events_inserted += fileResult.inserted;
-      result.events_skipped += fileResult.skipped;
+    for (const file of adapter.discover(source)) {
+      if (opts.fileFilter && !opts.fileFilter(file)) continue;
+      work.push({ adapter, file });
     }
+  }
+  result.files = work.length;
+
+  for (const { adapter, file } of work) {
+    if (opts.stopped?.()) {
+      result.stopped = true;
+      break;
+    }
+    const fileResult = await adapter.copy(db, file);
+    result.events_inserted += fileResult.inserted;
+    result.events_skipped += fileResult.skipped;
+    result.files_done += 1;
+    if (fileResult.inserted === 0) result.files_unchanged += 1;
+    opts.onFile?.(result.files_done, work.length, fileResult.inserted);
   }
 
   return result;

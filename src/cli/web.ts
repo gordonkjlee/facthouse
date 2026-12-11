@@ -14,6 +14,7 @@ import {
   promptLabel,
   MORE_SETTING_IDS,
   defaultHomeForKind,
+  KIND_LABEL,
   walksOnInitMore,
   type InitOverlay,
   type MoreOverlay,
@@ -261,12 +262,6 @@ function fieldWarn(field: string | undefined, want: string, message: string): st
   if (field !== want) return "";
   return `<p class="warn">${escapeHtml(message)}</p>`;
 }
-
-const KIND_LABEL: Record<CaptureSourceKind, string> = {
-  "claude-code": "Claude Code",
-  cursor: "Cursor",
-  grok: "Grok Build",
-};
 
 /** Home field after a kind change. A custom path stays; a blank or the previous default follows the new kind. */
 export function homeAfterKindChange(

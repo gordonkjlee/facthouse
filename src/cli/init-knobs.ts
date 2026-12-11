@@ -111,7 +111,8 @@ export type OverlayWrittenPath =
   | "intelligence.stages.extract.on_fail"
   | "intelligence.stages.summarise.provider"
   | "intelligence.stages.reconcile.provider"
-  | "intelligence.stages.supersede.provider";
+  | "intelligence.stages.supersede.provider"
+  | "sources";
 
 export interface MoreShown {
   cliModel: string;
@@ -388,11 +389,20 @@ export function patchConfigDocument(
     more,
     "patch",
   );
-  if (written.length === 0) return { next, written };
-  if (intel === undefined) {
-    delete next.intelligence;
-  } else {
-    next.intelligence = intel;
+  if (written.length > 0) {
+    if (intel === undefined) {
+      delete next.intelligence;
+    } else {
+      next.intelligence = intel;
+    }
+  }
+  // Settings' directory editor: replace the one key, omit-if-unchanged.
+  if (
+    overlay.sources !== undefined &&
+    JSON.stringify(overlay.sources) !== JSON.stringify(doc.sources ?? [])
+  ) {
+    next.sources = structuredClone(overlay.sources);
+    written.push("sources");
   }
   return { next, written };
 }
@@ -771,6 +781,21 @@ export const INIT_PROMPTS = {
   webSaved: "Answers received. The terminal shows what was written. Reload the MCP server for routing to change.",
 } as const;
 
+/** What a settings write changes in the running server: copying, routing, or both. */
+function settingsChangeNoun(paths: readonly OverlayWrittenPath[]): string {
+  const copying = paths.includes("sources");
+  const routing = paths.some((p) => p !== "sources");
+  if (copying && routing) return "copying and routing";
+  return copying ? "copying" : "routing";
+}
+
+/** The client names users see: init --web, settings, import. */
+export const KIND_LABEL: Record<CaptureSourceKind, string> = {
+  "claude-code": "Claude Code",
+  cursor: "Cursor",
+  grok: "Grok Build",
+};
+
 export const SETTINGS_PROMPTS = {
   intro: (dir: string) =>
     `Facthouse settings for ${dir}. Press Enter to keep the current value.`,
@@ -782,11 +807,24 @@ export const SETTINGS_PROMPTS = {
     "config.json must be a JSON object. This command will not replace it.",
   noChanges: "No changes.",
   wrote: (paths: readonly OverlayWrittenPath[], configPath: string) =>
-    `Wrote ${paths.join(", ")} in ${configPath}. Reload the MCP server for routing to change.`,
+    `Wrote ${paths.join(", ")} in ${configPath}. Reload the MCP server for ${settingsChangeNoun(paths)} to change.`,
   needTty:
     "No terminal. Re-run on a TTY to change knobs, or pass --json to print them.",
   eacces: (configPath: string) =>
     `Could not write ${configPath} (permission denied).`,
+  sourcesHeader: (n: number) => `Copy directories (${n}):`,
+  sourcesNone: "Copy is off: this store records.",
+  sourceLine: (index: number, kind: CaptureSourceKind, home: string, cwd: string | undefined) =>
+    `  ${index}. ${KIND_LABEL[kind]}  ${home}  (${cwd ? cwd : "every project"})`,
+  sourcesAsk: "Add another directory, remove one, or keep? [keep]: ",
+  sourcesAskInvalid: "Type add, remove and a number (e.g. remove 2), or press Enter to keep.",
+  sourceAlready: "That directory is already copied.",
+  sourceNothingAdded: "Nothing added.",
+  sourceRemoved: (index: number) =>
+    `Stopped copying directory ${index}. Lines already copied stay in the store.`,
+  sourcesNowOff: "No directories left: copy is now off.",
+  sourcesCombined: (homes: readonly string[]) =>
+    `Conversations from ${homes.slice(0, -1).join(", ")} and ${homes[homes.length - 1]} are combined in this store.`,
 } as const;
 
 export {

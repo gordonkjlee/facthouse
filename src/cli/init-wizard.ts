@@ -181,14 +181,21 @@ function parseTimeoutMs(raw: string): number | "empty" | "invalid" {
   return n;
 }
 
-type CaptureOutcome = "copy" | "record" | "cwd-skipped";
+export type CaptureOutcome = "copy" | "record" | "cwd-skipped";
 
-async function askCapture(
+/**
+ * Init's capture walk: copy or record, then client, home, and the project list
+ * (or the typed folder). `facthouse settings` adds a directory with the same
+ * walk from the client question on (`askMode: false`), so the two never ask
+ * different questions. Writes `overlay.sources` when copy is chosen.
+ */
+export async function askCapture(
   io: InitIo,
   deps: InitWizardDeps,
   overlay: InitOverlay,
+  opts: { askMode?: boolean } = {},
 ): Promise<CaptureOutcome> {
-  for (;;) {
+  for (; opts.askMode !== false;) {
     const choice = copyOrRecord(await io.question(INIT_PROMPTS.capture));
     if (choice === "retry") continue;
     if (choice === "record") return "record";
