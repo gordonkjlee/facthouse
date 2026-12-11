@@ -207,7 +207,7 @@ function usageText(): string {
     `  settings        Change extra knobs on an existing store (--json, --web)`,
     ``,
     `Feed`,
-    `  record          Record one session event (used by hooks; reads stdin)`,
+    `  record          Record one session line (used by hooks; reads stdin)`,
     `  notify <moment> Tell the running MCP server a moment happened`,
     `                  (${NOTIFIABLE_MOMENTS.join(", ")})`,
     ``,
@@ -223,7 +223,7 @@ function usageText(): string {
     `  inspect         Sample D / I / K and write a local HTML graph`,
     ``,
     `Housekeeping`,
-    `  prune           Reclaim raw events nothing can reach (dry run by default)`,
+    `  prune           Reclaim raw lines nothing can reach (dry run by default)`,
     ``,
     `--data defaults to ${CLI_STORE_DEFAULT_HELP}.`,
   ].join("\n");
@@ -1121,7 +1121,7 @@ async function notifyMoment(
   if (!delivered) {
     console.error(
       `[facthouse] No MCP server is listening for this store, so there is nothing ` +
-        `to notify. Run ${storeCommand("consolidate", dataDir)} to process pending lines now.`,
+        `to notify. To consolidate now: ${storeCommand("consolidate", dataDir)}`,
     );
   }
   console.log(JSON.stringify({ delivered, moment }));
