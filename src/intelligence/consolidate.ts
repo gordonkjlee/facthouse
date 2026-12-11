@@ -2564,55 +2564,73 @@ async function extractFactsFromEvents(
   // Oldest conversations first, bounded by `limit` events across the run. A
   // per-conversation mark advances only through what this run examined, so a
   // truncated tail is simply the next run's work — never a claim to have read it.
+  //
+  // Conversations are planned in order (the line budget is consumed in that
+  // order), walked by a small pool, and committed in order. Chunks inside one
+  // conversation stay sequential: each carries the previous chunk's situation.
+  // A walk makes no store writes; the commit makes exactly the writes the
+  // one-at-a-time loop made, in the same order, so rows, marks and the order
+  // integrate reads are the same at any concurrency. A conversation that
+  // finishes before an earlier one waits for it, so a crash never leaves a
+  // mark past work an earlier, unfinished conversation still had to do.
   let budget = since ? Number.POSITIVE_INFINITY : (limit ?? Number.POSITIVE_INFINITY);
   const sinceMs = since?.getTime();
 
-  for (let convIndex = 0; convIndex < conversations.length; convIndex++) {
-    const conv = conversations[convIndex]!;
-    throwIfAborted(abort);
-    if (await leaseLost()) return lostExtract();
-    if (budget <= 0) break;
-    if (conv.kind === "unkeyed") {
-      await setConversationExtractThrough(db, conv, conv.minSequence);
-      advanced = true;
-      examinedLines += 1;
-      onProgress?.(examinedLines, total);
-      continue;
-    }
-
-    const ref: ConversationRef = { kind: conv.kind, id: conv.id };
-    const through = await conversationExtractThrough(db, ref);
-    const loaded = await loadConversationEventsAfter(db, ref, through, budget);
-    if (loaded.length === 0) continue;
-    const inWindow = sinceMs === undefined
-      ? loaded
-      : loaded.filter((e) => lineTimeMs(e) >= sinceMs);
-    if (sinceMs === undefined) {
-      budget -= loaded.length;
-    } else {
-      budget -= inWindow.length;
-    }
-
-    const eligible = inWindow.filter((e) =>
-      isEligibleEvent(e, eventTypes, roles, minContentLength),
-    );
-    if (eligible.length === 0) {
-      const maxLoaded = lastSeq(loaded);
-      if (maxLoaded != null) {
-        await setConversationExtractThrough(db, ref, maxLoaded);
-        advanced = true;
+  type ConversationPlan =
+    | { kind: "unkeyed"; conv: (typeof conversations)[number] }
+    | {
+        kind: "skip";
+        ref: ConversationRef;
+        maxLoaded: number | null;
+        chosen: number;
       }
-      // Wholly-old skip (inWindow empty) does not move the chosen-work counter.
-      if (inWindow.length > 0) {
-        examinedLines += inWindow.length;
-        onProgress?.(examinedLines, total);
-      }
-      continue;
-    }
+    | {
+        kind: "walk";
+        ref: ConversationRef;
+        through: number;
+        loaded: SessionEvent[];
+        inWindow: SessionEvent[];
+        eligible: SessionEvent[];
+        chunks: SessionEvent[][];
+      };
+  type ConversationWalk = {
+    thisPending: ExtractPending[];
+    /** Write thisPending and add it to `pending`. */
+    keep: boolean;
+    /** Where this conversation's mark moves; null leaves it. */
+    mark: number | null;
+    /** A clean finish: streaks the mark passed are cleared. */
+    clean: boolean;
+    degraded: boolean;
+    /** Lines chosen but not eligible, counted at commit (clean finish only). */
+    remainder: number;
+    /** The token budget cut this conversation short: the run stops after it. */
+    budgetCut: boolean;
+    lockLost: boolean;
+  };
 
+  // A billed cap is a promise about tokens: calls already in flight would
+  // overshoot it, so a run under a cap takes one conversation at a time.
+  const concurrency = onTokenBudget
+    ? 1
+    : Math.max(1, Math.floor(intelligence.extractConcurrency ?? 1));
+  const windowSize = concurrency * 4;
+  // Stops every in-flight call: the caller's Ctrl+C, a lost lock, or an error
+  // in a sibling walk.
+  const stopper = new AbortController();
+  const onCallerAbort = (): void => stopper.abort();
+  if (abort?.aborted) stopper.abort();
+  else abort?.addEventListener("abort", onCallerAbort, { once: true });
+  const walkAbort = stopper.signal;
+  // Wall time each reported chunk added, so a remaining-time estimate made
+  // from these samples stays honest when calls overlap.
+  let lastChunkReport = 0;
+
+  async function walkConversation(
+    plan: Extract<ConversationPlan, { kind: "walk" }>,
+  ): Promise<ConversationWalk> {
+    const { ref, through, loaded, inWindow, eligible, chunks } = plan;
     const thisPending: ExtractPending[] = [];
-    const truncated = truncateForPrompt(eligible, maxContentLength);
-    const chunks = packEventsForExtract(truncated, batchSize, maxContentLength);
     let prior = await latestConversationSituation(db, ref.id);
     const priorSummary = await latestSessionSummary(db, ref.id);
     const dbEvidence = truncateForPrompt(
@@ -2620,8 +2638,17 @@ async function extractFactsFromEvents(
       maxContentLength,
     );
     const earlierThisRun: SessionEvent[] = [];
-    let conversationDegraded = false;
     const work = [...chunks];
+    const lost: ConversationWalk = {
+      thisPending,
+      keep: false,
+      mark: null,
+      clean: false,
+      degraded: false,
+      remainder: 0,
+      budgetCut: false,
+      lockLost: true,
+    };
     // The chunk that ended this conversation's walk, for the quarantine count.
     // Recorded at the end of the run, once the run shows the provider works.
     const noteFailure = (chunk: SessionEvent[], kind: string | undefined): void => {
@@ -2636,32 +2663,50 @@ async function extractFactsFromEvents(
         at: calls,
       });
     };
-    // True when this conversation still has chunks the cap said not to start.
-    // The mark must stay on the last finished batch, not the loaded tail.
-    let budgetCut = false;
-
-    async function noteBudgetAfterBatch(): Promise<"ok" | "cut" | "stop-after"> {
+    // A degraded call ends the walk. The batches before it are kept only when
+    // they are an honest prefix of what was loaded.
+    const degradedWalk = (chunk: SessionEvent[], kind: string | undefined): ConversationWalk => {
+      const remaining = [...chunk, ...work.flat()];
+      const examined = thisPending.flatMap((p) => p.group.events);
+      const honest = prefixIsHonest(examined, remaining);
+      noteFailure(chunk, kind);
+      if (kind === "timeout") onTimeout?.();
+      onProgress?.(examinedLines, total);
+      return {
+        thisPending,
+        keep: honest,
+        mark: honest ? lastSeq(examined) : null,
+        clean: false,
+        degraded: true,
+        remainder: 0,
+        budgetCut: false,
+        lockLost: false,
+      };
+    };
+    // After each batch: has the token budget been crossed? Mid-conversation
+    // the walk stops on the last finished batch; on the last batch the
+    // conversation finishes and the run stops before the next one.
+    const noteBudgetAfterBatch = async (): Promise<"ok" | "cut" | "stop-after"> => {
       if (!onTokenBudget) return "ok";
       const breach = await onTokenBudget();
       if (!breach) return "ok";
       tokenBreach = breach;
-      if (work.length > 0) {
-        await persistPending(db, thisPending);
-        const examined = thisPending.flatMap((p) => p.group.events);
-        const maxExamined = lastSeq(examined);
-        if (maxExamined != null) {
-          await setConversationExtractThrough(db, ref, maxExamined);
-          advanced = true;
-        }
-        pending.push(...thisPending);
-        return "cut";
-      }
-      return "stop-after";
-    }
+      return work.length > 0 ? "cut" : "stop-after";
+    };
+    const cutWalk = (): ConversationWalk => ({
+      thisPending,
+      keep: true,
+      mark: lastSeq(thisPending.flatMap((p) => p.group.events)),
+      clean: false,
+      degraded: false,
+      remainder: 0,
+      budgetCut: true,
+      lockLost: false,
+    });
 
     while (work.length > 0) {
-      throwIfAborted(abort);
-      if (await leaseLost()) return lostExtract();
+      throwIfAborted(walkAbort);
+      if (await leaseLost()) return lost;
       const chunk = work.shift()!;
       const evidence =
         earlierThisRun.length > 0
@@ -2678,7 +2723,7 @@ async function extractFactsFromEvents(
         relatedFacts,
         vocabulary,
         entityTypes,
-        abort,
+        abort: walkAbort,
       };
 
       const started = Date.now();
@@ -2689,9 +2734,9 @@ async function extractFactsFromEvents(
         relatedFacts,
         extras,
       );
-      throwIfAborted(abort);
+      throwIfAborted(walkAbort);
       if (outcome.aborted) throw new ConsolidateAbortError();
-      if (await leaseLost()) return lostExtract();
+      if (await leaseLost()) return lost;
       calls += 1;
       if (!outcome.degraded) lastCleanCall = calls;
       if (
@@ -2703,25 +2748,7 @@ async function extractFactsFromEvents(
         work.unshift(chunk.slice(0, mid), chunk.slice(mid));
         continue;
       }
-      if (outcome.degraded) {
-        const remaining = [...chunk, ...work.flat()];
-        const examined = thisPending.flatMap((p) => p.group.events);
-        if (prefixIsHonest(examined, remaining)) {
-          await persistPending(db, thisPending);
-          const maxExamined = lastSeq(examined);
-          if (maxExamined != null) {
-            await setConversationExtractThrough(db, ref, maxExamined);
-            advanced = true;
-          }
-          pending.push(...thisPending);
-        }
-        noteFailure(chunk, outcome.degradedKind);
-        conversationDegraded = true;
-        degraded = true;
-        if (outcome.degradedKind === "timeout") onTimeout?.();
-        onProgress?.(examinedLines, total);
-        break;
-      }
+      if (outcome.degraded) return degradedWalk(chunk, outcome.degradedKind);
       if (needsReread(outcome)) {
         const reminder = truncateForPrompt(
           await loadSessionWindow(
@@ -2746,9 +2773,9 @@ async function extractFactsFromEvents(
             ),
           },
         );
-        throwIfAborted(abort);
+        throwIfAborted(walkAbort);
         if (outcome.aborted) throw new ConsolidateAbortError();
-        if (await leaseLost()) return lostExtract();
+        if (await leaseLost()) return lost;
         calls += 1;
         if (!outcome.degraded) lastCleanCall = calls;
         if (
@@ -2760,25 +2787,7 @@ async function extractFactsFromEvents(
           work.unshift(chunk.slice(0, mid), chunk.slice(mid));
           continue;
         }
-        if (outcome.degraded) {
-          const remaining = [...chunk, ...work.flat()];
-          const examined = thisPending.flatMap((p) => p.group.events);
-          if (prefixIsHonest(examined, remaining)) {
-            await persistPending(db, thisPending);
-            const maxExamined = lastSeq(examined);
-            if (maxExamined != null) {
-              await setConversationExtractThrough(db, ref, maxExamined);
-              advanced = true;
-            }
-            pending.push(...thisPending);
-          }
-          noteFailure(chunk, outcome.degradedKind);
-          conversationDegraded = true;
-          degraded = true;
-          if (outcome.degradedKind === "timeout") onTimeout?.();
-          onProgress?.(examinedLines, total);
-          break;
-        }
+        if (outcome.degraded) return degradedWalk(chunk, outcome.degradedKind);
         if (needsReread(outcome)) {
           mergeChunk(thisPending, {
             group: { ref, events: [...chunk] },
@@ -2790,17 +2799,15 @@ async function extractFactsFromEvents(
           examinedLines += chunk.length;
           onProgress?.(examinedLines, total);
           const rereadBudget = await noteBudgetAfterBatch();
-          if (rereadBudget === "cut") {
-            budgetCut = true;
-            extractStopped = true;
-            break;
-          }
+          if (rereadBudget === "cut") return cutWalk();
           if (rereadBudget === "stop-after") break;
           continue;
         }
       }
 
-      onModelChunk?.(chunk.length, Date.now() - started);
+      const finished = Date.now();
+      onModelChunk?.(chunk.length, finished - Math.max(started, lastChunkReport));
+      lastChunkReport = finished;
       const firstSeq = chunk[0]?.sequence ?? through + 1;
       const built = buildSituation(
         prior,
@@ -2824,42 +2831,219 @@ async function extractFactsFromEvents(
       examinedLines += chunk.length;
       onProgress?.(examinedLines, total);
       const batchBudget = await noteBudgetAfterBatch();
-      if (batchBudget === "cut") {
-        budgetCut = true;
-        extractStopped = true;
-        break;
-      }
+      if (batchBudget === "cut") return cutWalk();
       if (batchBudget === "stop-after") break;
     }
 
-    if (budgetCut) break;
+    return {
+      thisPending,
+      keep: true,
+      mark: lastSeq(loaded),
+      clean: true,
+      degraded: false,
+      remainder: Math.max(0, inWindow.length - eligible.length),
+      budgetCut: false,
+      lockLost: false,
+    };
+  }
 
-    if (!conversationDegraded) {
-      if (await leaseLost()) return lostExtract();
-      await persistPending(db, thisPending);
-      const maxLoaded = lastSeq(loaded);
-      if (maxLoaded != null) {
-        await setConversationExtractThrough(db, ref, maxLoaded);
-        await clearPassedStreaks(db, ref, maxLoaded);
+  // Planning and committing share one queue: both touch the store, and
+  // planning must consume the line budget in conversation order.
+  let queue: Promise<unknown> = Promise.resolve();
+  function serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = queue.then(fn);
+    queue = run.catch(() => undefined);
+    return run;
+  }
+
+  let nextPlan = 0;
+  let nextCommit = 0;
+  let stopped = false;
+  let lockLost = false;
+  let firstError: unknown = null;
+  const finished = new Map<
+    number,
+    { plan: ConversationPlan; walk: ConversationWalk | null }
+  >();
+  let committedWaiters: Array<() => void> = [];
+  const wakeWaiters = (): void => {
+    const waiting = committedWaiters;
+    committedWaiters = [];
+    for (const wake of waiting) wake();
+  };
+
+  async function planNext(): Promise<{ index: number; plan: ConversationPlan } | null> {
+    while (nextPlan < conversations.length) {
+      if (stopped) return null;
+      throwIfAborted(abort);
+      if (await leaseLost()) {
+        lockLost = true;
+        stopped = true;
+        stopper.abort();
+        return null;
+      }
+      if (budget <= 0) return null;
+      const index = nextPlan++;
+      const conv = conversations[index]!;
+      if (conv.kind === "unkeyed") return { index, plan: { kind: "unkeyed", conv } };
+      const ref: ConversationRef = { kind: conv.kind, id: conv.id };
+      const through = await conversationExtractThrough(db, ref);
+      const loaded = await loadConversationEventsAfter(db, ref, through, budget);
+      if (loaded.length === 0) {
+        // Nothing to do here; committed as a no-op so the order holds.
+        return { index, plan: { kind: "skip", ref, maxLoaded: null, chosen: 0 } };
+      }
+      const inWindow = sinceMs === undefined
+        ? loaded
+        : loaded.filter((e) => lineTimeMs(e) >= sinceMs);
+      budget -= sinceMs === undefined ? loaded.length : inWindow.length;
+      const eligible = inWindow.filter((e) =>
+        isEligibleEvent(e, eventTypes, roles, minContentLength),
+      );
+      if (eligible.length === 0) {
+        // A wholly-old skip (inWindow empty) does not move the chosen-work counter.
+        return {
+          index,
+          plan: { kind: "skip", ref, maxLoaded: lastSeq(loaded), chosen: inWindow.length },
+        };
+      }
+      const chunks = packEventsForExtract(
+        truncateForPrompt(eligible, maxContentLength),
+        batchSize,
+        maxContentLength,
+      );
+      return {
+        index,
+        plan: { kind: "walk", ref, through, loaded, inWindow, eligible, chunks },
+      };
+    }
+    return null;
+  }
+
+  /** The writes the one-at-a-time loop made for one conversation. */
+  async function commitOne(index: number, plan: ConversationPlan, walk: ConversationWalk | null): Promise<void> {
+    if (plan.kind === "unkeyed") {
+      await setConversationExtractThrough(db, plan.conv, plan.conv.minSequence);
+      advanced = true;
+      examinedLines += 1;
+      onProgress?.(examinedLines, total);
+      return;
+    }
+    if (plan.kind === "skip") {
+      if (plan.maxLoaded != null) {
+        await setConversationExtractThrough(db, plan.ref, plan.maxLoaded);
         advanced = true;
       }
-      const chosen = inWindow;
-      const remainder = Math.max(0, chosen.length - eligible.length);
-      if (remainder > 0) {
-        examinedLines += remainder;
+      if (plan.chosen > 0) {
+        examinedLines += plan.chosen;
         onProgress?.(examinedLines, total);
       }
-      pending.push(...thisPending);
+      return;
     }
-
+    if (!walk) return;
+    if (walk.degraded) degraded = true;
+    if (walk.keep) {
+      await persistPending(db, walk.thisPending);
+      if (walk.mark != null) {
+        await setConversationExtractThrough(db, plan.ref, walk.mark);
+        if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
+        advanced = true;
+      }
+      if (walk.remainder > 0) {
+        examinedLines += walk.remainder;
+        onProgress?.(examinedLines, total);
+      }
+      pending.push(...walk.thisPending);
+    }
+    if (walk.budgetCut) {
+      extractStopped = true;
+      stopped = true;
+      return;
+    }
     // The conversation's own chunks are done. Stop before the next
     // conversation's first batch. The last conversation has nothing further
     // to skip — integrate makes its own check.
-    if (tokenBreach && convIndex < conversations.length - 1) {
+    if (tokenBreach && index < conversations.length - 1) {
       extractStopped = true;
-      break;
+      stopped = true;
+      return;
     }
     if (tokenBreach && !extractStopped) tokenBreach = null;
+  }
+
+  /** Commit every finished conversation that is next in order. */
+  async function drainInOrder(): Promise<void> {
+    while (!stopped && finished.has(nextCommit)) {
+      const done = finished.get(nextCommit)!;
+      const needsLease =
+        done.plan.kind !== "walk" || (done.walk !== null && done.walk.keep);
+      if (needsLease && (await leaseLost())) {
+        lockLost = true;
+        stopped = true;
+        stopper.abort();
+        return;
+      }
+      await commitOne(nextCommit, done.plan, done.walk);
+      finished.delete(nextCommit);
+      nextCommit += 1;
+    }
+    wakeWaiters();
+  }
+
+  async function worker(): Promise<void> {
+    try {
+      for (;;) {
+        while (!stopped && nextPlan - nextCommit >= windowSize) {
+          await new Promise<void>((resolve) => committedWaiters.push(resolve));
+        }
+        const next = await serial(planNext);
+        if (!next) return;
+        const walk =
+          next.plan.kind === "walk" ? await walkConversation(next.plan) : null;
+        if (walk?.lockLost) {
+          lockLost = true;
+          stopped = true;
+          stopper.abort();
+          return;
+        }
+        finished.set(next.index, { plan: next.plan, walk });
+        await serial(drainInOrder);
+      }
+    } catch (err) {
+      // The first failure stops the siblings; theirs are its consequence.
+      if (firstError === null) firstError = err;
+      stopped = true;
+      stopper.abort();
+    } finally {
+      wakeWaiters();
+    }
+  }
+
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, conversations.length) }, () => worker()),
+    );
+    await queue;
+  } finally {
+    abort?.removeEventListener("abort", onCallerAbort);
+  }
+
+  if (lockLost) return lostExtract();
+  if (firstError !== null) {
+    if (abort?.aborted || isConsolidateAbort(firstError)) {
+      // Stopped by the user. Conversations that finished are kept, each up to
+      // its own mark; one still in flight keeps its old mark.
+      if (!(await leaseLost())) {
+        for (const index of [...finished.keys()].sort((a, b) => a - b)) {
+          const done = finished.get(index)!;
+          await commitOne(index, done.plan, done.walk);
+        }
+      }
+      throw firstError instanceof ConsolidateAbortError
+        ? firstError
+        : new ConsolidateAbortError();
+    }
+    throw firstError;
   }
 
   if (failures.length > 0) {

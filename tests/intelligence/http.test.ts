@@ -631,3 +631,26 @@ describe("http detectSupersession", () => {
     expect(prompt).toContain("c-dev-home");
   });
 });
+
+describe("extract concurrency through the stage router", () => {
+  it("runs HTTP extract one conversation at a time", () => {
+    const provider = createIntelligenceProvider(
+      { ...base, http: { model: "qwen2.5:7b" } },
+      { fetch: jsonFetcher({ facts: [] }) },
+    );
+    expect(provider.extractConcurrency).toBe(1);
+  });
+
+  it("reports the CLI's concurrency when extract stays on the CLI", () => {
+    const provider = createIntelligenceProvider(
+      {
+        ...base,
+        provider: "cli",
+        http: { model: "qwen2.5:7b" },
+        stages: { extract: { provider: "cli" } },
+      },
+      { fetch: jsonFetcher({ facts: [] }) },
+    );
+    expect(provider.extractConcurrency).toBe(3);
+  });
+});

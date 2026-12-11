@@ -255,4 +255,11 @@ export interface IntelligenceProvider {
    * and still persist the same envelope at the end of the run.
    */
   peekUsage?(): IntelligenceUsage | null;
+
+  /**
+   * How many conversations' extract calls this provider can run side by side.
+   * Absent means 1. Chunks inside one conversation always run in order (each
+   * carries the previous chunk's situation); this is across conversations.
+   */
+  readonly extractConcurrency?: number;
 }

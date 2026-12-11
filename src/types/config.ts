@@ -162,6 +162,13 @@ export const CLI_DEFAULT_MODEL = "haiku";
 export const CLI_DEFAULT_INTEGRATE_MODEL = "sonnet";
 /** Default idle silence on the CLI subprocess pipes (ms). One definition. Automatic runs. */
 export const CLI_DEFAULT_TIMEOUT_MS = 45_000;
+/**
+ * Conversations whose extract calls the CLI provider runs at once. One
+ * definition. Total tokens are the same at any value; only wall time changes.
+ * HTTP, sampling and heuristic extract stay at 1, and a billed token budget on
+ * extract forces 1 so the cap is never overshot by calls already in flight.
+ */
+export const CLI_EXTRACT_CONCURRENCY = 3;
 /** Init historic extract/integrate idle overlay. Automatic session_start stays `CLI_DEFAULT_TIMEOUT_MS`. */
 export const CLI_HISTORIC_TIMEOUT_MS = 180_000;
 /** TTY “still working” while a consolidate phase is silent. Not the lock heartbeat. */

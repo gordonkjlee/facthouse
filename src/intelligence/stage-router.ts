@@ -262,6 +262,14 @@ export function createStageRouter(
   };
 
   const self: IntelligenceProvider = {
+    // The extract stage's provider decides. Only the CLI runs conversations
+    // side by side; HTTP stays at 1 (a local server queues requests while
+    // their timeout clocks run), and a fallback retry is one call at a time.
+    get extractConcurrency(): number {
+      return resolveStageProviderType(config, "extract", env) === "cli"
+        ? (cliFor(config.cli?.model).extractConcurrency ?? 1)
+        : 1;
+    },
     async extractFactsFromEvents(...args) {
       const type = resolveStageProviderType(config, "extract", env);
       let out;
