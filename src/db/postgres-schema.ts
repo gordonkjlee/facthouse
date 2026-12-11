@@ -12,6 +12,7 @@ import { clearLegacyCaptureDefault, recomputeAllConfidence } from "../intelligen
 import { backfillSaidAt } from "../intelligence/said-at-backfill.js";
 import type { Db } from "./connection.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
+import { placeWatermarks } from "./watermarks.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
 
 export async function postgresSchemaVersion(db: Db): Promise<number> {
@@ -83,6 +84,19 @@ export async function applyPostgresSchema(db: Db): Promise<void> {
     // Existing facts are given a said time once, where the store can tell.
     await backfillSaidAt(db);
   }
+  if (version > 0 && version < 34) {
+    // Copy progress by conversation: name each existing row from its path.
+    await db.exec(`
+      ALTER TABLE source_watermarks ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT '';
+      ALTER TABLE source_watermarks ADD COLUMN IF NOT EXISTS conversation_key TEXT NOT NULL DEFAULT '';
+    `);
+    await placeWatermarks(db);
+  }
+  // After the columns exist on an old store; the table DDL above cannot carry it.
+  await db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_source_watermarks_conversation
+      ON source_watermarks(source_kind, conversation_key);
+  `);
   await db
     .prepare(`INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)`)
     .run(SCHEMA_VERSION);
@@ -382,7 +396,13 @@ CREATE TABLE IF NOT EXISTS source_watermarks (
   byte_offset INTEGER NOT NULL,
   line_number INTEGER NOT NULL,
   fingerprint TEXT NOT NULL,
-  updated_at TIMESTAMPTZ NOT NULL
+  updated_at TIMESTAMPTZ NOT NULL,
+  source_kind TEXT NOT NULL DEFAULT '',
+  conversation_key TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS source_line_ids (
+  id BIGINT PRIMARY KEY
 );
 
 CREATE TABLE IF NOT EXISTS extract_watermarks (
