@@ -463,7 +463,7 @@ describe.skipIf(!required || unavailable !== null)(
         expect(before.status).toBe(0);
         expect(hitsNeedle(JSON.parse(before.stdout), "bookings")).toBe(false);
 
-        const consolidated = run(["consolidate", "--data", dir], {
+        const consolidated = run(["consolidate", "--json", "--data", dir], {
           timeout: 180_000,
         });
         expect(consolidated.status).toBe(0);
@@ -496,7 +496,7 @@ describe.skipIf(!required || unavailable !== null)(
         plantCursor(home, "sess-coding-eph", EPH_FILE);
 
         expect(run(["consolidate", "--copy", "--json", "--data", dir]).status).toBe(0);
-        const consolidated = run(["consolidate", "--data", dir], {
+        const consolidated = run(["consolidate", "--json", "--data", dir], {
           timeout: 180_000,
         });
         expect(consolidated.status).toBe(0);

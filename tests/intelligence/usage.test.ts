@@ -92,6 +92,21 @@ describe("UsageAccumulator", () => {
     expect(snap.stages.classify).not.toHaveProperty("input_tokens");
   });
 
+  it("keeps a stage's effort only while every call ran at it", () => {
+    const acc = new UsageAccumulator({ provider: "cli", model: "haiku" });
+    acc.record("stage-1-extract", { elapsed_ms: 1, effort: "low" });
+    acc.record("stage-1-extract", { elapsed_ms: 1, effort: "low" });
+    acc.record("stage-3-supersede", { elapsed_ms: 1, effort: "medium" });
+    acc.record("stage-3-supersede", { elapsed_ms: 1 });
+    acc.record("stage-4-summarise", { elapsed_ms: 1 });
+    acc.record("stage-4-summarise", { elapsed_ms: 1, effort: "medium" });
+    const snap = acc.snapshot();
+    expect(snap.stages.extract.effort).toBe("low");
+    // One call without the flag: the stage must not claim medium for both.
+    expect(snap.stages.supersede).not.toHaveProperty("effort");
+    expect(snap.stages.summarise).not.toHaveProperty("effort");
+  });
+
   it("take() drains so a later run does not inherit the previous bill", () => {
     const acc = new UsageAccumulator({ provider: "cli", model: "haiku" });
     acc.record("extract", { input_tokens: 1, elapsed_ms: 1 });
@@ -184,5 +199,20 @@ describe("parseStoredUsage", () => {
   it("rejects malformed blobs rather than inventing zeros", () => {
     expect(parseStoredUsage("not-json")).toBeNull();
     expect(parseStoredUsage("{}")).toBeNull();
+  });
+
+  it("reads a stage's effort back, and leaves it absent on older rows", () => {
+    const parsed = parseStoredUsage(
+      JSON.stringify({
+        calls: 2,
+        elapsed_ms: 3,
+        stages: {
+          extract: { provider: "cli", model: "haiku", effort: "low", calls: 1, elapsed_ms: 1 },
+          supersede: { provider: "cli", model: "sonnet", calls: 1, elapsed_ms: 2 },
+        },
+      }),
+    );
+    expect(parsed!.stages.extract.effort).toBe("low");
+    expect(parsed!.stages.supersede).not.toHaveProperty("effort");
   });
 });

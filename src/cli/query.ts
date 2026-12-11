@@ -480,7 +480,9 @@ function formatSpendLine(
 function formatRecentRun(run: IntelligenceRunSummary): string {
   const stageBits = Object.entries(run.stages).map(([name, stage]) => {
     const who = stage.model ? `${stage.provider}/${stage.model}` : stage.provider;
-    return `${name}×${stage.calls} (${who})`;
+    // Requested, not measured: a model may round or ignore it.
+    const effort = stage.effort ? `, ${stage.effort} effort requested` : "";
+    return `${name}×${stage.calls} (${who}${effort})`;
   });
   const tokens =
     run.input_tokens != null || run.output_tokens != null
