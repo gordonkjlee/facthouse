@@ -573,6 +573,34 @@ describe("formatStats", () => {
     expect(out).toContain("extract×2 (cli/haiku)");
   });
 
+  it("names the effort a recent stage ran at", () => {
+    const out = formatStats(
+      stats({
+        facts: { active_latest: 1, total: 1 },
+        intelligence: {
+          last_24h: { calls: 2, elapsed_ms: 3, by_stage: {}, by_provider: {} },
+          all_time: { calls: 2, elapsed_ms: 3, by_stage: {}, by_provider: {} },
+          recent: [
+            {
+              id: "r1",
+              kind: "consolidate",
+              created_at: "2026-08-28T12:00:00.000Z",
+              consolidation_id: "c1",
+              calls: 2,
+              elapsed_ms: 3,
+              stages: {
+                extract: { provider: "cli", model: "haiku", effort: "low", calls: 1, elapsed_ms: 1 },
+                supersede: { provider: "cli", model: "sonnet", calls: 1, elapsed_ms: 2 },
+              },
+            },
+          ],
+        },
+      }),
+    );
+    expect(out).toContain("extract×1 (cli/haiku, low effort)");
+    expect(out).toContain("supersede×1 (cli/sonnet)");
+  });
+
   it("prints how to set a token budget when none is configured", () => {
     const out = formatStats(stats({ facts: { active_latest: 4, total: 4 } }));
     expect(out).toContain("Token budget");

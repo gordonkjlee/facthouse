@@ -232,8 +232,9 @@ describe("createCliProvider — extractFactsFromEvents", () => {
     const idx = lastSpawnArgs!.args.indexOf("--setting-sources");
     expect(lastSpawnArgs!.args[idx + 1]).toBe("user");
     expect(lastSpawnArgs!.opts?.env?.FACTHOUSE_SUBPROCESS).toBe("1");
-    // Prompt is stdin, not argv — the last argv element is the model, not the payload.
-    expect(lastSpawnArgs!.args.at(-1)).toBe("haiku");
+    // Prompt is stdin, not argv — argv ends with the model and the pinned
+    // effort, not the payload.
+    expect(lastSpawnArgs!.args.slice(-4)).toEqual(["--model", "haiku", "--effort", "low"]);
     expect(lastSpawnArgs!.args).not.toContain(lastStdin);
     const fmt = lastSpawnArgs!.args.indexOf("--output-format");
     expect(lastSpawnArgs!.args[fmt + 1]).toBe("stream-json");
@@ -1233,6 +1234,126 @@ describe("createCliProvider — billed usage", () => {
       output_tokens: 6,
     });
     expect(usage!.stages).not.toHaveProperty("extract");
+  });
+});
+
+describe("createCliProvider — pinned effort", () => {
+  const stubFallback = {
+    async classifyFacts() { return []; },
+    async extractEntities() { return new Map(); },
+    async extractFactsFromEvents() { return { facts: [], degraded: false }; },
+    async detectSupersession() { return null; },
+    async reconcile() { return { kind: "add" as const }; },
+    async summarise() { return { summary: "", openThreads: [] }; },
+  };
+  const event = { id: "e1", role: "user", content: "The user prefers oat milk", sequence: 1 } as any;
+  const effortOf = (args: string[]): string | null => {
+    const i = args.indexOf("--effort");
+    return i === -1 ? null : args[i + 1];
+  };
+  const seen: string[][] = [];
+  const ok = (structured: unknown) => (child: MockChild, args: string[]) => {
+    seen.push(args);
+    child.stdout.emit(
+      "data",
+      Buffer.from(JSON.stringify({ is_error: false, result: "", structured_output: structured })),
+    );
+    child.emit("close", 0);
+  };
+  /** A `claude` that predates `--effort`: Commander rejects it before any model call. */
+  const old = (structured: unknown) => (child: MockChild, args: string[]) => {
+    seen.push(args);
+    if (args.includes("--effort")) {
+      child.stderr.emit("data", Buffer.from("error: unknown option '--effort'\n"));
+      child.emit("close", 1);
+      return;
+    }
+    ok(structured)(child, args);
+    seen.pop();
+  };
+  beforeEach(() => {
+    seen.length = 0;
+  });
+
+  it("extract, classify and entities run at the extract effort", async () => {
+    const { CLI_EXTRACT_EFFORT } = await import("../../src/types/config.js");
+    const provider = createCliProvider({}, stubFallback as any);
+    nextMockChildBehaviour = ok({ facts: [] });
+    await provider.extractFactsFromEvents([event], []);
+    nextMockChildBehaviour = ok({ classifications: [] });
+    await provider.classifyFacts([{ id: "f1", content: "The user prefers oat milk" } as any]);
+    nextMockChildBehaviour = ok({ facts: [] });
+    await provider.extractEntities([{ id: "f1", content: "Robin works at Acme" } as any]);
+    expect(seen).toHaveLength(3);
+    expect(seen.map(effortOf)).toEqual([CLI_EXTRACT_EFFORT, CLI_EXTRACT_EFFORT, CLI_EXTRACT_EFFORT]);
+    expect(CLI_EXTRACT_EFFORT).toBe("low");
+  });
+
+  it("reconcile, supersede and summarise run at the integrate effort", async () => {
+    const { CLI_INTEGRATE_EFFORT } = await import("../../src/types/config.js");
+    const provider = createCliProvider({}, stubFallback as any);
+    nextMockChildBehaviour = ok({ decisions: [{ id: "s1", decision: "add" }] });
+    await provider.reconcile({ id: "s1", content: "new" } as any, [{ id: "f1", content: "old" } as any]);
+    nextMockChildBehaviour = ok({ supersessions: [] });
+    await provider.detectSupersession(
+      { id: "s1", content: "The user moved to Porto", domain: "profile" } as any,
+      [{ id: "f1", content: "The user lives in Lisbon", domain: "profile", status: "active", is_latest: true } as any],
+    );
+    nextMockChildBehaviour = ok({ summary: "s", openThreads: [] });
+    await provider.summarise([], [{ id: "f1", content: "x", domain: "profile", subdomain: null } as any]);
+    expect(seen).toHaveLength(3);
+    expect(seen.map(effortOf)).toEqual([CLI_INTEGRATE_EFFORT, CLI_INTEGRATE_EFFORT, CLI_INTEGRATE_EFFORT]);
+    expect(CLI_INTEGRATE_EFFORT).toBe("medium");
+  });
+
+  it("records the effort on the stage usage", async () => {
+    nextMockChildBehaviour = ok({ facts: [] });
+    const provider = createCliProvider({ model: "haiku" }, stubFallback as any);
+    await provider.extractFactsFromEvents([event], []);
+    const usage = provider.takeUsage?.();
+    expect(usage!.stages.extract.effort).toBe("low");
+  });
+
+  it("an old claude that rejects --effort runs without it, once, uncounted", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    nextMockChildBehaviour = old({ facts: [] });
+    const provider = createCliProvider({}, stubFallback as any);
+    const first = await provider.extractFactsFromEvents([event], []);
+    const second = await provider.extractFactsFromEvents([{ ...event, id: "e2", sequence: 2 }], []);
+    const logged = err.mock.calls.map((c) => String(c[0]));
+    err.mockRestore();
+    expect(first.degraded).toBe(false);
+    expect(second.degraded).toBe(false);
+    // Rejected spawn, then the bare retry, then the second call without the flag.
+    expect(spawnCount).toBe(3);
+    expect(seen.map(effortOf)).toEqual(["low", null, null]);
+    expect(logged.filter((l) => l.includes("does not accept --effort"))).toHaveLength(1);
+    const usage = provider.takeUsage?.();
+    // The rejected spawn made no model call: two calls, and no effort claimed.
+    expect(usage!.stages.extract.calls).toBe(2);
+    expect(usage!.stages.extract).not.toHaveProperty("effort");
+  });
+
+  it("any other non-zero exit is not taken for an old claude", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    behaviourQueue.push((child, args) => {
+      seen.push(args);
+      child.stderr.emit("data", Buffer.from("error: rate limited\n"));
+      child.emit("close", 1);
+    });
+    behaviourQueue.push(ok({ facts: [] }));
+    const provider = createCliProvider({}, stubFallback as any);
+    await provider.extractFactsFromEvents([event], []);
+    err.mockRestore();
+    // The transient retry still carries the flag.
+    expect(seen.map(effortOf)).toEqual(["low", "low"]);
+    expect(provider.takeUsage?.()!.stages.extract.calls).toBe(2);
+  });
+
+  it("integrate effort stages are the integrate step's stages", async () => {
+    const { CLI_INTEGRATE_EFFORT_STAGES } = await import("../../src/types/config.js");
+    const { INTEGRATE_STAGE_NAMES } = await import("../../src/intelligence/stage-router.js");
+    expect([...CLI_INTEGRATE_EFFORT_STAGES].sort()).toEqual([...INTEGRATE_STAGE_NAMES].sort());
   });
 });
 
