@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.2](https://github.com/gordonkjlee/facthouse/compare/v0.49.1...v0.49.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cli:** printed commands name the store they act on ([#389](https://github.com/gordonkjlee/facthouse/issues/389)) ([cffc918](https://github.com/gordonkjlee/facthouse/commit/cffc9182df7bd191ad862a57f5bb6c5dff5d075c))
+
 ## [0.49.1](https://github.com/gordonkjlee/facthouse/compare/v0.49.0...v0.49.1) (2026-12-08)
 
 
