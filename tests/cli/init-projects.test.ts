@@ -536,7 +536,7 @@ describe("init project question", () => {
     expect(INIT_PROMPTS.projectsChosen(["a", "b"])).toMatch(/^Copying from 2 projects: a, b$/);
   });
 
-  it("refuses a number past the rows on screen; all still takes every row", async () => {
+  it("refuses a number past the rows on screen; all is the whole home", async () => {
     const rows = Array.from({ length: 25 }, (_, i) => ({
       label: `C:\\dev\\p${i + 1}`,
       cwds: [`C:\\dev\\p${i + 1}`],
@@ -559,6 +559,23 @@ describe("init project question", () => {
     expect(io.prompts).toContain(INIT_PROMPTS.projectsPick("C:\\Users\\alex"));
     expect(io.writes).toContain(INIT_PROMPTS.projectsThisFolderNoLogs("C:\\Users\\alex", "Claude Code"));
     expect(result.overlay.sources).toEqual([{ kind: "claude-code", home, cwd: "C:\\Users\\alex" }]);
+  });
+
+  it("says a home of only automated runs has nothing to copy, before the typed question", async () => {
+    const bots = path.join(root, "bots-home");
+    for (const n of [1, 2]) {
+      const cwd = `C:\\dev\\tool${n}`;
+      const dir = path.join(bots, "projects", encodeProjectDir(cwd));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "r.jsonl"), withCwd(cwd, "sdk-cli"));
+    }
+    const io = fakeIo(["copy", "", bots, "skip", "n"]);
+    const result = await collectInitAnswers(io, seed, wizardDeps());
+    const said = io.writes.indexOf(INIT_PROMPTS.projectsOnlyAutomated(2, "Claude Code"));
+    expect(said).toBeGreaterThan(-1);
+    expect(io.prompts).toContain(INIT_PROMPTS.cwd("C:\\dev\\app"));
+    expect(result.captureSkippedCwd).toBe(true);
+    expect(INIT_PROMPTS.projectsOnlyAutomated(1, "Claude Code")).toMatch(/^Found 1 automated Claude Code run \(/);
   });
 
   it("falls back to the typed question when the home has no projects", async () => {

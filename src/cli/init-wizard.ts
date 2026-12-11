@@ -233,7 +233,14 @@ async function askCapture(
     } catch {
       listing = null;
     }
-    if (listing && listing.rows.length === 0) listing = null;
+    if (listing && listing.rows.length === 0) {
+      // Logs, but every one an automated run: say so before the typed
+      // question, which would otherwise look like there was nothing there.
+      if (listing.automatedRuns > 0) {
+        io.write(INIT_PROMPTS.projectsOnlyAutomated(listing.automatedRuns, listClient));
+      }
+      listing = null;
+    }
   }
   if (listing) {
     const scope = await askWholeHome(io, listing);
@@ -319,7 +326,7 @@ async function askProjectPick(
         : INIT_PROMPTS.projectsThisFolderNoLogs(deps.cwd(), client),
     );
   }
-  // Numbers address the rows on screen; `all` still takes every row.
+  // Numbers address the rows on screen; `all` is the whole home.
   const shownRows = Math.min(listing.rows.length, PROJECT_LIST_MAX_ROWS);
 
   for (;;) {

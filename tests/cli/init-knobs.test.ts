@@ -250,6 +250,7 @@ describe("init knobs — one definition", () => {
         "projectsPickInvalid",
         "projectsReading",
         "projectsThisFolder",
+        "projectsOnlyAutomated",
         "projectsThisFolderAutomated",
         "projectsThisFolderNoLogs",
         "unknownKind",

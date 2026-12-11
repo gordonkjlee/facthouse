@@ -5,8 +5,9 @@
  * other, but its "user" turns are text a program wrote. Facthouse credits
  * unnamed user-side speech to the store's owner, and a claim the user makes
  * about themselves starts at the highest score, so copying those runs would
- * store program prompts as things the owner said, and trust them most. Copy
- * skips them by default; `include_automated` on a source copies them anyway.
+ * store program prompts as things the owner said, and trust those about the
+ * user most. Copy skips them by default; `include_automated` on a source
+ * copies them anyway.
  *
  * The signal is the log's own `entrypoint`, written on every spoken line:
  * `sdk-cli` (print mode), `sdk-ts` / `sdk-py` (Agent SDK) and
@@ -19,16 +20,29 @@
  * values are undocumented and can change between Claude Code releases; this
  * file is the one place that knows them.
  *
- * Read-only and bounded: at most CLASSIFY_MAX_BYTES of the file head, once
- * per conversation (the verdict is stored by the copy step).
+ * Read-only and bounded in memory: lines are scanned until one decides (the
+ * first spoken line always does), each line keeping at most its first and
+ * last CLASSIFY_LINE_KEEP characters, for at most CLASSIFY_MAX_BYTES. Once
+ * per conversation (the copy step stores the verdict).
+ *
+ * Key order. Claude Code 2.1.346 writes a user line as `parentUuid,
+ * isSidechain, promptId, type, message, uuid, timestamp, …, userType,
+ * entrypoint, cwd, sessionId` (probe), and the queue-operation line before
+ * it repeats the whole prompt. So the deciding keys sit after the message:
+ * a long prompt pushes them far down the line, and only the line's end is
+ * certain to hold them.
  */
 
 import { closeSync, openSync, readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { encodeProjectDir } from "./resolve.js";
 
-/** Bytes read from the start of a file, at most, to decide it. */
-export const CLASSIFY_MAX_BYTES = 1024 * 1024;
+/**
+ * Bytes read from the start of a file, at most, before giving up and copying
+ * it as before. Memory stays bounded whatever this is (see CLASSIFY_LINE_KEEP);
+ * reading usually stops at the first spoken line, in the first few kilobytes.
+ */
+export const CLASSIFY_MAX_BYTES = 64 * 1024 * 1024;
 /** Characters kept from each end of an over-long line for a raw scan. */
 export const CLASSIFY_LINE_KEEP = 16 * 1024;
 const CLASSIFY_CHUNK_BYTES = 8 * 1024;
@@ -50,8 +64,11 @@ export type HeadVerdict =
   | { kind: "automated"; reason: "entrypoint" | "temp-folder"; marker: string | null }
   /** `unrecognised` is an `entrypoint` value in neither list, copied as a person's. */
   | { kind: "interactive"; unrecognised?: string }
-  /** Nothing spoken yet (or unreadable): decide on a later pass. */
-  | { kind: "undecided" };
+  /**
+   * Nothing spoken yet: decide on a later pass. `retry` when the file could
+   * not be read (locked, gone), so a caller must not remember this answer.
+   */
+  | { kind: "undecided"; retry?: boolean };
 
 /**
  * Comparison key for one folder across spellings: drive letter and
@@ -139,8 +156,13 @@ function lineVerdict(line: string, file: string, tmpDirs: string[]): HeadVerdict
   return null;
 }
 
-// A raw match on `"key":"value"` is a real key: a quote inside a JSON string
-// is written `\"`, so an unescaped `"entrypoint"` cannot sit inside a value.
+// A raw match on `"key":"value"` is a key, not text: a quote inside a JSON
+// string is written `\"`, so an unescaped `"entrypoint"` cannot sit inside a
+// string value. It is possibly nested, though: an object inside the message
+// (a tool input, say) with its own `entrypoint` key matches too. A nested
+// `sdk-*` seen before the real key would skip a person's conversation, and a
+// nested person value before a real `sdk-*` would copy a run. Only reached
+// for lines too long to parse whole; the real key sits near the line's end.
 const RAW_ENTRYPOINT = /(?<!\\)"entrypoint"\s*:\s*"((?:[^"\\]|\\.)*)"/;
 const RAW_TYPE = /(?<!\\)"type"\s*:\s*"(user|assistant)"/;
 const RAW_CWD = /(?<!\\)"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/;
@@ -160,6 +182,7 @@ function unescapeJson(s: string): string {
 function rawVerdict(text: string, file: string, tmpDirs: string[]): HeadVerdict | null {
   const ep = RAW_ENTRYPOINT.exec(text);
   if (ep && ep[1]) return entrypointVerdict(unescapeJson(ep[1]));
+  // Location only from a whole line: the keys are at its end (see above).
   if (RAW_TYPE.test(text)) {
     const cwd = RAW_CWD.exec(text);
     return locationVerdict(cwd ? unescapeJson(cwd[1] ?? "") : "", file, tmpDirs);
@@ -185,7 +208,7 @@ export function classifyClaudeCodeHead(
   try {
     fd = openSync(file, "r");
   } catch {
-    return { kind: "undecided" };
+    return { kind: "undecided", retry: true };
   }
   try {
     // The current line: whole while short; once long, its start and a
@@ -220,8 +243,7 @@ export function classifyClaudeCodeHead(
     // A multi-byte character can straddle two chunks.
     const decoder = new StringDecoder("utf8");
     while (offset < maxBytes) {
-      const want = Math.min(buf.length, maxBytes - offset);
-      const n = readSync(fd, buf, 0, want, offset);
+      const n = readSync(fd, buf, 0, Math.min(buf.length, maxBytes - offset), offset);
       if (n <= 0) {
         // The whole file is read: a final line with no newline still counts.
         take(decoder.end());
@@ -238,12 +260,11 @@ export function classifyClaudeCodeHead(
       }
       take(text.slice(from));
     }
-    // The cap fell inside a line: what was kept of it may still decide.
-    const partial = rawVerdict(long ? `${head}\n${tail}` : head, file, tmpDirs);
-    // A long head with nothing spoken: copy it as before rather than drop it.
-    return partial ?? { kind: "interactive" };
+    // A partial line never gives a verdict: its deciding keys come after the
+    // message. A head this long with nothing decided is copied as before.
+    return { kind: "interactive" };
   } catch {
-    return { kind: "undecided" };
+    return { kind: "undecided", retry: true };
   } finally {
     closeSync(fd);
   }

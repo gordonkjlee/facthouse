@@ -541,6 +541,8 @@ export const INIT_PROMPTS = {
   projectsChosen: (labels: string[]) =>
     `Copying from ${labels.length} project${labels.length === 1 ? "" : "s"}: ${labels.join(", ")}`,
   projectsReading: (client: string) => `Reading ${client} projects…`,
+  projectsOnlyAutomated: (n: number, client: string) =>
+    `Found ${n.toLocaleString("en-GB")} automated ${client} run${n === 1 ? "" : "s"} (claude -p, Agent SDK, GitHub action, or old logs from a temp folder) and nothing else: they will be left out, so there is nothing to copy yet. Name a project folder for conversations still to come, or skip.`,
   projectsThisFolderAutomated: (cwd: string, client: string) =>
     `This folder (${cwd}) has only automated ${client} runs (claude -p, Agent SDK, GitHub action, or old logs from a temp folder); they are left out. Enter adds the folder anyway; a person's conversations there are copied.`,
   projectsThisFolderNoLogs: (cwd: string, client: string) =>

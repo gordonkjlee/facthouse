@@ -102,7 +102,7 @@ export interface KnowledgeStats {
     reclaimable: { events: number; bytes: number };
   };
   /**
-   * Transcript files the copy step skipped as automated runs (one-off
+   * Conversations the copy step skipped as automated runs (one-off
    * `claude -p` / Agent SDK sessions). Present only when there are any.
    */
   copy?: { automated_runs_skipped: number };

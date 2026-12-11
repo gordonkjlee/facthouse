@@ -16,7 +16,8 @@ import {
   resetReportedEntrypoints,
 } from "../../src/sources/automated.js";
 import { copyClaudeCodeFile } from "../../src/sources/claude-code.js";
-import { copySources, createCopyPassCache } from "../../src/sources/copy.js";
+import { RELIST_EVERY_PASSES, copySources, createCopyPassCache } from "../../src/sources/copy.js";
+import * as fs from "node:fs";
 import { encodeProjectDir, resolveSources } from "../../src/sources/resolve.js";
 
 // Synthetic machine: a Windows user "alex"; nothing here is real data.
@@ -38,6 +39,25 @@ const spoken = (
     cwd: "C:\\dev\\app",
     ...extra,
     message: { role: type, content: text },
+  });
+
+/** A queue-operation line as Claude Code writes one: it repeats the prompt. */
+const queueOp = (prompt: string) =>
+  line({ type: "queue-operation", operation: "enqueue", timestamp: "2026-12-11T00:00:00Z", content: prompt });
+/** A user line in the key order Claude Code 2.1.346 writes: the deciding keys after the message. */
+const realOrderUserLine = (prompt: string, entrypoint: string) =>
+  line({
+    parentUuid: null,
+    isSidechain: false,
+    promptId: "p1",
+    type: "user",
+    message: { role: "user", content: prompt },
+    uuid: "u1",
+    timestamp: "2026-12-11T00:00:00Z",
+    userType: "external",
+    entrypoint,
+    cwd: "C:\\dev\\app",
+    sessionId: "s1",
   });
 
 let root: string;
@@ -111,7 +131,10 @@ describe("classifyClaudeCodeHead", () => {
   it("is undecided while nothing has been spoken, and for a missing file", () => {
     expect(classifyClaudeCodeHead(file("m.jsonl", META), TMP)).toEqual({ kind: "undecided" });
     expect(classifyClaudeCodeHead(file("e.jsonl", ""), TMP)).toEqual({ kind: "undecided" });
-    expect(classifyClaudeCodeHead(path.join(root, "nope.jsonl"), TMP)).toEqual({ kind: "undecided" });
+    expect(classifyClaudeCodeHead(path.join(root, "nope.jsonl"), TMP)).toEqual({
+      kind: "undecided",
+      retry: true,
+    });
   });
 
   it("reads a last line with no newline", () => {
@@ -121,8 +144,10 @@ describe("classifyClaudeCodeHead", () => {
 
   it("copies a long head of metadata as before rather than drop it", () => {
     const filler = line({ type: "queue-operation", pad: "x".repeat(1000) });
-    const p = file("long.jsonl", filler.repeat(Math.ceil(CLASSIFY_MAX_BYTES / filler.length) + 2));
-    expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "interactive" });
+    const cap = 64 * 1024;
+    const p = file("long.jsonl", filler.repeat(Math.ceil(cap / filler.length) + 2));
+    expect(classifyClaudeCodeHead(p, { ...TMP, maxBytes: cap })).toEqual({ kind: "interactive" });
+    expect(CLASSIFY_MAX_BYTES).toBeGreaterThan(cap);
   });
 
   it("decides across an 8 KB read boundary inside a multi-byte character", () => {
@@ -236,9 +261,11 @@ describe("copy skips automated runs", () => {
     // A directory where a file should be: it cannot be read as one.
     const p = path.join(home, "projects", "C--dev-app", "locked.jsonl");
     mkdirSync(p, { recursive: true });
-    expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "undecided" });
+    expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "undecided", retry: true });
     const r = await copyClaudeCodeFile(db, p, {}, TMP);
     expect(r.inserted).toBe(0);
+    // Not remembered by a pass cache: it is asked about again next pass.
+    expect(r.retry).toBe(true);
     expect(await countCopySkips(db)).toBe(0);
   });
 });
@@ -260,12 +287,37 @@ describe("long lines", () => {
     expect(classifyClaudeCodeHead(p, TMP)).toMatchObject({ kind: "automated", marker: "sdk-cli" });
   });
 
-  it("does not take a quoted key inside a value for the real one", () => {
+  it("does not take a quoted key inside a value for the real one, in a line too long to parse whole", () => {
+    // Padded past the whole-line window so the raw scan, not JSON.parse, decides.
     const p = file(
       "quoted.jsonl",
-      META + spoken('the log said \"entrypoint\":\"sdk-cli\"', { entrypoint: "cli" }),
+      META + realOrderUserLine('the log said "entrypoint":"sdk-cli" ' + "z".repeat(40 * 1024), "cli"),
     );
     expect(classifyClaudeCodeHead(p, TMP)).toEqual({ kind: "interactive" });
+  });
+
+  it("skips a run in the order Claude Code writes it, with a 600 KB prompt repeated before it", () => {
+    const prompt = "Summarise this: " + "q".repeat(600 * 1024);
+    const p = file("real-order.jsonl", queueOp(prompt) + realOrderUserLine(prompt, "sdk-cli"));
+    expect(classifyClaudeCodeHead(p, TMP)).toMatchObject({ kind: "automated", marker: "sdk-cli" });
+  });
+
+  it("never takes a verdict from a line cut off by the read ceiling", () => {
+    // A temp-named project folder: a location verdict from the cut-off line
+    // (its type is seen, its cwd is not) would call this a run.
+    const dir = path.join(root, ".claude", "projects", encodeProjectDir(`${ALEX_TEMP}\\job-2`));
+    mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, "cut.jsonl");
+    writeFileSync(p, realOrderUserLine("w".repeat(200 * 1024), "cli"));
+    expect(classifyClaudeCodeHead(p, { ...TMP, maxBytes: 64 * 1024 })).toEqual({ kind: "interactive" });
+  });
+
+  it("still decides when the repeated prompt alone is longer than a megabyte", () => {
+    const prompt = "r".repeat(1100 * 1024);
+    const p = file("huge.jsonl", queueOp(prompt) + realOrderUserLine(prompt, "sdk-ts"));
+    expect(classifyClaudeCodeHead(p, TMP)).toMatchObject({ kind: "automated", marker: "sdk-ts" });
+    const person = file("huge-person.jsonl", queueOp(prompt) + realOrderUserLine(prompt, "cli"));
+    expect(classifyClaudeCodeHead(person, TMP)).toEqual({ kind: "interactive" });
   });
 });
 
@@ -344,6 +396,21 @@ describe("moved and duplicated homes", () => {
 });
 
 describe("the copy pass cache", () => {
+  it("drops folder listings now and then, so a stale one cannot hide a file for long", async () => {
+    transcript("C:\\dev\\app", "a.jsonl", META + spoken("hello", { entrypoint: "cli" }));
+    const cache = createCopyPassCache();
+    await copySources(db, [{ kind: "claude-code", home }], cache);
+    const group = path.join(home, "projects", encodeProjectDir("C:\\dev\\app"));
+    const hit = cache.groups.get(group)!;
+    expect(hit).toBeDefined();
+    // A listing that went stale while the folder's time did not move.
+    transcript("C:\\dev\\app", "hidden.jsonl", META + spoken("new", { entrypoint: "cli" }));
+    cache.groups.set(group, { mtimeMs: fs.statSync(group).mtimeMs, files: hit.files });
+    expect((await copySources(db, [{ kind: "claude-code", home }], cache)).events_inserted).toBe(0);
+    cache.passes = RELIST_EVERY_PASSES - 1;
+    expect((await copySources(db, [{ kind: "claude-code", home }], cache)).events_inserted).toBe(1);
+  });
+
   it("passes over an unchanged file without handling it, and sees a new one", async () => {
     const p = transcript("C:\\dev\\app", "a.jsonl", META + spoken("hello", { entrypoint: "cli" }));
     const cache = createCopyPassCache();
@@ -392,7 +459,7 @@ describe("stats", () => {
     const stats = await getStats(db);
     expect(stats.copy).toEqual({ automated_runs_skipped: 2 });
     const text = formatStats(stats, dataDir);
-    expect(text).toContain("Automated runs skipped  2");
+    expect(text).toMatch(/Automated runs skipped {2}2\n {6}claude -p, Agent SDK and GitHub action runs/);
     expect(text).toContain('"include_automated": true');
     expect(text).toContain(storeConfigPath(dataDir));
   });

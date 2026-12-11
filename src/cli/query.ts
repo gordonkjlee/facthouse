@@ -406,8 +406,12 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
     // Counted, never silent: these are whole conversations the copy step did
     // not read. The switch is a hand edit, so name the file it lives in.
     lines.push("", "  Copy");
+    lines.push(`    Automated runs skipped  ${automated}`);
     lines.push(
-      `    Automated runs skipped  ${automated}  (claude -p, Agent SDK and GitHub action runs, and old logs with no marker from a temp folder; to copy them set "include_automated": true on the claude-code source in ${storeConfigPath(dataDir)})`,
+      "      claude -p, Agent SDK and GitHub action runs, and old logs with no marker from a temp folder.",
+    );
+    lines.push(
+      `      To copy them, set "include_automated": true on the claude-code source in ${storeConfigPath(dataDir)}`,
     );
   }
 
