@@ -39,6 +39,8 @@ import type {
   ExtractedEntity,
   ExtractedFact,
   ExtractionOutcome,
+  SupersessionBatchItem,
+  SupersessionCandidate,
   SupersessionContext,
 } from "./types.js";
 import {
@@ -1123,9 +1125,104 @@ export async function consolidate(
     // The candidate pool is the domain scan. The project each fact was
     // recorded in is evidence on the decision, not a filter on that pool.
     const conditionsByDomain = new Map<string, Map<string, string>>();
-    for (const item of toIntegrate) {
-      // One provider call per fact once anything is comparable: a long run
-      // must still stop when asked.
+    // A fact of this run, as later candidates see it before it is written.
+    const runFactOf = (item: (typeof toIntegrate)[number], sessionFact: SessionFact): Fact => ({
+      id: item.sessionFactId,
+      content: item.content,
+      domain: item.domain,
+      subdomain: item.subdomain,
+      confidence: item.confidence,
+      importance: item.importance,
+      source_type: "conversation",
+      source_tool: sessionFact.source_tool,
+      source_id: null,
+      status: "active",
+      superseded_by: null,
+      is_latest: true,
+      created_at: sessionFact.created_at,
+      valid_from: sessionFact.valid_from_hint ?? null,
+      valid_until: null,
+      system_retired_at: null,
+      session_id: sessionFact.session_id,
+      capture_context: sessionFact.capture_context ?? null,
+      access_count: 0,
+      source_quality: sessionFact.source_quality,
+      speaker_role: sessionFact.speaker_role,
+      speaker: sessionFact.speaker,
+      said_at: sessionFact.said_at,
+    });
+    // Batched decisions. A provider that judges several facts per call is
+    // asked for the next facts of the same domain and project, in said
+    // order, against one list: the candidates of the first, plus the batch's
+    // earlier facts. Only the call moves earlier; every decision below is
+    // still applied one fact at a time in said order. Facts of other domains
+    // are skipped over: a decision reads only its own domain's state.
+    const batchLimit = intelligence.detectSupersessionBatch
+      ? Math.max(1, Math.floor(intelligence.supersessionBatchLimit?.() ?? 1))
+      : 1;
+    const decided = new Map<
+      string,
+      { result: SupersessionCandidate | null; context: SupersessionContext }
+    >();
+    // sessionFactId → the later facts of its batch. When a fact of a batch
+    // replaces something, those were judged against a list that still held
+    // it; their decisions are dropped and they are asked again, so every
+    // decision sees what a one-fact-at-a-time run would have shown.
+    const laterInBatch = new Map<string, string[]>();
+    const decideBatch = async (
+      start: number,
+      firstShown: Fact[],
+      firstProject: string | null,
+    ): Promise<void> => {
+      const first = toIntegrate[start]!;
+      const members: Array<(typeof toIntegrate)[number]> = [];
+      for (let j = start; j < toIntegrate.length && members.length < batchLimit; j++) {
+        const next = toIntegrate[j]!;
+        if (next.domain !== first.domain) continue;
+        const nextProject = recordedProject(sessionFactMap.get(next.sessionFactId)?.session_id);
+        if (projectKey(nextProject) !== projectKey(firstProject)) break;
+        members.push(next);
+      }
+      const items: SupersessionBatchItem[] = [];
+      const earlier: Fact[] = [];
+      for (const member of members) {
+        const sessionFact = sessionFactMap.get(member.sessionFactId);
+        const memberProject = recordedProject(sessionFact?.session_id);
+        const existingFacts = [...firstShown, ...earlier];
+        const verdicts = new Map<string, ContextVerdict>();
+        const projects = new Map<string, string | null>();
+        for (const existing of existingFacts) {
+          const existingProject = recordedProject(existing.session_id);
+          verdicts.set(existing.id, projectRelation(memberProject, existingProject));
+          projects.set(existing.id, projectKey(existingProject));
+        }
+        items.push({
+          newFact: {
+            id: member.sessionFactId,
+            content: member.content,
+            domain: member.domain,
+            subdomain: member.subdomain,
+          },
+          existingFacts,
+          context: { project: projectKey(memberProject), verdicts, projects },
+        });
+        if (sessionFact) earlier.push(runFactOf(member, sessionFact));
+      }
+      const results = await intelligence.detectSupersessionBatch!(items);
+      members.forEach((member, index) => {
+        decided.set(member.sessionFactId, {
+          result: results[index] ?? null,
+          context: items[index]!.context,
+        });
+        laterInBatch.set(
+          member.sessionFactId,
+          members.slice(index + 1).map((m) => m.sessionFactId),
+        );
+      });
+    };
+    for (const [itemIndex, item] of toIntegrate.entries()) {
+      // One provider call per fact (or per batch) once anything is
+      // comparable: a long run must still stop when asked.
       throwIfAborted(caller.abort);
       const sessionFact = sessionFactMap.get(item.sessionFactId);
       const stored = await getDomainFacts(item.domain);
@@ -1174,13 +1271,25 @@ export async function consolidate(
                 ? { ...c, content: withCondition(c.content, conditions!.get(c.id)) }
                 : c,
             );
-      const result = await intelligence.detectSupersession(candidate, shown, context);
+      let result: SupersessionCandidate | null;
+      let decidedContext = context;
+      if (batchLimit > 1) {
+        if (!decided.has(item.sessionFactId)) {
+          await decideBatch(itemIndex, shown, factProject);
+        }
+        const cached = decided.get(item.sessionFactId)!;
+        decided.delete(item.sessionFactId);
+        result = cached.result;
+        decidedContext = cached.context;
+      } else {
+        result = await intelligence.detectSupersession(candidate, shown, context);
+      }
       // Intentional: confidence is NOT compared here. A low-confidence new fact
       // with a clear negation marker ("I no longer prefer X") can supersede a
       // high-confidence prior. The negation signal is itself strong evidence
       // of a belief update; requiring confidence parity would make it impossible
       // for tentative corrections to update stale knowledge.
-      const decidedBy = context.answeredBy ?? result?.source_quality ?? null;
+      const decidedBy = decidedContext.answeredBy ?? result?.source_quality ?? null;
       const proposedId = result?.existingFactId;
       const proposedVerdict = proposedId ? verdicts.get(proposedId) : undefined;
       if (result && proposedId) {
@@ -1216,6 +1325,11 @@ export async function consolidate(
           if (!alreadySuperseded.has(proposedId)) {
             supersessionMap.set(item.sessionFactId, proposedId);
             alreadySuperseded.add(proposedId);
+            // The rest of this fact's batch was judged with proposedId still
+            // in its list: ask again from the list as it now stands.
+            for (const later of laterInBatch.get(item.sessionFactId) ?? []) {
+              decided.delete(later);
+            }
             if (sessionFact) claimedBy.set(proposedId, sessionFact.session_id);
             pendingRelations.push({
               sessionFactId: item.sessionFactId,
@@ -1286,31 +1400,7 @@ export async function consolidate(
 
       if (sessionFact) {
         runFactIds.add(item.sessionFactId);
-        runFacts.push({
-          id: item.sessionFactId,
-          content: item.content,
-          domain: item.domain,
-          subdomain: item.subdomain,
-          confidence: item.confidence,
-          importance: item.importance,
-          source_type: "conversation",
-          source_tool: sessionFact.source_tool,
-          source_id: null,
-          status: "active",
-          superseded_by: null,
-          is_latest: true,
-          created_at: sessionFact.created_at,
-          valid_from: sessionFact.valid_from_hint ?? null,
-          valid_until: null,
-          system_retired_at: null,
-          session_id: sessionFact.session_id,
-          capture_context: sessionFact.capture_context ?? null,
-          access_count: 0,
-          source_quality: sessionFact.source_quality,
-          speaker_role: sessionFact.speaker_role,
-          speaker: sessionFact.speaker,
-          said_at: sessionFact.said_at,
-        });
+        runFacts.push(runFactOf(item, sessionFact));
       }
     }
     let supersessionCount = supersessionMap.size;

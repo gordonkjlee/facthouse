@@ -155,6 +155,13 @@ export interface SupersessionContext {
   answeredBy?: SourceQuality;
 }
 
+/** One new fact of a batched supersession call, with what it is judged against. */
+export interface SupersessionBatchItem {
+  newFact: ClassifiedFact;
+  existingFacts: Fact[];
+  context: SupersessionContext;
+}
+
 /** Result of reconciling a candidate against existing knowledge.
  *  'add' = genuinely new, 'noop' = duplicate, 'enrich' = paraphrase/corroboration
  *  of an existing fact (boost the existing fact's confidence instead of creating).
@@ -221,6 +228,25 @@ export interface IntelligenceProvider {
     existingFacts: Fact[],
     context?: SupersessionContext,
   ): Promise<SupersessionCandidate | null>;
+
+  /**
+   * How many new facts one `detectSupersessionBatch` call may judge. A
+   * provider without batching omits both methods (or reports 1), and
+   * integrate makes one `detectSupersession` call per fact.
+   */
+  supersessionBatchLimit?(): number;
+
+  /**
+   * Judge several new facts in one call. Result k is what
+   * `detectSupersession(items[k].newFact, items[k].existingFacts,
+   * items[k].context)` would return. Integrate guarantees: items are in said
+   * order, in one domain, recorded in one project; item k's `existingFacts`
+   * is one shared list plus items 0..k-1 as would-be facts, so a later fact
+   * may replace an earlier one of the same batch.
+   */
+  detectSupersessionBatch?(
+    items: SupersessionBatchItem[],
+  ): Promise<Array<SupersessionCandidate | null>>;
 
   /** Reconcile candidate against existing knowledge: 'add' if new, 'noop' if
    *  duplicate. Supersession is a separate mechanism via detectSupersession. */

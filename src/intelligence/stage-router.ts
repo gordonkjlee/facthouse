@@ -303,6 +303,27 @@ export function createStageRouter(
     reconcile: (...args) => pick("reconcile").reconcile(...args),
     detectSupersession: (...args) =>
       pick("detectSupersession").detectSupersession(...args),
+    // Batching follows whichever provider the supersede stage resolves to.
+    // One without it reports 1, and integrate calls it once per fact.
+    supersessionBatchLimit() {
+      const target = pick("detectSupersession");
+      return target.detectSupersessionBatch
+        ? (target.supersessionBatchLimit?.() ?? 1)
+        : 1;
+    },
+    async detectSupersessionBatch(items) {
+      const target = pick("detectSupersession");
+      if (target.detectSupersessionBatch) {
+        return target.detectSupersessionBatch(items);
+      }
+      const results = [];
+      for (const item of items) {
+        results.push(
+          await target.detectSupersession(item.newFact, item.existingFacts, item.context),
+        );
+      }
+      return results;
+    },
     async summarise(...args) {
       const type = resolveStageProviderType(config, "summarise", env);
       if (type !== "http") return pick("summarise").summarise(...args);
