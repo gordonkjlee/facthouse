@@ -12,12 +12,16 @@ Facthouse is a local memory engine for AI tools. Most “memory” products inde
 
 ## Quick Start
 
-Needs Node 22.5 or 24+.
+Needs Node 22.5 or 24+. Your AI client starts the server itself with `npx -y @facthouse/mcp` — init prints that snippet. In a terminal, install the `facthouse` command and run init:
 
+<!-- x-release-please-start-version -->
 ```bash
-npx -y @facthouse/mcp
+npm install -g @facthouse/mcp@0.49.2
 facthouse init
 ```
+<!-- x-release-please-end -->
+
+If npm install -g fails because a command named mcp already exists, remove that leftover command and retry.
 
 `facthouse init --web` is the same setup as a browser form — it prints a 127.0.0.1 URL and does not open a browser.
 

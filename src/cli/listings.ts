@@ -87,7 +87,7 @@ export const LISTING_SURFACES: readonly ListingSurface[] = [
     channel: "readme-scrape",
     client: "any",
     sources: ["README.md"],
-    dump: "README Quick Start is npx -y @facthouse/mcp + facthouse init. Request update after a README change",
+    dump: "README Quick Start: the client runs npx -y @facthouse/mcp; the terminal installs the CLI globally (pinned) then runs facthouse init. Request update after a README change",
   },
   {
     id: "glama",

@@ -315,6 +315,41 @@ describe("formatStats", () => {
     };
   }
 
+  it("human stats and prune output say line, never event", () => {
+    // Every optional block on, so a new line in these formatters is covered.
+    const out = formatStats(
+      stats({
+        facts: { active_latest: 4, total: 5 },
+        events: {
+          count: 10,
+          bytes: 1024 * 1024,
+          reclaimable: { events: 8, bytes: 512 * 1024 },
+        },
+        extract: {
+          watermark: 12,
+          unextracted_events: 3,
+          quarantined: { chunks: 1, lines: 2 },
+        },
+        pending_facts: 2,
+        listener: false,
+      }),
+    );
+    expect(out).toContain("  Raw lines");
+    expect(out).toContain("Reclaimable    8 lines");
+    expect(out).toContain("    unextracted lines   3");
+    const prunes = [
+      query.formatPrune({ events: 0, bytes: 0 }, false, 20, false, STORE),
+      query.formatPrune({ events: 3, bytes: 2048 }, false, 20, false, STORE),
+      query.formatPrune({ events: 3, bytes: 2048 }, true, 20, false, STORE),
+      query.formatPrune({ events: 3, bytes: 2048 }, true, 20, true, STORE),
+    ];
+    expect(prunes[1]).toContain("Removable  3 lines");
+    expect(prunes[2]).toContain("Pruned raw lines");
+    for (const text of [out, ...prunes]) {
+      expect(text).not.toMatch(/\bevents?\b/i);
+    }
+  });
+
   it("says nothing is captured on an empty store", () => {
     expect(formatStats(stats())).toContain("Nothing captured yet.");
   });
@@ -489,7 +524,7 @@ describe("formatStats", () => {
       }),
     );
     expect(out).toContain("Reclaimable");
-    expect(out).toContain("8 events");
+    expect(out).toContain("8 lines");
     expect(out).toContain("facthouse prune");
   });
 
@@ -504,7 +539,7 @@ describe("formatStats", () => {
     expect(out).toContain("1 GB of 2 GB");
   });
 
-  it("prints extract watermark, unextracted events, and pending I", () => {
+  it("prints extract watermark, unextracted lines, and pending I", () => {
     const out = formatStats(
       stats({
         facts: { active_latest: 4, total: 4 },
@@ -514,7 +549,7 @@ describe("formatStats", () => {
       }),
     );
     expect(out).toContain("watermark           12");
-    expect(out).toContain("unextracted events  3");
+    expect(out).toContain("unextracted lines   3");
     expect(out).toContain("pending facts (I)   2");
     expect(out).toContain("not listening");
   });
