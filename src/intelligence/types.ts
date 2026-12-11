@@ -237,9 +237,10 @@ export interface IntelligenceProvider {
   supersessionBatchLimit?(): number;
 
   /**
-   * Judge several new facts in one call. Result k is what
+   * Judge several new facts in one call. Result k aims to return what
    * `detectSupersession(items[k].newFact, items[k].existingFacts,
-   * items[k].context)` would return. Integrate guarantees: items are in said
+   * items[k].context)` would: same list, same validation, though the prompt
+   * also shows the batch's other new facts. Integrate guarantees: items are in said
    * order, in one domain, recorded in one project; item k's `existingFacts`
    * is one shared list plus items 0..k-1 as would-be facts, so a later fact
    * may replace an earlier one of the same batch.

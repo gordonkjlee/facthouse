@@ -1153,8 +1153,10 @@ export async function consolidate(
     });
     // Batched decisions. A provider that judges several facts per call is
     // asked for the next facts of the same domain and project, in said
-    // order, against one list: the candidates of the first, plus the batch's
-    // earlier facts. Only the call moves earlier; every decision below is
+    // order. Each fact is judged against the same candidate list a
+    // one-at-a-time run would build for it (the candidates of the first,
+    // plus the batch's earlier facts); the prompt also shows the batch's
+    // other new facts. Only the call moves earlier; every decision below is
     // still applied one fact at a time in said order. Facts of other domains
     // are skipped over: a decision reads only its own domain's state.
     const batchLimit = intelligence.detectSupersessionBatch
@@ -1162,12 +1164,17 @@ export async function consolidate(
       : 1;
     const decided = new Map<
       string,
-      { result: SupersessionCandidate | null; context: SupersessionContext }
+      {
+        result: SupersessionCandidate | null;
+        context: SupersessionContext;
+        /** Ids of the facts this one was judged against. */
+        listed: Set<string>;
+      }
     >();
     // sessionFactId → the later facts of its batch. When a fact of a batch
     // replaces something, those were judged against a list that still held
-    // it; their decisions are dropped and they are asked again, so every
-    // decision sees what a one-fact-at-a-time run would have shown.
+    // it; their decisions are dropped and they are asked again, so each is
+    // judged against the list a one-fact-at-a-time run would build.
     const laterInBatch = new Map<string, string[]>();
     const decideBatch = async (
       start: number,
@@ -1213,6 +1220,7 @@ export async function consolidate(
         decided.set(member.sessionFactId, {
           result: results[index] ?? null,
           context: items[index]!.context,
+          listed: new Set(items[index]!.existingFacts.map((f) => f.id)),
         });
         laterInBatch.set(
           member.sessionFactId,
@@ -1281,6 +1289,23 @@ export async function consolidate(
         decided.delete(item.sessionFactId);
         result = cached.result;
         decidedContext = cached.context;
+        // Facts in one prompt can sway each other: a judge may give an old
+        // fact to the later of two facts that both replace it ("sold the
+        // Fiat", "bought a Skoda") and leave the earlier with nothing. One at
+        // a time, the earlier would have taken it. So when this fact got
+        // nothing and a later fact of its batch claims something from this
+        // fact's list, this fact is asked again on its own. At most one
+        // extra call per fact.
+        if (!result) {
+          const claimedLater = (laterInBatch.get(item.sessionFactId) ?? []).some((later) => {
+            const named = decided.get(later)?.result?.existingFactId;
+            return named !== undefined && cached.listed.has(named);
+          });
+          if (claimedLater) {
+            result = await intelligence.detectSupersession(candidate, shown, context);
+            decidedContext = context;
+          }
+        }
       } else {
         result = await intelligence.detectSupersession(candidate, shown, context);
       }

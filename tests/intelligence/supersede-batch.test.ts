@@ -104,29 +104,49 @@ function sequentialJudge() {
   return { provider: provider as never, seen, calls: () => calls };
 }
 
-function batchJudge(limit = 6, pick = oracle) {
+type Answer = ReturnType<typeof oracle>;
+
+/**
+ * A batching judge. By default each fact is judged on its own (`pick`).
+ * `together`, when given, judges the whole batch at once, so facts in one
+ * prompt can sway each other. Single-fact calls (a re-ask) use `pick`.
+ */
+function batchJudge(
+  limit = 6,
+  pick = oracle,
+  together?: (items: SupersessionBatchItem[], lists: Fact[][]) => Answer[],
+) {
   const seen: Seen[] = [];
   const sizes: number[] = [];
+  const projectsPerBatch: Array<Set<string | null>> = [];
+  let singles = 0;
   const provider = {
     ...createHeuristicProvider(),
-    async detectSupersession() {
-      throw new Error("a batching provider is asked in batches");
+    async detectSupersession(newFact: ClassifiedFact, existing: Fact[], context?: SupersessionContext) {
+      const list = supersessionCandidates(newFact, existing);
+      if (list.length === 0) return null;
+      singles += 1;
+      if (context) context.answeredBy = "heuristic";
+      seen.push({ content: newFact.content, shown: list.map((f) => f.content).sort() });
+      return pick(newFact, list);
     },
     supersessionBatchLimit: () => limit,
     async detectSupersessionBatch(items: SupersessionBatchItem[]) {
       const lists = items.map((item) => supersessionCandidates(item.newFact, item.existingFacts));
       if (lists.every((l) => l.length === 0)) return items.map(() => null);
       sizes.push(items.length);
+      projectsPerBatch.push(new Set(items.map((item) => item.context.project)));
+      const answers = together ? together(items, lists) : null;
       return items.map((item, index) => {
         const list = lists[index]!;
         if (list.length === 0) return null;
         item.context.answeredBy = "heuristic";
         seen.push({ content: item.newFact.content, shown: list.map((f) => f.content).sort() });
-        return pick(item.newFact, list);
+        return answers ? answers[index]! : pick(item.newFact, list);
       });
     },
   };
-  return { provider: provider as never, seen, sizes };
+  return { provider: provider as never, seen, sizes, projectsPerBatch, singles: () => singles };
 }
 
 /** The last list each statement was judged against. */
@@ -273,6 +293,9 @@ describe("batched replaced-fact checks", () => {
   it("breaks a batch where the project changes", async () => {
     const batched = batchJudge();
     await consolidate(many, batched.provider);
+    // No batch ever mixes facts recorded in two projects.
+    expect(batched.projectsPerBatch.length).toBeGreaterThan(0);
+    for (const projects of batched.projectsPerBatch) expect(projects.size).toBe(1);
     // The 55k budget line is from another project: never in a batch with the
     // work lines of this project.
     const budget = batched.seen.filter((s) => s.content.includes("55k"));
@@ -280,10 +303,39 @@ describe("batched replaced-fact checks", () => {
     expect(batched.sizes.length).toBeGreaterThan(Math.ceil(SAID.length / 6));
   });
 
-  it("a provider without batching is asked one fact at a time", async () => {
+  it("a provider that batches one at a time is never asked in batches", async () => {
+    const single = batchJudge(1);
+    await consolidate(many, single.provider);
+    expect(single.sizes).toEqual([]);
+    expect(single.singles()).toBe(SAID.length);
+  });
+
+  it("re-asks a fact alone when a later fact of its batch took what it would have taken", async () => {
+    // A judge that is not independent: it gives each old fact to at most one
+    // new fact of the batch, the last that wants it. "Robin sold the Fiat."
+    // and "Robin bought a green Skoda." both want the Fiat; one at a time the
+    // earlier takes it.
+    const lastWins = (items: SupersessionBatchItem[], lists: Fact[][]): Answer[] => {
+      const wanted = items.map((item, index) => oracle(item.newFact, lists[index]!));
+      return wanted.map((answer, index) => {
+        if (!answer) return null;
+        const later = wanted.slice(index + 1).some((w) => w?.existingFactId === answer.existingFactId);
+        return later ? null : answer;
+      });
+    };
     const sequential = sequentialJudge();
+    const batched = batchJudge(6, oracle, lastWins);
+
     await consolidate(one, sequential.provider);
-    expect(sequential.calls()).toBe(SAID.length);
+    await consolidate(many, batched.provider);
+
+    expect(await shape(many)).toEqual(await shape(one));
+    const { facts } = await shape(many);
+    expect(facts.find((f) => f.content === ROBIN_CAR)!.replaced_by).toBe("Robin sold the Fiat.");
+    // Bounded: only facts left with nothing while a later one claimed from
+    // their list were asked again.
+    expect(batched.singles()).toBeGreaterThan(0);
+    expect(batched.singles()).toBeLessThanOrEqual(SAID.length);
   });
 });
 
@@ -310,12 +362,29 @@ describe("stage router and batching", () => {
     expect(cli.sizes).toEqual([1]);
   });
 
-  it("asks one fact at a time when that stage runs on the no-model provider", () => {
+  it("asks one fact at a time when that stage runs on the no-model provider", async () => {
     const cli = batchJudge(4);
     const router = createStageRouter(
       { ...base, stages: { supersede: { provider: "heuristic" } } } as never,
       { cli: cli.provider, fetch } as never,
     );
     expect(router.supersessionBatchLimit!()).toBe(1);
+    // Asked for a batch anyway, it answers each fact with that provider's
+    // single-fact check.
+    const lisbon = { id: "f1", content: LISBON, domain: "profile", status: "active", is_latest: true } as Fact;
+    const results = await router.detectSupersessionBatch!([
+      {
+        newFact: { id: "s1", content: "The user no longer lives in Lisbon.", domain: "profile", subdomain: null },
+        existingFacts: [lisbon],
+        context: { project: null, verdicts: new Map(), projects: new Map() },
+      },
+      {
+        newFact: { id: "s2", content: "The user enjoys long walks.", domain: "profile", subdomain: null },
+        existingFacts: [lisbon],
+        context: { project: null, verdicts: new Map(), projects: new Map() },
+      },
+    ]);
+    expect(results.map((r) => r?.existingFactId ?? null)).toEqual(["f1", null]);
+    expect(cli.sizes).toEqual([]);
   });
 });

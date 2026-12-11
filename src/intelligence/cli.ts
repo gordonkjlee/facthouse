@@ -46,6 +46,7 @@ import {
   buildSupersessionCandidate,
   noteSupersessionAnswer,
   supersessionBatchPayload,
+  supersessionCandidates,
   supersessionPayload,
 } from "./supersession.js";
 import {
@@ -872,7 +873,7 @@ export function createCliProvider(
     return result.structured as T;
   }
 
-  return {
+  const provider: IntelligenceProvider = {
     async extractFactsFromEvents(events, workingMemory, sessionSummary, longTermMemory, extras) {
       // Nothing to examine is not a failure — there is no watermark to hold back.
       if (events.length === 0) return { facts: [], degraded: false };
@@ -1135,9 +1136,7 @@ export function createCliProvider(
     },
 
     async detectSupersession(newFact, existingFacts, context) {
-      const candidates = existingFacts.filter(
-        (f) => f.domain === newFact.domain && f.status === "active" && f.is_latest,
-      );
+      const candidates = supersessionCandidates(newFact, existingFacts);
       if (candidates.length === 0) return null;
 
       const payload = supersessionPayload(newFact, candidates, context);
@@ -1198,7 +1197,10 @@ export function createCliProvider(
         // Nothing to compare against: no call would have been made for it.
         if (mine.size === 0) continue;
         if (!result || !Array.isArray(result.supersessions)) {
-          results[index] = await fallback.detectSupersession(
+          // One failed call must not hand six decisions to the no-model
+          // check: each fact is asked on its own, and only a fact whose own
+          // call fails too falls back.
+          results[index] = await provider.detectSupersession(
             item.newFact,
             item.existingFacts,
             item.context,
@@ -1268,4 +1270,5 @@ export function createCliProvider(
       return usageAcc.peek();
     },
   };
+  return provider;
 }
