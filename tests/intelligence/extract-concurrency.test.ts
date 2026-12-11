@@ -348,11 +348,13 @@ describe("extract runs conversations side by side", () => {
     expect(reported).toBeLessThan(three.stats.callMs * 0.75);
   });
 
-  it("shows each conversation the same domains whatever order calls finish in", async () => {
+  it("never shows a conversation the domains of one still being read, or a later one", async () => {
     // Conversation n names domain "topicN". Record the topic domains each
-    // conversation's prompt was shown.
+    // call was shown, and which conversations had finished before it began.
     const run = async (concurrency: number, delay: (n: number) => number) => {
       const shown = new Map<number, string[]>();
+      const finishedBefore = new Map<number, Set<number>>();
+      const done = new Set<number>();
       const provider = {
         ...createHeuristicProvider(PERSONAL_VOCABULARY),
         extractConcurrency: concurrency,
@@ -362,7 +364,9 @@ describe("extract runs conversations side by side", () => {
             n,
             (extras?.vocabulary ?? []).map((d) => d.name).filter((name) => name.startsWith("topic")),
           );
+          finishedBefore.set(n, new Set(done));
           await sleep(delay(n));
+          done.add(n);
           return {
             facts: events.map((e) => ({ content: e.content as string, domain_hint: `topic${n}` })),
             degraded: false,
@@ -371,22 +375,72 @@ describe("extract runs conversations side by side", () => {
       };
       const db = await freshStore();
       await consolidate(db, provider as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null });
-      return shown;
+      return { shown, finishedBefore };
     };
-    const laterFirst = await run(3, (n) => (7 - n) * 15);
-    const earlierFirst = await run(3, (n) => n * 15);
-    const oneAtATime = await run(1, () => 1);
-    expect(laterFirst).toEqual(earlierFirst);
+    for (const delay of [(n: number) => (7 - n) * 15, (n: number) => n * 15]) {
+      const { shown, finishedBefore } = await run(3, delay);
+      for (let n = 1; n <= LINES.length; n++) {
+        const seen = (shown.get(n) ?? []).map((t) => Number(t.slice("topic".length)));
+        for (const m of seen) {
+          // Only earlier conversations, and only ones that had finished.
+          expect(m).toBeLessThan(n);
+          expect(finishedBefore.get(n)!.has(m)).toBe(true);
+        }
+      }
+    }
+    // One at a time: every earlier conversation, as before.
+    const { shown: oneAtATime } = await run(1, () => 1);
     for (let n = 1; n <= LINES.length; n++) {
-      // Three at a time: everything committed before the walk can start, never
-      // a conversation still in flight beside it, never a later one.
-      const expected = Array.from({ length: Math.max(0, n - 3) }, (_, i) => `topic${i + 1}`);
-      expect(laterFirst.get(n)).toEqual(expected);
-      // One at a time: every earlier conversation, as before.
       expect(oneAtATime.get(n)).toEqual(
         Array.from({ length: n - 1 }, (_, i) => `topic${i + 1}`),
       );
     }
+  });
+
+  it("keeps the speed-up when one long conversation sits among short and skipped ones", async () => {
+    // One 8-chunk conversation first, 12 one-chunk ones, 3 with nothing to
+    // read. A gate that made later conversations wait for earlier ones would
+    // serialise behind the long one.
+    const build = async () => {
+      const db = openDatabase(":memory:");
+      await applySchema(db);
+      dbs.push(db);
+      const add = (sess: string, role: string, content: string) =>
+        insertEvent(db, { client_session_id: sess, event_type: "message", role, content });
+      for (let j = 0; j < 8; j++) {
+        await add("long", "user", `Alex note number ${String(j).padStart(2, "0")} about Acme.`);
+      }
+      for (let i = 0; i < 15; i++) {
+        if (i % 5 === 4) await add(`skip-${i}`, "assistant", `Assistant reply number ${i} for Robin.`);
+        else await add(`one-${i}`, "user", `Robin line number ${String(i).padStart(2, "0")} at Acme ok.`);
+      }
+      return db;
+    };
+    const config = {
+      extraction: { enabled: true, roles: ["user"], batch_size: 1, max_content_length: 40, min_content_length: 1 },
+    };
+    const timed = async (concurrency: number) => {
+      const fake = fakeProvider({ concurrency, delay: () => 25 });
+      const db = await build();
+      const t = Date.now();
+      await consolidate(db, fake.provider as never, config as never, null, EXTRACT_ONLY, { extractLimit: null });
+      const ms = Date.now() - t;
+      // Every conversation was read through: nothing deadlocked or was dropped.
+      expect(await conversationExtractThrough(db, { kind: "client", id: "long" })).toBeGreaterThan(0);
+      for (let i = 0; i < 15; i++) {
+        const id = i % 5 === 4 ? `skip-${i}` : `one-${i}`;
+        expect(await conversationExtractThrough(db, { kind: "client", id })).toBeGreaterThan(0);
+      }
+      return { ms, calls: fake.stats.calls, maxInFlight: fake.stats.maxInFlight };
+    };
+    const one = await timed(1);
+    const three = await timed(3);
+    expect(three.calls).toBe(one.calls);
+    expect(three.calls).toBe(8 + 12);
+    expect(three.maxInFlight).toBe(3);
+    // The long conversation alone is 8 of 20 calls, so the best possible is
+    // about 2.5×; a head-of-line gate gave about 1.6×.
+    expect(three.ms).toBeLessThan(one.ms * 0.55);
   });
 
   it("still reports a sibling's failure when Ctrl+C comes after it", async () => {

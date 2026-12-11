@@ -2249,11 +2249,13 @@ function prefixIsHonest(examined: SessionEvent[], remaining: SessionEvent[]): bo
 const chunkLinesOf = new WeakMap<ExtractedFact, SessionEvent[]>();
 
 /**
- * Add the domains these facts name to the vocabulary the run's later extract
- * calls are shown. The store's own list is read once, before the walk, and a
- * domain is only written at integrate; without this, each conversation of a
- * first import names its domains unseen by the next, and two statements of
- * one subject land under two spellings where nothing compares them.
+ * Add the domains these facts name to a vocabulary later extract calls are
+ * shown. The store's own list is read once, before the walk, and a domain is
+ * only written at integrate; without this, each conversation of a first import
+ * names its domains unseen by the next. A conversation sees the domains of the
+ * conversations already committed before it, and its own; not those of
+ * conversations still being read beside it, so on a first import those can
+ * still coin a synonym. Integrate normalises spelling only, not synonyms.
  */
 function noteRunDomains(
   vocabulary: DomainDef[],
@@ -2629,7 +2631,11 @@ async function extractFactsFromEvents(
   const concurrency = onTokenBudget
     ? 1
     : Math.max(1, Math.floor(intelligence.extractConcurrency ?? 1));
-  const windowSize = concurrency * 4;
+  // How far planning may run ahead of the oldest uncommitted conversation.
+  // Finished conversations wait here for the ones before them, holding their
+  // loaded lines; a wide window keeps the pool busy behind one long
+  // conversation (measured: 4c kept 1.7× of 3, 16c kept 2.5×).
+  const windowSize = concurrency * 16;
   // Stops every in-flight call: the caller's Ctrl+C, a lost lock, or an error
   // in a sibling walk.
   const stopper = new AbortController();
@@ -2651,17 +2657,23 @@ async function extractFactsFromEvents(
     const { ref, through, loaded, inWindow, eligible, chunks } = plan;
     const thisPending: ExtractPending[] = [];
     // The domains this walk names in its prompts: the store's, plus those
-    // named by conversations far enough ahead of it that they are always
-    // committed before it starts (index < this - concurrency + 1), plus its
-    // own as it goes. Never a sibling still in flight, so the prompt does not
-    // depend on which call happened to finish first. One at a time, that is
-    // every earlier conversation, as before.
+    // named by the conversations committed so far (always earlier ones:
+    // commits are in order and this one is not committed), refreshed before
+    // each chunk, plus its own as it goes. Never a conversation still being
+    // read beside it, nor a later one. Which earlier ones have committed when
+    // a chunk starts depends on timing; that is accepted so a long
+    // conversation does not hold the others back. One at a time it is every
+    // earlier conversation whose facts were kept; a degraded conversation
+    // whose facts were not kept no longer lends its domains.
     const walkSeen = new Set<string>();
-    for (let i = 0; i < index - concurrency + 1; i++) {
-      for (const name of committedDomains.get(i) ?? []) walkSeen.add(name);
-    }
     const walkVocabulary = [...vocabulary];
-    noteRunDomains(walkVocabulary, [], walkSeen);
+    let seenThrough = 0;
+    const refreshSeen = (): void => {
+      for (; seenThrough < nextCommit && seenThrough < index; seenThrough++) {
+        for (const name of committedDomains.get(seenThrough) ?? []) walkSeen.add(name);
+      }
+      noteRunDomains(walkVocabulary, [], walkSeen);
+    };
     const ownDomains: string[] = [];
     let prior = await latestConversationSituation(db, ref.id);
     const priorSummary = await latestSessionSummary(db, ref.id);
@@ -2742,6 +2754,7 @@ async function extractFactsFromEvents(
     while (work.length > 0) {
       throwIfAborted(walkAbort);
       if (await leaseLost()) return lost;
+      refreshSeen();
       const chunk = work.shift()!;
       const evidence =
         earlierThisRun.length > 0
@@ -3038,19 +3051,10 @@ async function extractFactsFromEvents(
         while (!stopped && nextPlan - nextCommit >= windowSize) {
           await new Promise<void>((resolve) => committedWaiters.push(resolve));
         }
-        // Checked before planning, so plans can run up to c - 1 ahead of the
+        // Checked before planning, so plans can run up to c - 1 beyond the
         // window while siblings plan; that only holds a few loaded lines.
         const next = await serial(planNext);
         if (!next) return;
-        if (next.plan.kind === "walk") {
-          // A walk starts only once every conversation more than c - 1 ahead
-          // of it has committed, so the domains it is shown are fixed by its
-          // position, not by timing. The c - 1 just ahead may still run.
-          while (!stopped && nextCommit < next.index - concurrency + 1) {
-            await new Promise<void>((resolve) => committedWaiters.push(resolve));
-          }
-          if (stopped) return;
-        }
         const walk =
           next.plan.kind === "walk" ? await walkConversation(next.plan, next.index) : null;
         if (walk?.lockLost) {
