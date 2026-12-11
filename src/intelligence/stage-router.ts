@@ -183,25 +183,28 @@ export function createStageRouter(
   const env = ctx.env ?? process.env;
   let resolvedModel = httpModelOf(config.http);
   let baseUrl = httpBaseUrlOf(config.http);
-  let discoverAttempted = false;
+  // One discovery per router. Concurrent callers share it, so a second caller
+  // waits for the answer rather than reading "already tried" as "no model".
+  let discovery: Promise<string | null> | null = null;
   const timeoutMs = config.http?.timeout_ms ?? CLI_DEFAULT_TIMEOUT_MS;
   const fetchImpl = ctx.fetch;
 
-  async function ensureHttpModel(): Promise<string | null> {
-    if (resolvedModel) return resolvedModel;
-    if (discoverAttempted) return null;
-    discoverAttempted = true;
-    const found = await resolveHttpChatTarget({
-      preferredBaseUrl: baseUrl,
-      fetchImpl,
-    });
-    if (found.hint) {
-      console.error(`${LOG_PREFIX} ${found.hint}`);
-    }
-    if (!found.ok || !found.model) return null;
-    baseUrl = found.baseUrl;
-    resolvedModel = found.model;
-    return resolvedModel;
+  function ensureHttpModel(): Promise<string | null> {
+    if (resolvedModel) return Promise.resolve(resolvedModel);
+    discovery ??= (async () => {
+      const found = await resolveHttpChatTarget({
+        preferredBaseUrl: baseUrl,
+        fetchImpl,
+      });
+      if (found.hint) {
+        console.error(`${LOG_PREFIX} ${found.hint}`);
+      }
+      if (!found.ok || !found.model) return null;
+      baseUrl = found.baseUrl;
+      resolvedModel = found.model;
+      return resolvedModel;
+    })();
+    return discovery;
   }
   const httpByModel = new Map<string, IntelligenceProvider>();
   const cliByModel = new Map<string, IntelligenceProvider>();
@@ -263,12 +266,13 @@ export function createStageRouter(
 
   const self: IntelligenceProvider = {
     // The extract stage's provider decides. Only the CLI runs conversations
-    // side by side; HTTP stays at 1 (a local server queues requests while
-    // their timeout clocks run), and a fallback retry is one call at a time.
+    // side by side. HTTP stays at 1 (a local server queues requests while
+    // their timeout clocks run), and so does CLI extract whose failures retry
+    // on HTTP: every failed call would land on that server at once.
     get extractConcurrency(): number {
-      return resolveStageProviderType(config, "extract", env) === "cli"
-        ? (cliFor(config.cli?.model).extractConcurrency ?? 1)
-        : 1;
+      if (resolveStageProviderType(config, "extract", env) !== "cli") return 1;
+      if (resolveStageOnFail(config, "extract", env) === "http") return 1;
+      return cliFor(config.cli?.model).extractConcurrency ?? 1;
     },
     async extractFactsFromEvents(...args) {
       const type = resolveStageProviderType(config, "extract", env);

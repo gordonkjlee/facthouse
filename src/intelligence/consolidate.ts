@@ -58,6 +58,7 @@ import {
 } from "./extract-prompt.js";
 import { lineTimeMs, saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
+import { LOG_PREFIX } from "../identity.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
   latestConversationSituation,
@@ -170,6 +171,7 @@ import {
   loadRunsForBudget,
   parseIntelligenceTokenBudget,
   verdictForProvider,
+  type ParsedTokenBudget,
   type TokenBudgetBreach,
   type TokenWindow,
 } from "./token-budget.js";
@@ -640,11 +642,14 @@ export async function consolidate(
         caller.abort,
         caller.progressTotal,
         caller.onModelChunk,
-        parsedBudget
+        // Only a cap on the provider extract bills against can stop extract.
+        // Local HTTP is not billed, and a cap on another provider (an
+        // integrate-only CLI cap beside HTTP extract) never breaches here.
+        // Absent, extract may run conversations side by side; present, it
+        // runs one at a time so calls in flight cannot overshoot the cap.
+        extractCapped(parsedBudget, resolveStageProviderType(intel, "extract"))
           ? async () => {
               const extractType = resolveStageProviderType(intel, "extract");
-              // Local HTTP is not a billed provider. Its tokens must not stop
-              // the run, including when a CLI cap is set beside it.
               if (!isBilledProvider(extractType)) return null;
               return liveBreach(extractType);
             }
@@ -2213,6 +2218,14 @@ function truncateForPrompt(
   }));
 }
 
+/** A billed cap is set for the provider extract runs on. */
+function extractCapped(
+  budget: ParsedTokenBudget | null | undefined,
+  extractType: string,
+): boolean {
+  return !!budget && isBilledProvider(extractType) && budget[extractType] !== undefined;
+}
+
 function lastSeq(events: SessionEvent[]): number | null {
   if (events.length === 0) return null;
   return Math.max(...events.map((e) => e.sequence));
@@ -2607,6 +2620,8 @@ async function extractFactsFromEvents(
     /** The token budget cut this conversation short: the run stops after it. */
     budgetCut: boolean;
     lockLost: boolean;
+    /** Domains this conversation's facts named, in the order they appeared. */
+    domains: string[];
   };
 
   // A billed cap is a promise about tokens: calls already in flight would
@@ -2626,11 +2641,28 @@ async function extractFactsFromEvents(
   // from these samples stays honest when calls overlap.
   let lastChunkReport = 0;
 
+  // The domain names each committed conversation's facts used, by index.
+  const committedDomains = new Map<number, string[]>();
+
   async function walkConversation(
     plan: Extract<ConversationPlan, { kind: "walk" }>,
+    index: number,
   ): Promise<ConversationWalk> {
     const { ref, through, loaded, inWindow, eligible, chunks } = plan;
     const thisPending: ExtractPending[] = [];
+    // The domains this walk names in its prompts: the store's, plus those
+    // named by conversations far enough ahead of it that they are always
+    // committed before it starts (index < this - concurrency + 1), plus its
+    // own as it goes. Never a sibling still in flight, so the prompt does not
+    // depend on which call happened to finish first. One at a time, that is
+    // every earlier conversation, as before.
+    const walkSeen = new Set<string>();
+    for (let i = 0; i < index - concurrency + 1; i++) {
+      for (const name of committedDomains.get(i) ?? []) walkSeen.add(name);
+    }
+    const walkVocabulary = [...vocabulary];
+    noteRunDomains(walkVocabulary, [], walkSeen);
+    const ownDomains: string[] = [];
     let prior = await latestConversationSituation(db, ref.id);
     const priorSummary = await latestSessionSummary(db, ref.id);
     const dbEvidence = truncateForPrompt(
@@ -2648,6 +2680,7 @@ async function extractFactsFromEvents(
       remainder: 0,
       budgetCut: false,
       lockLost: true,
+      domains: ownDomains,
     };
     // The chunk that ended this conversation's walk, for the quarantine count.
     // Recorded at the end of the run, once the run shows the provider works.
@@ -2681,6 +2714,7 @@ async function extractFactsFromEvents(
         remainder: 0,
         budgetCut: false,
         lockLost: false,
+        domains: ownDomains,
       };
     };
     // After each batch: has the token budget been crossed? Mid-conversation
@@ -2702,6 +2736,7 @@ async function extractFactsFromEvents(
       remainder: 0,
       budgetCut: true,
       lockLost: false,
+      domains: ownDomains,
     });
 
     while (work.length > 0) {
@@ -2721,7 +2756,7 @@ async function extractFactsFromEvents(
         referents: prior?.referents ?? [],
         segments: prior?.segments ?? [],
         relatedFacts,
-        vocabulary,
+        vocabulary: walkVocabulary,
         entityTypes,
         abort: walkAbort,
       };
@@ -2820,7 +2855,12 @@ async function extractFactsFromEvents(
           ? built.situation
           : null;
       if (built.situation) prior = built.situation;
-      noteRunDomains(vocabulary, outcome.facts, runDomains);
+      noteRunDomains(walkVocabulary, outcome.facts, walkSeen);
+      for (const fact of outcome.facts) {
+        if (!fact.domain_hint) continue;
+        const name = normaliseDomainName(fact.domain_hint);
+        if (!ownDomains.includes(name)) ownDomains.push(name);
+      }
       mergeChunk(thisPending, {
         group: { ref, events: [...chunk] },
         facts: outcome.facts,
@@ -2844,6 +2884,7 @@ async function extractFactsFromEvents(
       remainder: Math.max(0, inWindow.length - eligible.length),
       budgetCut: false,
       lockLost: false,
+      domains: ownDomains,
     };
   }
 
@@ -2941,6 +2982,7 @@ async function extractFactsFromEvents(
       return;
     }
     if (!walk) return;
+    committedDomains.set(index, walk.keep ? walk.domains : []);
     if (walk.degraded) degraded = true;
     if (walk.keep) {
       await persistPending(db, walk.thisPending);
@@ -2996,10 +3038,21 @@ async function extractFactsFromEvents(
         while (!stopped && nextPlan - nextCommit >= windowSize) {
           await new Promise<void>((resolve) => committedWaiters.push(resolve));
         }
+        // Checked before planning, so plans can run up to c - 1 ahead of the
+        // window while siblings plan; that only holds a few loaded lines.
         const next = await serial(planNext);
         if (!next) return;
+        if (next.plan.kind === "walk") {
+          // A walk starts only once every conversation more than c - 1 ahead
+          // of it has committed, so the domains it is shown are fixed by its
+          // position, not by timing. The c - 1 just ahead may still run.
+          while (!stopped && nextCommit < next.index - concurrency + 1) {
+            await new Promise<void>((resolve) => committedWaiters.push(resolve));
+          }
+          if (stopped) return;
+        }
         const walk =
-          next.plan.kind === "walk" ? await walkConversation(next.plan) : null;
+          next.plan.kind === "walk" ? await walkConversation(next.plan, next.index) : null;
         if (walk?.lockLost) {
           lockLost = true;
           stopped = true;
@@ -3039,9 +3092,13 @@ async function extractFactsFromEvents(
           await commitOne(index, done.plan, done.walk);
         }
       }
-      throw firstError instanceof ConsolidateAbortError
-        ? firstError
-        : new ConsolidateAbortError();
+      if (firstError instanceof ConsolidateAbortError) throw firstError;
+      // A sibling failed before the stop arrived. The run still ends as a
+      // stop, but that failure is reported, not swallowed.
+      console.error(`${LOG_PREFIX} extract failed before the stop:`, firstError);
+      const stop = new ConsolidateAbortError();
+      (stop as Error & { cause?: unknown }).cause = firstError;
+      throw stop;
     }
     throw firstError;
   }

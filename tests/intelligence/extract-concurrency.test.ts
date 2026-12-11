@@ -69,13 +69,14 @@ function fakeProvider(opts: {
   step?: Step;
   degrade?: (content: string) => boolean;
 }) {
-  const stats = { inFlight: 0, maxInFlight: 0, calls: 0 };
+  const stats = { inFlight: 0, maxInFlight: 0, calls: 0, callMs: 0 };
   const provider = {
     ...createHeuristicProvider(PERSONAL_VOCABULARY),
     extractConcurrency: opts.concurrency,
     async extractFactsFromEvents(events: SessionEvent[], _w: unknown, _s: unknown, _l: unknown, extras?: ExtractExtras) {
       stats.calls += 1;
       stats.inFlight += 1;
+      const began = Date.now();
       stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight);
       try {
         const content = events.map((e) => e.content ?? "").join(" ");
@@ -93,6 +94,7 @@ function fakeProvider(opts: {
         };
       } finally {
         stats.inFlight -= 1;
+        stats.callMs += Date.now() - began;
       }
     },
   };
@@ -309,6 +311,24 @@ describe("extract runs conversations side by side", () => {
     expect(three.stats.maxInFlight).toBe(1);
   });
 
+  it("a cap on a provider extract does not use leaves extract side by side", async () => {
+    const three = fakeProvider({ concurrency: 3, delay: () => 20 });
+    const withUsage = { ...three.provider, peekUsage: () => null, takeUsage: () => null };
+    const db = await freshStore();
+    await consolidate(
+      db,
+      withUsage as never,
+      {
+        ...CONFIG,
+        intelligence: { provider: "cli", token_budget: { sampling: { week: "10M" } } },
+      } as never,
+      null,
+      EXTRACT_ONLY,
+      { extractLimit: null },
+    );
+    expect(three.stats.maxInFlight).toBe(3);
+  });
+
   it("reports chunk times as the wall time each added, so the estimate holds", async () => {
     const three = fakeProvider({ concurrency: 3, delay: () => 60 });
     const db = await freshStore();
@@ -321,9 +341,90 @@ describe("extract runs conversations side by side", () => {
       },
     });
     const wall = Date.now() - t;
-    // Six 60 ms calls in flight three at a time: summed call time is ~360 ms,
-    // the wall time ~120 ms. The samples must add up to the wall, not the sum.
+    // Six 60 ms calls three at a time: the calls add up to about three times
+    // the wall time. The samples must add up to the wall, not the calls.
+    expect(three.stats.maxInFlight).toBe(3);
     expect(reported).toBeLessThanOrEqual(wall + 5);
-    expect(reported).toBeLessThan(6 * 60 * 0.7);
+    expect(reported).toBeLessThan(three.stats.callMs * 0.75);
+  });
+
+  it("shows each conversation the same domains whatever order calls finish in", async () => {
+    // Conversation n names domain "topicN". Record the topic domains each
+    // conversation's prompt was shown.
+    const run = async (concurrency: number, delay: (n: number) => number) => {
+      const shown = new Map<number, string[]>();
+      const provider = {
+        ...createHeuristicProvider(PERSONAL_VOCABULARY),
+        extractConcurrency: concurrency,
+        async extractFactsFromEvents(events: SessionEvent[], _w: unknown, _s: unknown, _l: unknown, extras?: ExtractExtras) {
+          const n = LINES.indexOf(events[0]?.content ?? "") + 1;
+          shown.set(
+            n,
+            (extras?.vocabulary ?? []).map((d) => d.name).filter((name) => name.startsWith("topic")),
+          );
+          await sleep(delay(n));
+          return {
+            facts: events.map((e) => ({ content: e.content as string, domain_hint: `topic${n}` })),
+            degraded: false,
+          };
+        },
+      };
+      const db = await freshStore();
+      await consolidate(db, provider as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null });
+      return shown;
+    };
+    const laterFirst = await run(3, (n) => (7 - n) * 15);
+    const earlierFirst = await run(3, (n) => n * 15);
+    const oneAtATime = await run(1, () => 1);
+    expect(laterFirst).toEqual(earlierFirst);
+    for (let n = 1; n <= LINES.length; n++) {
+      // Three at a time: everything committed before the walk can start, never
+      // a conversation still in flight beside it, never a later one.
+      const expected = Array.from({ length: Math.max(0, n - 3) }, (_, i) => `topic${i + 1}`);
+      expect(laterFirst.get(n)).toEqual(expected);
+      // One at a time: every earlier conversation, as before.
+      expect(oneAtATime.get(n)).toEqual(
+        Array.from({ length: n - 1 }, (_, i) => `topic${i + 1}`),
+      );
+    }
+  });
+
+  it("still reports a sibling's failure when Ctrl+C comes after it", async () => {
+    const abort = new AbortController();
+    const errors: unknown[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    try {
+      const three = fakeProvider({
+        concurrency: 3,
+        delay: () => 1,
+        step: async (events) => {
+          const content = events[0]?.content ?? "";
+          if (content.includes("oat milk")) {
+            setTimeout(() => abort.abort(), 20);
+            throw new Error("synthetic failure before the stop");
+          }
+          // A sibling that does not notice the stop at once.
+          await sleep(60);
+        },
+      });
+      const db = await freshStore(LINES.slice(0, 2));
+      const outcome = await consolidate(db, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, {
+        extractLimit: null,
+        abort: abort.signal,
+      }).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      expect(outcome).toBeInstanceOf(ConsolidateAbortError);
+      expect(((outcome as Error & { cause?: Error }).cause)?.message).toBe(
+        "synthetic failure before the stop",
+      );
+      expect(JSON.stringify(errors.map((e) => String(e)))).toContain("synthetic failure before the stop");
+    } finally {
+      console.error = original;
+    }
   });
 });

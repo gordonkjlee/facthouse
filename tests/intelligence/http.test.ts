@@ -654,3 +654,50 @@ describe("extract concurrency through the stage router", () => {
     expect(provider.extractConcurrency).toBe(3);
   });
 });
+
+describe("extract concurrency and HTTP fallbacks", () => {
+  it("runs CLI extract one at a time when its failures retry on HTTP", () => {
+    const provider = createIntelligenceProvider(
+      {
+        ...base,
+        provider: "cli",
+        http: { model: "qwen2.5:7b" },
+        stages: { extract: { provider: "cli", on_fail: "http" } },
+      },
+      { fetch: jsonFetcher({ facts: [] }) },
+    );
+    expect(provider.extractConcurrency).toBe(1);
+  });
+
+  it("asks the host for its model once when two calls arrive together", async () => {
+    let listings = 0;
+    const provider = createIntelligenceProvider(
+      { ...base, provider: "http" },
+      {
+        fetch: async (url, init) => {
+          if (init.method === "GET") {
+            listings += 1;
+            await new Promise((r) => setTimeout(r, 20));
+            return {
+              ok: true,
+              status: 200,
+              async text() {
+                return JSON.stringify({ data: [{ id: "qwen2.5vl:7b" }] });
+              },
+            };
+          }
+          return jsonFetcher({
+            facts: [{ content: "The user prefers tea.", domain: "preferences" }],
+          })(url, init);
+        },
+      },
+    );
+    const [a, b] = await Promise.all([
+      provider.extractFactsFromEvents([event("The user prefers tea.")], []),
+      provider.extractFactsFromEvents([event("The user prefers tea.")], []),
+    ]);
+    expect(listings).toBe(1);
+    expect(a.degraded).toBe(false);
+    expect(b.degraded).toBe(false);
+  });
+});
