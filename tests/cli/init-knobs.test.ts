@@ -63,9 +63,12 @@ describe("init knobs — one definition", () => {
     expect(quick).not.toContain(INIT_PROMPTS.mcpVsCli);
     expect(readme).toContain(INIT_PROMPTS.shellNote);
     expect(quick).not.toContain(INIT_PROMPTS.shellNote);
-    expect(quick).toMatch(/^npx -y @facthouse\/mcp$/m);
+    // The client runs the server; the terminal installs the CLI then runs init.
+    // `npx -y @facthouse/mcp` typed in a shell starts the server and hangs.
+    expect(quick).toContain("`npx -y @facthouse/mcp`");
+    expect(quick).not.toMatch(/^npx -y @facthouse\/mcp$/m);
+    expect(quick).toMatch(/^npm install -g @facthouse\/mcp@\d+\.\d+\.\d+$/m);
     expect(quick).toMatch(/^facthouse init$/m);
-    expect(quick).not.toMatch(/npm install -g/);
     expect(readme).toContain(INIT_PROMPTS.copyStorewide);
     expect(INIT_PROMPTS.shellNote).toMatch(/C:\/\.\.\./);
     expect(INIT_PROMPTS.shellNote).toMatch(/~\/ is expanded/);
@@ -81,7 +84,7 @@ describe("init knobs — one definition", () => {
     expect(readme).toContain(INIT_PROMPTS.mcpEnvNotCli);
     expect(readme).toContain(CLI_STORE_DEFAULT_HELP);
     expect(quick).not.toContain(INIT_PROMPTS.mcpEnvNotCli);
-    expect(quick).not.toContain(INIT_PROMPTS.mcpInstallClash);
+    expect(quick).toContain(INIT_PROMPTS.mcpInstallClash);
     expect(readme).toContain(INIT_PROMPTS.mcpInstallClash);
     expect(readme).toContain(INIT_PROMPTS.storeDir);
     expect(quick).not.toContain(INIT_PROMPTS.storeDir);
@@ -432,13 +435,6 @@ describe("init knobs — one definition", () => {
       ) {
         return true;
       }
-      if (
-        commands.length === 2 &&
-        /^npx -y @facthouse\/mcp(?:@[\w.-]+)?$/.test(commands[0] ?? "") &&
-        /^(?:om|facthouse) init\s*$/.test(commands[1] ?? "")
-      ) {
-        return true;
-      }
       return (
         commands.length === 2 &&
         /^npm install -g @facthouse\/mcp@\d+\.\d+\.\d+$/.test(commands[0] ?? "") &&
@@ -465,14 +461,18 @@ describe("init knobs — one definition", () => {
 
     const wizardInstall = fences.find((f) => walkThroughFence(f.body) &&
       liveLines(f.body).some((l) =>
-        /^npx -y @facthouse\/mcp(?:@[\w.-]+)?$/.test(l),
+        /^npm install -g @facthouse\/mcp@\d+\.\d+\.\d+$/.test(l),
       ),
     );
     expect(wizardInstall).toBeDefined();
     expect(liveLines(wizardInstall?.body ?? "")).toEqual([
-      "npx -y @facthouse/mcp",
+      expect.stringMatching(/^npm install -g @facthouse\/mcp@\d+\.\d+\.\d+$/),
       "facthouse init",
     ]);
+    // No fence tells a human to run the server binary as a shell step.
+    for (const fence of fences) {
+      expect(liveLines(fence.body)).not.toContain("npx -y @facthouse/mcp");
+    }
 
     const quickStartAt = readme.indexOf("## Quick Start");
     const quickStartEnd = readme.indexOf("\n## ", quickStartAt + 1);

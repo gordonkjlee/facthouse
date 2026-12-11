@@ -51,6 +51,7 @@ import {
 } from "./supersession.js";
 import {
   UsageAccumulator,
+  canonicalStage,
   parseEnvelopeUsage,
   type IntelligenceUsage,
 } from "./usage.js";
@@ -60,6 +61,9 @@ import { domainRoutingInstruction, normaliseDomainName } from "../schemas/domain
 import {
   CLI_DEFAULT_MODEL,
   CLI_DEFAULT_TIMEOUT_MS,
+  CLI_EXTRACT_CONCURRENCY,
+  cliEffortForStage,
+  type CliEffort,
   type DomainDef,
 } from "../types/config.js";
 import {
@@ -152,7 +156,19 @@ interface SubprocessFailure {
   elapsedMs?: number;
   /** Which watchdog fired. Only set when `error` is `timeout`. */
   watchdog?: "idle" | "hard";
+  /** Non-zero exit because this `claude` does not know `--effort` (full stderr, not the slice). */
+  effortRejected?: boolean;
 }
+
+/** Commander's rejection of a flag it does not know. */
+const EFFORT_REJECTED = /unknown option ['"]?--effort\b/i;
+
+/**
+ * The `claude` binary reads this variable and it beats `--effort`. Forwarded
+ * through the guard env, a user's export would still set every background
+ * call's effort, so it is removed whenever the flag is passed.
+ */
+export const CLAUDE_EFFORT_ENV = "CLAUDE_CODE_EFFORT_LEVEL";
 
 /** Transient extract failures that are retried once. Not spawn/parse/is-error. */
 export const CLI_EXTRACT_RETRY_KINDS = ["timeout", "non-zero-exit"] as const;
@@ -246,11 +262,27 @@ function formatStageFailure(
   return bits.join(" ");
 }
 
+/**
+ * A `claude` that predates `--effort` rejects it before any model call
+ * (Commander: `error: unknown option '--effort'`, exit 1).
+ */
+export function isEffortFlagRejected(result: SubprocessResult | SubprocessFailure): boolean {
+  return "error" in result && result.error === "non-zero-exit" && result.effortRejected === true;
+}
+
+/** Child env for one stage call. With a pinned effort, the user's override variable goes. */
+function stageEnv(effort: CliEffort | undefined): NodeJS.ProcessEnv {
+  const env = subprocessGuardEnv();
+  if (effort) delete env[CLAUDE_EFFORT_ENV];
+  return env;
+}
+
 async function invokeClaude(
   prompt: string,
   schema: unknown,
   command: string[],
   opts: Required<Omit<CliProviderOpts, "abort">> & { abort?: AbortSignal },
+  effort?: CliEffort,
 ): Promise<SubprocessResult | SubprocessFailure> {
   const cmd = command[0];
   // Prompt goes on stdin, not argv. Windows CreateProcess caps the command
@@ -273,6 +305,9 @@ async function invokeClaude(
     "--no-session-persistence",
     "--model",
     opts.model,
+    // Pinned per step (`cliEffortForStage`). Without it `--setting-sources
+    // user` hands every background call the user's interactive effortLevel.
+    ...(effort ? ["--effort", effort] : []),
   ];
 
   return new Promise((resolve) => {
@@ -303,7 +338,7 @@ async function invokeClaude(
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         detached: false,
-        env: subprocessGuardEnv(),
+        env: stageEnv(effort),
       });
     } catch (err) {
       return finish({ error: "spawn-error", detail: (err as Error).message });
@@ -405,6 +440,7 @@ async function invokeClaude(
           error: "non-zero-exit",
           exitCode: code,
           stderr: stderr.slice(0, CLI_FAILURE_SLICE),
+          ...(effort && EFFORT_REJECTED.test(stderr) ? { effortRejected: true } : {}),
         });
       }
       let envelope: Record<string, unknown>;
@@ -810,6 +846,7 @@ export function createCliProvider(
   function recordAttempt(
     stageName: string,
     result: SubprocessResult | SubprocessFailure,
+    effort: CliEffort | undefined,
   ): void {
     const tokens =
       "envelope" in result ? parseEnvelopeUsage(result.envelope) : {};
@@ -818,18 +855,61 @@ export function createCliProvider(
       elapsed_ms: result.elapsedMs ?? 0,
       provider: "cli",
       model: opts.model,
+      ...(effort ? { effort } : {}),
     });
   }
 
-  let lastStageError: SubprocessFailure["error"] | null = null;
+  // Per provider, not per module: the router builds one CLI provider per model.
+  let effortUnsupported = false;
 
-  /** Standardised stage runner. Returns null on failure so callers can fall back. */
+  /**
+   * One stage call at that stage's pinned effort. An old `claude` that rejects
+   * the flag is retried at once without it; that rejected spawn made no model
+   * call, so it is not recorded and does not spend the stage's transient retry.
+   */
+  async function attemptStage(
+    stageName: string,
+    prompt: string,
+    schema: unknown,
+    callOpts: Parameters<typeof invokeClaude>[3],
+  ): Promise<SubprocessResult | SubprocessFailure> {
+    if (!effortUnsupported) {
+      const effort = cliEffortForStage(canonicalStage(stageName));
+      const result = await invokeClaude(prompt, schema, getCommand(), callOpts, effort);
+      if (!isEffortFlagRejected(result)) {
+        recordAttempt(stageName, result, effort);
+        return result;
+      }
+      // Log on the transition only: calls already in flight when the first
+      // rejection lands are rejected too, and must not repeat the line.
+      if (!effortUnsupported) {
+        effortUnsupported = true;
+        console.error(
+          "[facthouse cli-provider] this claude does not accept --effort; " +
+            "running at its own effort level. Update Claude Code to pin it.",
+        );
+      }
+    }
+    const result = await invokeClaude(prompt, schema, getCommand(), callOpts);
+    recordAttempt(stageName, result, undefined);
+    return result;
+  }
+
+  /**
+   * Standardised stage runner. Returns null on failure so callers can fall back.
+   * `failed`, when given, receives this call's failure kind. It is per call, not
+   * a closure variable: extract calls run side by side, and a shared "last
+   * error" could be overwritten by a sibling between the failure and the read.
+   * `callAbort` is merged with the provider's own signal for this call only.
+   */
   async function runStage<T>(
     stageName: string,
     systemPrompt: string,
     userPayload: unknown,
     schema: unknown,
     retryTransient = false,
+    failed?: { kind: SubprocessFailure["error"] | null },
+    callAbort?: AbortSignal,
   ): Promise<T | null> {
     // Claude's --json-schema flag expects a user prompt; we pass the system
     // prompt prepended to the user content, separated by a marker. We don't
@@ -837,14 +917,20 @@ export function createCliProvider(
     // --exclude-dynamic-system-prompt-sections and other flags; this keeps
     // behaviour predictable.
     const prompt = `${systemPrompt}\n\nINPUT:\n${JSON.stringify(userPayload)}`;
-    const attempt = () => invokeClaude(prompt, schema, getCommand(), opts);
+    const signals = [opts.abort, callAbort].filter(
+      (s): s is AbortSignal => s !== undefined,
+    );
+    const callOpts =
+      callAbort === undefined || callAbort === opts.abort
+        ? opts
+        : { ...opts, abort: signals.length === 1 ? signals[0] : AbortSignal.any(signals) };
+    const attempt = () => attemptStage(stageName, prompt, schema, callOpts);
 
-    lastStageError = null;
-    if (opts.abort?.aborted) throw new ConsolidateAbortError();
+    if (failed) failed.kind = null;
+    if (callOpts.abort?.aborted) throw new ConsolidateAbortError();
     let result = await attempt();
-    recordAttempt(stageName, result);
     if ("error" in result) {
-      lastStageError = result.error;
+      if (failed) failed.kind = result.error;
       if (result.error === "aborted") throw new ConsolidateAbortError();
       const retryable =
         retryTransient &&
@@ -855,15 +941,14 @@ export function createCliProvider(
       }));
       if (retryable) {
         result = await attempt();
-        recordAttempt(stageName, result);
         if ("error" in result) {
-          lastStageError = result.error;
+          if (failed) failed.kind = result.error;
           console.error(formatStageFailure(stageName, result, "retry", {
             timeoutMs: result.error === "timeout" ? opts.timeoutMs : undefined,
           }));
           return null;
         }
-        lastStageError = null;
+        if (failed) failed.kind = null;
         log(`${stageName} retry ok in ${result.elapsedMs}ms`);
         return result.structured as T;
       }
@@ -874,12 +959,14 @@ export function createCliProvider(
   }
 
   const provider: IntelligenceProvider = {
+    extractConcurrency: CLI_EXTRACT_CONCURRENCY,
     async extractFactsFromEvents(events, workingMemory, sessionSummary, longTermMemory, extras) {
       // Nothing to examine is not a failure — there is no watermark to hold back.
       if (events.length === 0) return { facts: [], degraded: false };
       if (extras?.abort?.aborted || opts.abort?.aborted) {
         return { facts: [], degraded: false, aborted: true };
       }
+      const failed: { kind: SubprocessFailure["error"] | null } = { kind: null };
       const result = await runStage<{
         facts: Array<{
           content: string;
@@ -933,6 +1020,8 @@ export function createCliProvider(
         },
         STAGE_1_SCHEMA,
         true,
+        failed,
+        extras?.abort,
       );
 
       if (!result || !Array.isArray(result.facts)) {
@@ -951,9 +1040,9 @@ export function createCliProvider(
           facts: fell.facts,
           degraded: true,
           degradedKind:
-            lastStageError === "timeout"
+            failed.kind === "timeout"
               ? "timeout"
-              : lastStageError === "non-zero-exit"
+              : failed.kind === "non-zero-exit"
                 ? "overflow"
                 : "other",
         };

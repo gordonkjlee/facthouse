@@ -252,7 +252,7 @@ describe.skipIf(!required || unavailable !== null)(
         expect(before.status).toBe(0);
         expect(hitsKaleidoscope(JSON.parse(before.stdout))).toBe(false);
 
-        const consolidated = run(["consolidate", "--data", dir], {
+        const consolidated = run(["consolidate", "--json", "--data", dir], {
           timeout: 180_000,
         });
         expect(consolidated.status).toBe(0);

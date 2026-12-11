@@ -381,7 +381,7 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   // working correctly and still worth knowing about.
   if (stats.events.count > 0) {
     const mb = stats.events.bytes / 1048576;
-    lines.push("", "  Raw events");
+    lines.push("", "  Raw lines");
     lines.push(
       `    ${stats.events.count} logged` +
         (mb >= 0.1 ? `  (${mb.toFixed(1)} MB of content)` : ""),
@@ -389,7 +389,7 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
     const reclaim = stats.events.reclaimable;
     if (reclaim && reclaim.events > 0) {
       lines.push(
-        `    Reclaimable    ${reclaim.events} events  (${formatDiskBudget(reclaim.bytes)} of content)`,
+        `    Reclaimable    ${reclaim.events} lines  (${formatDiskBudget(reclaim.bytes)} of content)`,
       );
       lines.push(`    Reclaim what nothing can reach:  ${storeCommand("prune", dataDir)}`);
     }
@@ -397,7 +397,7 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
 
   lines.push("", "  Extract");
   lines.push(`    watermark           ${stats.extract.watermark}`);
-  lines.push(`    unextracted events  ${stats.extract.unextracted_events}`);
+  lines.push(`    unextracted lines   ${stats.extract.unextracted_events}`);
   if (stats.extract.quarantined) {
     const q = stats.extract.quarantined;
     lines.push(`    quarantined         ${quarantineValue(q.chunks, q.lines)}`);
@@ -480,7 +480,9 @@ function formatSpendLine(
 function formatRecentRun(run: IntelligenceRunSummary): string {
   const stageBits = Object.entries(run.stages).map(([name, stage]) => {
     const who = stage.model ? `${stage.provider}/${stage.model}` : stage.provider;
-    return `${name}×${stage.calls} (${who})`;
+    // Requested, not measured: a model may round or ignore it.
+    const effort = stage.effort ? `, ${stage.effort} effort requested` : "";
+    return `${name}×${stage.calls} (${who}${effort})`;
   });
   const tokens =
     run.input_tokens != null || run.output_tokens != null
@@ -507,22 +509,22 @@ export function formatPrune(
   dataDir: string,
 ): string {
   const mb = (stats.bytes / 1048576).toFixed(1);
-  const lines: string[] = ["", applied ? "Pruned raw events" : "Prune (dry run)", ""];
+  const lines: string[] = ["", applied ? "Pruned raw lines" : "Prune (dry run)", ""];
 
   if (stats.events === 0) {
     lines.push("  Nothing to reclaim.", "");
-    lines.push("  An event is only removable once extraction has read it, no fact's");
+    lines.push("  A line is only removable once extraction has read it, no fact's");
     lines.push("  provenance points at it, and it has fallen out of its session's most");
-    lines.push(`  recent ${keepPerSession} events. Anything newer is still in use.`, "");
+    lines.push(`  recent ${keepPerSession} lines. Anything newer is still in use.`, "");
     return lines.join("\n");
   }
 
   lines.push(
-    `  ${applied ? "Removed" : "Removable"}  ${stats.events} events  (${mb} MB of content)`,
+    `  ${applied ? "Removed" : "Removable"}  ${stats.events} lines  (${mb} MB of content)`,
   );
   lines.push("");
   lines.push("  These have been read by extraction, are not cited as the provenance of");
-  lines.push(`  any fact, and are older than the last ${keepPerSession} events of their session.`);
+  lines.push(`  any fact, and are older than the last ${keepPerSession} lines of their session.`);
   lines.push("  No fact, entity or search result changes.");
   lines.push("");
 
