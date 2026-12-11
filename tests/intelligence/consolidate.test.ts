@@ -471,6 +471,37 @@ describe("consolidation pipeline", () => {
     expect(current).toEqual(["I stopped drinking dark roast coffee every morning"]);
   });
 
+  it("reports progress through the replaced-fact check and the summaries, not only duplicates", async () => {
+    const s1 = await createSession(db, { source_tool: "test", project: null });
+    const s2 = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, { session_id: s1.id, content: "Alex lives in Leeds", domain_hint: "profile" });
+    await insertSessionFact(db, { session_id: s1.id, content: "Alex works at Acme", domain_hint: "work" });
+    await insertSessionFact(db, { session_id: s2.id, content: "Robin plays the cello", domain_hint: "people" });
+
+    const events: Array<[number, number, string | undefined]> = [];
+    const result = await consolidate(
+      db,
+      createHeuristicProvider(PERSONAL_VOCABULARY),
+      DEFAULT_CONFIG,
+      null,
+      undefined,
+      { onIntegrateProgress: (done, total, step) => events.push([done, total, step]) },
+    );
+    expect(result.factsIntegrated).toBe(3);
+
+    const supersede = events.filter(([, , step]) => step === "supersede");
+    expect(supersede.map(([d]) => d)).toEqual([0, 1, 2, 3]);
+    expect(supersede.every(([, t]) => t === 3)).toBe(true);
+
+    const summarise = events.filter(([, , step]) => step === "summarise");
+    expect(summarise.map(([d, t]) => `${d}/${t}`)).toEqual(["0/2", "1/2", "2/2"]);
+
+    // Reconcile still reports without a step, and comes first.
+    expect(events.findIndex(([, , step]) => step === undefined)).toBeLessThan(
+      events.findIndex(([, , step]) => step === "supersede"),
+    );
+  });
+
   it("consolidation record session_id is null when batch spans multiple sessions", async () => {
     const s1 = await createSession(db, { source_tool: "test", project: null });
     const s2 = await createSession(db, { source_tool: "test", project: null });

@@ -193,7 +193,11 @@ export function retryQuarantineCommand(dataDir: string): string {
  * Human summary of one consolidate run. `--json` prints the result object
  * instead; this is what a person reads at the terminal.
  */
-export function formatConsolidate(r: ConsolidationResult, dataDir: string): string {
+export function formatConsolidate(
+  r: ConsolidationResult,
+  dataDir: string,
+  elapsedMs?: number,
+): string {
   const lines: string[] = ["", "Facthouse consolidate", ""];
   if (r.skipped) {
     // Copy runs before the lock, so a skipped run may still have copied.
@@ -262,6 +266,7 @@ export function formatConsolidate(r: ConsolidationResult, dataDir: string): stri
       lines.push(`  Semantic           ${e.model} @ ${e.dimensions}d  ${coverage}`);
     }
   }
+  if (elapsedMs != null) lines.push(`  Took               ${INIT_PROMPTS.took(elapsedMs)}`);
   if (r.summary) lines.push("", `  ${r.summary}`);
   return lines.join("\n");
 }

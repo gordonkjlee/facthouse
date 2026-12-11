@@ -70,7 +70,11 @@ import { applySqliteDiskBudget, getBoundDiskBudget } from "../db/disk-budget.js"
 import { closeDatabase, type Db } from "../db/connection.js";
 import { applySchema } from "../db/schema.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
-import { consolidate, type ConsolidationResult } from "../intelligence/consolidate.js";
+import {
+  consolidate,
+  type ConsolidationResult,
+  type IntegrateProgressStep,
+} from "../intelligence/consolidate.js";
 import {
   ALL_STEPS,
   NOTIFIABLE_MOMENTS,
@@ -95,7 +99,7 @@ import {
 import { reapCliChildren } from "../intelligence/cli.js";
 import { isConsolidateAbort } from "../intelligence/abort.js";
 import { measureHistoricSelection } from "../intelligence/historic-selection.js";
-import { createTtyProgress } from "./tty-progress.js";
+import { createTtyProgress, progressModels } from "./tty-progress.js";
 import type { SessionEvent } from "../types/data.js";
 import {
   CONFIG_FILENAME,
@@ -409,6 +413,13 @@ async function runInit() {
             ),
           ),
         consolidate: async (dir, opts) => {
+          progress.start({
+            models: progressModels(loadConfig(dir).intelligence, {
+              extract: true,
+              integrate: true,
+            }),
+            dataDir: dir,
+          });
           const r = await consolidateStore(
             dir,
             { copy: false, extract: true, integrate: true },
@@ -428,7 +439,7 @@ async function runInit() {
               onEmbedProgress: progress.onEmbedProgress,
               onEmbedEnd: progress.onEmbedEnd,
               onExtractTimeout: () => {
-                io.write(
+                progress.log(
                   INIT_PROMPTS.extractTimedOut(
                     Math.round(CLI_HISTORIC_TIMEOUT_MS / 1000),
                   ),
@@ -436,9 +447,11 @@ async function runInit() {
               },
             },
           );
+          const elapsedMs = progress.elapsedMs();
           progress.stop();
           return r
             ? {
+                elapsedMs,
                 factsIntegrated: r.factsIntegrated,
                 eventsRemaining: r.eventsRemaining,
                 skipped: r.skipped,
@@ -883,12 +896,20 @@ async function runConsolidate() {
   process.on("SIGINT", onUserAbort);
   const progress = createTtyProgress({ json });
   try {
+    if (steps.extract || steps.integrate) {
+      progress.start({
+        models: progressModels(loadConfig(dataDir).intelligence, steps),
+        dataDir,
+      });
+    }
     const result = await consolidateStore(dataDir, steps, {
       extractLimit,
       retryQuarantine,
       json,
       abort: abort.signal,
       fatal: false,
+      elapsedMs: progress.elapsedMs,
+      beforeOutput: progress.stop,
       onExtractProgress: progress.onExtractProgress,
       onModelChunk: progress.onModelChunk,
       onIntegrateStart: progress.onIntegrateStart,
@@ -897,7 +918,13 @@ async function runConsolidate() {
       onEmbedProgress: progress.onEmbedProgress,
       onEmbedEnd: progress.onEmbedEnd,
     });
-    if (result?.aborted) process.exit(130);
+    if (result?.aborted) {
+      progress.stop();
+      if (!json) {
+        console.log(INIT_PROMPTS.extractInterrupted(result.eventsRemaining, dataDir));
+      }
+      process.exit(130);
+    }
   } finally {
     progress.stop();
     process.removeListener("SIGINT", onUserAbort);
@@ -924,7 +951,11 @@ interface ConsolidateStoreOpts {
   onExtractProgress?: (examined: number, total: number) => void;
   onModelChunk?: (lines: number, durationMs: number) => void;
   onIntegrateStart?: (pendingI: number) => void;
-  onIntegrateProgress?: (done: number, total: number) => void;
+  onIntegrateProgress?: (
+    done: number,
+    total: number,
+    step?: IntegrateProgressStep,
+  ) => void;
   onExtractTimeout?: () => void;
   onEmbedStart?: () => void;
   onEmbedProgress?: (
@@ -933,6 +964,10 @@ interface ConsolidateStoreOpts {
     batch?: { durationMs: number; factCount: number },
   ) => void;
   onEmbedEnd?: () => void;
+  /** Run time so far, for the closing summary's "Took" row. */
+  elapsedMs?: () => number;
+  /** Called once before anything is printed after the run (ends a live line). */
+  beforeOutput?: () => void;
 }
 
 /**
@@ -1025,6 +1060,7 @@ export async function consolidateInProcess(
       onEmbedProgress: opts.onEmbedProgress,
       onEmbedEnd: opts.onEmbedEnd,
     });
+    opts.beforeOutput?.();
     if (opts.print !== false && result.skipped && result.skipReason) {
       console.error(`[facthouse] ${result.skipReason}`);
     }
@@ -1050,10 +1086,15 @@ export async function consolidateInProcess(
       );
     }
     if (opts.print !== false) {
-      console.log(opts.json ? JSON.stringify(result) : formatConsolidate(result, dataDir));
+      console.log(
+        opts.json
+          ? JSON.stringify(result)
+          : formatConsolidate(result, dataDir, opts.elapsedMs?.()),
+      );
     }
     return result;
   } catch (err: unknown) {
+    opts.beforeOutput?.();
     if (isConsolidateAbort(err)) {
       const remaining = await unexaminedEventCount(db).catch(() => 0);
       if (opts.fatal !== false) process.exit(130);

@@ -66,6 +66,8 @@ export interface InitBackfillConsolidateOpts {
 }
 
 export interface InitBackfillConsolidateResult {
+  /** Run time, for the closing line. */
+  elapsedMs?: number;
   factsIntegrated: number;
   eventsRemaining: number;
   skipped?: boolean;
@@ -196,7 +198,14 @@ export async function offerInitBackfill(
         if (!result.prefixCommitted) return { aborted: false };
       }
       if (result) {
-        io.write(INIT_PROMPTS.integrated(result.factsIntegrated, result.eventsRemaining, dataDir));
+        io.write(
+          INIT_PROMPTS.integrated(
+            result.factsIntegrated,
+            result.eventsRemaining,
+            dataDir,
+            result.elapsedMs,
+          ),
+        );
         if (result.embedding?.error) {
           io.write(INIT_PROMPTS.embedFailed(result.embedding.error));
         }

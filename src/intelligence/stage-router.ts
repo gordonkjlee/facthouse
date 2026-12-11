@@ -89,6 +89,50 @@ export function resolveStageProviderType(
 }
 
 /**
+ * The CLI model the stage router asks for at this stage: a listed stage model,
+ * else the integrate model for I→K stages, else the extract model. Undefined
+ * means the provider's own default. The router and the progress header both
+ * read this, so the header cannot name a model that does not run.
+ */
+export function cliModelForStage(
+  config: IntelligenceConfig,
+  stage: IntelligenceStageName,
+): string | undefined {
+  const listed = config.stages?.[stage]?.model?.trim();
+  if (listed) return listed;
+  const integrate =
+    stage === "summarise" || stage === "reconcile" || stage === "supersede";
+  return (
+    (integrate ? config.cli?.integrate_model?.trim() : undefined) ||
+    config.cli?.model
+  );
+}
+
+/**
+ * `provider/model` for a stage, as stats prints it (`cli/haiku`). The model is
+ * left off when it is not known before the run (an HTTP server that names its
+ * first model at run time) or does not apply (heuristic).
+ */
+export function stageModelLabel(
+  config: IntelligenceConfig,
+  stage: IntelligenceStageName,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const type = resolveStageProviderType(config, stage, env);
+  if (type === "cli") {
+    const model = usesStageRouter(config, env)
+      ? cliModelForStage(config, stage)
+      : config.cli?.model;
+    return `cli/${(model ?? CLI_DEFAULT_MODEL).trim() || CLI_DEFAULT_MODEL}`;
+  }
+  if (type === "http") {
+    const model = config.stages?.[stage]?.model?.trim() || httpModelOf(config.http);
+    return model ? `http/${model}` : "http";
+  }
+  return type;
+}
+
+/**
  * Engine defaults: HTTP extract/summarise retry CLI; contradiction does not
  * switch provider (`none`). Listed `stages.<name>.on_fail` always wins.
  */
@@ -248,15 +292,7 @@ export function createStageRouter(
       return httpFor(model);
     }
     if (type === "cli") {
-      const integrate =
-        stage === "summarise" ||
-        stage === "reconcile" ||
-        stage === "supersede";
-      return cliFor(
-        modelOverride ||
-          (integrate ? config.cli?.integrate_model?.trim() : undefined) ||
-          config.cli?.model,
-      );
+      return cliFor(cliModelForStage(config, stage));
     }
     return heuristic;
   };
