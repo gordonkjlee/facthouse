@@ -144,7 +144,7 @@ export async function offerInitBackfill(
       return { aborted: false };
     }
 
-    const prompt = INIT_PROMPTS.historicExtract(pending, {
+    const prompt = INIT_PROMPTS.historicExtract(pending, dataDir, {
       hasCursor: deps.hasCursor,
     });
     let extract = parseHistoricExtract(await ask(prompt));

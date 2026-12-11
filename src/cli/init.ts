@@ -286,7 +286,7 @@ export function appendCaptureRecipe(
   },
 ): string[] {
   if (opts.captureSkippedCwd) {
-    return [INIT_PROMPTS.cwdSkipped];
+    return [INIT_PROMPTS.cwdSkipped(opts.dataDir)];
   }
   if (opts.captureAskedAndEmpty) {
     return [INIT_PROMPTS.captureDeclined];

@@ -315,7 +315,7 @@ describe("web hang-safety", () => {
     const body = readFileSync(path.join(ROOT, "src/cli/web.ts"), "utf-8");
     expect(body).not.toMatch(/xdg-open|open -a|start ""|webbrowser|openBrowser/);
     expect(INIT_PROMPTS.webYesRefuse).toMatch(/--yes/);
-    expect(INIT_PROMPTS.webExisting).toMatch(/does not start a page/);
+    expect(INIT_PROMPTS.webExisting("C:/dev/app/.facthouse")).toMatch(/does not start a page/);
     expect(INIT_PROMPTS.webListening("http://127.0.0.1:9/?token=x")).toMatch(
       /does not open a browser/,
     );

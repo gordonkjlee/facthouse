@@ -60,6 +60,13 @@ describe("identity", () => {
     );
     expect(cliDataArg("C:\\dev\\app\\.facthouse")).toBe("C:/dev/app/.facthouse");
     expect(cliDataArg("C:/Users/alex/My Store")).toBe('"C:/Users/alex/My Store"');
+    expect(cliDataArg("~/.facthouse")).toBe("~/.facthouse");
+    // Shell metacharacters without a space still need quoting.
+    expect(cliDataArg("C:/dev/r&d/.facthouse")).toBe('"C:/dev/r&d/.facthouse"');
+    expect(cliDataArg("/home/o'brien/.facthouse")).toBe(`"/home/o'brien/.facthouse"`);
+    // `$` and a backtick expand inside double quotes in both shells.
+    expect(cliDataArg("C:/Users/alex/$work store")).toBe("'C:/Users/alex/$work store'");
+    expect(cliDataArg("C:/a`b")).toBe("'C:/a`b'");
   });
 
   it("reads only FACTHOUSE_", () => {

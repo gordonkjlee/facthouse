@@ -391,7 +391,7 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
       lines.push(
         `    Reclaimable    ${reclaim.events} events  (${formatDiskBudget(reclaim.bytes)} of content)`,
       );
-      lines.push(`    Reclaim what nothing can reach:  facthouse prune`);
+      lines.push(`    Reclaim what nothing can reach:  ${storeCommand("prune", dataDir)}`);
     }
   }
 
@@ -504,6 +504,7 @@ export function formatPrune(
   applied: boolean,
   keepPerSession: number,
   vacuumed: boolean,
+  dataDir: string,
 ): string {
   const mb = (stats.bytes / 1048576).toFixed(1);
   const lines: string[] = ["", applied ? "Pruned raw events" : "Prune (dry run)", ""];
@@ -527,11 +528,11 @@ export function formatPrune(
 
   if (applied && !vacuumed) {
     lines.push("  The file will not shrink until the database is rebuilt:");
-    lines.push("    facthouse prune --apply --vacuum");
+    lines.push(`    ${storeCommand("prune --apply --vacuum", dataDir)}`);
     lines.push("  (VACUUM rewrites the whole database and needs comparable free disk.)");
   } else if (!applied) {
     lines.push("  Nothing has been deleted. To do it:");
-    lines.push("    facthouse prune --apply --vacuum");
+    lines.push(`    ${storeCommand("prune --apply --vacuum", dataDir)}`);
   }
   lines.push("");
   return lines.join("\n");

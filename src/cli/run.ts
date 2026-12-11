@@ -492,7 +492,7 @@ async function runInit() {
     `  Config          ${result.configPath}${
       result.wroteConfig
         ? " (written)"
-        : ` (${INIT_PROMPTS.existingConfig})`
+        : ` (${INIT_PROMPTS.existingConfig(result.dataDir)})`
     }`,
     ``,
     INIT_PROMPTS.mcpRestart,
@@ -515,7 +515,7 @@ async function runInit() {
   ];
   if (result.wroteConfig) {
     lines.push(
-      `Later: ${CLI_NAME} settings --data ${cliDataArg(result.dataDir)}  ` +
+      `Later: ${storeCommand("settings", result.dataDir)}  ` +
         `(extra knobs; does not reset this file)`,
       ``,
     );
@@ -603,7 +603,7 @@ async function withDb<T>(
     !existsSync(sqliteMemoryPath(dataDir))
   ) {
     console.error(
-      `No database at ${dataDir}. Run 'facthouse init ${dataDir}' first, ` +
+      `No database at ${dataDir}. Run ${CLI_NAME} init ${cliDataArg(dataDir)} first, ` +
         `or point at another directory with --data.`,
     );
     process.exit(1);
@@ -826,7 +826,7 @@ async function runPruneCmd() {
     console.log(JSON.stringify({ ...result, applied: apply }, null, 2));
     return;
   }
-  console.log(formatPrune(result, apply, keep, values.vacuum as boolean));
+  console.log(formatPrune(result, apply, keep, values.vacuum as boolean, dataDir));
 }
 
 // ---------------------------------------------------------------------------

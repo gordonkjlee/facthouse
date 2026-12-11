@@ -593,7 +593,7 @@ export async function collectInitWebAnswers(
   const exists = opts.exists ?? existsSync;
   const seedExists = exists(path.join(seed.dataDir, CONFIG_FILENAME));
   if (!shouldServeInitWeb(seed, seedExists)) {
-    opts.stdout.write(INIT_PROMPTS.webExisting + "\n");
+    opts.stdout.write(INIT_PROMPTS.webExisting(seed.dataDir) + "\n");
     return {
       dataDir: seed.dataDir,
       overlay: {},

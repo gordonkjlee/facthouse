@@ -10,10 +10,32 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { storeCommand } from "../../src/identity.js";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
-import { retryQuarantineCommand } from "../../src/cli/query.js";
+import { formatPrune, formatStats, retryQuarantineCommand } from "../../src/cli/query.js";
 
 const SPACED = "C:/Users/alex/.facthouse trial";
 const NAMED = `--data "${SPACED}"`;
+
+const STATS_WITH_RECLAIM = {
+  facts: { active_latest: 4, total: 4 },
+  entities: 0,
+  domains: 1,
+  consolidations: 1,
+  domain_distribution: [],
+  embeddings: [],
+  events: { count: 40, bytes: 40_000, reclaimable: { events: 5, bytes: 5_000 } },
+  extract: { watermark: 40, unextracted_events: 0 },
+  pending_facts: 0,
+  intelligence: {
+    last_24h: { calls: 0, elapsed_ms: 0, by_stage: {}, by_provider: {} },
+    all_time: { calls: 0, elapsed_ms: 0, by_stage: {}, by_provider: {} },
+    recent: [],
+  },
+} as unknown as Parameters<typeof formatStats>[0];
+
+/** Only the fields formatStats reads for the reclaim line; the rest stay empty. */
+function reclaimableStats(): Parameters<typeof formatStats>[0] {
+  return STATS_WITH_RECLAIM;
+}
 
 describe("storeCommand", () => {
   it("appends the store, with forward slashes, quoted when it has a space", () => {
@@ -24,7 +46,7 @@ describe("storeCommand", () => {
   });
 });
 
-describe("every printed consolidate command names its store", () => {
+describe("every printed store command names its store", () => {
   const messages: Record<string, string> = {
     extractInterrupted: INIT_PROMPTS.extractInterrupted(5, SPACED),
     extractDegradedKept: INIT_PROMPTS.extractDegradedKept(9, SPACED),
@@ -33,10 +55,16 @@ describe("every printed consolidate command names its store", () => {
     copyNext: INIT_PROMPTS.copyNext(SPACED),
     semanticBackfill: INIT_PROMPTS.semanticBackfill(SPACED),
     retryQuarantine: retryQuarantineCommand(SPACED),
+    historicExtract: INIT_PROMPTS.historicExtract(9, SPACED),
+    existingConfig: INIT_PROMPTS.existingConfig(SPACED),
+    webExisting: INIT_PROMPTS.webExisting(SPACED),
+    statsPrune: formatStats(reclaimableStats(), SPACED),
+    prune: formatPrune({ events: 3, bytes: 2048 }, false, 20, false, SPACED),
+    pruneApplied: formatPrune({ events: 3, bytes: 2048 }, true, 20, false, SPACED),
   };
   for (const [name, text] of Object.entries(messages)) {
     it(name, () => {
-      expect(text).toMatch(/facthouse consolidate/);
+      expect(text).toMatch(/facthouse (consolidate|settings|prune)/);
       expect(text).toContain(NAMED);
     });
   }
@@ -47,11 +75,26 @@ describe("every printed consolidate command names its store", () => {
 });
 
 /**
- * Guard for the next message: a template that prints `${CLI_NAME} consolidate`
- * (or a literal `facthouse consolidate`) outside a comment bypasses
- * storeCommand. Comments and doc strings that name the verb are fine.
+ * Guard for the next message: a non-comment line that prints a store verb
+ * (`${CLI_NAME} <verb>` or a literal `facthouse <verb>`, anywhere in the line)
+ * must build it with storeCommand, or name the folder with cliDataArg. The
+ * allowlist is lines that need no store or cannot know it yet, each with why.
  */
-describe("no printed consolidate command bypasses storeCommand", () => {
+const STORE_VERBS = "consolidate|prune|settings|stats|inspect|search|notify|record|init";
+const PRINTED = new RegExp(`(\\$\\{CLI_NAME\\}|\\bfacthouse) (${STORE_VERBS})\\b`);
+const ALLOWED: ReadonlyArray<[file: string, contains: string, why: string]> = [
+  ["cli/init-knobs.ts", "pipe into ${CLI_NAME} record", "hook wiring recipe, not a pasteable line"],
+  ["cli/init-knobs.ts", "${CLI_NAME} init on a terminal, pick copy", "how a store starts: none exists yet"],
+  ["cli/init-knobs.ts", "Run ${CLI_NAME} init first", "the store does not exist yet"],
+  ["cli/listings.ts", "facthouse init. Request update", "operator note about the README"],
+  ["cli/web.ts", "SETTINGS_WEB_TITLE", "page title"],
+  ["config.ts", "run facthouse settings to rewrite it", "legacy-key notice; loadConfig's parser has no folder (follow-up)"],
+  ["db/disk-budget.ts", "facthouse prune --apply --vacuum.", "can reach MCP tool output, which must name no command (follow-up)"],
+  ["intelligence/routing-view.ts", "run ${CLI_NAME} settings on a terminal", "inspect view text; no folder in the view (follow-up)"],
+  ["intelligence/steps.ts", "`facthouse notify ", "moment table documentation"],
+];
+
+describe("no printed store command bypasses storeCommand", () => {
   const root = path.resolve(__dirname, "../../src");
   const files: string[] = [];
   const walk = (dir: string) => {
@@ -67,18 +110,26 @@ describe("no printed consolidate command bypasses storeCommand", () => {
     expect(files.length).toBeGreaterThan(50);
   });
 
-  it("has no bare consolidate command in a string", () => {
+  it("names the store in every printed store command", () => {
     const offenders: string[] = [];
     for (const file of files) {
-      const lines = readFileSync(file, "utf8").split(/\r?\n/);
-      lines.forEach((line, i) => {
-        const code = line.trim();
-        if (code.startsWith("*") || code.startsWith("//") || code.startsWith("/*")) return;
-        if (/\$\{CLI_NAME\} consolidate|["'`]facthouse consolidate/.test(line)) {
-          offenders.push(`${path.relative(root, file)}:${i + 1}`);
-        }
-      });
+      const rel = path.relative(root, file).replace(/\\/g, "/");
+      readFileSync(file, "utf8")
+        .split(/\r?\n/)
+        .forEach((line, i) => {
+          const code = line.trim();
+          if (code.startsWith("//") || code.startsWith("/*") || /^\*(\s|\/|$)/.test(code)) return;
+          if (!PRINTED.test(line)) return;
+          if (/storeCommand\(|cliDataArg\(|Usage: /.test(line)) return;
+          if (ALLOWED.some(([f, c]) => rel === f && line.includes(c))) return;
+          offenders.push(`${rel}:${i + 1}`);
+        });
     }
     expect(offenders).toEqual([]);
+  });
+
+  it("catches a bare command in the middle of a string", () => {
+    expect(PRINTED.test('"  N  not now — later: facthouse consolidate --all"')).toBe(true);
+    expect(PRINTED.test("`Run ${CLI_NAME} prune --apply`")).toBe(true);
   });
 });

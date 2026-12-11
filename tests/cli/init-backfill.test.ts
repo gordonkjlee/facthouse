@@ -154,7 +154,7 @@ describe("offerInitBackfill", () => {
     });
     expect(io.prompts).toEqual([
       INIT_PROMPTS.historicCopy,
-      INIT_PROMPTS.historicExtract(3),
+      INIT_PROMPTS.historicExtract(3, "/tmp/store"),
     ]);
     expect(pulled).toEqual(["/tmp/store"]);
     expect(consolidated).toEqual([{ dir: "/tmp/store", limit: null }]);
@@ -204,7 +204,7 @@ describe("offerInitBackfill", () => {
     expect(consolidated).toBe(false);
     expect(io.prompts).toEqual([
       INIT_PROMPTS.historicCopy,
-      INIT_PROMPTS.historicExtract(9),
+      INIT_PROMPTS.historicExtract(9, "/tmp/store"),
     ]);
   });
 

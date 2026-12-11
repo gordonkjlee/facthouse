@@ -61,10 +61,18 @@ export function pathFreeCli(argv: string, spec: string = NPM_PACKAGE): string {
   return `npx -y -p "${spec}" -- ${CLI_NAME}${rest}`;
 }
 
-/** `--data` value for a terminal: forward slashes, quoted if it has spaces. */
+/**
+ * `--data` value for a terminal: forward slashes, bare when every character
+ * is safe in Git Bash and PowerShell, otherwise quoted. Double quotes by
+ * default (they also work in cmd.exe); single quotes when the path holds `$`,
+ * a backtick or `"`, which both shells would expand or end inside double
+ * quotes.
+ */
 export function cliDataArg(dataDir: string): string {
   const normalised = dataDir.replace(/\\/g, "/");
-  return /\s/.test(normalised) ? `"${normalised}"` : normalised;
+  if (/^[A-Za-z0-9._/:~+-]+$/.test(normalised)) return normalised;
+  if (/[$`"]/.test(normalised) && !normalised.includes("'")) return `'${normalised}'`;
+  return `"${normalised}"`;
 }
 
 /**

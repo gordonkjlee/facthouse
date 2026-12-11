@@ -381,7 +381,7 @@ describe("formatStats", () => {
     expect(out).toContain("Semantic coverage");
     expect(out).toContain("nomic-embed-text  0/6186 (0%)");
     expect(out).not.toContain("@ 0d");
-    expect(out).toContain("Not yet embedded. Run facthouse consolidate --integrate --data C:/dev/app/.facthouse.");
+    expect(out).toContain("Not yet embedded. To embed them: facthouse consolidate --integrate --data C:/dev/app/.facthouse");
   });
 
   it("labels leftover groups after a model change and still prints the repair line", () => {

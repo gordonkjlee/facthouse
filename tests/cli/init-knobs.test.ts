@@ -132,8 +132,8 @@ describe("init knobs — one definition", () => {
     );
     expect(INIT_PROMPTS.historicCopy).toMatch(/\[Y\]: $/);
     expect(INIT_PROMPTS.historicCopy).toMatch(/\n  N  /);
-    expect(INIT_PROMPTS.historicExtract(3)).toMatch(/\[all\]: $/);
-    expect(INIT_PROMPTS.historicExtract(3)).toMatch(/\n  N  /);
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/\[all\]: $/);
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/\n  N  /);
   });
 
   it("done-card CTA names the three MCP config files and does not replace", () => {
@@ -549,15 +549,15 @@ describe("init knobs — one definition", () => {
   });
 
   it("init's copy recipe and the extract prompt name the cap once", () => {
-    expect(INIT_PROMPTS.historicExtract(3)).not.toContain(String(EXTRACT_CAP_EVENTS));
-    expect(INIT_PROMPTS.historicExtract(3)).toMatch(/skipped/);
-    expect(INIT_PROMPTS.historicExtract(3)).toMatch(/not extracted later/);
-    expect(INIT_PROMPTS.historicExtract(3)).not.toMatch(/\bdone\b/);
-    expect(INIT_PROMPTS.historicExtract(1)).toMatch(/line\(s\)/);
-    expect(INIT_PROMPTS.historicExtract(3, { hasCursor: true })).toMatch(
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toContain(String(EXTRACT_CAP_EVENTS));
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/skipped/);
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/not extracted later/);
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toMatch(/\bdone\b/);
+    expect(INIT_PROMPTS.historicExtract(1, "C:/dev/app/.facthouse")).toMatch(/line\(s\)/);
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse", { hasCursor: true })).toMatch(
       /last file activity/,
     );
-    expect(INIT_PROMPTS.historicExtract(3)).not.toMatch(/file activity/);
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toMatch(/file activity/);
     expect(INIT_PROMPTS.historicExtractConfirm("all", HISTORIC_CONFIRM_LINES, 800_000)).toMatch(
       /Type all again/,
     );
