@@ -513,8 +513,9 @@ export const INIT_PROMPTS = {
     `(${thisFolderListed ? "this folder first, then most recent" : "most recent first"}):`,
   projectsMore: (n: number) =>
     `  …and ${n} more (all includes them; type a path to pick one).`,
-  projectsHidden: (n: number) =>
-    `  Not listed: ${n.toLocaleString("en-GB")} temporary folder${n === 1 ? "" : "s"}. Type a path to pick one.`,
+  projectsHidden: (n: number, withHint: boolean = true) =>
+    `  Not listed: ${n.toLocaleString("en-GB")} temporary folder${n === 1 ? "" : "s"}.` +
+    (withHint ? " Type a path to pick one." : ""),
   projectsPick: (shown: string) =>
     `Numbers (1,3 or 1-3), all, a folder path, or skip  [${shown}]: `,
   projectsPickInvalid:

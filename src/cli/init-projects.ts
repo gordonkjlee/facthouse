@@ -189,7 +189,9 @@ export function listClaudeCodeProjects(
   const sameName = (a: string, b: string) =>
     caseless ? a.toLowerCase() === b.toLowerCase() : a === b;
   const listGroupFiles = opts.listGroupFiles ?? listClaudeCodeGroupFiles;
-  const terminalKey = projectKey(opts.terminalCwd);
+  // One case rule for folder names, row keys and "this folder".
+  const keyOf = (p: string) => (caseless ? projectKey(p).toLowerCase() : projectKey(p));
+  const terminalKey = keyOf(opts.terminalCwd);
   const terminalGroup = encodeProjectDir(opts.terminalCwd);
   // A group named for a temp dir is temporary before any file is read.
   const tmpPrefixes = tmpDirs.map(encodeProjectDir).filter((p) => p !== "");
@@ -211,7 +213,7 @@ export function listClaudeCodeProjects(
     if (files.length === 0) continue;
 
     if (
-      name !== terminalGroup &&
+      !sameName(name, terminalGroup) &&
       tmpPrefixes.some((p) => name === p || name.startsWith(`${p}-`))
     ) {
       hidden.add(`name:${name}`);
@@ -234,8 +236,8 @@ export function listClaudeCodeProjects(
       }
     }
 
-    const key = cwd ? projectKey(cwd) : `name:${name}`;
-    const isTerminal = cwd ? key === terminalKey : name === terminalGroup;
+    const key = cwd ? keyOf(cwd) : `name:${caseless ? name.toLowerCase() : name}`;
+    const isTerminal = cwd ? key === terminalKey : sameName(name, terminalGroup);
     if (cwd && !isTerminal && isTempPath(cwd, tmpDirs)) {
       hidden.add(key);
       continue;
@@ -364,6 +366,9 @@ export function formatProjectList(
   });
   const more = listing.rows.length - shown.length;
   if (more > 0) lines.push(INIT_PROMPTS.projectsMore(more));
-  if (listing.hiddenTemp > 0) lines.push(INIT_PROMPTS.projectsHidden(listing.hiddenTemp));
+  // "Type a path to pick one" once: the more line already says it.
+  if (listing.hiddenTemp > 0) {
+    lines.push(INIT_PROMPTS.projectsHidden(listing.hiddenTemp, more === 0));
+  }
   return lines.join("\n");
 }

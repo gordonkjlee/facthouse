@@ -92,6 +92,9 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+/** The disk under the test, not the injected platform: Linux CI is case-sensitive. */
+const DISK_IGNORES_CASE = process.platform === "win32" || process.platform === "darwin";
+
 const opts = { terminalCwd: "C:\\dev\\app", tmpDirs: [ALEX_TEMP], platform: "win32" as const };
 
 describe("projectKey", () => {
@@ -193,6 +196,8 @@ describe("listClaudeCodeProjects", () => {
     const listing = listClaudeCodeProjects(home, opts);
     for (const row of listing.rows) {
       for (const cwd of row.cwds) {
+        // c:\dev\caps sits in C--dev-caps: only a case-blind disk resolves it.
+        if (cwd === "c:\\dev\\caps" && !DISK_IGNORES_CASE) continue;
         const files = discoverClaudeCodeFiles({ kind: "claude-code", home, cwd });
         expect(files.length).toBeGreaterThan(0);
       }
@@ -204,12 +209,35 @@ describe("listClaudeCodeProjects", () => {
   it("matches a drive letter in either case where the file system ignores case", () => {
     const caps = listClaudeCodeProjects(home, opts).rows.find((r) => /caps/i.test(r.label))!;
     expect(caps.cwds).toEqual(["/c/dev/caps", "c:\\dev\\caps"]);
-    for (const cwd of caps.cwds) {
-      expect(discoverClaudeCodeFiles({ kind: "claude-code", home, cwd }).length).toBeGreaterThan(0);
+    if (DISK_IGNORES_CASE) {
+      for (const cwd of caps.cwds) {
+        expect(discoverClaudeCodeFiles({ kind: "claude-code", home, cwd }).length).toBeGreaterThan(0);
+      }
     }
     const linux = listClaudeCodeProjects(home, { ...opts, platform: "linux" });
     expect(linux.rows.some((r) => r.cwds.includes("c:\\dev\\caps"))).toBe(false);
     expect(linux.rows.some((r) => r.label === "C--dev-caps")).toBe(true);
+  });
+
+  it("marks this folder in either case where the file system ignores case", () => {
+    const root3 = mkdtempSync(path.join(tmpdir(), "facthouse-mac-"));
+    const h = path.join(root3, ".claude");
+    const dir = path.join(h, "projects", encodeProjectDir("/Users/alex/App"));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "s.jsonl"), withCwd("/Users/alex/App"));
+    const mac = listClaudeCodeProjects(h, {
+      terminalCwd: "/Users/alex/app",
+      tmpDirs: [],
+      platform: "darwin",
+    });
+    const linux = listClaudeCodeProjects(h, {
+      terminalCwd: "/Users/alex/app",
+      tmpDirs: [],
+      platform: "linux",
+    });
+    rmSync(root3, { recursive: true, force: true });
+    expect(mac.rows[0]!.isTerminal).toBe(true);
+    expect(linux.rows[0]!.isTerminal).toBe(false);
   });
 
   it("skips a folder whose name the copy step cannot reach when no line names a cwd", () => {
@@ -314,8 +342,9 @@ describe("formatProjectList", () => {
       rows: Array.from({ length: PROJECT_LIST_MAX_ROWS + 7 }, (_, i) => row(i)),
       hiddenTemp: 0,
     };
-    const text = formatProjectList("Claude Code", "~/.claude", listing);
+    const text = formatProjectList("Claude Code", "~/.claude", { ...listing, hiddenTemp: 3 });
     expect(text).toContain(INIT_PROMPTS.projectsMore(7));
+    expect(text.match(/type a path to pick one/gi)).toHaveLength(1);
     expect(text).not.toContain(`p${PROJECT_LIST_MAX_ROWS}\\`);
     expect(text).toMatch(/most recent first\):/);
     expect(text).not.toContain("(this folder)");
