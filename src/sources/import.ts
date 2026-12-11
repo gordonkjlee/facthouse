@@ -25,7 +25,18 @@ export type ImportTarget =
   | { kind: "ok"; source: ResolvedCaptureSource; files: number }
   | { kind: "missing" }
   | { kind: "store" }
-  | { kind: "empty"; projectFolderParent: string | null }
+  /** `--from` is the `--data` directory itself. */
+  | { kind: "same" }
+  /**
+   * Nothing to copy. `wanted` is the `--kind` asked for; `others` the clients
+   * detection does find there (so the message can say which).
+   */
+  | {
+      kind: "empty";
+      projectFolderParent: string | null;
+      wanted?: CaptureSourceKind;
+      others?: CaptureSourceKind[];
+    }
   | { kind: "ambiguous"; kinds: CaptureSourceKind[] };
 
 export interface ImportTargetOptions {
@@ -66,10 +77,9 @@ export function resolveImportTarget(opts: ImportTargetOptions): ImportTarget {
   const discover = opts.discover ?? discoverSourceFiles;
   const dir = path.resolve(opts.dir);
 
+  if (samePath(dir, opts.dataDir)) return { kind: "same" };
   if (!isDirectory(dir)) return { kind: "missing" };
-  if (samePath(dir, opts.dataDir) || exists(sqliteMemoryPath(dir))) {
-    return { kind: "store" };
-  }
+  if (exists(sqliteMemoryPath(dir))) return { kind: "store" };
 
   const count = (kind: CaptureSourceKind): number => {
     try {
@@ -82,7 +92,13 @@ export function resolveImportTarget(opts: ImportTargetOptions): ImportTarget {
   if (opts.kind) {
     const files = count(opts.kind);
     if (files > 0) return { kind: "ok", source: { kind: opts.kind, home: dir }, files };
-    return { kind: "empty", projectFolderParent: projectFolderParent(dir) };
+    const wanted = opts.kind;
+    return {
+      kind: "empty",
+      projectFolderParent: projectFolderParent(dir),
+      wanted,
+      others: CAPTURE_SOURCE_KINDS.filter((k) => k !== wanted && count(k) > 0),
+    };
   }
 
   const found = CAPTURE_SOURCE_KINDS.map((kind) => ({ kind, files: count(kind) })).filter(

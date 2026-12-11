@@ -490,4 +490,14 @@ CREATE INDEX IF NOT EXISTS idx_fact_relations_kind_basis
   ON fact_relations(kind, basis);
 CREATE INDEX IF NOT EXISTS idx_fact_relations_session_fact
   ON fact_relations(session_fact_id);
+
+CREATE TABLE IF NOT EXISTS copy_skips (
+  source_kind TEXT NOT NULL,
+  conversation_key TEXT NOT NULL,
+  path TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('entrypoint', 'temp-folder')),
+  marker TEXT,
+  checked_at TEXT NOT NULL,
+  PRIMARY KEY (source_kind, conversation_key)
+);
 `;

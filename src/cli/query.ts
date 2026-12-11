@@ -10,6 +10,7 @@
  * scripting.
  */
 
+import { storeConfigPath } from "../config.js";
 import type { Db } from "../db/connection.js";
 import { searchWithProvider } from "../search/index.js";
 import type { VectorSearchOpts } from "../search/vector.js";
@@ -399,6 +400,19 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
       );
       lines.push(`    Reclaim what nothing can reach:  ${storeCommand("prune", dataDir)}`);
     }
+  }
+  const automated = stats.copy?.automated_runs_skipped ?? 0;
+  if (automated > 0) {
+    // Counted, never silent: these are whole conversations the copy step did
+    // not read. The switch is a hand edit, so name the file it lives in.
+    lines.push("", "  Copy");
+    lines.push(`    Automated runs skipped  ${automated}`);
+    lines.push(
+      "      claude -p, Agent SDK and GitHub action runs, and old logs with no marker from a temp folder.",
+    );
+    lines.push(
+      `      To copy them, set "include_automated": true on the claude-code source in ${storeConfigPath(dataDir)}`,
+    );
   }
 
   lines.push("", "  Extract");

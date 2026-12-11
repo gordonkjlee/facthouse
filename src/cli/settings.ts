@@ -271,18 +271,28 @@ function caseless(): boolean {
   return process.platform === "win32" || process.platform === "darwin";
 }
 
+/** A path as a comparison key: resolved, no trailing separator, case per platform. */
+function pathKey(p: string): string {
+  const resolved = resolveUserPath(p).replace(/[\\/]+$/, "");
+  return caseless() ? resolved.toLowerCase() : resolved;
+}
+
 function homeKey(source: CaptureSource): string {
-  const home = resolveUserPath(source.home).replace(/[\\/]+$/, "");
-  return `${source.kind}\0${caseless() ? home.toLowerCase() : home}`;
+  return `${source.kind}\0${pathKey(source.home)}`;
 }
 
 function sameSource(a: CaptureSource, b: CaptureSource): boolean {
   if (homeKey(a) !== homeKey(b)) return false;
-  const cwd = (s: CaptureSource) => {
-    const c = (s.cwd ?? "").replace(/[\\/]+$/, "");
-    return caseless() ? c.toLowerCase() : c;
-  };
+  const cwd = (s: CaptureSource) => (s.cwd ? pathKey(s.cwd) : "");
   return cwd(a) === cwd(b);
+}
+
+/** A project of a home whose every project is already copied (a whole-home entry). */
+function coveredByWholeHome(candidate: CaptureSource, list: readonly CaptureSource[]): boolean {
+  return (
+    candidate.cwd !== undefined &&
+    list.some((s) => s.cwd === undefined && homeKey(s) === homeKey(candidate))
+  );
 }
 
 /** One entry per client directory (kind + home), for the combined-stores line. */
@@ -293,6 +303,13 @@ export function distinctHomes(list: readonly CaptureSource[]): string[] {
     if (!seen.has(key)) seen.set(key, source.home);
   }
   return [...seen.values()];
+}
+
+/** The list, then the combined line whenever it holds more than one client directory. */
+function writeSourceList(io: InitIo, list: readonly CaptureSource[]): void {
+  for (const line of sourceListLines(list)) io.write(line);
+  const homes = distinctHomes(list);
+  if (homes.length > 1) io.write(SETTINGS_PROMPTS.sourcesCombined(homes));
 }
 
 /**
@@ -306,12 +323,15 @@ export async function askSourcesEdit(
   current: readonly CaptureSource[],
 ): Promise<CaptureSource[]> {
   let list = [...current];
+  let showList = true;
   for (;;) {
-    for (const line of sourceListLines(list)) io.write(line);
-    const raw = (await io.question(SETTINGS_PROMPTS.sourcesAsk)).trim().toLowerCase();
+    if (showList) writeSourceList(io, list);
+    showList = true;
+    const ask = list.length === 0 ? SETTINGS_PROMPTS.sourcesAskEmpty : SETTINGS_PROMPTS.sourcesAsk;
+    const raw = (await io.question(ask)).trim().toLowerCase();
     if (raw === "" || raw === "keep") return list;
     if (raw === "add") {
-      const wasRecord = list.length === 0;
+      const wasEmpty = list.length === 0;
       const added: InitOverlay = {};
       const outcome = await askCapture(io, deps, added, { askMode: false });
       const picked = outcome === "copy" ? added.sources ?? [] : [];
@@ -319,24 +339,33 @@ export async function askSourcesEdit(
         io.write(SETTINGS_PROMPTS.sourceNothingAdded);
         continue;
       }
-      const fresh = picked.filter((p) => !list.some((s) => sameSource(p, s)));
+      const covered = picked.filter((p) => coveredByWholeHome(p, list));
+      const fresh = picked.filter(
+        (p) => !list.some((s) => sameSource(p, s)) && !coveredByWholeHome(p, list),
+      );
       if (fresh.length === 0) {
-        io.write(SETTINGS_PROMPTS.sourceAlready);
+        io.write(
+          covered.length > 0
+            ? SETTINGS_PROMPTS.sourceCovered(covered[0]!.home)
+            : SETTINGS_PROMPTS.sourceAlready,
+        );
         continue;
       }
       list = [...list, ...fresh];
-      if (wasRecord) io.write(INIT_PROMPTS.mixCopyRecord);
-      const homes = distinctHomes(list);
-      if (homes.length > 1) io.write(SETTINGS_PROMPTS.sourcesCombined(homes));
+      if (wasEmpty) io.write(INIT_PROMPTS.mixCopyRecord);
       continue;
     }
     const remove = /^remove\s+([0-9]+)$/.exec(raw);
-    if (remove) {
+    if (remove && list.length > 0) {
       const index = Number.parseInt(remove[1]!, 10);
       if (index >= 1 && index <= list.length) {
         list = list.filter((_, i) => i !== index - 1);
         io.write(SETTINGS_PROMPTS.sourceRemoved(index));
-        if (list.length === 0) io.write(SETTINGS_PROMPTS.sourcesNowOff);
+        if (list.length === 0) {
+          // "Copy is now off" already says there is nothing to list.
+          io.write(SETTINGS_PROMPTS.sourcesNowOff);
+          showList = false;
+        }
         continue;
       }
     }

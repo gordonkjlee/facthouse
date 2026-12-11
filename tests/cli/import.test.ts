@@ -88,9 +88,11 @@ describe("runImport", () => {
     const code = await runImport({ from: home, dataDir: store, json: false, io: t, withDb });
     expect(code).toBe(0);
     const text = t.out.chunks.join("");
-    expect(text).toContain(IMPORT_PROMPTS.once);
+    expect(text).toContain(IMPORT_PROMPTS.once(store));
+    expect(text).toContain(IMPORT_PROMPTS.ownership);
     expect(text).toContain("Copied 2 lines from 2 conversations.");
     expect(text).toContain(storeCommand("consolidate --all", store));
+    expect(text).toContain("50 lines at a time");
     expect(readFileSync(path.join(store, "config.json"), "utf-8")).toBe('{"sources":[]}\n');
     // Piped: 10% milestones, no escape codes.
     expect(text).not.toMatch(/\x1b\[/);
@@ -102,7 +104,7 @@ describe("runImport", () => {
     const t = io();
     await runImport({ from: home, dataDir: store, json: false, io: t, withDb });
     const text = t.out.chunks.join("");
-    expect(text).toContain("Copied 0 lines from 2 conversations (2 had nothing new).");
+    expect(text).toContain("Nothing new in 2 conversations.");
     expect(text).not.toContain("consolidate --all");
   });
 
@@ -125,6 +127,78 @@ describe("runImport", () => {
     expect(t.out.chunks.join("")).toContain("Copied 1 line from 1 conversation.");
   });
 
+  it("--since ALL is all, in any case", async () => {
+    const t = io();
+    const code = await runImport({
+      from: claudeHome(root),
+      dataDir: store,
+      since: "ALL",
+      json: false,
+      io: t,
+      withDb,
+    });
+    expect(code).toBe(0);
+    expect(t.out.chunks.join("")).toContain("Copied 2 lines from 2 conversations.");
+  });
+
+  it("a window with nothing in it says days in the plural rule", async () => {
+    const now = Date.parse("2026-12-11T12:00:00Z");
+    for (const [since, word] of [
+      ["1d", "1 day."],
+      ["30d", "30 days."],
+    ] as const) {
+      const t = io();
+      await runImport({
+        from: claudeHome(root),
+        dataDir: store,
+        since,
+        json: false,
+        io: t,
+        withDb,
+        now: () => now,
+        mtimeMs: () => now - 400 * 86_400_000,
+      });
+      expect(t.out.chunks.join("")).toContain(`in the last ${word}`);
+    }
+  });
+
+  it("a missing store is refused before anything else is printed or asked", async () => {
+    const t = io([], true);
+    const code = await runImport({
+      from: claudeHome(root),
+      dataDir: store,
+      json: false,
+      io: t,
+      withDb: () => {
+        throw new Error("must not open the store");
+      },
+      checkStore: () => "No database at the store.",
+    });
+    expect(code).toBe(1);
+    expect(t.err.chunks.join("")).toContain("No database at the store.");
+    expect(t.out.chunks).toEqual([]);
+    expect(t.prompts).toEqual([]);
+  });
+
+  it("a stop from the event loop (Ctrl+C) ends the walk with exit 130 and the stop line", async () => {
+    const home = claudeHome(root);
+    let stop = false;
+    setImmediate(() => {
+      stop = true;
+    });
+    const t = io();
+    const code = await runImport({
+      from: home,
+      dataDir: store,
+      json: false,
+      io: t,
+      withDb,
+      stopped: () => stop,
+    });
+    expect(code).toBe(130);
+    expect(t.out.chunks.join("")).toMatch(/Stopped after 0 of 2 conversations\./);
+  });
+
   it("refuses a bad --since before touching anything", async () => {
     const t = io();
     const code = await runImport({
@@ -143,6 +217,7 @@ describe("runImport", () => {
 
   it.each([
     ["store", { kind: "store" as const }, IMPORT_PROMPTS.store("X")],
+    ["same", { kind: "same" as const }, IMPORT_PROMPTS.same("X")],
     ["missing", { kind: "missing" as const }, IMPORT_PROMPTS.missing("X")],
     [
       "ambiguous",
@@ -178,6 +253,23 @@ describe("runImport", () => {
     expect(err).toContain(IMPORT_PROMPTS.projectFolder("C:\\Users\\alex\\.claude"));
   });
 
+  it("--kind with nothing of that client names only it, and the client the directory does hold", async () => {
+    const t = io();
+    const code = await runImport({
+      from: claudeHome(root),
+      dataDir: store,
+      kind: "cursor",
+      json: false,
+      io: t,
+      withDb,
+    });
+    expect(code).toBe(1);
+    const err = t.err.chunks.join("");
+    expect(err).toContain("No Cursor conversations found");
+    expect(err).not.toContain("Claude Code, Cursor or Grok Build");
+    expect(err).toContain(IMPORT_PROMPTS.otherKinds(["claude-code"]));
+  });
+
   it("a stop keeps what was copied, says to run it again, and exits 130", async () => {
     const home = claudeHome(root);
     let calls = 0;
@@ -201,7 +293,9 @@ describe("runImport", () => {
     expect(parsed).toMatchObject({
       kind: "claude-code",
       conversations: 2,
-      conversations_copied: 2,
+      conversations_read: 2,
+      conversations_with_new_lines: 2,
+      automated_runs_skipped: 0,
       lines_inserted: 2,
       stopped: false,
     });

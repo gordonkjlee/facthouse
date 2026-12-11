@@ -363,7 +363,7 @@ describe("schema v34", () => {
     const old = openDatabase(":memory:");
     try {
       await applySchema(old);
-      expect(SCHEMA_VERSION).toBe(34);
+      expect(SCHEMA_VERSION).toBe(35);
       await old.exec(`DROP INDEX idx_source_watermarks_conversation`);
       await old.exec(`ALTER TABLE source_watermarks DROP COLUMN source_kind`);
       await old.exec(`ALTER TABLE source_watermarks DROP COLUMN conversation_key`);
@@ -379,7 +379,7 @@ describe("schema v34", () => {
       }
       // The paths do not exist: the migration must not need them.
       await applySchema(old);
-      expect(await getSchemaVersion(old)).toBe(34);
+      expect(await getSchemaVersion(old)).toBe(35);
       const rows = (await old
         .prepare(`SELECT path, source_kind, conversation_key, byte_offset FROM source_watermarks ORDER BY path`)
         .all()) as Array<{ path: string; source_kind: string; conversation_key: string; byte_offset: number }>;
@@ -412,7 +412,7 @@ describe("schema v34", () => {
           .run(p);
       }
       await applySchema(pg);
-      expect(await getSchemaVersion(pg)).toBe(34);
+      expect(await getSchemaVersion(pg)).toBe(35);
       for (const [i, p] of OLD_ROWS.entries()) {
         const row = (await pg
           .prepare(`SELECT source_kind, conversation_key FROM source_watermarks WHERE path = ?`)

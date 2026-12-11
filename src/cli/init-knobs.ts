@@ -523,18 +523,38 @@ export const INIT_PROMPTS = {
     `${client} has logs for these folders in ${home} ` +
     `(${thisFolderListed ? "this folder first, then most recent" : "most recent first"}):`,
   projectsMore: (n: number) =>
-    `  …and ${n} more (all includes them; type a path to pick one).`,
+    `  …and ${n} more (all copies the whole home, them included; type a path to pick one).`,
   projectsHidden: (n: number, withHint: boolean = true) =>
-    `  Not listed: ${n.toLocaleString("en-GB")} temporary folder${n === 1 ? "" : "s"}.` +
+    `  Not listed: ${n.toLocaleString("en-GB")} folder${n === 1 ? "" : "s"} with only automated runs.` +
     (withHint ? " Type a path to pick one." : ""),
+  wholeHomeFound: (conversations: number, projects: number, automated: number) =>
+    `Found ${conversations.toLocaleString("en-GB")} conversation${conversations === 1 ? "" : "s"} ` +
+    `in ${projects.toLocaleString("en-GB")} project${projects === 1 ? "" : "s"}` +
+    (automated > 0
+      ? ` (${automated.toLocaleString("en-GB")} automated run${automated === 1 ? "" : "s"} will be left out)`
+      : "") +
+    ".",
+  wholeHomeMore: (n: number) => `  …and ${n.toLocaleString("en-GB")} more`,
+  wholeHomeOneStore:
+    "Every conversation in this Claude home goes into this store. Keep work and personal in separate Claude homes, each with its own store.",
+  wholeHomeAsk:
+    "Copy all of them, including projects you start later? Y = all (the whole home), pick = choose projects, n = skip copy  [Y]: ",
+  wholeHomeInvalid: "Answer Y (all: the whole home), pick (choose projects) or n (skip copy).",
+  wholeHomeChosen: (home: string) =>
+    `Copying every project in ${home}, and new ones as they appear.`,
+  wholeHomeSkip: "Leaving copy off (sources stays empty).",
   projectsPick: (shown: string) =>
-    `Numbers (1,3 or 1-3), all, a folder path, or skip  [${shown}]: `,
+    `Numbers (1,3 or 1-3), all (the whole home), a folder path, or skip  [${shown}]: `,
   projectsPickInvalid:
-    "Use numbers from the list (1,3 or 1-3), all, a folder path, or skip.",
+    "Use numbers from the list (1,3 or 1-3), all (the whole home), a folder path, or skip.",
   projectsThisFolder: "(this folder)",
   projectsChosen: (labels: string[]) =>
     `Copying from ${labels.length} project${labels.length === 1 ? "" : "s"}: ${labels.join(", ")}`,
   projectsReading: (client: string) => `Reading ${client} projects…`,
+  projectsOnlyAutomated: (n: number, client: string) =>
+    `Found ${n.toLocaleString("en-GB")} automated ${client} run${n === 1 ? "" : "s"} (claude -p, Agent SDK, GitHub action, or old logs from a temp folder) and nothing else: they will be left out, so there is nothing to copy yet. Name a project folder for conversations still to come, or skip.`,
+  projectsThisFolderAutomated: (cwd: string, client: string) =>
+    `This folder (${cwd}) has only automated ${client} runs (claude -p, Agent SDK, GitHub action, or old logs from a temp folder); they are left out. Enter adds the folder anyway; a person's conversations there are copied.`,
   projectsThisFolderNoLogs: (cwd: string, client: string) =>
     `This folder (${cwd}) has no ${client} logs yet. Enter adds it anyway; copy picks its logs up once there are some.`,
   projectsLogFolders: (n: number) => `(${n} log folders)`,
@@ -812,19 +832,23 @@ export const SETTINGS_PROMPTS = {
     "No terminal. Re-run on a TTY to change knobs, or pass --json to print them.",
   eacces: (configPath: string) =>
     `Could not write ${configPath} (permission denied).`,
-  sourcesHeader: (n: number) => `Copy directories (${n}):`,
-  sourcesNone: "Copy is off: this store records.",
+  sourcesHeader: (n: number) => `Directories copied from (${n}):`,
+  sourcesNone: "No directories: copy is off.",
   sourceLine: (index: number, kind: CaptureSourceKind, home: string, cwd: string | undefined) =>
     `  ${index}. ${KIND_LABEL[kind]}  ${home}  (${cwd ? cwd : "every project"})`,
-  sourcesAsk: "Add another directory, remove one, or keep? [keep]: ",
+  sourcesAsk: "Add another directory (add), remove one (remove <n>), or keep? [keep]: ",
+  sourcesAskEmpty: "Add a directory (add), or keep? [keep]: ",
   sourcesAskInvalid: "Type add, remove and a number (e.g. remove 2), or press Enter to keep.",
   sourceAlready: "That directory is already copied.",
+  sourceCovered: (home: string) =>
+    `Every project in ${home} is already copied, so that project is already covered.`,
   sourceNothingAdded: "Nothing added.",
   sourceRemoved: (index: number) =>
     `Stopped copying directory ${index}. Lines already copied stay in the store.`,
   sourcesNowOff: "No directories left: copy is now off.",
   sourcesCombined: (homes: readonly string[]) =>
-    `Conversations from ${homes.slice(0, -1).join(", ")} and ${homes[homes.length - 1]} are combined in this store.`,
+    `Conversations from ${homes.slice(0, -1).join(", ")} and ${homes[homes.length - 1]} are combined in this store. ` +
+    "Add only your own conversations: the person typing in each is treated as you.",
 } as const;
 
 export {

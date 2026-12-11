@@ -12,9 +12,13 @@
 import type { CaptureSourceKind } from "../types/config.js";
 import type { Db } from "../db/connection.js";
 import { storeHasNamedSources } from "../tools/capture-fact-description.js";
+import { statSync } from "node:fs";
 import {
   discoverClaudeCodeFiles,
   copyClaudeCodeFile,
+  loadClaudeCodePassState,
+  type ClaudeCodePassState,
+  type GroupListingCache,
 } from "./claude-code.js";
 import { discoverCursorFiles, copyCursorFile } from "./cursor.js";
 import { discoverGrokFiles, copyGrokFile } from "./grok.js";
@@ -30,17 +34,73 @@ export interface CopyResult {
   events_inserted: number;
   /** Complete lines that could not be mapped honestly (system/meta/empty). */
   events_skipped: number;
+  /**
+   * Transcript files newly found to be automated runs (`claude -p`, Agent
+   * SDK) this pass and skipped. Earlier skips are not counted again.
+   */
+  runs_skipped_automated: number;
+}
+
+/**
+ * What a long-lived process (the MCP server) keeps between copy passes so a
+ * whole Claude home is not re-read on every call: each project folder's file
+ * list while the folder is unchanged, and each file's size and modification
+ * time when it was last handled. A file whose size and time are unchanged
+ * has nothing new to copy and is passed over without being opened. Only
+ * filled after a file was handled without an error.
+ */
+export interface CopyPassCache {
+  groups: GroupListingCache;
+  files: Map<string, string>;
+  /** Passes since the folder listings were last dropped. */
+  passes: number;
+  /** When the folder listings were last dropped (ms). */
+  relistedAt: number;
+  /** The cache's clock; tests pass a fake one. */
+  now: () => number;
+}
+
+/**
+ * Folder listings are trusted on the folder's modification time, which some
+ * file systems (FAT/exFAT, some network and FUSE mounts) keep coarsely or not
+ * at all. So they are all dropped and re-read every RELIST_EVERY_PASSES passes
+ * or RELIST_EVERY_MS, whichever comes first: a file a stale listing hid is
+ * found within minutes, never lost. File stamps (size and modification time)
+ * miss only a file replaced by one of the same size in the same instant.
+ */
+export const RELIST_EVERY_PASSES = 50;
+export const RELIST_EVERY_MS = 5 * 60 * 1000;
+
+export function createCopyPassCache(now: () => number = Date.now): CopyPassCache {
+  return { groups: new Map(), files: new Map(), passes: 0, relistedAt: now(), now };
+}
+
+export interface PassContext {
+  cache?: CopyPassCache;
+  claudeCode?: ClaudeCodePassState;
 }
 
 interface SourceAdapter {
-  discover: (source: ResolvedCaptureSource) => string[];
-  copy: (db: Db, filePath: string) => Promise<JsonlFileCopy>;
+  discover: (source: ResolvedCaptureSource, ctx: PassContext) => string[];
+  copy: (
+    db: Db,
+    filePath: string,
+    source: ResolvedCaptureSource,
+    ctx: PassContext,
+  ) => Promise<
+    JsonlFileCopy & {
+      skippedAutomated?: boolean;
+      skippedAutomatedBefore?: boolean;
+      retry?: boolean;
+    }
+  >;
 }
 
 const adapters: Record<CaptureSourceKind, SourceAdapter> = {
   "claude-code": {
-    discover: discoverClaudeCodeFiles,
-    copy: copyClaudeCodeFile,
+    discover: (source, ctx) => discoverClaudeCodeFiles(source, ctx.cache?.groups),
+    copy: (db, filePath, source, ctx) =>
+      copyClaudeCodeFile(db, filePath, source, { pass: ctx.claudeCode }),
   },
   cursor: {
     discover: discoverCursorFiles,
@@ -60,6 +120,7 @@ const EMPTY_COPY: CopyResult = {
   files: 0,
   events_inserted: 0,
   events_skipped: 0,
+  runs_skipped_automated: 0,
 };
 
 export interface CopyHeartbeat {
@@ -78,7 +139,7 @@ export interface CopyHeartbeatOpts {
   debounceMs?: number;
   now?: () => number;
   /** Override for tests. Production uses `copySources`. */
-  copy?: (db: Db, sources: unknown) => Promise<CopyResult>;
+  copy?: (db: Db, sources: unknown, cache?: CopyPassCache) => Promise<CopyResult>;
   onCopied?: (result: CopyResult) => void;
   onError?: (err: Error) => void;
 }
@@ -92,6 +153,8 @@ export function createCopyHeartbeat(opts: CopyHeartbeatOpts): CopyHeartbeat {
   const debounceMs = opts.debounceMs ?? COPY_HEARTBEAT_DEBOUNCE_MS;
   const now = opts.now ?? Date.now;
   const copy = opts.copy ?? copySources;
+  // Lives as long as the server: an unchanged home is not re-read each call.
+  const cache = createCopyPassCache();
   let lastWalkAt: number | null = null;
   let inFlight: Promise<CopyResult> | null = null;
 
@@ -107,7 +170,7 @@ export function createCopyHeartbeat(opts: CopyHeartbeatOpts): CopyHeartbeat {
       }
       inFlight = (async () => {
         try {
-          const result = await copy(opts.db, opts.sources);
+          const result = await copy(opts.db, opts.sources, cache);
           if (result.events_inserted > 0) opts.onCopied?.(result);
           return result;
         } catch (err) {
@@ -132,35 +195,68 @@ export function createCopyHeartbeat(opts: CopyHeartbeatOpts): CopyHeartbeat {
  * Throws on an unknown kind or a malformed source — a typo must not look
  * like "nothing to copy". An empty list returns zeros and inserts nothing.
  */
-export async function copySources(db: Db, sources: unknown): Promise<CopyResult> {
-  const walk = await copyResolvedSources(db, resolveSources(sources));
+export async function copySources(
+  db: Db,
+  sources: unknown,
+  cache?: CopyPassCache,
+): Promise<CopyResult> {
+  const resolved = resolveSources(sources);
+  if (cache) {
+    cache.passes += 1;
+    const now = cache.now();
+    if (cache.passes >= RELIST_EVERY_PASSES || now - cache.relistedAt >= RELIST_EVERY_MS) {
+      cache.groups.clear();
+      cache.passes = 0;
+      cache.relistedAt = now;
+    }
+  }
+  const walk = await copyResolvedSources(db, resolved, { cache });
   return {
     sources: walk.sources,
     files: walk.files,
     events_inserted: walk.events_inserted,
     events_skipped: walk.events_skipped,
+    runs_skipped_automated: walk.runs_skipped_automated,
   };
 }
 
 /** The transcript files a source's own adapter would copy. Reads no file. */
-export function discoverSourceFiles(source: ResolvedCaptureSource): string[] {
-  return adapters[source.kind].discover(source);
+export function discoverSourceFiles(
+  source: ResolvedCaptureSource,
+  ctx: PassContext = {},
+): string[] {
+  return adapters[source.kind].discover(source, ctx);
 }
 
 export interface CopyWalkOptions {
+  /**
+   * The MCP server's between-pass cache (`copySources` only). A one-off
+   * import never passes one: it reads its directory once, and its files must
+   * not be remembered as handled for the server's own sources.
+   */
+  cache?: CopyPassCache;
   /** Keep only these files (an import's history window). */
   fileFilter?: (filePath: string) => boolean;
   /** After each file: files done, files to copy, that file's new lines. */
   onFile?: (done: number, total: number, inserted: number) => void;
-  /** Checked between files. Each file is its own transaction, so a stop keeps whole files. */
+  /**
+   * Checked between files, after yielding to the event loop so a Ctrl+C
+   * handler can run (copy itself is synchronous I/O). Each file is its own
+   * transaction, so a stop keeps whole files.
+   */
   stopped?: () => boolean;
 }
 
 export interface CopyWalkResult extends CopyResult {
-  /** Files copied before a stop (all of them when not stopped). */
+  /** Files handled before a stop (all of them when not stopped). */
   files_done: number;
-  /** Files that had no new line. */
+  /** Files handled that gave no new line and were not skipped as automated. */
   files_unchanged: number;
+  /**
+   * Automated runs among the files handled, skipped now or on an earlier pass.
+   * (`runs_skipped_automated` counts only the new ones, as stats does.)
+   */
+  automated_runs: number;
   stopped: boolean;
 }
 
@@ -168,45 +264,83 @@ export interface CopyWalkResult extends CopyResult {
  * The one copy walk: discover each source's files with its own adapter, then
  * copy them one at a time. `copySources` (config sources) and `facthouse
  * import` (a directory read once, never saved) both run it, so a conversation
- * reached through both is keyed and deduplicated the same way.
+ * reached through both is keyed, deduplicated and skipped (automated runs)
+ * the same way.
  */
 export async function copyResolvedSources(
   db: Db,
   resolved: readonly ResolvedCaptureSource[],
   opts: CopyWalkOptions = {},
 ): Promise<CopyWalkResult> {
+  const { cache } = opts;
+  const ctx: PassContext = { cache };
+  if (resolved.some((s) => s.kind === "claude-code")) {
+    ctx.claudeCode = await loadClaudeCodePassState(db);
+  }
   const result: CopyWalkResult = {
     sources: resolved.length,
     files: 0,
     events_inserted: 0,
     events_skipped: 0,
+    runs_skipped_automated: 0,
     files_done: 0,
     files_unchanged: 0,
+    automated_runs: 0,
     stopped: false,
   };
 
-  const work: Array<{ adapter: SourceAdapter; file: string }> = [];
+  const work: Array<{ adapter: SourceAdapter; source: ResolvedCaptureSource; file: string }> =
+    [];
   for (const source of resolved) {
     const adapter = adapters[source.kind];
-    for (const file of adapter.discover(source)) {
+    for (const file of adapter.discover(source, ctx)) {
       if (opts.fileFilter && !opts.fileFilter(file)) continue;
-      work.push({ adapter, file });
+      work.push({ adapter, source, file });
     }
   }
   result.files = work.length;
 
-  for (const { adapter, file } of work) {
-    if (opts.stopped?.()) {
-      result.stopped = true;
-      break;
+  for (const { adapter, source, file } of work) {
+    if (opts.stopped) {
+      // Copy is synchronous I/O; without a turn of the event loop a Ctrl+C
+      // handler never runs and the walk cannot be stopped.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (opts.stopped()) {
+        result.stopped = true;
+        break;
+      }
     }
-    const fileResult = await adapter.copy(db, file);
+    const stamp = cache ? fileStamp(file) : null;
+    if (stamp !== null && cache!.files.get(file) === stamp) {
+      result.files_done += 1;
+      result.files_unchanged += 1;
+      opts.onFile?.(result.files_done, work.length, 0);
+      continue;
+    }
+    const fileResult = await adapter.copy(db, file, source, ctx);
     result.events_inserted += fileResult.inserted;
     result.events_skipped += fileResult.skipped;
+    if (fileResult.skippedAutomated) result.runs_skipped_automated += 1;
+    if (fileResult.skippedAutomated || fileResult.skippedAutomatedBefore) {
+      result.automated_runs += 1;
+    } else if (fileResult.inserted === 0) {
+      result.files_unchanged += 1;
+    }
+    // A file that could not be read is asked about again, not remembered.
+    if (stamp !== null && !fileResult.retry) cache!.files.set(file, stamp);
     result.files_done += 1;
-    if (fileResult.inserted === 0) result.files_unchanged += 1;
     opts.onFile?.(result.files_done, work.length, fileResult.inserted);
   }
 
   return result;
+}
+
+/** Size and modification time, or null when the file cannot be read. */
+function fileStamp(file: string): string | null {
+  try {
+    const st = statSync(file);
+    return `${st.size}:${st.mtimeMs}`;
+  } catch {
+    return null;
+  }
 }

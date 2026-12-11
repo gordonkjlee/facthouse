@@ -7,6 +7,7 @@
 import { describe, it, expect } from "vitest";
 import { INIT_PROMPTS, SETTINGS_PROMPTS } from "../../src/cli/init-knobs.js";
 import type { InitIo, InitWizardDeps } from "../../src/cli/init-wizard.js";
+import type { ProjectListing } from "../../src/cli/init-projects.js";
 import { askSourcesEdit, distinctHomes, runSettings } from "../../src/cli/settings.js";
 import type { CaptureSource } from "../../src/types/config.js";
 
@@ -40,6 +41,30 @@ const deps: InitWizardDeps = {
   env: {},
 };
 
+const LISTING: ProjectListing = {
+  rows: [
+    {
+      label: "C:\\dev\\app",
+      cwds: ["C:\\dev\\app"],
+      conversations: 12,
+      lastActive: Date.parse("2026-12-10T10:00:00Z"),
+      isTerminal: true,
+    },
+    {
+      label: "C:\\dev\\site",
+      cwds: ["C:\\dev\\site"],
+      conversations: 3,
+      lastActive: Date.parse("2026-12-01T10:00:00Z"),
+      isTerminal: false,
+    },
+  ],
+  hiddenAutomated: 0,
+  automatedRuns: 4,
+};
+
+/** A home with a project list: the add walk asks init's whole-home question. */
+const listDeps: InitWizardDeps = { ...deps, listProjects: () => LISTING };
+
 const WHOLE: CaptureSource = { kind: "claude-code", home: HOME };
 
 describe("askSourcesEdit", () => {
@@ -47,6 +72,7 @@ describe("askSourcesEdit", () => {
     const io = fakeIo([""]);
     expect(await askSourcesEdit(io, deps, [WHOLE])).toEqual([WHOLE]);
     expect(io.prompts).toEqual([SETTINGS_PROMPTS.sourcesAsk]);
+    expect(io.writes).toContain(SETTINGS_PROMPTS.sourcesHeader(1));
     expect(io.writes).toContain(SETTINGS_PROMPTS.sourceLine(1, "claude-code", HOME, undefined));
   });
 
@@ -60,6 +86,38 @@ describe("askSourcesEdit", () => {
     expect(io.prompts).not.toContain(INIT_PROMPTS.capture);
   });
 
+  it("add on a home with a project list asks init's whole-home question; Enter takes every project", async () => {
+    const io = fakeIo(["add", "", OLD, "", ""]);
+    const next = await askSourcesEdit(io, listDeps, [WHOLE]);
+    expect(next).toEqual([WHOLE, { kind: "claude-code", home: OLD }]);
+    expect(io.prompts).toContain(INIT_PROMPTS.wholeHomeAsk);
+    expect(io.writes).toContain(INIT_PROMPTS.wholeHomeOneStore);
+  });
+
+  it("add, then pick, then a row number adds that project", async () => {
+    const io = fakeIo(["add", "", OLD, "pick", "2", ""]);
+    const next = await askSourcesEdit(io, listDeps, [WHOLE]);
+    expect(next).toEqual([WHOLE, { kind: "claude-code", home: OLD, cwd: "C:\\dev\\site" }]);
+  });
+
+  it("declining the whole home adds nothing and does not say copy is off", async () => {
+    const io = fakeIo(["add", "", OLD, "n", ""]);
+    expect(await askSourcesEdit(io, listDeps, [WHOLE])).toEqual([WHOLE]);
+    expect(io.writes).toContain(SETTINGS_PROMPTS.sourceNothingAdded);
+    expect(io.writes).not.toContain(INIT_PROMPTS.wholeHomeSkip);
+  });
+
+  it("the combined line shows on open when the list already holds two homes, once per home", async () => {
+    const list: CaptureSource[] = [
+      WHOLE,
+      { kind: "claude-code", home: OLD, cwd: "C:\\dev\\app" },
+      { kind: "claude-code", home: `${OLD}\\`, cwd: "C:\\dev\\site" },
+    ];
+    const io = fakeIo([""]);
+    await askSourcesEdit(io, deps, list);
+    expect(io.writes).toContain(SETTINGS_PROMPTS.sourcesCombined([HOME, OLD]));
+  });
+
   it("two projects of one home are not a combined store", async () => {
     const one: CaptureSource = { kind: "claude-code", home: HOME, cwd: "C:\\dev\\site" };
     const io = fakeIo(["add", "", HOME, "C:\\dev\\app", ""]);
@@ -68,19 +126,28 @@ describe("askSourcesEdit", () => {
     expect(io.writes.some((w) => w.includes("combined"))).toBe(false);
   });
 
-  it("an entry already in the list is not added twice", async () => {
+  it("an entry already in the list is not added twice, whatever its spelling", async () => {
     const app: CaptureSource = { kind: "claude-code", home: HOME, cwd: "C:\\dev\\app" };
-    const io = fakeIo(["add", "", HOME, "C:\\dev\\app", ""]);
+    const io = fakeIo(["add", "", HOME, "c:\\dev\\APP\\", ""]);
     expect(await askSourcesEdit(io, deps, [app])).toEqual([app]);
     expect(io.writes).toContain(SETTINGS_PROMPTS.sourceAlready);
   });
 
-  it("remove n drops that entry; removing the last turns copy off", async () => {
+  it("a project of a home already copied whole is already covered", async () => {
+    const io = fakeIo(["add", "", HOME, "C:\\dev\\app", ""]);
+    expect(await askSourcesEdit(io, deps, [WHOLE])).toEqual([WHOLE]);
+    expect(io.writes).toContain(SETTINGS_PROMPTS.sourceCovered(HOME));
+  });
+
+  it("remove n drops that entry; removing the last turns copy off without listing nothing", async () => {
     const io = fakeIo(["remove 1", ""]);
     expect(await askSourcesEdit(io, deps, [WHOLE])).toEqual([]);
     expect(io.writes).toContain(SETTINGS_PROMPTS.sourceRemoved(1));
     expect(io.writes).toContain(SETTINGS_PROMPTS.sourcesNowOff);
-    expect(io.writes).toContain(SETTINGS_PROMPTS.sourcesNone);
+    const after = io.writes.slice(io.writes.indexOf(SETTINGS_PROMPTS.sourcesNowOff));
+    expect(after).not.toContain(SETTINGS_PROMPTS.sourcesNone);
+    // The question after that offers only add.
+    expect(io.prompts[1]).toBe(SETTINGS_PROMPTS.sourcesAskEmpty);
   });
 
   it("anything else re-asks with one line", async () => {
@@ -89,27 +156,29 @@ describe("askSourcesEdit", () => {
     expect(io.writes.filter((w) => w === SETTINGS_PROMPTS.sourcesAskInvalid)).toHaveLength(2);
   });
 
-  it("adding to a record store warns about record hooks", async () => {
+  it("an empty list says copy is off, asks add-or-keep, and adding warns about record hooks", async () => {
     const io = fakeIo(["add", "", "", "C:\\dev\\app", ""]);
     const next = await askSourcesEdit(io, deps, []);
     expect(next).toHaveLength(1);
     expect(io.writes).toContain(SETTINGS_PROMPTS.sourcesNone);
+    expect(io.prompts[0]).toBe(SETTINGS_PROMPTS.sourcesAskEmpty);
     expect(io.writes).toContain(INIT_PROMPTS.mixCopyRecord);
   });
 
-  it("a skipped folder adds nothing", async () => {
+  it("a skipped folder adds nothing and does not say copy is off", async () => {
     const io = fakeIo(["add", "", "", "skip", ""]);
     expect(await askSourcesEdit(io, deps, [WHOLE])).toEqual([WHOLE]);
     expect(io.writes).toContain(SETTINGS_PROMPTS.sourceNothingAdded);
+    expect(io.writes).not.toContain(INIT_PROMPTS.cwdSkip);
   });
 });
 
 describe("distinctHomes", () => {
-  it("counts client directories, not entries", () => {
+  it("counts client directories, not entries, and ignores a trailing separator", () => {
     expect(
       distinctHomes([
         WHOLE,
-        { kind: "claude-code", home: HOME, cwd: "C:\\dev\\app" },
+        { kind: "claude-code", home: `${HOME}\\`, cwd: "C:\\dev\\app" },
         { kind: "cursor", home: HOME },
       ]),
     ).toEqual([HOME, HOME]);

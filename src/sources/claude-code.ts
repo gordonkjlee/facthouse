@@ -14,7 +14,8 @@
  * to that one encoded group.
  */
 
-import { readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Db } from "../db/connection.js";
 import { speakerNameOf } from "../db/session-facts.js";
@@ -26,6 +27,9 @@ import {
   type JsonlFileCopy,
 } from "./jsonl-copy.js";
 import { encodeProjectDir, type ResolvedCaptureSource } from "./resolve.js";
+import { classifyClaudeCodeHead, reportUnrecognisedEntrypoint } from "./automated.js";
+import { clearCopySkip, copySkipKeys, getCopySkip, recordCopySkip } from "../db/copy-skips.js";
+import { conversationWatermarks, watermarkKeyForPath } from "../db/watermarks.js";
 
 const SKIP_TYPES = new Set([
   "system",
@@ -55,14 +59,44 @@ const SKIP_TYPES = new Set([
  * Discover session JSONL files for one configured Claude Code home.
  * Returns absolute paths, sorted, so tests (and watermarks) are stable.
  */
-export function discoverClaudeCodeFiles(source: ResolvedCaptureSource): string[] {
+export function discoverClaudeCodeFiles(
+  source: ResolvedCaptureSource,
+  cache?: GroupListingCache,
+): string[] {
   const projectsRoot = path.join(source.home, "projects");
   if (!isDir(projectsRoot)) return [];
 
   const groups = listProjectGroups(projectsRoot, source.cwd);
   const files: string[] = [];
-  for (const group of groups) files.push(...listClaudeCodeGroupFiles(group));
+  for (const group of groups) {
+    files.push(...(cache ? cachedGroupFiles(group, cache) : listClaudeCodeGroupFiles(group)));
+  }
   return [...new Set(files)].sort();
+}
+
+/**
+ * A project folder's file list, kept between copy passes of one long-lived
+ * process (the MCP server). Valid while the folder's modification time is:
+ * adding or removing a file changes it, appending to one does not (growth
+ * is the copy step's job). A folder with a `sessions/` layout is listed
+ * every time (its nested folders change without touching the parent).
+ */
+export type GroupListingCache = Map<string, { mtimeMs: number; files: string[] }>;
+
+function cachedGroupFiles(group: string, cache: GroupListingCache): string[] {
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(group).mtimeMs;
+  } catch {
+    cache.delete(group);
+    return [];
+  }
+  const hit = cache.get(group);
+  if (hit && hit.mtimeMs === mtimeMs) return hit.files;
+  const files = listClaudeCodeGroupFiles(group);
+  if (!isDir(path.join(group, "sessions"))) cache.set(group, { mtimeMs, files });
+  else cache.delete(group);
+  return files;
 }
 
 /**
@@ -84,12 +118,93 @@ export function listClaudeCodeGroupFiles(group: string): string[] {
   return files;
 }
 
-/** Tail one Claude Code JSONL file into session_events. */
-export async function copyClaudeCodeFile(db: Db, filePath: string): Promise<JsonlFileCopy> {
-  return await copyJsonlFile(db, filePath, {
+/** What one Claude Code file did on this pass. */
+export interface ClaudeCodeFileCopy extends JsonlFileCopy {
+  /** Newly found to be an automated run this pass, and recorded as skipped. */
+  skippedAutomated?: boolean;
+  /** Skipped as an automated run on an earlier pass (not counted again in stats). */
+  skippedAutomatedBefore?: boolean;
+  /** Could not be read this pass (locked, gone): ask again next pass. */
+  retry?: boolean;
+}
+
+/**
+ * What a copy pass already knows about Claude Code conversations, loaded
+ * once per pass (two queries) instead of two lookups per file: which have
+ * copy progress (any file of them), and which were skipped as automated.
+ */
+export interface ClaudeCodePassState {
+  started: Set<string>;
+  skipped: Set<string>;
+}
+
+export async function loadClaudeCodePassState(db: Db): Promise<ClaudeCodePassState> {
+  const rows = (await db
+    .prepare(`SELECT DISTINCT conversation_key FROM source_watermarks WHERE source_kind = ?`)
+    .all("claude-code")) as Array<{ conversation_key: string }>;
+  return {
+    started: new Set(rows.map((r) => r.conversation_key)),
+    skipped: await copySkipKeys(db, "claude-code"),
+  };
+}
+
+/**
+ * Tail one Claude Code JSONL file into session_events, unless it is an
+ * automated run (see automated.ts). A conversation this store already
+ * started copying (from this file or another copy of it, such as a moved
+ * home) carries on as before; a new one is decided once from its head,
+ * before any line is inserted, and a skip is recorded against the
+ * conversation so no copy of it is read or counted again.
+ * `includeAutomated` on the source copies automated runs too.
+ */
+export async function copyClaudeCodeFile(
+  db: Db,
+  filePath: string,
+  source?: Pick<ResolvedCaptureSource, "includeAutomated">,
+  opts: {
+    tmpDirs?: string[];
+    /** Loaded once per pass by copySources; looked up per call when absent. */
+    pass?: ClaudeCodePassState;
+    onUnrecognised?: (value: string) => void;
+  } = {},
+): Promise<ClaudeCodeFileCopy> {
+  const abs = path.resolve(filePath);
+  const nothing: ClaudeCodeFileCopy = { path: abs, inserted: 0, skipped: 0, duplicates: 0 };
+  const { source_kind: kind, conversation_key: key } = watermarkKeyForPath(abs);
+  const started = opts.pass
+    ? opts.pass.started.has(key)
+    : (await conversationWatermarks(db, kind, key)).length > 0;
+  if (!started) {
+    if (source?.includeAutomated) {
+      if (opts.pass ? opts.pass.skipped.has(key) : true) await clearCopySkip(db, kind, key);
+      opts.pass?.skipped.delete(key);
+    } else {
+      const skipped = opts.pass
+        ? opts.pass.skipped.has(key)
+        : (await getCopySkip(db, kind, key)) !== null;
+      if (skipped) return { ...nothing, skippedAutomatedBefore: true };
+      const verdict = classifyClaudeCodeHead(abs, { tmpDirs: opts.tmpDirs ?? [tmpdir()] });
+      if (verdict.kind === "undecided") return verdict.retry ? { ...nothing, retry: true } : nothing;
+      if (verdict.kind === "automated") {
+        await recordCopySkip(db, {
+          source_kind: kind,
+          conversation_key: key,
+          path: abs,
+          reason: verdict.reason,
+          marker: verdict.marker,
+        });
+        opts.pass?.skipped.add(key);
+        return { ...nothing, skippedAutomated: true };
+      }
+      if (verdict.unrecognised) (opts.onUnrecognised ?? reportUnrecognisedEntrypoint)(verdict.unrecognised);
+    }
+  }
+  const copied = await copyJsonlFile(db, filePath, {
     sourceTool: "claude-code",
     mapLine: mapTranscriptLine,
   });
+  opts.pass?.started.add(key);
+  return copied;
 }
 
 /**

@@ -325,8 +325,8 @@ describe("a fact carries when it was said", () => {
       .run(session.id, JUNE);
 
     await applySchema(db);
-    expect(SCHEMA_VERSION).toBe(34);
-    expect(await getSchemaVersion(db)).toBe(34);
+    expect(SCHEMA_VERSION).toBe(35);
+    expect(await getSchemaVersion(db)).toBe(35);
     // The fact has no recorded origin, so nothing can date it. The candidate
     // is a capture with no line: its own record time is when it was said.
     expect(await saidAtOf("facts", "Alex keeps bees")).toBeNull();
@@ -353,7 +353,7 @@ describe("said time on Postgres", () => {
       await pg.prepare(`INSERT INTO schema_migrations (version) VALUES (?)`).run(31);
       expect(await getSchemaVersion(pg)).toBe(31);
       await applySchema(pg);
-      expect(await getSchemaVersion(pg)).toBe(34);
+      expect(await getSchemaVersion(pg)).toBe(35);
 
       const session = await createSession(pg, { source_tool: "test", project: null });
       const candidate = await insertSessionFact(pg, {

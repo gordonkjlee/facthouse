@@ -25,6 +25,8 @@ export interface ResolvedCaptureSource {
   home: string;
   /** Project cwd as the client would have seen it, when the source is filtered. */
   cwd?: string;
+  /** Copy automated runs (`claude -p`, Agent SDK) too. Claude Code only; default false. */
+  includeAutomated?: boolean;
 }
 
 /**
@@ -308,6 +310,19 @@ export function resolveSources(sources: unknown): ResolvedCaptureSource[] {
       );
     }
 
+    if (entry.include_automated !== undefined && typeof entry.include_automated !== "boolean") {
+      throw new Error(
+        "config.sources[" + index + "].include_automated must be true or false when set.",
+      );
+    }
+    if (entry.include_automated !== undefined && kind !== "claude-code") {
+      // Only Claude Code logs say a program started the session; elsewhere
+      // the switch would change nothing, and a setting that does nothing lies.
+      throw new Error(
+        "config.sources[" + index + "].include_automated applies to claude-code sources only.",
+      );
+    }
+
     const source: ResolvedCaptureSource = {
       kind,
       home: resolveUserPath(entry.home),
@@ -319,6 +334,7 @@ export function resolveSources(sources: unknown): ResolvedCaptureSource[] {
       // is on Linux, and resolve() would prefix the local working directory.
       source.cwd = expandTilde(entry.cwd);
     }
+    if (entry.include_automated === true) source.includeAutomated = true;
     resolved.push(source);
   }
   return resolved;

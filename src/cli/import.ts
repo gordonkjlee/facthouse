@@ -9,6 +9,7 @@
 import type { Db } from "../db/connection.js";
 import { CLI_NAME, storeCommand } from "../identity.js";
 import type { CaptureSourceKind } from "../types/config.js";
+import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import { importDirectory, resolveImportTarget, type ImportTarget } from "../sources/import.js";
 import type { CopyWalkResult } from "../sources/copy.js";
 import { parseHistoricExtract } from "./init-backfill.js";
@@ -16,8 +17,8 @@ import { INIT_PROMPTS, KIND_LABEL } from "./init-knobs.js";
 import { createLiveRegion, formatClock, renderProgressLine } from "./progress-screen.js";
 
 /** "Claude Code, Cursor or Grok Build", from the one label map. */
-function clientNames(): string {
-  const names = Object.values(KIND_LABEL);
+function clientNames(kinds: readonly CaptureSourceKind[] = Object.keys(KIND_LABEL) as CaptureSourceKind[]): string {
+  const names = kinds.map((k) => KIND_LABEL[k]);
   return names.length < 2
     ? names.join("")
     : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
@@ -27,34 +28,67 @@ function plural(n: number, one: string, many: string): string {
   return `${n.toLocaleString("en-GB")} ${n === 1 ? one : many}`;
 }
 
+/** Where each client keeps its conversations, under its own directory. */
+const CLIENT_FOLDER: Record<CaptureSourceKind, string> = {
+  "claude-code": "projects/",
+  cursor: "projects/*/agent-transcripts/",
+  grok: "sessions/",
+};
+
+/** "(12 had nothing new; 3 automated runs skipped)" — empty when both are 0. */
+function asides(r: CopyWalkResult, withNothingNew: boolean): string {
+  const parts: string[] = [];
+  if (withNothingNew && r.files_unchanged > 0) {
+    parts.push(`${r.files_unchanged.toLocaleString("en-GB")} had nothing new`);
+  }
+  if (r.automated_runs > 0) parts.push(`${plural(r.automated_runs, "automated run", "automated runs")} skipped`);
+  return parts.length > 0 ? ` (${parts.join("; ")})` : "";
+}
+
+/** Conversations that gave at least one new line. */
+export function conversationsWithNewLines(r: CopyWalkResult): number {
+  return Math.max(0, r.files_done - r.files_unchanged - r.automated_runs);
+}
+
 /** Every string `import` prints. One definition; tests read these. */
 export const IMPORT_PROMPTS = {
   usage: `Usage: ${CLI_NAME} import --from <dir> [--kind <client>] [--since <N>d] [--json] [--data <store>]`,
   intro: (kind: CaptureSourceKind, from: string, dataDir: string) =>
     `Importing ${KIND_LABEL[kind]} conversations from ${from} into ${dataDir}.`,
-  once:
-    "This copies them once. Nothing is saved in config.json, so this directory is not read again.",
+  ownership: "Import only your own conversations: the person typing in them is treated as you.",
+  once: (dataDir: string) =>
+    "This copies them once. Nothing is saved in config.json, so this directory is not read again " +
+    `unless you add it in ${storeCommand("settings", dataDir)}.`,
   since: "How much history? all, or the last days, e.g. 30d [all]: ",
   sinceInvalid: "Type all, or a number of days such as 30d.",
   sinceFlagInvalid: (raw: string) =>
-    `--since takes a number of days such as 30d (got ${JSON.stringify(raw)}).`,
+    `--since takes all or a number of days such as 30d (got ${JSON.stringify(raw)}).`,
   label: "Copying conversations",
   missing: (from: string) => `No directory at ${from}.`,
+  same: (dir: string) =>
+    `--from and --data are the same directory (${dir}). --data is the store to import into; --from is the client's own directory, e.g. ~/.claude.`,
   store: (from: string) =>
     `${from} is a Facthouse store, not a client directory. Point --from at a client's own directory, e.g. ~/.claude.`,
   empty: (from: string) =>
     `No ${clientNames()} conversations found in ${from} (looked for projects/ and sessions/).`,
+  emptyKind: (from: string, kind: CaptureSourceKind) =>
+    `No ${KIND_LABEL[kind]} conversations found in ${from} (looked in ${CLIENT_FOLDER[kind]}).`,
+  otherKinds: (kinds: readonly CaptureSourceKind[]) =>
+    `It has ${clientNames(kinds)} conversations: pass --kind ${kinds.join(" or --kind ")}.`,
   projectFolder: (parent: string) =>
     `That looks like one project's folder. Import the client directory above it: ${parent}`,
   ambiguous: (from: string, kinds: readonly CaptureSourceKind[]) =>
-    `${from} has conversations from more than one client (${kinds.join(", ")}). Pass --kind.`,
+    `${from} has conversations from more than one client (${clientNames(kinds)}). Pass --kind ${kinds.join(" or --kind ")}.`,
   nothingInWindow: (days: number) =>
-    `No conversation changed in the last ${days} day(s). Nothing copied.`,
+    `No conversation changed in the last ${plural(days, "day", "days")}. Nothing copied.`,
   done: (r: CopyWalkResult) =>
-    `Copied ${plural(r.events_inserted, "line", "lines")} from ${plural(r.files_done, "conversation", "conversations")}` +
-    (r.files_unchanged > 0 ? ` (${r.files_unchanged.toLocaleString("en-GB")} had nothing new).` : "."),
+    `Copied ${plural(r.events_inserted, "line", "lines")} from ` +
+    `${plural(conversationsWithNewLines(r), "conversation", "conversations")}${asides(r, true)}.`,
+  nothingNew: (r: CopyWalkResult) =>
+    `Nothing new in ${plural(r.files_done, "conversation", "conversations")}${asides(r, false)}.`,
   next: (dataDir: string) =>
-    `To turn them into knowledge: ${storeCommand("consolidate --all", dataDir)}`,
+    `To turn them into knowledge: ${storeCommand("consolidate --all", dataDir)}\n` +
+    `Until then, each Facthouse start reads them ${EXTRACT_CAP_EVENTS} lines at a time, ahead of newer conversations.`,
   stopped: (done: number, total: number) =>
     `Stopped after ${done.toLocaleString("en-GB")} of ${plural(total, "conversation", "conversations")}. ` +
     "What was copied is kept; run the same command again to continue.",
@@ -82,6 +116,11 @@ export interface RunImportOpts {
   json: boolean;
   io: ImportIo;
   withDb: <T>(fn: (db: Db) => Promise<T>) => Promise<T>;
+  /**
+   * Refuse before anything is printed or asked when `--data` is not a store.
+   * Returns the message, or null when the store is there.
+   */
+  checkStore?: () => string | null;
   now?: () => number;
   stopped?: () => boolean;
   /** Tests: detection and file times. */
@@ -91,6 +130,31 @@ export interface RunImportOpts {
 
 function line(stream: { write(chunk: string): void }, text: string): void {
   stream.write(text.endsWith("\n") ? text : `${text}\n`);
+}
+
+function refusal(target: Exclude<ImportTarget, { kind: "ok" }>, from: string): string[] {
+  switch (target.kind) {
+    case "missing":
+      return [IMPORT_PROMPTS.missing(from)];
+    case "same":
+      return [IMPORT_PROMPTS.same(from)];
+    case "store":
+      return [IMPORT_PROMPTS.store(from)];
+    case "ambiguous":
+      return [IMPORT_PROMPTS.ambiguous(from, target.kinds)];
+    case "empty": {
+      const lines = [
+        target.wanted ? IMPORT_PROMPTS.emptyKind(from, target.wanted) : IMPORT_PROMPTS.empty(from),
+      ];
+      if (target.others && target.others.length > 0) {
+        lines.push(IMPORT_PROMPTS.otherKinds(target.others));
+      }
+      if (target.projectFolderParent) {
+        lines.push(IMPORT_PROMPTS.projectFolder(target.projectFolderParent));
+      }
+      return lines;
+    }
+  }
 }
 
 /** Exit code: 0 done, 1 refused, 130 stopped. */
@@ -103,35 +167,34 @@ export async function runImport(opts: RunImportOpts): Promise<number> {
       resolveImportTarget({ dir: from, dataDir, kind }));
 
   let days: number | null = null;
-  if (opts.since !== undefined && opts.since !== "all") {
-    days = parseSinceDays(opts.since);
+  const sinceFlag = opts.since?.trim().toLowerCase();
+  if (sinceFlag !== undefined && sinceFlag !== "all") {
+    days = parseSinceDays(sinceFlag);
     if (days === null) {
-      line(io.err, IMPORT_PROMPTS.sinceFlagInvalid(opts.since));
+      line(io.err, IMPORT_PROMPTS.sinceFlagInvalid(opts.since!));
       return 1;
     }
   }
 
+  // Refuse first: no intro, question or progress line before a refusal.
   const target = resolveTarget(opts.from, opts.dataDir, opts.kind);
   if (target.kind !== "ok") {
-    if (target.kind === "missing") line(io.err, IMPORT_PROMPTS.missing(opts.from));
-    else if (target.kind === "store") line(io.err, IMPORT_PROMPTS.store(opts.from));
-    else if (target.kind === "ambiguous") {
-      line(io.err, IMPORT_PROMPTS.ambiguous(opts.from, target.kinds));
-    } else {
-      line(io.err, IMPORT_PROMPTS.empty(opts.from));
-      if (target.projectFolderParent) {
-        line(io.err, IMPORT_PROMPTS.projectFolder(target.projectFolderParent));
-      }
-    }
+    for (const text of refusal(target, opts.from)) line(io.err, text);
+    return 1;
+  }
+  const storeProblem = opts.checkStore?.() ?? null;
+  if (storeProblem) {
+    line(io.err, storeProblem);
     return 1;
   }
 
   const chatty = !opts.json;
   if (chatty) {
     line(io.out, IMPORT_PROMPTS.intro(target.source.kind, target.source.home, opts.dataDir));
-    line(io.out, IMPORT_PROMPTS.once);
+    line(io.out, IMPORT_PROMPTS.ownership);
+    line(io.out, IMPORT_PROMPTS.once(opts.dataDir));
   }
-  if (opts.since === undefined && io.isTTY && !opts.json) {
+  if (sinceFlag === undefined && io.isTTY && !opts.json) {
     for (;;) {
       const raw = (await io.question(IMPORT_PROMPTS.since)).trim().toLowerCase();
       if (raw === "" || raw === "all") break;
@@ -187,8 +250,10 @@ export async function runImport(opts: RunImportOpts): Promise<number> {
           kind: target.source.kind,
           since_days: days,
           conversations: result.files,
-          conversations_copied: result.files_done,
+          conversations_read: result.files_done,
+          conversations_with_new_lines: conversationsWithNewLines(result),
           conversations_unchanged: result.files_unchanged,
+          automated_runs_skipped: result.automated_runs,
           lines_inserted: result.events_inserted,
           lines_skipped: result.events_skipped,
           stopped: result.stopped,
@@ -209,7 +274,11 @@ export async function runImport(opts: RunImportOpts): Promise<number> {
     line(io.out, IMPORT_PROMPTS.nothingInWindow(days));
     return 0;
   }
+  if (result.events_inserted === 0) {
+    line(io.out, IMPORT_PROMPTS.nothingNew(result));
+    return 0;
+  }
   line(io.out, IMPORT_PROMPTS.done(result));
-  if (result.events_inserted > 0) line(io.out, IMPORT_PROMPTS.next(opts.dataDir));
+  line(io.out, IMPORT_PROMPTS.next(opts.dataDir));
   return 0;
 }

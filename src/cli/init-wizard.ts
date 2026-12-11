@@ -18,6 +18,7 @@ import {
   PROJECT_LIST_CLIENTS,
   PROJECT_LIST_MAX_ROWS,
   formatProjectList,
+  formatProjectPreview,
   listProjects,
   parseProjectPick,
   projectChosenLabel,
@@ -201,6 +202,7 @@ export async function askCapture(
     if (choice === "record") return "record";
     break;
   }
+  const quiet = opts.askMode === false;
 
   let kind: CaptureSourceKind;
   for (;;) {
@@ -239,10 +241,29 @@ export async function askCapture(
     } catch {
       listing = null;
     }
-    if (listing && listing.rows.length === 0) listing = null;
+    if (listing && listing.rows.length === 0) {
+      // Logs, but every one an automated run: say so before the typed
+      // question, which would otherwise look like there was nothing there.
+      if (listing.automatedRuns > 0) {
+        io.write(INIT_PROMPTS.projectsOnlyAutomated(listing.automatedRuns, listClient));
+      }
+      listing = null;
+    }
   }
   if (listing) {
-    return await askProjectPick(io, deps, overlay, { kind, home, homeAbs, listing });
+    const scope = await askWholeHome(io, listing);
+    if (scope === "skip") {
+      // Settings' "add" says "Nothing added" itself; copy is not turned off.
+      if (!quiet) io.write(INIT_PROMPTS.wholeHomeSkip);
+      return "cwd-skipped";
+    }
+    if (scope === "all") {
+      // No cwd: every project in the home, and any started later.
+      overlay.sources = [{ kind, home }];
+      io.write(INIT_PROMPTS.wholeHomeChosen(home));
+      return "copy";
+    }
+    return await askProjectPick(io, deps, overlay, { kind, home, homeAbs, listing, quiet });
   }
 
   let cwdRaw: string;
@@ -260,11 +281,30 @@ export async function askCapture(
   }
   const stored = storeCwdAnswer(cwdRaw, deps.cwd());
   if (stored === "skip") {
-    io.write(INIT_PROMPTS.cwdSkip);
+    if (!quiet) io.write(INIT_PROMPTS.cwdSkip);
     return "cwd-skipped";
   }
   overlay.sources = [typedCwdSource(io, deps, { kind, home, homeAbs, homeOk }, stored)];
   return "copy";
+}
+
+/**
+ * Whole home or choose: what was found, one line on what goes where, then
+ * Y (every project, now and later), pick (the numbered list) or n (copy off).
+ */
+async function askWholeHome(
+  io: InitIo,
+  listing: ProjectListing,
+): Promise<"all" | "pick" | "skip"> {
+  io.write(formatProjectPreview(listing));
+  io.write(INIT_PROMPTS.wholeHomeOneStore);
+  for (;;) {
+    const answer = (await io.question(INIT_PROMPTS.wholeHomeAsk)).trim().toLowerCase();
+    if (answer === "" || answer === "y" || answer === "yes" || answer === "all") return "all";
+    if (answer === "pick" || answer === "p") return "pick";
+    if (answer === "n" || answer === "no" || answer === "skip" || answer === "-") return "skip";
+    io.write(INIT_PROMPTS.wholeHomeInvalid);
+  }
 }
 
 /**
@@ -281,15 +321,23 @@ async function askProjectPick(
     home: string;
     homeAbs: string;
     listing: ProjectListing;
+    /** Settings' "add": no "leaving copy off" line on a skip. */
+    quiet?: boolean;
   },
 ): Promise<CaptureOutcome> {
-  const { kind, home, homeAbs, listing } = ctx;
+  const { kind, home, homeAbs, listing, quiet } = ctx;
   const client = PROJECT_LIST_CLIENTS[kind] ?? kind;
   io.write(formatProjectList(client, home, listing));
   const terminalListed = listing.rows[0]?.isTerminal === true;
   const shownDefault = terminalListed ? "1" : deps.cwd();
-  if (!terminalListed) io.write(INIT_PROMPTS.projectsThisFolderNoLogs(deps.cwd(), client));
-  // Numbers address the rows on screen; `all` still takes every row.
+  if (!terminalListed) {
+    io.write(
+      listing.terminalAutomated
+        ? INIT_PROMPTS.projectsThisFolderAutomated(deps.cwd(), client)
+        : INIT_PROMPTS.projectsThisFolderNoLogs(deps.cwd(), client),
+    );
+  }
+  // Numbers address the rows on screen; `all` is the whole home.
   const shownRows = Math.min(listing.rows.length, PROJECT_LIST_MAX_ROWS);
 
   for (;;) {
@@ -302,12 +350,15 @@ async function askProjectPick(
       continue;
     }
     if (pick.kind === "skip") {
-      io.write(INIT_PROMPTS.cwdSkip);
+      if (!quiet) io.write(INIT_PROMPTS.cwdSkip);
       return "cwd-skipped";
     }
     let rows: ProjectRow[];
     if (pick.kind === "all") {
-      rows = listing.rows;
+      // One meaning for "all": the whole home, as Y at the question before.
+      overlay.sources = [{ kind, home }];
+      io.write(INIT_PROMPTS.wholeHomeChosen(home));
+      return "copy";
     } else if (pick.kind === "rows") {
       rows = pick.rows.map((n) => listing.rows[n - 1]!);
     } else if (pick.kind === "default" && terminalListed) {
@@ -320,7 +371,7 @@ async function askProjectPick(
       }
       const stored = storeCwdAnswer(raw, deps.cwd());
       if (stored === "skip") {
-        io.write(INIT_PROMPTS.cwdSkip);
+        if (!quiet) io.write(INIT_PROMPTS.cwdSkip);
         return "cwd-skipped";
       }
       overlay.sources = [

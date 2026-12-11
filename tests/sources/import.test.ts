@@ -18,9 +18,10 @@ import {
 } from "../../src/sources/import.js";
 import { encodeProjectDir } from "../../src/sources/resolve.js";
 
-function line(session: string, n: number, text: string): string {
+function line(session: string, n: number, text: string, entrypoint = "cli"): string {
   return JSON.stringify({
     type: "user",
+    entrypoint,
     sessionId: session,
     uuid: `${session.slice(0, 8)}-0000-4000-8000-${String(n).padStart(12, "0")}`,
     timestamp: `2026-12-01T10:${String(n % 60).padStart(2, "0")}:00.000Z`,
@@ -28,7 +29,7 @@ function line(session: string, n: number, text: string): string {
   });
 }
 
-/** A Claude Code home with conversations under one project. */
+/** A Claude Code home with conversations under one project. `sdk:` marks an automated run. */
 function claudeHome(root: string, name: string, sessions: Record<string, string[]>): string {
   const home = path.join(root, name);
   const group = path.join(home, "projects", encodeProjectDir("C:\\dev\\app"));
@@ -36,7 +37,14 @@ function claudeHome(root: string, name: string, sessions: Record<string, string[
   for (const [session, texts] of Object.entries(sessions)) {
     writeFileSync(
       path.join(group, `${session}.jsonl`),
-      texts.map((t, i) => line(session, i + 1, t) + "\n").join(""),
+      texts
+        .map((t, i) =>
+          t.startsWith("sdk:")
+            ? line(session, i + 1, t.slice(4), "sdk-cli")
+            : line(session, i + 1, t),
+        )
+        .map((l) => l + "\n")
+        .join(""),
       "utf-8",
     );
   }
@@ -83,16 +91,15 @@ describe("resolveImportTarget", () => {
     expect(target).toEqual({ kind: "empty", projectFolderParent: path.resolve(home) });
   });
 
-  it("refuses a Facthouse store, and the store itself", () => {
+  it("refuses a Facthouse store, and says when --from is the --data directory", () => {
     const store = path.join(root, "store");
     mkdirSync(store);
     writeFileSync(path.join(store, "memory.db"), "");
     expect(resolveImportTarget({ dir: store, dataDir: path.join(root, "other") }).kind).toBe(
       "store",
     );
-    const bare = path.join(root, "bare");
-    mkdirSync(bare);
-    expect(resolveImportTarget({ dir: bare, dataDir: bare }).kind).toBe("store");
+    expect(resolveImportTarget({ dir: store, dataDir: store }).kind).toBe("same");
+    expect(resolveImportTarget({ dir: `${store}${path.sep}`, dataDir: store }).kind).toBe("same");
   });
 
   it("refuses a missing directory", () => {
@@ -113,11 +120,16 @@ describe("resolveImportTarget", () => {
     expect(target).toEqual({ kind: "ambiguous", kinds: ["claude-code", "cursor"] });
   });
 
-  it("--kind skips detection but still refuses an empty directory", () => {
+  it("--kind skips detection but still refuses an empty directory, naming the client it does hold", () => {
     const home = claudeHome(root, ".claude-old", { [S1]: ["Alex works at Acme."] });
     expect(
-      resolveImportTarget({ dir: home, dataDir: root, kind: "cursor" }).kind,
-    ).toBe("empty");
+      resolveImportTarget({ dir: home, dataDir: path.join(root, "s"), kind: "cursor" }),
+    ).toEqual({
+      kind: "empty",
+      projectFolderParent: null,
+      wanted: "cursor",
+      others: ["claude-code"],
+    });
     expect(
       resolveImportTarget({ dir: home, dataDir: path.join(root, "s"), kind: "claude-code" })
         .kind,
@@ -191,6 +203,55 @@ describe("importDirectory", () => {
     const resumed = await importDirectory(db, { kind: "claude-code", home });
     expect(resumed.events_inserted).toBe(1);
     expect((await contents(db)).length).toBe(2);
+  });
+});
+
+describe("automated runs", () => {
+  it("import skips automated runs and counts them, now and on a re-run", async () => {
+    const home = claudeHome(root, ".claude-old", {
+      [S1]: ["Alex works at Acme."],
+      [S2]: ["sdk:Summarise the user's notes."],
+    });
+    const first = await importDirectory(db, { kind: "claude-code", home });
+    expect(first.events_inserted).toBe(1);
+    expect(first.runs_skipped_automated).toBe(1);
+    expect(first.automated_runs).toBe(1);
+    expect(first.files_unchanged).toBe(0);
+    const again = await importDirectory(db, { kind: "claude-code", home });
+    // Not counted again for stats, but still named as automated, not "nothing new".
+    expect(again.runs_skipped_automated).toBe(0);
+    expect(again.automated_runs).toBe(1);
+    expect(again.files_unchanged).toBe(1);
+    expect(await contents(db)).toEqual(["Alex works at Acme."]);
+  });
+
+  it("copySources reports new automated skips, and include_automated still copies them", async () => {
+    const home = claudeHome(root, ".claude", { [S2]: ["sdk:Summarise the user's notes."] });
+    const skipped = await copySources(db, [{ kind: "claude-code", home }]);
+    expect(skipped.runs_skipped_automated).toBe(1);
+    expect(await contents(db)).toEqual([]);
+    const included = await copySources(db, [
+      { kind: "claude-code", home, include_automated: true },
+    ]);
+    expect(included.events_inserted).toBe(1);
+    expect(await contents(db)).toEqual(["Summarise the user's notes."]);
+  });
+});
+
+describe("stopping", () => {
+  it("a stop set by a later turn of the event loop (a Ctrl+C handler) is seen between files", async () => {
+    const sessions: Record<string, string[]> = {};
+    for (let i = 0; i < 6; i++) {
+      sessions[`${String(i).padStart(8, "0")}-2222-4333-8444-555555555555`] = [`Robin note ${i}.`];
+    }
+    const home = claudeHome(root, ".claude-old", sessions);
+    let stop = false;
+    setImmediate(() => {
+      stop = true;
+    });
+    const result = await importDirectory(db, { kind: "claude-code", home }, { stopped: () => stop });
+    expect(result.stopped).toBe(true);
+    expect(result.files_done).toBeLessThan(6);
   });
 });
 
