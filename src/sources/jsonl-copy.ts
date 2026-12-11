@@ -21,7 +21,13 @@ import { withTransaction } from "../db/connection.js";
 import type { Db } from "../db/connection.js";
 import { ensureSession, insertEvent } from "../db/sessions.js";
 import type { NewSessionEvent } from "../db/sessions.js";
-import { getWatermark, upsertWatermark } from "../db/watermarks.js";
+import {
+  claimLine,
+  conversationWatermarks,
+  getWatermark,
+  upsertWatermark,
+  type SourceWatermark,
+} from "../db/watermarks.js";
 
 /** Window hashed at each end of the file. Prefix alone misses a rewrite
  *  (compaction) that keeps the same header. */
@@ -31,6 +37,9 @@ export interface JsonlFileCopy {
   path: string;
   inserted: number;
   skipped: number;
+  /** Lines already in the store from another copy of this conversation (or
+   *  unchanged by a rewrite), so not inserted again. */
+  duplicates: number;
 }
 
 export type MapTranscriptLine = (
@@ -68,25 +77,65 @@ export async function copyJsonlFile(
   try {
     const size = fstatSync(fd).size;
     const current = fileFingerprint(fd, size);
-    const existing = await getWatermark(db, abs);
-    const resume =
-      existing &&
-      existing.byte_offset <= size &&
-      shouldResumeFromWatermark(fd, existing.fingerprint, existing.byte_offset, current)
-        ? existing
-        : null;
+    const sourceKind = opts.sourceTool;
+    const sessionId = opts.sessionId ?? sessionIdFromPath(abs);
+    const project =
+      opts.project !== undefined ? opts.project : encodedProjectGroupFromPath(abs);
     const fingerprint = current.encoded;
+    const own = await getWatermark(db, abs);
+    let resume: SourceWatermark | null = null;
+    if (own) {
+      resume =
+        own.byte_offset <= size &&
+        shouldResumeFromWatermark(fd, own.fingerprint, own.byte_offset, current)
+          ? own
+          : null;
+    } else {
+      // First sight of this path. Another file may hold the same
+      // conversation: a moved home, or a second copy of it.
+      const peers = await conversationWatermarks(db, sourceKind, sessionId);
+      resume =
+        peers.find(
+          (peer) =>
+            peer.byte_offset <= size &&
+            shouldResumeFromWatermark(fd, peer.fingerprint, peer.byte_offset, current),
+        ) ?? null;
+      if (!resume) {
+        const covered = olderCopyOf(fd, size, abs, peers);
+        if (covered) {
+          // Every byte of this file was already copied from another copy of
+          // the conversation: remember where it ends, read nothing into D.
+          await upsertWatermark(db, {
+            path: abs,
+            byte_offset: covered.endOffset,
+            line_number: covered.lines,
+            fingerprint,
+            source_kind: sourceKind,
+            conversation_key: sessionId,
+          });
+          return { path: abs, inserted: 0, skipped: 0, duplicates: 0 };
+        }
+      }
+    }
     const startOffset = resume?.byte_offset ?? 0;
     const startLine = resume?.line_number ?? 0;
 
     const { lines, endOffset } = readCompleteLines(fd, startOffset, size);
-    const sessionId = opts.sessionId ?? sessionIdFromPath(abs);
-    const project =
-      opts.project !== undefined ? opts.project : encodedProjectGroupFromPath(abs);
     if (lines.length === 0 && resume) {
       // File unchanged, or only an incomplete last line past the watermark.
-      // Leave the watermark where it is: a later append that completes the
-      // line is detected as growth and resumed from this offset.
+      // A row of its own stays where it is: a later append that completes the
+      // line is detected as growth and resumed from this offset. A path seen
+      // for the first time gets a row at the progress it borrowed.
+      if (!own) {
+        await upsertWatermark(db, {
+          path: abs,
+          byte_offset: resume.byte_offset,
+          line_number: resume.line_number,
+          fingerprint,
+          source_kind: sourceKind,
+          conversation_key: sessionId,
+        });
+      }
       // Still record the conversation's project so a store that was pulled
       // before sessions.project was written gets provenance on the next pull.
       await ensureSession(db, {
@@ -94,10 +143,11 @@ export async function copyJsonlFile(
         source_tool: opts.sourceTool,
         project,
       });
-      return { path: abs, inserted: 0, skipped: 0 };
+      return { path: abs, inserted: 0, skipped: 0, duplicates: 0 };
     }
     let inserted = 0;
     let skipped = 0;
+    let duplicates = 0;
     let lineNumber = startLine;
 
     await withTransaction(db, async () => {
@@ -107,6 +157,10 @@ export async function copyJsonlFile(
         const mapped = opts.mapLine(line, sessionId, abs, lineNumber, opts.sourceTool);
         if (mapped.length === 0) {
           skipped += 1;
+          continue;
+        }
+        if (!(await claimLine(db, lineIdentity(sourceKind, sessionId, line, lineNumber)))) {
+          duplicates += 1;
           continue;
         }
         for (const event of mapped) {
@@ -128,13 +182,89 @@ export async function copyJsonlFile(
         byte_offset: endOffset,
         line_number: lineNumber,
         fingerprint,
+        source_kind: sourceKind,
+        conversation_key: sessionId,
       });
     });
 
-    return { path: abs, inserted, skipped };
+    return { path: abs, inserted, skipped, duplicates };
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * The identity of one copied line within its conversation: the line's own
+ * `uuid` when it is a JSON object that has one (recognised wherever it sits),
+ * otherwise its line number and text (a repeated short message at another
+ * line is a different line). 64 bits of SHA-256, hex.
+ */
+export function lineIdentity(
+  sourceKind: string,
+  conversationKey: string,
+  raw: string,
+  lineNumber: number,
+): string {
+  let basis: string | null = null;
+  if (raw.includes('"uuid"')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const uuid = (parsed as Record<string, unknown>).uuid;
+        if (typeof uuid === "string" && uuid) basis = `u\u0000${uuid}`;
+      }
+    } catch {
+      // Not JSON: identified by position and text below.
+    }
+  }
+  if (basis === null) basis = `n\u0000${lineNumber}\u0000${raw}`;
+  return createHash("sha256")
+    .update(`${sourceKind}\u0000${conversationKey}\u0000${basis}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/**
+ * When this file is a byte-for-byte prefix of another copy of the same
+ * conversation that is still on disk, unchanged since it was copied, and was
+ * copied at least this far, return where this file's complete lines end.
+ * Otherwise null. Reads this file and the same number of bytes of the other.
+ */
+function olderCopyOf(
+  fd: number,
+  size: number,
+  abs: string,
+  peers: SourceWatermark[],
+): { endOffset: number; lines: number } | null {
+  if (size === 0) return null;
+  for (const peer of peers) {
+    if (peer.path === abs || peer.byte_offset < size || !existsSync(peer.path)) continue;
+    let peerFd: number;
+    try {
+      peerFd = openSync(peer.path, "r");
+    } catch {
+      continue;
+    }
+    try {
+      const peerSize = fstatSync(peerFd).size;
+      const peerNow = fileFingerprint(peerFd, peerSize);
+      const unchanged =
+        peer.byte_offset <= peerSize &&
+        shouldResumeFromWatermark(peerFd, peer.fingerprint, peer.byte_offset, peerNow);
+      if (!unchanged) continue;
+      if (hashWindow(fd, 0, size) !== hashWindow(peerFd, 0, size)) continue;
+      const buf = Buffer.alloc(size);
+      readSync(fd, buf, 0, size, 0);
+      const lastNl = buf.lastIndexOf(0x0a);
+      if (lastNl === -1) return null;
+      let lines = 0;
+      for (let i = 0; i <= lastNl; i++) if (buf[i] === 0x0a) lines += 1;
+      return { endOffset: lastNl + 1, lines };
+    } finally {
+      closeSync(peerFd);
+    }
+  }
+  return null;
 }
 
 export function isDir(p: string): boolean {
