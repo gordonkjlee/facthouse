@@ -331,14 +331,16 @@ export function storeTooNewMessage(
   const upgraded = by
     ? `This store was upgraded by Facthouse ${by}.`
     : `This store was upgraded by a newer Facthouse (store format ${needed}).`;
-  const runs = thisEngine ? `This tool runs Facthouse ${thisEngine}` : "This tool runs an older Facthouse";
+  const runs = thisEngine
+    ? `The app using it runs Facthouse ${thisEngine}`
+    : "The app using it runs an older Facthouse";
   const can =
     mode === "read"
       ? `${runs}, which can read it but not change it.`
       : `${runs}, which cannot read it.`;
   const fix = by
-    ? `Update this tool's Facthouse to ${by} or later.`
-    : `Update this tool's Facthouse to the newest release.`;
+    ? `Update that app's Facthouse to ${by} or later.`
+    : `Update that app's Facthouse to the newest release.`;
   return `${upgraded} ${can} ${fix}`;
 }
 

@@ -57,7 +57,7 @@ describe.skipIf(!runnable)("facthouse upgrade", () => {
     expect(recorded.status, recorded.stderr).toBe(0);
     expect(recorded.stderr).toContain("This line is held until then.");
     const first = cli("upgrade", "--data", root);
-    expect(first.stdout).toContain("Added 1 held line(s)");
+    expect(first.stdout).toContain("Added 1 held line that hooks recorded");
     expect(first.status, first.stderr).toBe(0);
     expect(first.stdout).toContain(`format 35 to ${SCHEMA_VERSION}`);
     expect(first.stdout).toContain("The copy from before is at");
@@ -73,7 +73,7 @@ describe.skipIf(!runnable)("facthouse upgrade", () => {
     await storeAt35(root);
     const out = cli("upgrade", "--data", root, "--no-backup");
     expect(out.status, out.stderr).toBe(0);
-    expect(out.stdout).toContain("without a backup");
+    expect(out.stdout).toContain("without a copy; there is no way back to the old format");
     expect(existsSync(path.join(root, "backups"))).toBe(false);
   });
 
@@ -99,5 +99,18 @@ describe.skipIf(!runnable)("facthouse upgrade", () => {
     expect(stats.stdout).toContain(`changes need store format ${SCHEMA_VERSION + 1}`);
     const upgrade = cli("upgrade", "--data", root);
     expect(upgrade.status).toBe(1);
+  });
+
+  it("says which Node it needs on one too old for the store's guard", () => {
+    // Node 22.5–22.12 has node:sqlite but not DatabaseSync.function.
+    const connection = new URL("../../dist/db/connection.js", import.meta.url).href;
+    const script =
+      `const { DatabaseSync } = await import("node:sqlite");` +
+      `delete DatabaseSync.prototype.function;` +
+      `const { openDatabase } = await import(${JSON.stringify(connection)});` +
+      `try { openDatabase(":memory:"); console.log("opened"); } catch (e) { console.log(e.message); }`;
+    const out = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf-8" });
+    expect(out.stdout).toContain(`Facthouse needs Node 22.13 or 24+ (this is ${process.version}).`);
+    expect(out.stdout).not.toContain("opened");
   });
 });

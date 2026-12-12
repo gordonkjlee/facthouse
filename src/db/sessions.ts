@@ -233,12 +233,12 @@ export async function insertEvent(
 
     const sequence = seqRow.max_seq + 1;
 
-    await db.prepare(
-      `INSERT ${event.id ? "OR IGNORE " : ""}INTO session_events
+    const inserted = await db.prepare(
+      `INSERT INTO session_events
          (id, mcp_session_id, client_session_id, sequence, event_type, role,
           content_type, content, content_ref, metadata, created_at, occurred_at,
           speaker)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${event.id ? " ON CONFLICT(id) DO NOTHING" : ""}`,
     ).run(
       id,
       mcpSessionId,
@@ -255,10 +255,12 @@ export async function insertEvent(
       speaker,
     );
 
-    if (mcpSessionId) {
+    // A held line added later keeps its own time, so it must not move a
+    // session's last activity backwards; a duplicate moves nothing.
+    if (mcpSessionId && inserted.changes > 0) {
       await db.prepare(
-        `UPDATE sessions SET last_activity_at = ? WHERE id = ?`,
-      ).run(now, mcpSessionId);
+        `UPDATE sessions SET last_activity_at = ? WHERE id = ? AND last_activity_at < ?`,
+      ).run(now, mcpSessionId, now);
     }
 
     return {

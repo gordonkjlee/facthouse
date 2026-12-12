@@ -485,10 +485,19 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
       `  Store guard     changes need store format ${stats.min_write_schema} or later; older versions can only read`,
     );
   }
-  if (stats.held_events && stats.held_events.files > 0) {
-    lines.push(
-      `  Held lines      ${stats.held_events.files} waiting in ${heldEventsPath(dataDir)} for a version that can change this store`,
-    );
+  if (stats.held_events && (stats.held_events.files > 0 || stats.held_events.setAside > 0)) {
+    const h = stats.held_events;
+    const folder = heldEventsPath(dataDir).replace(/\\/g, "/");
+    if (h.files > 0) {
+      lines.push(
+        `  Held lines      ${h.files === 1 ? "1 line waits" : `${h.files} lines wait`} in ${folder} for a version that can change this store (${formatDiskBudget(h.bytes)})`,
+      );
+    }
+    if (h.setAside > 0) {
+      lines.push(
+        `                  ${h.setAside === 1 ? "1 file was" : `${h.setAside} files were`} set aside there unread (.bad or .tmp); they hold conversation text`,
+      );
+    }
   }
 
   if (stats.facts.total === 0) {

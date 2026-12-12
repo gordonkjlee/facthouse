@@ -35,16 +35,49 @@ afterEach(async () => {
   root = undefined;
 });
 
-async function connect(dataDir: string): Promise<Client> {
+/**
+ * Connect a client to the built server. `log` receives, in order, every
+ * stderr chunk and a "connected" marker when `initialize` has been answered.
+ */
+async function connect(dataDir: string, log?: string[]): Promise<Client> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(withoutStoreEnv(process.env))) if (v !== undefined) env[k] = v;
   env.FACTHOUSE_DATA = dataDir;
   env.FACTHOUSE_PROVIDER = "heuristic";
-  const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER],
+    env,
+    stderr: log ? "pipe" : "ignore",
+  });
+  if (log) transport.stderr?.on("data", (chunk) => log.push(`stderr:${String(chunk)}`));
   const client = new Client({ name: "store-modes", version: "1.0.0" }, { capabilities: {} });
   await client.connect(transport);
+  log?.push("connected");
   clients.push(client);
   return client;
+}
+
+async function storeAt35(dir: string, rows = 0): Promise<void> {
+  const db = openDatabase(path.join(dir, "memory.db"));
+  for (const step of MIGRATIONS) {
+    if (step.to > 35) break;
+    if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = OFF");
+    await db.transaction(() => step.apply(db, 0));
+    if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = ON");
+    await pragmaWrite(db, `user_version = ${step.to}`);
+  }
+  await db.transaction(async () => {
+    for (let i = 0; i < rows; i += 1) {
+      await db
+        .prepare(
+          `INSERT INTO session_events (id, client_session_id, sequence, event_type, role, content_type, content, created_at)
+           VALUES (?, 'c', ?, 'message', 'user', 'text', ?, '2026-01-01T00:00:00.000Z')`,
+        )
+        .run(`e${i}`, i, `Alex said line ${i} about the garden, the tea and the weather.`);
+    }
+  });
+  await closeDatabase(db);
 }
 
 const text = (r: unknown) => ((r as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? "");
@@ -52,15 +85,7 @@ const text = (r: unknown) => ((r as { content?: Array<{ text?: string }> }).cont
 describe.skipIf(!runnable)("MCP server and the store's mode", () => {
   it("upgrades an older store after the handshake; the first tool waits for it", async () => {
     root = mkdtempSync(path.join(tmpdir(), "fh-server-upgrade-"));
-    const db = openDatabase(path.join(root, "memory.db"));
-    for (const step of MIGRATIONS) {
-      if (step.to > 35) break;
-      if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = OFF");
-      await db.transaction(() => step.apply(db, 0));
-      if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = ON");
-      await pragmaWrite(db, `user_version = ${step.to}`);
-    }
-    await closeDatabase(db);
+    await storeAt35(root);
 
     const client = await connect(root);
     const saved = await client.callTool({
@@ -116,4 +141,54 @@ describe.skipIf(!runnable)("MCP server and the store's mode", () => {
     expect(text(refused)).toContain("upgraded by Facthouse 9.9.0");
     expect(text(refused)).toContain("can read it but not change it");
   }, 60_000);
+
+  it("answers initialize before it backs up and upgrades the store", async () => {
+    root = mkdtempSync(path.join(tmpdir(), "fh-server-order-"));
+    // Big enough that a copy and an upgrade take a noticeable moment.
+    await storeAt35(root, 20_000);
+    const log: string[] = [];
+    const client = await connect(root, log);
+    // The first tool waits for the upgrade, then works.
+    const found = await client.callTool({ name: "get_stats", arguments: {} });
+    expect((found as { isError?: boolean }).isError, text(found)).toBeFalsy();
+    const connected = log.indexOf("connected");
+    const upgraded = log.findIndex((l) => l.includes("Store upgraded"));
+    expect(connected).toBeGreaterThanOrEqual(0);
+    expect(upgraded, log.join("|")).toBeGreaterThan(connected);
+  }, 120_000);
+
+  it("waits out another app holding the store, then upgrades", async () => {
+    root = mkdtempSync(path.join(tmpdir(), "fh-server-busy-"));
+    await storeAt35(root);
+    // Another app holds the write lock past one busy timeout (5 s).
+    const holder = new DatabaseSync(path.join(root, "memory.db"));
+    holder.exec("PRAGMA journal_mode = WAL");
+    holder.exec("BEGIN IMMEDIATE");
+    const release = setTimeout(() => {
+      holder.exec("COMMIT");
+      holder.close();
+    }, 6_500);
+    try {
+      const client = await connect(root);
+      const saved = await client.callTool({
+        name: "capture_fact",
+        arguments: { content: "The user prefers green tea in the afternoon." },
+      });
+      expect((saved as { isError?: boolean }).isError, text(saved)).toBeFalsy();
+    } finally {
+      clearTimeout(release);
+      try {
+        holder.exec("COMMIT");
+        holder.close();
+      } catch {
+        // Already released.
+      }
+    }
+    const check = openDatabase(path.join(root, "memory.db"));
+    try {
+      expect(await getSchemaVersion(check)).toBe(SCHEMA_VERSION);
+    } finally {
+      await closeDatabase(check);
+    }
+  }, 120_000);
 });

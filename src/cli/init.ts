@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { closeDatabase, type Dialect } from "../db/connection.js";
 import { getSchemaVersion } from "../db/schema.js";
-import { prepareStore } from "../db/store-open.js";
+import { prepareStore, upgradeStartLine } from "../db/store-open.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
 import { ensureDomain } from "../db/domains.js";
 import { ensureSelfEntity } from "../db/entities.js";
@@ -412,13 +412,7 @@ export async function initDataDir(args: InitArgs): Promise<InitResult> {
   try {
     const state = await prepareStore(db, dataDir, {
       purpose: "write",
-      onUpgradeStart: ({ from, to, backupDir }) => {
-        process.stderr.write(
-          backupDir
-            ? `Upgrading this store (format ${from} to ${to}); a copy of it goes to ${backupDir} first.\n`
-            : `Upgrading this store (format ${from} to ${to}).\n`,
-        );
-      },
+      onUpgradeStart: (info) => process.stderr.write(`${upgradeStartLine(info)}\n`),
     });
     if (state.mode !== "write") {
       throw new Error(state.message ?? "This Facthouse cannot change this store.");

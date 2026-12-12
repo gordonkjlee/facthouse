@@ -56,9 +56,14 @@ export function attachPostgres(rawBackend: PostgresBackend): Db {
 function withEngineSetting(inner: PostgresBackend): PostgresBackend {
   let ready: Promise<void> | null = null;
   const prelude = (): Promise<void> => {
-    ready ??= inner.exec(
-      `SELECT set_config('${POSTGRES_ENGINE_SETTING}', '${SCHEMA_VERSION}', false)`,
-    );
+    // A failed first try (a dropped connection) must not poison every later
+    // statement: forget it and try again next time.
+    ready ??= inner
+      .exec(`SELECT set_config('${POSTGRES_ENGINE_SETTING}', '${SCHEMA_VERSION}', false)`)
+      .catch((err: unknown) => {
+        ready = null;
+        throw err;
+      });
     return ready;
   };
   const wrapped: PostgresBackend = {

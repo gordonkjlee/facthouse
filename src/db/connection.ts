@@ -119,6 +119,7 @@ class SqliteDb implements Db {
  * PRAGMAs are local. Every statement after that is async.
  */
 export function openDatabase(dbPath: string): Db {
+  assertSupportedNode();
   const raw = new DatabaseSync(dbPath);
 
   raw.exec("PRAGMA journal_mode = WAL");
@@ -130,6 +131,24 @@ export function openDatabase(dbPath: string): Db {
   raw.function(STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
 
   return new SqliteDb(raw);
+}
+
+/** The oldest Node on the 22 line that can register the store's write guard. */
+export const NODE_FLOOR_MESSAGE = "Facthouse needs Node 22.13 or 24+";
+
+let nodeChecked = false;
+
+/**
+ * `DatabaseSync.function` (the store's write guard) arrived in Node 22.13.
+ * On 22.5–22.12 say so plainly, once, instead of "raw.function is not a
+ * function" from deep inside the first open.
+ */
+function assertSupportedNode(): void {
+  if (nodeChecked) return;
+  if (typeof (DatabaseSync.prototype as { function?: unknown }).function !== "function") {
+    throw new Error(`${NODE_FLOOR_MESSAGE} (this is ${process.version}).`);
+  }
+  nodeChecked = true;
 }
 
 /** Close the database connection. Safe to call multiple times. */

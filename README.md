@@ -401,20 +401,20 @@ Point each store's `sources.cwd` (or hook `--data`) at that store only. Two dire
 
 Each store records which Facthouse versions may change it, and the database itself enforces it. Several tools can share one store while pinned to different versions; that is safe, but only the newest of them can save.
 
-When a newer version opens an older store, it first copies it into the store's `backups` folder (the newest two copies are kept), then upgrades it one step at a time, each step whole or not at all. Two tools opening the store together do not both upgrade it. If the copy cannot be made (a full disk, say), nothing is changed and the message says what to do. An MCP server answers its client straight away and upgrades in the background; tools wait for it.
+When a newer version opens an older store, it first copies it into the store's `backups` folder (the newest two copies are kept), then upgrades it one step at a time, each step whole or not at all. Two tools opening the store together do not both upgrade it. If the copy cannot be made (a full disk, say), nothing is changed and the message says what to do. An MCP server answers its client's start-up first and upgrades once the client has connected; tools wait for it. While a large store is being copied and upgraded the server cannot answer anything, pings included, so the first minute after updating a big store can look stalled.
 
-After an upgrade, a tool still pinned to an older version can read the store but not change it. Facthouse 0.51 and earlier fail when they try to save, with `no such function: update_facthouse_engine_schema_check` or a message that no session is active (they cannot save their session either); later versions say the store needs a newer Facthouse. For a while after the upgrade, the session briefing says so too. **Move every tool that uses one store to the same version together.**
+After an upgrade, an app still pinned to an older version can read the store but not change it. Facthouse 0.51 and earlier fail when they try to save, with `no such function: update_facthouse_engine_schema_check` or a message that no session is active (they cannot save their session either); later versions say the store needs a newer Facthouse. For a while after the upgrade, the session briefing says so too. **Move every app that uses one store to the same version together, and update the global `facthouse` command with them:** hooks run that command, and a hook running Facthouse 0.51 or earlier loses the lines it records until it is updated.
 
 ```bash
 facthouse upgrade --data ~/.facthouse              # upgrade now, after a copy
-facthouse upgrade --data ~/.facthouse --no-backup  # upgrade without the copy
+facthouse upgrade --data ~/.facthouse --no-backup  # no copy, so no way back
 ```
 
 To go back, stop every tool that uses the store, then replace `memory.db` with a copy from `backups` and delete `memory.db-wal` and `memory.db-shm` beside it. That discards everything saved since the copy was made, and a version older than the copy's own format still cannot change it.
 
-Other SQLite tools can read the store but cannot change it. `facthouse record`, run from a hook, never upgrades a store: when it cannot write, it keeps the line in the store's `pending` folder (raw conversation text, outside the database) and the next version that can change the store adds it. `facthouse stats` shows how many are waiting.
+Other SQLite tools can read the store but cannot change it. `facthouse record`, run from a hook, never upgrades a store: when it cannot write, it keeps the line in the store's `pending` folder (raw conversation text, outside the database) and the next version that can change the store adds it. `facthouse stats` shows how many are waiting. A line held by a version of `facthouse` that can change the store is added when the server is next told about new lines, or at the next open.
 
-On Postgres the same rule holds, set on each connection. No copy is made: the database is yours to back up. A pooler that hands out connections per transaction (PgBouncer in transaction mode) drops per-connection settings, so connect to Postgres directly.
+On Postgres the same rule holds, set on each connection. No copy is made: the database is yours to back up. A connection pooler may reject the per-connection setting when connecting or drop it between transactions (PgBouncer in transaction mode does), so connect to Postgres directly.
 
 ### Postgres (optional)
 
@@ -714,6 +714,8 @@ If most of that volume is tool output you judge to be noise, `extraction.event_t
 3. It has fallen outside its own session's most recent `extraction.working_memory_size` events — a spare so consolidation can still glance at recent raw notes. That window is evidence of the current topic, not a pronoun dictionary.
 
 No fact, entity, embedding or search result is affected. Deleting rows does not shrink the file on its own — that is `--vacuum`. Without a cap, nothing prunes automatically.
+
+Two folders beside `memory.db` also hold conversation text and are not touched by `prune`, the disk cap or anything you remove from the store: `backups` (copies taken before an upgrade, the newest two kept; what you prune or forget stays in them until a later upgrade replaces them) and `pending` (lines a hook held while the store could not be changed). `facthouse stats` shows the second. Delete old copies from `backups` yourself if you need that content gone.
 
 ## Development
 

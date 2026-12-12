@@ -14,7 +14,8 @@
  *   hook) are told the store needs upgrading and change nothing.
  */
 
-import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { pragmaRead, pragmaWrite, type Db } from "./connection.js";
 import { applySchema, getSchemaVersion } from "./schema.js";
@@ -26,7 +27,7 @@ import {
   type StoreMeta,
   type StoreMode,
 } from "./store-guard.js";
-import { ingestHeldEvents } from "./held-events.js";
+import { ingestHeldEvents, type IngestResult } from "./held-events.js";
 import { packageVersion } from "../cli/package-version.js";
 import { storeCommand } from "../identity.js";
 
@@ -87,8 +88,91 @@ export async function setReadOnly(db: Db): Promise<void> {
   else await db.exec("SET default_transaction_read_only = on");
 }
 
-/** Raised when the pre-upgrade backup cannot be made. Nothing was changed. */
-export class StoreBackupError extends Error {}
+/**
+ * Raised when the pre-upgrade backup cannot be made. Nothing was changed.
+ * `message` is the terminal form (with the command that is the way out);
+ * {@link mcpStoreMessage} gives the form a tool may return (no command).
+ */
+export class StoreBackupError extends Error {
+  constructor(
+    readonly dataDir: string,
+    readonly reason: string,
+    options?: { cause?: unknown },
+  ) {
+    super(backupFailedMessage(dataDir, reason), options);
+  }
+}
+
+/** Raised when an upgrade step failed. That step rolled back; earlier ones stand. */
+export class StoreUpgradeError extends Error {
+  constructor(
+    readonly reason: string,
+    readonly backup: string | null,
+    options?: { cause?: unknown },
+  ) {
+    const where = backup ? ` A copy from before the upgrade is at ${humanPath(backup)}.` : "";
+    super(
+      `Upgrading this store stopped: ${reason}. Nothing past the last whole step changed.${where}`,
+      options,
+    );
+  }
+}
+
+/** SQLite or Postgres said another connection holds the write lock. */
+export function isBusyError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  let e: unknown = err;
+  while (e && !seen.has(e)) {
+    seen.add(e);
+    const message = e instanceof Error ? e.message : String(e);
+    if (/database is locked|SQLITE_BUSY|lock timeout|could not obtain lock/i.test(message)) return true;
+    e = e instanceof Error ? (e as Error & { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
+
+/** The one line a terminal shows when an upgrade starts. */
+export function upgradeStartLine(info: { from: number; to: number; backupDir: string | null }): string {
+  return info.backupDir
+    ? `Upgrading this store (format ${info.from} to ${info.to}); a copy of it goes to ${humanPath(info.backupDir)} first.`
+    : `Upgrading this store (format ${info.from} to ${info.to}) without a copy; there is no way back to the old format.`;
+}
+
+/** Paths in human output use forward slashes, as the printed commands do. */
+export function humanPath(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
+/**
+ * The sentence a tool returns when the store cannot be used, from the error
+ * the open raised. Tool output names no CLI command (the person runs those,
+ * not the assistant): it says what happened and what to tell the person.
+ * The terminal form, with the command, goes to stderr.
+ */
+export function mcpStoreMessage(err: unknown): string {
+  if (err instanceof StoreBackupError) {
+    return (
+      `Facthouse could not back up this store before upgrading it (${err.reason}), so nothing ` +
+      `changed and memory is unavailable here for now. Tell the person to free some disk ` +
+      `space beside ${humanPath(path.join(err.dataDir, BACKUPS_DIR))}, then restart this app.`
+    );
+  }
+  if (err instanceof StoreUpgradeError) {
+    const where = err.backup ? ` and the copy taken before the upgrade at ${humanPath(err.backup)}` : "";
+    return (
+      `Facthouse could not finish upgrading this store, so memory is unavailable here. The ` +
+      `store's data${where} are safe. Reason: ${err.reason}. Tell the person.`
+    );
+  }
+  if (isBusyError(err)) return STORE_BUSY_MESSAGE;
+  const reason = err instanceof Error ? err.message : String(err);
+  return `Facthouse cannot use this store right now (${reason}). Tell the person.`;
+}
+
+/** What a tool says when another app held the store too long to upgrade it. */
+export const STORE_BUSY_MESSAGE =
+  "Another app was changing this store, so Facthouse could not upgrade it yet and memory " +
+  "is unavailable here for now. Tell the person to try again in a moment, or restart this app.";
 
 /**
  * Decide how this opener may use the store, upgrading it first when that is
@@ -131,7 +215,7 @@ export async function prepareStore(
     const after = await inspectStore(db);
     const ingested =
       after.mode === "write" && (opts.purpose === "write" || opts.purpose === "record")
-        ? await ingestHeldEvents(db, dataDir)
+        ? ingestQuietly(await ingestHeldEvents(db, dataDir))
         : 0;
     return {
       storeSchema: first.storeSchema,
@@ -144,8 +228,24 @@ export async function prepareStore(
   }
 
   const ingested =
-    opts.purpose === "write" || opts.purpose === "record" ? await ingestHeldEvents(db, dataDir) : 0;
+    opts.purpose === "write" || opts.purpose === "record"
+      ? ingestQuietly(await ingestHeldEvents(db, dataDir))
+      : 0;
   return { ...base, mode: "write", message: null, ingested };
+}
+
+/**
+ * Held lines are best-effort: a failure leaves the rest for the next opener
+ * and never changes how this opener may use the store. Says so once on stderr.
+ */
+function ingestQuietly(result: IngestResult): number {
+  if (result.failed > 0) {
+    process.stderr.write(
+      `[facthouse] ${result.failed === 1 ? "A held line" : `${result.failed} held lines`} could not ` +
+        `be added yet (${result.reason ?? "unknown"}); ${result.waiting === 1 ? "1 line waits" : `${result.waiting} lines wait`} for the next open.\n`,
+    );
+  }
+  return result.inserted;
 }
 
 /**
@@ -163,7 +263,10 @@ async function upgradeStore(
     engine: string | null;
     onUpgradeStart?: PrepareStoreOptions["onUpgradeStart"];
   },
-): Promise<{ from: number; to: number; backup: string | null }> {
+): Promise<{ from: number; to: number; backup: string | null } | null> {
+  // Another opener may have upgraded it since this one looked: then there is
+  // nothing to back up and nothing to do.
+  if ((await getSchemaVersion(db)) >= SCHEMA_VERSION) return null;
   const sqlite = db.dialect === "sqlite";
   const backupDir = sqlite && opts.backup ? path.join(dataDir, BACKUPS_DIR) : null;
   opts.onUpgradeStart?.({ from, to: SCHEMA_VERSION, backupDir });
@@ -172,7 +275,9 @@ async function upgradeStore(
     try {
       backup = await backupStore(db, backupDir, from);
     } catch (err) {
-      throw new StoreBackupError(backupFailedMessage(dataDir, err), { cause: err });
+      throw new StoreBackupError(dataDir, humanPath(err instanceof Error ? err.message : String(err)), {
+        cause: err,
+      });
     }
   }
   const pageCap = sqlite ? await pragmaRead(db, "max_page_count") : 0;
@@ -180,9 +285,8 @@ async function upgradeStore(
   try {
     await applySchema(db, { engine: opts.engine });
   } catch (err) {
-    const where = backup ? ` A copy from before the upgrade is at ${backup}.` : "";
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Upgrading this store stopped: ${message}. Nothing past the last whole step changed.${where}`, {
+    if (isBusyError(err)) throw err;
+    throw new StoreUpgradeError(err instanceof Error ? err.message : String(err), backup, {
       cause: err,
     });
   } finally {
@@ -199,13 +303,19 @@ async function upgradeStore(
  */
 export async function backupStore(db: Db, backupDir: string, from: number): Promise<string> {
   mkdirSync(backupDir, { recursive: true });
+  // Unique per call (time, process, random), so two openers upgrading at once
+  // never write or remove each other's copy. Written under a temporary name
+  // and renamed, so a half-written copy never looks like a backup.
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const file = path.join(backupDir, `memory.v${from}.${stamp}.db`);
+  const name = `memory.v${from}.${stamp}-${process.pid}-${randomBytes(3).toString("hex")}.db`;
+  const file = path.join(backupDir, name);
+  const tmp = `${file}.tmp`;
   try {
-    await db.prepare(`VACUUM INTO ?`).run(file);
+    await db.prepare(`VACUUM INTO ?`).run(tmp);
+    renameSync(tmp, file);
   } catch (err) {
     try {
-      if (existsSync(file)) unlinkSync(file);
+      if (existsSync(tmp)) unlinkSync(tmp);
     } catch {
       // A half-written copy that cannot be removed is still not a backup.
     }
@@ -239,12 +349,12 @@ function pruneBackups(backupDir: string): void {
 }
 
 /** The way out when the backup could not be made. */
-export function backupFailedMessage(dataDir: string, err: unknown): string {
-  const reason = err instanceof Error ? err.message : String(err);
+export function backupFailedMessage(dataDir: string, reason: string): string {
   return (
     `Facthouse could not back up this store before upgrading it (${reason}), so it ` +
-    `has not changed it. Free some disk space beside ${path.join(dataDir, BACKUPS_DIR)}, ` +
-    `or upgrade without a backup: ${storeCommand("upgrade --no-backup", dataDir)}.`
+    `has not changed it. Free some disk space beside ${humanPath(path.join(dataDir, BACKUPS_DIR))}, ` +
+    `or upgrade without a backup (there is then no way back to the old format): ` +
+    `${storeCommand("upgrade --no-backup", dataDir)}.`
   );
 }
 

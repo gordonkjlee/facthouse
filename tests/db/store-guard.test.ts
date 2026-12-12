@@ -22,9 +22,20 @@ const { applySchema, getSchemaVersion, MIGRATIONS, stampsAt } = await import(
 );
 const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
 const guard = await import("../../src/db/store-guard.js");
-const { prepareStore, backupStore, StoreBackupError, BACKUPS_DIR, BACKUPS_KEPT } = await import(
-  "../../src/db/store-open.js"
-);
+const {
+  prepareStore,
+  backupStore,
+  StoreBackupError,
+  StoreUpgradeError,
+  BACKUPS_DIR,
+  BACKUPS_KEPT,
+  mcpStoreMessage,
+  STORE_BUSY_MESSAGE,
+  upgradeNeededMessage,
+  backupFailedMessage,
+} = await import("../../src/db/store-open.js");
+const { CLI_NAME } = await import("../../src/identity.js");
+const { UPGRADING_MESSAGE } = await import("../../src/tools/store-gate.js");
 const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
 
 let dir: string;
@@ -392,3 +403,86 @@ describe("postgres guard", () => {
 });
 
 void mkdirSync;
+
+describe("backups and later steps", () => {
+  it("never collide: two copies in the same moment get their own names", async () => {
+    const db = openAt(dbPath);
+    await applySchema(db);
+    const backups = path.join(dir, BACKUPS_DIR);
+    const [a, b] = await Promise.all([backupStore(db, backups, 35), backupStore(db, backups, 35)]);
+    expect(a).not.toBe(b);
+    const left = readdirSync(backups);
+    expect(left).toContain(path.basename(a));
+    expect(left).toContain(path.basename(b));
+    expect(left.some((n) => n.endsWith(".tmp"))).toBe(false);
+  });
+
+  it("does not back up a store another opener already upgraded", async () => {
+    const old = await storeAt(dbPath, 35);
+    const other = openAt(dbPath);
+    await applySchema(other);
+    const state = await prepareStore(old, dir, { purpose: "write" });
+    expect(state.mode).toBe("write");
+    expect(state.upgraded).toBeNull();
+    expect(existsSyncSafe(path.join(dir, BACKUPS_DIR))).toBe(false);
+  });
+
+  it("refuses a later foreign-keys-off step that leaves a broken reference", async () => {
+    const db = openAt(dbPath);
+    await applySchema(db);
+    const list = MIGRATIONS as unknown as Array<{ to: number; apply: (db: Db, from: number) => Promise<void>; foreignKeysOff?: boolean; breaks?: string }>;
+    list.push({
+      to: SCHEMA_VERSION + 1,
+      foreignKeysOff: true,
+      breaks: "writers",
+      apply: async (d) => {
+        await d.exec(`
+          CREATE TABLE parent_t (id TEXT PRIMARY KEY);
+          CREATE TABLE child_t (id TEXT PRIMARY KEY, parent TEXT REFERENCES parent_t(id));
+          INSERT INTO child_t VALUES ('c', 'missing');
+        `);
+      },
+    });
+    try {
+      await expect(applySchema(db)).rejects.toThrow(/broken foreign key/);
+    } finally {
+      list.pop();
+    }
+    expect(await getSchemaVersion(db)).toBe(SCHEMA_VERSION);
+  });
+});
+
+describe("what a tool may say", () => {
+  it("never names a command (the person runs those, not the assistant)", () => {
+    const meta = { minWrite: 40, minRead: 41, upgradedBy: [], transition: null };
+    const texts = [
+      mcpStoreMessage(new StoreBackupError(dir, "no space left")),
+      mcpStoreMessage(new StoreUpgradeError("step 37 failed", path.join(dir, "backups", "memory.v36.x.db"))),
+      mcpStoreMessage(new Error("database is locked")),
+      mcpStoreMessage(new Error("something else")),
+      STORE_BUSY_MESSAGE,
+      UPGRADING_MESSAGE,
+      guard.storeTooNewMessage(meta, "0.52.0", "read"),
+      guard.storeTooNewMessage(meta, "0.52.0", "refused"),
+      guard.transitionLine("0.52.0"),
+    ];
+    for (const text of texts) expect(text, text).not.toContain(`${CLI_NAME} `);
+    // The terminal forms do carry the command: the check above can fail.
+    expect(backupFailedMessage(dir, "no space left")).toContain(`${CLI_NAME} upgrade`);
+    expect(upgradeNeededMessage(dir, 35)).toContain(`${CLI_NAME} upgrade`);
+  });
+
+  it("says busy, not broken, when another app held the lock", () => {
+    expect(mcpStoreMessage(new Error("database is locked"))).toBe(STORE_BUSY_MESSAGE);
+    expect(STORE_BUSY_MESSAGE).toContain("Another app was changing this store");
+  });
+});
+
+function existsSyncSafe(p: string): boolean {
+  try {
+    readdirSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}

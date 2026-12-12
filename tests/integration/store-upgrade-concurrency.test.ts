@@ -15,6 +15,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import type { Db } from "../../src/db/connection.js";
 
 const { openDatabase, closeDatabase, pragmaWrite } = await import("../../src/db/connection.js");
@@ -75,7 +76,7 @@ while (readdirSync(dir).filter((n) => n.startsWith("ready-")).length < 2) {
 const state = await prepareStore(db, dir, { purpose: "write", engine: "child-" + me });
 await db.prepare("INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at) VALUES (?, 'child', NULL, 'x', 'x')").run("after-" + me);
 await closeDatabase(db);
-console.log(JSON.stringify({ mode: state.mode, from: state.storeSchema }));
+console.log(JSON.stringify({ mode: state.mode, from: state.storeSchema, backup: state.upgraded?.backup ?? null }));
 `;
 
 function runChild(script: string, args: string[]): Promise<{ code: number | null; out: string; err: string }> {
@@ -107,6 +108,20 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
     expect(b.code, b.err).toBe(0);
     expect(JSON.parse(a.out).mode).toBe("write");
     expect(JSON.parse(b.out).mode).toBe("write");
+
+    // Each copy either process reported is its own, whole, and from before.
+    const copies = [JSON.parse(a.out).backup, JSON.parse(b.out).backup].filter(Boolean) as string[];
+    expect(copies.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(copies).size).toBe(copies.length);
+    for (const copy of copies) {
+      const raw = new DatabaseSync(copy, { readOnly: true });
+      try {
+        expect((raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(35);
+        expect((raw.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number }).n).toBe(200);
+      } finally {
+        raw.close();
+      }
+    }
 
     const db = openDatabase(file);
     try {

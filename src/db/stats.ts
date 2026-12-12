@@ -154,7 +154,7 @@ export interface KnowledgeStats {
    * the hook ran; the next Facthouse that can change it inserts them. Present
    * only when any (CLI only: it is a folder beside the store).
    */
-  held_events?: { files: number; bytes: number };
+  held_events?: { files: number; bytes: number; setAside: number };
 }
 
 /** Currently-true facts. One definition: `currencyClause` in facts.ts. */

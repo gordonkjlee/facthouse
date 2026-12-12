@@ -170,6 +170,15 @@ async function runStep(
       // Another process may have applied this step while we waited for the lock.
       if ((await getSchemaVersion(db)) >= step.to) return;
       await step.apply(db, start);
+      // A rebuild with foreign keys off must leave none broken (SQLite's
+      // table-alter procedure). The historic steps never checked, and a new
+      // check there could refuse stores that upgrade today, so from 37 on.
+      if (step.foreignKeysOff && step.to > GUARD_SINCE) {
+        const broken = (await db.prepare(`PRAGMA foreign_key_check`).all()) as unknown[];
+        if (broken.length > 0) {
+          throw new Error(`step ${step.to} left ${broken.length} broken foreign key reference(s)`);
+        }
+      }
       await pragmaWrite(db, `user_version = ${step.to}`);
       if (step.to >= GUARD_SINCE) await afterGuardedStep(db, step.to, start, engine);
     });

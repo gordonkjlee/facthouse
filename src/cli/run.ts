@@ -70,7 +70,7 @@ import { prunableEvents, pruneEvents, vacuum } from "../db/prune.js";
 import { applySqliteDiskBudget, getBoundDiskBudget } from "../db/disk-budget.js";
 import { closeDatabase, type Db } from "../db/connection.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
-import { prepareStore, type StoreState } from "../db/store-open.js";
+import { humanPath, prepareStore, upgradeStartLine, type StoreState } from "../db/store-open.js";
 import { heldEventCounts } from "../db/held-events.js";
 import { ensureGuards, transitionLine, unguardedTables } from "../db/store-guard.js";
 import {
@@ -245,7 +245,7 @@ function usageText(): string {
     `Housekeeping`,
     `  prune           Reclaim raw lines nothing can reach (dry run by default)`,
     `  upgrade         Upgrade the store to this version's format, after a backup`,
-    `                  (--no-backup: skip the copy; older versions can then only read it)`,
+    `                  (--no-backup: skip the copy, so there is no way back)`,
     ``,
     `--data defaults to ${CLI_STORE_DEFAULT_HELP}.`,
   ].join("\n");
@@ -757,13 +757,7 @@ export async function prepareForCli(
   try {
     state = await prepareStore(db, dataDir, {
       purpose,
-      onUpgradeStart: ({ from, to, backupDir }) => {
-        console.error(
-          backupDir
-            ? `Upgrading this store (format ${from} to ${to}); a copy of it goes to ${backupDir} first.`
-            : `Upgrading this store (format ${from} to ${to}).`,
-        );
-      },
+      onUpgradeStart: (info) => console.error(upgradeStartLine(info)),
     });
   } catch (err) {
     console.error(errorMessage(err));
@@ -887,7 +881,7 @@ async function runStatsCmd() {
   );
   stats.listener = await isServerListening(dataDir);
   const held = heldEventCounts(dataDir);
-  if (held.files > 0) stats.held_events = held;
+  if (held.files > 0 || held.setAside > 0) stats.held_events = held;
   const payload = { ...stats, package_version: packageVersion() };
 
   console.log(values.json ? JSON.stringify(payload, null, 2) : formatStats(stats, dataDir));
@@ -965,13 +959,7 @@ async function runUpgradeCmd() {
       state = await prepareStore(db, dataDir, {
         purpose: "write",
         backup: !(values["no-backup"] as boolean),
-        onUpgradeStart: ({ from, to, backupDir }) => {
-          console.log(
-            backupDir
-              ? `Upgrading this store (format ${from} to ${to}); a copy of it goes to ${backupDir} first.`
-              : `Upgrading this store (format ${from} to ${to}) without a backup.`,
-          );
-        },
+        onUpgradeStart: (info) => console.log(upgradeStartLine(info)),
       });
     } catch (err) {
       console.error(errorMessage(err));
@@ -985,16 +973,23 @@ async function runUpgradeCmd() {
     if (repaired.length > 0) await ensureGuards(db);
     if (state.upgraded) {
       console.log(`Upgraded this store to format ${state.upgraded.to}.`);
-      if (state.upgraded.backup) console.log(`The copy from before is at ${state.upgraded.backup}.`);
+      if (state.upgraded.backup) {
+        console.log(`The copy from before is at ${humanPath(state.upgraded.backup)}.`);
+      }
       if (state.meta.transition) console.log(transitionLine(state.meta.transition.engine));
     } else {
       console.log(`This store is already at format ${state.storeSchema}; nothing to upgrade.`);
     }
     if (repaired.length > 0) {
-      console.log(`Put back the write guard on ${repaired.length} table(s).`);
+      console.log(
+        `Put back the write guard on ${repaired.length === 1 ? "1 table" : `${repaired.length} tables`}.`,
+      );
     }
     if (state.ingested > 0) {
-      console.log(`Added ${state.ingested} held line(s) that hooks recorded while it could not be changed.`);
+      console.log(
+        `Added ${state.ingested === 1 ? "1 held line" : `${state.ingested} held lines`} that hooks ` +
+          `recorded while the store could not be changed.`,
+      );
     }
   } finally {
     await closeDatabase(db);

@@ -17,7 +17,9 @@
  * so it should read as prose, not as a payload to parse.
  */
 
-import { readStoreMeta, transitionNotice } from "../db/store-guard.js";
+import { readStoreMeta, storeTooNewMessage, transitionNotice } from "../db/store-guard.js";
+import { SCHEMA_VERSION } from "../db/schema-version.js";
+import { packageVersion } from "../cli/package-version.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   SubscribeRequestSchema,
@@ -145,7 +147,12 @@ export async function buildBriefing(
   const text = (await composeBriefing(db, maxTokens, () => emptyStoreNextStep(db))).text;
   // For a while after an upgrade stopped older Facthouse versions changing
   // this store, say so: those tools can only show SQLite's own error text.
-  const notice = transitionNotice(await readStoreMeta(db));
+  // On a store this version may only read, the line says so instead.
+  const meta = await readStoreMeta(db);
+  const notice =
+    SCHEMA_VERSION < meta.minWrite
+      ? storeTooNewMessage(meta, packageVersion(), "read")
+      : transitionNotice(meta);
   return notice ? `${notice}\n\n${text}` : text;
 }
 

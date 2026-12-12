@@ -36,9 +36,11 @@ import {
   createSession,
   ensureSession,
   getLatestSession,
+  getSession,
   insertEvent,
 } from "./sessions.js";
 import type { SessionEvent } from "../types/data.js";
+import { isStoreGuardError } from "./store-guard.js";
 
 /** Folder under the data directory. One definition. */
 export const HELD_EVENTS_DIR = "pending";
@@ -62,6 +64,12 @@ export interface RecordedEvent {
   project: string | null;
   /** An explicit project label (`FACTHOUSE_PROJECT`), for the fallback session. */
   label_project: string | null;
+  /**
+   * With no session id: the store's latest session when the line was held,
+   * so it joins the session it would have joined then, not whichever is
+   * latest when it is finally added.
+   */
+  fallback_session_id?: string | null;
   /** Set when held: inserting it again is then a no-op. */
   id?: string;
   created_at?: string;
@@ -79,7 +87,12 @@ export function heldEventsPath(dataDir: string): string {
  * a store that has none): see `recordEvent` for why that fallback exists.
  */
 export async function insertRecordedEvent(db: Db, ev: RecordedEvent): Promise<SessionEvent> {
-  const mcpSessionId = ev.session_id ? null : await resolveOwnSession(db, ev.label_project);
+  const held = ev.fallback_session_id ? await getSession(db, ev.fallback_session_id) : null;
+  const mcpSessionId = ev.session_id
+    ? null
+    : held
+      ? held.id
+      : await resolveOwnSession(db, ev.label_project);
   if (ev.session_id) {
     await ensureSession(db, { id: ev.session_id, source_tool: "cli", project: ev.project });
   }
@@ -109,28 +122,37 @@ async function resolveOwnSession(db: Db, project: string | null): Promise<string
 }
 
 export interface HeldCounts {
+  /** Lines waiting to be added. */
   files: number;
+  /** Bytes on disk in the folder, including set-aside and unfinished files. */
   bytes: number;
+  /** Files set aside (`.bad`) or never finished (`.tmp`): kept for a person. */
+  setAside: number;
 }
 
-/** How many events are held, and their size. Zero when there is no folder. */
+/** How many lines are held, and the folder's size. Zero when there is no folder. */
 export function heldEventCounts(dataDir: string): HeldCounts {
   const dir = heldEventsPath(dataDir);
   let names: string[];
   try {
-    names = readdirSync(dir).filter((n) => n.endsWith(".json"));
+    names = readdirSync(dir);
   } catch {
-    return { files: 0, bytes: 0 };
+    return { files: 0, bytes: 0, setAside: 0 };
   }
   let bytes = 0;
+  let files = 0;
+  let setAside = 0;
   for (const name of names) {
+    if (name.endsWith(".json")) files += 1;
+    else if (name.endsWith(".bad") || name.endsWith(".tmp")) setAside += 1;
+    else continue;
     try {
       bytes += statSync(path.join(dir, name)).size;
     } catch {
-      // Ingested between the listing and the stat.
+      // Added between the listing and the stat.
     }
   }
-  return { files: names.length, bytes };
+  return { files, bytes, setAside };
 }
 
 export type HoldResult =
@@ -146,7 +168,7 @@ export function holdEvent(dataDir: string, ev: RecordedEvent, now: Date = new Da
   const body = JSON.stringify({ ...ev, id, created_at: createdAt });
   const counts = heldEventCounts(dataDir);
   if (
-    counts.files >= HELD_EVENTS_MAX_FILES ||
+    counts.files + counts.setAside >= HELD_EVENTS_MAX_FILES ||
     counts.bytes + Buffer.byteLength(body) > HELD_EVENTS_MAX_BYTES
   ) {
     return { held: false, reason: "full" };
@@ -162,13 +184,24 @@ export function holdEvent(dataDir: string, ev: RecordedEvent, now: Date = new Da
   return { held: true, id, created_at: createdAt, file };
 }
 
+export interface IngestResult {
+  inserted: number;
+  /** 1 when a line failed (ingest stops there), else 0. */
+  failed: number;
+  /** Lines still waiting after this pass. */
+  waiting: number;
+  reason: string | null;
+}
+
 /**
- * Insert every held event, oldest first, deleting each file after its own
- * commit. A file that does not parse is renamed `.bad` and left for a person
- * (never retried for ever, never silently deleted). Returns how many were
- * inserted.
+ * Add every held line, oldest first, deleting each file after its own commit.
+ * Best-effort, never throws: it stops at the first line that fails and leaves
+ * the rest for the next opener. A file that does not parse, or whose insert
+ * fails for a reason other than the store's guard, is renamed `.bad` and left
+ * for a person (never retried for ever, never silently deleted). A guard
+ * refusal (another version raised the stamp meanwhile) leaves the file as it is.
  */
-export async function ingestHeldEvents(db: Db, dataDir: string): Promise<number> {
+export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestResult> {
   const dir = heldEventsPath(dataDir);
   let names: string[];
   try {
@@ -176,30 +209,40 @@ export async function ingestHeldEvents(db: Db, dataDir: string): Promise<number>
       .filter((n) => n.endsWith(".json"))
       .sort();
   } catch {
-    return 0;
+    return { inserted: 0, failed: 0, waiting: 0, reason: null };
   }
   let inserted = 0;
-  for (const name of names) {
-    const file = path.join(dir, name);
+  for (let i = 0; i < names.length; i += 1) {
+    const file = path.join(dir, names[i]);
     let ev: RecordedEvent;
     try {
       ev = JSON.parse(readFileSync(file, "utf-8")) as RecordedEvent;
-      if (!ev.id || typeof ev.content !== "string") throw new Error("not a held event");
+      if (!ev.id || typeof ev.content !== "string") throw new Error("not a held line");
     } catch {
-      try {
-        renameSync(file, `${file}.bad`);
-      } catch {
-        // Another opener took it.
-      }
+      setAside(file);
       continue;
     }
-    await insertRecordedEvent(db, ev);
+    try {
+      await insertRecordedEvent(db, ev);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (!isStoreGuardError(err) && !/database is locked|SQLITE_BUSY/i.test(reason)) setAside(file);
+      return { inserted, failed: 1, waiting: names.length - i - 1, reason };
+    }
     inserted += 1;
     try {
       unlinkSync(file);
     } catch {
-      // Already ingested and deleted by another opener; the id keeps it single.
+      // Already added and deleted by another opener; the id keeps it single.
     }
   }
-  return inserted;
+  return { inserted, failed: 0, waiting: 0, reason: null };
+}
+
+function setAside(file: string): void {
+  try {
+    renameSync(file, `${file}.bad`);
+  } catch {
+    // Another opener took it.
+  }
 }

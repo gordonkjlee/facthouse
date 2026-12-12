@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -63,6 +64,34 @@ async function connect(serverEntry) {
   return client;
 }
 
+/**
+ * Everything an old engine could have changed: the schema version, the
+ * stamps and history, and the row count of every base table. Read through a
+ * read-only connection.
+ */
+function snapshot() {
+  const db = new DatabaseSync(path.join(store, "memory.db"), { readOnly: true });
+  try {
+    const out = { user_version: db.prepare("PRAGMA user_version").get().user_version };
+    out.store_meta = db.prepare("SELECT key, value FROM store_meta ORDER BY key").all();
+    const tables = db
+      .prepare("PRAGMA table_list")
+      .all()
+      .filter((t) => t.schema === "main" && t.type === "table" && !t.name.startsWith("sqlite_"))
+      .map((t) => t.name)
+      .sort();
+    out.rows = Object.fromEntries(
+      tables.map((t) => [t, db.prepare(`SELECT COUNT(*) AS n FROM "${t}"`).get().n]),
+    );
+    return JSON.stringify(out);
+  } finally {
+    db.close();
+  }
+}
+
+/** The ways a release from before the guard reports a refused save. */
+const REFUSALS = [/no such function: update_facthouse_engine_schema_check/, /No active session/];
+
 function text(result) {
   return (result.content ?? []).map((c) => c.text ?? "").join("\n");
 }
@@ -77,6 +106,8 @@ try {
   });
   if (saved.isError) fail(`this build could not save to its own store: ${text(saved)}`);
   await fresh.close();
+
+  const before = snapshot();
 
   // 2. The released version, from npm.
   run("npm", ["install", "--prefix", oldPrefix, "--no-audit", "--no-fund", `@facthouse/mcp@${OLD}`]);
@@ -97,16 +128,23 @@ try {
   // matters is that it fails and that nothing lands (step 4).
   const said = text(write);
   if (!write.isError) fail(`${OLD} was not stopped from saving: ${said}`);
+  else if (!REFUSALS.some((r) => r.test(said))) fail(`${OLD} refused with an unexpected text: ${said}`);
   else console.log(`${OLD} capture_fact refused: ${said}`);
   const logged = await old.callTool({
     name: "log_event",
     arguments: { role: "user", event_type: "message", content: "Alex moved to Leeds." },
   });
   if (!logged.isError) fail(`${OLD} log_event was not stopped: ${text(logged)}`);
+  else if (!REFUSALS.some((r) => r.test(text(logged)))) {
+    fail(`${OLD} log_event refused with an unexpected text: ${text(logged)}`);
+  }
   else console.log(`${OLD} log_event refused: ${text(logged)}`);
   await old.close();
 
-  // 4. Nothing it tried reached the store.
+  // 4. Nothing it tried reached the store: every table, the stamps and the
+  // schema are exactly as before it started.
+  const after0 = snapshot();
+  if (after0 !== before) fail(`${OLD} changed the store:\nbefore ${before}\nafter  ${after0}`);
   const after = await connect(path.join(root, "dist", "index.js"));
   const leeds = await after.callTool({ name: "search_knowledge", arguments: { query: "Leeds" } });
   if (text(leeds).includes("Leeds")) fail(`a save from ${OLD} reached the store`);

@@ -4,10 +4,12 @@
  */
 
 import { mkdirSync } from "node:fs";
-import { closeDatabase } from "../db/connection.js";
+import { closeDatabase, type Db } from "../db/connection.js";
+import { getLatestSession } from "../db/sessions.js";
+import { packageVersion } from "./package-version.js";
 import { openStore } from "../db/store.js";
-import { prepareStore } from "../db/store-open.js";
-import { isStoreGuardError } from "../db/store-guard.js";
+import { humanPath, prepareStore } from "../db/store-open.js";
+import { isStoreGuardError, readStoreMeta, storeTooNewMessage } from "../db/store-guard.js";
 import {
   heldEventsPath,
   holdEvent,
@@ -100,6 +102,7 @@ export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome>
     // both cases the event is held on disk for the next opener that can.
     const state = await prepareStore(db, args.dataDir, { purpose: "record" });
     if (state.mode !== "write") {
+      await rememberSession(db, ev);
       outcome = holdOrDrop(args.dataDir, ev, state.message ?? "");
     } else {
       try {
@@ -107,17 +110,33 @@ export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome>
       } catch (err) {
         // Another engine raised the store's stamp since this one opened it.
         if (!isStoreGuardError(err)) throw err;
-        outcome = holdOrDrop(args.dataDir, ev, errorText(err));
+        const meta = await readStoreMeta(db);
+        await rememberSession(db, ev);
+        outcome = holdOrDrop(args.dataDir, ev, storeTooNewMessage(meta, packageVersion(), "read"));
       }
     }
   } finally {
     await closeDatabase(db);
   }
 
-  // Tell the running MCP server events arrived. It extracts when the
-  // threshold is due. 500ms timeout internally; never throws.
-  if (outcome.kind === "inserted") await notifyServer(args.dataDir, "threshold");
+  // Tell the running MCP server lines arrived. It extracts when the
+  // threshold is due, and a server that can change the store adds held lines
+  // first. 500ms timeout internally; never throws.
+  if (outcome.kind !== "dropped") await notifyServer(args.dataDir, "threshold");
   return outcome;
+}
+
+/**
+ * A held line with no conversation id remembers the session it would join now,
+ * so it is not attached to whichever session is latest when it is added.
+ */
+async function rememberSession(db: Db, ev: RecordedEvent): Promise<void> {
+  if (ev.session_id) return;
+  try {
+    ev.fallback_session_id = (await getLatestSession(db))?.id ?? null;
+  } catch {
+    // A store this version cannot read: the line joins the latest session later.
+  }
 }
 
 /** What `record` did with one event. */
@@ -134,13 +153,9 @@ function holdOrDrop(dataDir: string, ev: RecordedEvent, reason: string): RecordO
   return {
     kind: "dropped",
     reason:
-      `${reason} The folder of events waiting for it (${heldEventsPath(dataDir)}) is full, ` +
-      `so this one was not kept.`,
+      `${reason} The folder of lines waiting for it (${humanPath(heldEventsPath(dataDir))}) ` +
+      `is full, so this line was not kept.`,
   };
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 // ---------------------------------------------------------------------------

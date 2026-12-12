@@ -162,7 +162,7 @@ describe("record on a store it cannot write", () => {
     const dir = held.heldEventsPath(dataDir);
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, "2026-01-01T00-00-00-000Z-1-aa.json"), "{not json");
-    expect(await withDb((db) => held.ingestHeldEvents(db, dataDir))).toBe(0);
+    expect((await withDb((db) => held.ingestHeldEvents(db, dataDir))).inserted).toBe(0);
     expect(readdirSync(dir)).toEqual(["2026-01-01T00-00-00-000Z-1-aa.json.bad"]);
   });
 
@@ -175,7 +175,86 @@ describe("record on a store it cannot write", () => {
     }
     const out = await recordEvent(line("one too many"));
     expect(out.kind).toBe("dropped");
-    if (out.kind === "dropped") expect(out.reason).toContain("is full");
+    if (out.kind === "dropped") {
+      expect(out.reason).toContain("The folder of lines waiting for it");
+      expect(out.reason).toContain("is full, so this line was not kept.");
+      expect(out.reason).not.toMatch(/\bevents?\b/);
+    }
     expect(existsSync(dir)).toBe(true);
+  });
+});
+
+describe("adding held lines", () => {
+  function heldLine(content: string, extra: Partial<Parameters<typeof held.holdEvent>[1]> = {}) {
+    return {
+      role: "user" as const,
+      event_type: "message" as const,
+      content,
+      content_type: "text" as const,
+      session_id: "conv-1",
+      speaker: null,
+      occurred_at: null,
+      project: null,
+      label_project: null,
+      ...extra,
+    };
+  }
+
+  it("never turns a healthy store away when a held line will not go in", async () => {
+    await withDb((db) => applySchema(db));
+    // A line the store rejects (an unknown role fails its CHECK), held first.
+    const bad = held.holdEvent(dataDir, heldLine("cannot go in", { role: "nobody" as never }));
+    await new Promise((r) => setTimeout(r, 5));
+    const good = held.holdEvent(dataDir, heldLine("goes in next time"));
+    expect(bad.held && good.held).toBe(true);
+
+    // Precondition: inserting the bad line on its own fails.
+    const direct = await withDb((db) => held.ingestHeldEvents(db, dataDir));
+    expect(direct.failed).toBe(1);
+    expect(direct.waiting).toBe(1);
+
+    // The store stays writable, the bad file is set aside, the next line goes in.
+    const state = await withDb((db) => prepareStore(db, dataDir, { purpose: "write" }));
+    expect(state.mode).toBe("write");
+    expect(state.ingested).toBe(1);
+    expect(readdirSync(held.heldEventsPath(dataDir)).filter((n) => n.endsWith(".bad"))).toHaveLength(1);
+    expect(held.heldEventCounts(dataDir)).toMatchObject({ files: 0, setAside: 1 });
+    // And a new record is not lost because of it.
+    const out = await recordEvent(line("still recorded"));
+    expect(out.kind).toBe("inserted");
+  });
+
+  it("joins the session that was latest when the line was held", async () => {
+    await storeAt35();
+    const db = openDatabase(file);
+    await db
+      .prepare(
+        `INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at)
+         VALUES ('then', 'cli', NULL, '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`,
+      )
+      .run();
+    await closeDatabase(db);
+    const out = await recordEvent(line("no conversation id"));
+    expect(out.kind).toBe("held");
+    // A newer session appears before the line is added.
+    await withDb(async (db2) => {
+      await prepareStore(db2, dataDir, { purpose: "read" });
+      await db2
+        .prepare(
+          `INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at)
+           VALUES ('later', 'cli', NULL, '2026-06-01T00:00:00.000Z', '2100-01-01T00:00:00.000Z')`,
+        )
+        .run();
+    });
+    await withDb((db3) => prepareStore(db3, dataDir, { purpose: "write" }));
+    const row = (await withDb((db4) =>
+      db4.prepare(`SELECT mcp_session_id FROM session_events WHERE content = 'no conversation id'`).get(),
+    )) as { mcp_session_id: string };
+    expect(row.mcp_session_id).toBe("then");
+    // And adding it late did not move that session's last activity backwards.
+    const later = (await withDb((db5) =>
+      db5.prepare(`SELECT last_activity_at FROM sessions WHERE id = 'then'`).get(),
+    )) as { last_activity_at: string };
+    expect(later.last_activity_at).toBe("2099-01-01T00:00:00.000Z");
   });
 });
