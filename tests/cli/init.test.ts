@@ -301,20 +301,39 @@ describe("mcpConfigSnippet", () => {
       );
     });
 
-    it("prefixes CLAUDE_CONFIG_DIR per shell when a profile is named, and the remove line matches", () => {
-      const profile = "C:\\Users\\alex\\.claude-work";
+    it("sets CLAUDE_CONFIG_DIR for that command only, per shell, and the remove line matches", () => {
+      const profile = { dir: "C:\\Users\\alex\\.claude-work" };
       expect(claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash", profile)).toBe(
         `CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work' claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@1.2.3"`,
       );
+      // PowerShell has no per-command assignment: save, set, run, restore.
       expect(claudeMcpAddCommand(spec, undefined, "facthouse", "powershell", profile)).toBe(
-        `$env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@1.2.3"`,
+        `$p=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@1.2.3"; $env:CLAUDE_CONFIG_DIR=$p`,
       );
       expect(claudeMcpRemoveCommand("facthouse", "posix")).toBe(
         "claude mcp remove --scope user facthouse",
       );
-      expect(claudeMcpRemoveCommand("facthouse", "posix", "/home/alex/.claude-work")).toBe(
+      expect(claudeMcpRemoveCommand("facthouse", "posix", { dir: "/home/alex/.claude-work" })).toBe(
         "CLAUDE_CONFIG_DIR='/home/alex/.claude-work' claude mcp remove --scope user facthouse",
       );
+      expect(claudeMcpRemoveCommand("facthouse", "powershell", profile)).toBe(
+        "$p=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp remove --scope user facthouse; $env:CLAUDE_CONFIG_DIR=$p",
+      );
+    });
+
+    it("reaches the default profile by unsetting CLAUDE_CONFIG_DIR, never by setting it to ~/.claude", () => {
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash", "default")).toBe(
+        `CLAUDE_CONFIG_DIR= claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@1.2.3"`,
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "posix", "default")).toBe(
+        "CLAUDE_CONFIG_DIR= claude mcp remove --scope user facthouse",
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "powershell", "default")).toBe(
+        "$p=$env:CLAUDE_CONFIG_DIR; Remove-Item Env:CLAUDE_CONFIG_DIR; claude mcp remove --scope user facthouse; $env:CLAUDE_CONFIG_DIR=$p",
+      );
+      for (const sh of ["posix", "gitbash", "powershell"] as const) {
+        expect(claudeMcpAddCommand(spec, undefined, "facthouse", sh, "default")).not.toMatch(/\.claude/);
+      }
     });
 
     it("prints one line off Windows; on Windows a label line then the indented command", () => {
@@ -332,7 +351,9 @@ describe("mcpConfigSnippet", () => {
       expect(claudeMcpRemoveLines("facthouse", "win32")).toEqual([
         "claude mcp remove --scope user facthouse",
       ]);
-      expect(claudeMcpRemoveLines("facthouse", "win32", "C:/Users/alex/.claude-work")).toHaveLength(4);
+      expect(
+        claudeMcpRemoveLines("facthouse", "win32", { dir: "C:/Users/alex/.claude-work" }),
+      ).toHaveLength(4);
     });
 
     it("names a profile only when the store copies a Claude home other than the shell's", () => {
@@ -348,16 +369,16 @@ describe("mcpConfigSnippet", () => {
       ]);
       // Another home, shell unset: prefix it.
       expect(claudeProfilesFor([{ kind: "claude-code", home: work }], {}, home)).toEqual([
-        { home: work, prefix: work },
+        { home: work, prefix: { dir: work } },
       ]);
       // Shell already names that profile: no prefix.
       expect(
         claudeProfilesFor([{ kind: "claude-code", home: work }], { CLAUDE_CONFIG_DIR: work }, home),
       ).toEqual([{ home: work }]);
-      // Default home while the shell names another profile: prefix the default.
+      // Default home while the shell names another profile: unset the variable.
       expect(
         claudeProfilesFor([{ kind: "claude-code", home: "~/.claude" }], { CLAUDE_CONFIG_DIR: work }, home),
-      ).toEqual([{ home: def, prefix: def }]);
+      ).toEqual([{ home: def, prefix: "default" }]);
       // Two entries in one home collapse; two homes give two blocks.
       expect(
         claudeProfilesFor(
@@ -369,7 +390,7 @@ describe("mcpConfigSnippet", () => {
           {},
           home,
         ),
-      ).toEqual([{ home: work, prefix: work }, { home: def }]);
+      ).toEqual([{ home: work, prefix: { dir: work } }, { home: def }]);
     });
   });
 

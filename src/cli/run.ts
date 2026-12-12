@@ -425,7 +425,7 @@ async function runInit() {
   const written = loadConfig(result.dataDir);
   const profileBlocks = claudeProfilesFor(written.sources).map((p) => ({
     home: p.home,
-    prefixed: Boolean(p.prefix),
+    prefixed: p.prefix !== undefined,
     add: claudeMcpAddLines(spec, snippetDir, serverName, process.platform, p.prefix),
     remove: claudeMcpRemoveLines(serverName, process.platform, p.prefix),
   }));

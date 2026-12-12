@@ -371,13 +371,40 @@ describe.skipIf(!runnable)("cli entry — init output", () => {
     const spec = npmPackageSpec(packageVersion());
     const name = mcpServerName(path.resolve(dir));
     for (const line of [
-      ...claudeMcpAddLines(spec, path.resolve(dir), name, process.platform, copied),
-      ...claudeMcpRemoveLines(name, process.platform, copied),
+      ...claudeMcpAddLines(spec, path.resolve(dir), name, process.platform, { dir: copied }),
+      ...claudeMcpRemoveLines(name, process.platform, { dir: copied }),
     ]) {
       expect(r.stdout).toContain(`  ${line}`);
     }
     expect(r.stdout).toContain("CLAUDE_CONFIG_DIR='");
-    expect(r.stdout).toMatch(/sets CLAUDE_CONFIG_DIR to the Claude Code profile this store copies/);
+    expect(r.stdout).toMatch(/Each prefixed command sets CLAUDE_CONFIG_DIR/);
+  });
+
+  it("unsets CLAUDE_CONFIG_DIR to reach the default profile when the shell names another", () => {
+    const home = path.join(root, "home-default");
+    mkdirSync(home, { recursive: true });
+    const dir = path.join(root, "user-scope-default");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path.join(dir, "config.json"),
+      JSON.stringify({ sources: [{ kind: "claude-code", home: "~/.claude" }] }),
+    );
+    const r = run(["init", dir, "--yes"], {
+      HOME: home,
+      USERPROFILE: home,
+      CLAUDE_CONFIG_DIR: path.join(root, "claude-other"),
+    });
+    expect(r.status).toBe(0);
+    const spec = npmPackageSpec(packageVersion());
+    const name = mcpServerName(path.resolve(dir));
+    for (const line of [
+      ...claudeMcpAddLines(spec, path.resolve(dir), name, process.platform, "default"),
+      ...claudeMcpRemoveLines(name, process.platform, "default"),
+    ]) {
+      expect(r.stdout).toContain(`  ${line}`);
+    }
+    expect(r.stdout).toContain("CLAUDE_CONFIG_DIR= claude mcp add");
+    expect(r.stdout).not.toContain(`CLAUDE_CONFIG_DIR='${path.join(home, ".claude").replace(/\\/g, "/")}'`);
   });
 
   it("prints the MCP snippet before the initialised report, and a PreCompact hook after", () => {

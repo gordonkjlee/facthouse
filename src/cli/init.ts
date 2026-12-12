@@ -109,16 +109,36 @@ export function shellQuote(value: string, shell: McpAddShell): string {
 }
 
 /**
- * `CLAUDE_CONFIG_DIR` set for this one command, so it registers in the
- * Claude Code profile the store copies rather than whichever profile the
- * shell happens to name. Always quoted: PowerShell reads an unquoted
- * right-hand side as a command.
+ * Which Claude Code profile a printed command must reach when the shell's own
+ * profile is a different one: `{ dir }` sets `CLAUDE_CONFIG_DIR` to that
+ * folder; `"default"` unsets it, because the default profile is reached only
+ * with the variable unset (set to `~/.claude`, Claude Code reads and writes
+ * `~/.claude/.claude.json`, which the default profile never reads).
  */
-function profilePrefix(profile: string | undefined, shell: McpAddShell): string {
-  if (!profile) return "";
-  const dir = mcpSnippetEnvPath(profile);
-  if (shell === "powershell") return `$env:CLAUDE_CONFIG_DIR='${dir.replace(/'/g, "''")}'; `;
-  return `CLAUDE_CONFIG_DIR='${dir.replace(/'/g, `'\\''`)}' `;
+export type ClaudeProfileTarget = { dir: string } | "default";
+
+/**
+ * Wrap one command so it runs against `profile`, for that command only.
+ * POSIX / Git Bash: an assignment before the command (empty means unset).
+ * PowerShell: save, set or remove, run, restore (assigning `$null` back
+ * removes the variable again). Values are always single-quoted: PowerShell
+ * reads an unquoted right-hand side as a command.
+ */
+function withProfile(
+  command: string,
+  profile: ClaudeProfileTarget | undefined,
+  shell: McpAddShell,
+): string {
+  if (!profile) return command;
+  if (shell === "powershell") {
+    const change =
+      profile === "default"
+        ? "Remove-Item Env:CLAUDE_CONFIG_DIR"
+        : `$env:CLAUDE_CONFIG_DIR='${mcpSnippetEnvPath(profile.dir).replace(/'/g, "''")}'`;
+    return `$p=$env:CLAUDE_CONFIG_DIR; ${change}; ${command}; $env:CLAUDE_CONFIG_DIR=$p`;
+  }
+  if (profile === "default") return `CLAUDE_CONFIG_DIR= ${command}`;
+  return `CLAUDE_CONFIG_DIR='${mcpSnippetEnvPath(profile.dir).replace(/'/g, `'\\''`)}' ${command}`;
 }
 
 /**
@@ -133,30 +153,35 @@ function profilePrefix(profile: string | undefined, shell: McpAddShell): string 
  *   into a drive path, so its line is `cmd //c`.
  * - `--env` only for a store other than the home default (same rule as the
  *   JSON snippet), with forward slashes, quoted per shell (`shellQuote`).
- * - `profile`: prefix `CLAUDE_CONFIG_DIR` for this command (`claudeProfileFor`).
+ * - `profile`: run against that Claude Code profile (`withProfile`,
+ *   `claudeProfilesFor`).
  */
 export function claudeMcpAddCommand(
   spec: string,
   dataDir: string | undefined,
   name: string,
   shell: McpAddShell,
-  profile?: string,
+  profile?: ClaudeProfileTarget,
 ): string {
   const launcher =
     shell === "gitbash" ? "cmd //c npx" : shell === "powershell" ? "cmd /c npx" : "npx";
   const env = dataDir
     ? ` --env ${shellQuote(`${envName("DATA")}=${mcpSnippetEnvPath(dataDir)}`, shell)}`
     : "";
-  return `${profilePrefix(profile, shell)}claude mcp add --scope user ${name}${env} -- ${launcher} -y "${spec}"`;
+  return withProfile(
+    `claude mcp add --scope user ${name}${env} -- ${launcher} -y "${spec}"`,
+    profile,
+    shell,
+  );
 }
 
 /** Undo or re-pin: `claude mcp add` refuses a name that already exists. */
 export function claudeMcpRemoveCommand(
   name: string,
   shell: McpAddShell,
-  profile?: string,
+  profile?: ClaudeProfileTarget,
 ): string {
-  return `${profilePrefix(profile, shell)}claude mcp remove --scope user ${name}`;
+  return withProfile(`claude mcp remove --scope user ${name}`, profile, shell);
 }
 
 /**
@@ -181,7 +206,7 @@ export function claudeMcpAddLines(
   dataDir: string | undefined,
   name: string,
   platform: NodeJS.Platform = process.platform,
-  profile?: string,
+  profile?: ClaudeProfileTarget,
 ): string[] {
   return shellLines((sh) => claudeMcpAddCommand(spec, dataDir, name, sh, profile), platform);
 }
@@ -189,7 +214,7 @@ export function claudeMcpAddLines(
 export function claudeMcpRemoveLines(
   name: string,
   platform: NodeJS.Platform = process.platform,
-  profile?: string,
+  profile?: ClaudeProfileTarget,
 ): string[] {
   return shellLines((sh) => claudeMcpRemoveCommand(name, sh, profile), platform);
 }
@@ -202,20 +227,22 @@ function samePath(a: string, b: string): boolean {
 
 /**
  * The Claude Code profiles the done card registers in: each distinct
- * claude-code source home. `prefix` is that home when the shell's own profile
+ * claude-code source home. `prefix` is set when the shell's own profile
  * (`CLAUDE_CONFIG_DIR`, else `~/.claude`) is a different folder, so the
- * printed command lands where the store copies from. No claude-code source
+ * printed command lands where the store copies from: `"default"` (unset the
+ * variable) for `~/.claude`, else `{ dir: home }`. No claude-code source
  * (record, Cursor, Grok): one entry with no prefix — the shell's profile.
  */
 export function claudeProfilesFor(
   sources: readonly { kind: string; home?: string }[],
   env: NodeJS.ProcessEnv = process.env,
   homedir: string = os.homedir(),
-): Array<{ home?: string; prefix?: string }> {
+): Array<{ home?: string; prefix?: ClaudeProfileTarget }> {
   const expand = (p: string) =>
     path.resolve(p === "~" ? homedir : /^~[\\/]/.test(p) ? path.join(homedir, p.slice(2)) : p);
+  const defaultProfile = path.join(homedir, ".claude");
   const fromEnv = env.CLAUDE_CONFIG_DIR?.trim();
-  const shellProfile = fromEnv ? expand(fromEnv) : path.join(homedir, ".claude");
+  const shellProfile = fromEnv ? expand(fromEnv) : defaultProfile;
   const homes: string[] = [];
   for (const s of sources) {
     if (s.kind !== "claude-code" || !s.home) continue;
@@ -223,9 +250,10 @@ export function claudeProfilesFor(
     if (!homes.some((h) => samePath(h, home))) homes.push(home);
   }
   if (homes.length === 0) return [{}];
-  return homes.map((home) =>
-    samePath(home, shellProfile) ? { home } : { home, prefix: home },
-  );
+  return homes.map((home) => {
+    if (samePath(home, shellProfile)) return { home };
+    return { home, prefix: samePath(home, defaultProfile) ? "default" : { dir: home } };
+  });
 }
 
 /**

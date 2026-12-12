@@ -178,14 +178,17 @@ describe("init knobs — one definition", () => {
       [{ home: "C:/Users/alex/.claude-work", prefixed: true, add, remove }],
       "C:/Users/alex/.claude",
     );
-    expect(prefixed).toMatch(/sets CLAUDE_CONFIG_DIR to the Claude Code profile this store copies/);
+    expect(prefixed).toMatch(
+      /Each prefixed command sets CLAUDE_CONFIG_DIR, for that command only, to the Claude Code profile this store copies \(unset for the default\)/,
+    );
     expect(prefixed).not.toMatch(/\(CLAUDE_CONFIG_DIR\); register/);
     const two = INIT_PROMPTS.mcpUserScope([
       { home: "C:/Users/alex/.claude", add, remove },
       { home: "C:/Users/alex/.claude-work", prefixed: true, add, remove },
     ]);
-    expect(two).toContain("For the Claude Code profile at C:/Users/alex/.claude:");
-    expect(two).toContain("For the Claude Code profile at C:/Users/alex/.claude-work:");
+    expect(two).toContain("\n  For the Claude Code profile at C:/Users/alex/.claude:\n    claude mcp add");
+    expect(two).toContain("\n  For the Claude Code profile at C:/Users/alex/.claude-work:");
+    expect(two).toContain("\n  Already added (for example after an update)? Run this first:\n    claude mcp remove");
   });
 
   it("kind prompt names every shipped kind and no later adapter", () => {

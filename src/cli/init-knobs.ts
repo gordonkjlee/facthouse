@@ -779,22 +779,24 @@ export const INIT_PROMPTS = {
     }>,
     shellProfile?: string,
   ) => {
-    const indent = (lines: readonly string[]) => lines.map((l) => `  ${l}`).join("\n");
     const many = blocks.length > 1;
+    const pad = many ? "  " : "";
+    const indent = (lines: readonly string[]) =>
+      lines.map((l) => `${pad}  ${l}`).join("\n");
     const out = [
       "Add this server now, once for all your projects. Copy and extract may still run.",
       "Claude Code — run in a terminal:",
     ];
     for (const b of blocks) {
-      if (many && b.home) out.push(`For the Claude Code profile at ${b.home}:`);
+      if (many && b.home) out.push(`  For the Claude Code profile at ${b.home}:`);
       out.push(indent(b.add));
-      out.push("Already added (for example after an update)? Run this first:");
+      out.push(`${pad}Already added (for example after an update)? Run this first:`);
       out.push(indent(b.remove));
     }
     out.push("A project or local entry with the same name replaces this one, version included.");
     if (blocks.some((b) => b.prefixed)) {
       out.push(
-        "The command sets CLAUDE_CONFIG_DIR to the Claude Code profile this store copies; register each profile separately.",
+        "Each prefixed command sets CLAUDE_CONFIG_DIR, for that command only, to the Claude Code profile this store copies (unset for the default); register each profile separately.",
       );
     } else if (shellProfile) {
       out.push(
