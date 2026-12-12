@@ -94,7 +94,7 @@ export function mcpConfigSnippet(
 export type McpAddShell = "posix" | "gitbash" | "powershell";
 
 /** Characters every shell reads literally, unquoted. */
-const SHELL_SAFE = /^[A-Za-z0-9_.\/:=@+,-]+$/;
+const SHELL_SAFE = /^[A-Za-z0-9_./:=@+,-]+$/;
 
 /**
  * Quote one argument for the shell that will read it. Allowlisted text stays
