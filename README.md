@@ -25,7 +25,7 @@ If npm install -g fails because a command named mcp already exists, remove that 
 
 `facthouse init --web` is the same setup as a browser form — it prints a 127.0.0.1 URL and does not open a browser.
 
-Press Enter to accept each default (copy = Claude Code, Cursor or Grok Build session logs on disk; type record if the assistant should save facts). If you picked copy, init asks whether to copy existing logs, then whether to extract and integrate. As soon as the store is written, init prints a command that adds the server to Claude Code once for all your projects, and an MCP snippet for other clients — add it to the client's MCP config while copy/extract run. Restart the client when init finishes.
+Press Enter to accept each default (copy = Claude Code, Cursor or Grok Build session logs on disk; type record if the assistant should save facts). If you picked copy, init asks whether to copy existing logs, then whether to extract and integrate. As soon as the store is written, init prints a command that adds the server to Claude Code once for all your projects, and an MCP snippet for other clients — run the command, or add the snippet to the client's MCP config, while copy/extract run. Restart the client when init finishes.
 
 In the client, state something durable in ordinary conversation — there is no remember command.
 
@@ -64,11 +64,13 @@ Turning lines into knowledge makes model calls, so it costs usage and takes a wh
 facthouse consolidate --all --data ~/.facthouse
 ```
 
-**More than one Claude profile?** If you keep separate Claude homes (for example one for work and one for personal), give each its own store. Run init once per profile: type a different data directory each time, and type that profile's folder when init asks where the logs live. (Init's default for that question is `CLAUDE_CONFIG_DIR` when it is set, so setting it first also works.)
+**More than one Claude profile?** If you keep separate Claude homes (for example one for work and one for personal), give each its own store. Run init once per profile: type a different data directory each time, and type that profile's folder when init asks where the logs live. (Init's default for that question is `CLAUDE_CONFIG_DIR` when it is set, so setting it first also works.) Registering the server (step 3) also goes into one profile at a time: `claude mcp add` writes to the profile `CLAUDE_CONFIG_DIR` names in that terminal, or `~/.claude` when it is unset. When the store copies a different profile, init's printed command sets `CLAUDE_CONFIG_DIR` to that profile itself; otherwise set it to that profile before running the printed command.
 
 **3. Add the server to your client, once for all your projects.** As soon as the store is written, init prints what to add. Your knowledge is not about one repository, so register the server where every project sees it:
 
-- **Claude Code:** init prints a `claude mcp add --scope user …` command. Run it in a terminal (init prints it; it does not run it). On Windows it prints a Git Bash line and a PowerShell line; use the one for your terminal. For the default store it looks like this:
+- **Claude Code:** init prints a `claude mcp add --scope user …` command for your system. Run it in a terminal (init prints it; it does not run it). For the default store it looks like this.
+
+  macOS / Linux:
 
   <!-- x-release-please-start-version -->
   ```bash
@@ -76,7 +78,23 @@ facthouse consolidate --all --data ~/.facthouse
   ```
   <!-- x-release-please-end -->
 
-  A project `.mcp.json` or a local entry with the same name replaces this one, version included, so remove an old project entry when you move to the user-level one. If you set `CLAUDE_CONFIG_DIR`, the command registers in that profile; register each profile separately.
+  Windows, Git Bash:
+
+  <!-- x-release-please-start-version -->
+  ```bash
+  claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@0.51.0"
+  ```
+  <!-- x-release-please-end -->
+
+  Windows, PowerShell:
+
+  <!-- x-release-please-start-version -->
+  ```powershell
+  claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@0.51.0"
+  ```
+  <!-- x-release-please-end -->
+
+  Already added (for example after an update)? Run `claude mcp remove --scope user facthouse` first (another store's own server name in place of `facthouse`; init prints the exact line). A project `.mcp.json` or a local entry with the same name replaces this one, version included, so remove an old project entry when you move to the user-level one. The command registers in one Claude Code profile: the one `CLAUDE_CONFIG_DIR` names in that terminal, or `~/.claude` when it is unset. When the store copies another profile, init's printed command sets `CLAUDE_CONFIG_DIR` itself; register each profile separately.
 - **Cursor:** paste the snippet into `~/.cursor/mcp.json` (all projects), or `.cursor/mcp.json` in a project for that project only.
 - **Claude Desktop:** paste the snippet into `claude_desktop_config.json`.
 

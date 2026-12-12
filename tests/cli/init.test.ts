@@ -7,6 +7,10 @@ import path from "node:path";
 const {
   claudeMcpAddCommand,
   claudeMcpAddLines,
+  claudeMcpRemoveCommand,
+  claudeMcpRemoveLines,
+  claudeProfilesFor,
+  shellQuote,
   initDataDir,
   mcpConfigSnippet,
   mcpServerName,
@@ -270,26 +274,102 @@ describe("mcpConfigSnippet", () => {
       expect(line).not.toContain(" cmd /c ");
     });
 
-    it("quotes a path with a space or a dollar so both shells read it literally", () => {
-      expect(claudeMcpAddCommand(spec, "/home/alex/my store", "facthouse-my-store", "posix")).toContain(
-        "facthouse-my-store --env 'FACTHOUSE_DATA=/home/alex/my store' --",
+    it("leaves allowlisted text bare and quotes everything else per shell", () => {
+      expect(shellQuote("FACTHOUSE_DATA=C:/Users/alex/.facthouse-work", "posix")).toBe(
+        "FACTHOUSE_DATA=C:/Users/alex/.facthouse-work",
       );
-      expect(claudeMcpAddCommand(spec, "/home/alex/$store", "facthouse-store", "posix")).toContain(
-        "--env 'FACTHOUSE_DATA=/home/alex/$store' --",
+      const cases: Array<[string, string, string]> = [
+        ["/home/alex/my store", "'/home/alex/my store'", "'/home/alex/my store'"],
+        ["/home/alex/{a,b}", "'/home/alex/{a,b}'", "'/home/alex/{a,b}'"],
+        ["/home/alex/hi!", "'/home/alex/hi!'", "'/home/alex/hi!'"],
+        ["/home/alex/*", "'/home/alex/*'", "'/home/alex/*'"],
+        ["/home/alex/al's $HOME", "'/home/alex/al'\\''s $HOME'", "'/home/alex/al''s $HOME'"],
+      ];
+      for (const [raw, bash, ps] of cases) {
+        expect(shellQuote(raw, "posix")).toBe(bash);
+        expect(shellQuote(raw, "gitbash")).toBe(bash);
+        expect(shellQuote(raw, "powershell")).toBe(ps);
+      }
+    });
+
+    it("quotes the --env pair with the shell's own rules", () => {
+      expect(claudeMcpAddCommand(spec, "/home/alex/al's store", "facthouse-x", "posix")).toContain(
+        "--env 'FACTHOUSE_DATA=/home/alex/al'\\''s store' --",
       );
-      expect(claudeMcpAddCommand(spec, "/home/alex/al's store", "facthouse-al-s-store", "posix")).toContain(
-        `--env "FACTHOUSE_DATA=/home/alex/al's store" --`,
+      expect(claudeMcpAddCommand(spec, "C:/Users/al's store", "facthouse-x", "powershell")).toContain(
+        "--env 'FACTHOUSE_DATA=C:/Users/al''s store' --",
       );
     });
 
-    it("prints one line off Windows and labelled Git Bash + PowerShell lines on Windows", () => {
+    it("prefixes CLAUDE_CONFIG_DIR per shell when a profile is named, and the remove line matches", () => {
+      const profile = "C:\\Users\\alex\\.claude-work";
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash", profile)).toBe(
+        `CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work' claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@1.2.3"`,
+      );
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", "powershell", profile)).toBe(
+        `$env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@1.2.3"`,
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "posix")).toBe(
+        "claude mcp remove --scope user facthouse",
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "posix", "/home/alex/.claude-work")).toBe(
+        "CLAUDE_CONFIG_DIR='/home/alex/.claude-work' claude mcp remove --scope user facthouse",
+      );
+    });
+
+    it("prints one line off Windows; on Windows a label line then the indented command", () => {
       expect(claudeMcpAddLines(spec, undefined, "facthouse", "linux")).toEqual([
         'claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@1.2.3"',
       ]);
       const win = claudeMcpAddLines(spec, undefined, "facthouse", "win32");
-      expect(win).toHaveLength(2);
-      expect(win[0]).toMatch(/^Git Bash: +claude mcp add .* -- cmd \/\/c npx /);
-      expect(win[1]).toMatch(/^PowerShell: +claude mcp add .* -- cmd \/c npx /);
+      expect(win).toEqual([
+        "Git Bash:",
+        '  claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@1.2.3"',
+        "PowerShell:",
+        '  claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@1.2.3"',
+      ]);
+      // Same text in both shells: one unlabelled line.
+      expect(claudeMcpRemoveLines("facthouse", "win32")).toEqual([
+        "claude mcp remove --scope user facthouse",
+      ]);
+      expect(claudeMcpRemoveLines("facthouse", "win32", "C:/Users/alex/.claude-work")).toHaveLength(4);
+    });
+
+    it("names a profile only when the store copies a Claude home other than the shell's", () => {
+      const home = path.resolve("/home/alex");
+      const def = path.join(home, ".claude");
+      const work = path.join(home, ".claude-work");
+      // No claude-code source: the shell's own profile, no prefix.
+      expect(claudeProfilesFor([], {}, home)).toEqual([{}]);
+      expect(claudeProfilesFor([{ kind: "cursor", home: "~/.cursor" }], {}, home)).toEqual([{}]);
+      // The default home, shell unset: no prefix.
+      expect(claudeProfilesFor([{ kind: "claude-code", home: "~/.claude" }], {}, home)).toEqual([
+        { home: def },
+      ]);
+      // Another home, shell unset: prefix it.
+      expect(claudeProfilesFor([{ kind: "claude-code", home: work }], {}, home)).toEqual([
+        { home: work, prefix: work },
+      ]);
+      // Shell already names that profile: no prefix.
+      expect(
+        claudeProfilesFor([{ kind: "claude-code", home: work }], { CLAUDE_CONFIG_DIR: work }, home),
+      ).toEqual([{ home: work }]);
+      // Default home while the shell names another profile: prefix the default.
+      expect(
+        claudeProfilesFor([{ kind: "claude-code", home: "~/.claude" }], { CLAUDE_CONFIG_DIR: work }, home),
+      ).toEqual([{ home: def, prefix: def }]);
+      // Two entries in one home collapse; two homes give two blocks.
+      expect(
+        claudeProfilesFor(
+          [
+            { kind: "claude-code", home: work },
+            { kind: "claude-code", home: work },
+            { kind: "claude-code", home: "~/.claude" },
+          ],
+          {},
+          home,
+        ),
+      ).toEqual([{ home: work, prefix: work }, { home: def }]);
     });
   });
 

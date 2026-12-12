@@ -18,6 +18,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
+import { claudeMcpAddLines, claudeMcpRemoveLines, mcpServerName } from "../../src/cli/init.js";
+import { packageVersion } from "../../src/cli/package-version.js";
+import { npmPackageSpec } from "../../src/identity.js";
 import { PRODUCT_NAME } from "../../src/identity.js";
 import { CLI_STORE_DEFAULT_HELP } from "../../src/paths.js";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
@@ -330,15 +333,19 @@ describe.skipIf(!runnable)("cli entry — init output", () => {
   });
 
   it("leads the done card with a user-level claude mcp add for this store", () => {
-    const dir = path.join(root, "user-scope");
+    const dir = path.join(root, "user scope");
     const r = run(["init", dir, "--yes"], { CLAUDE_CONFIG_DIR: "" });
     expect(r.status).toBe(0);
-    const addAt = r.stdout.indexOf("claude mcp add --scope user facthouse-user-scope --env FACTHOUSE_DATA=");
+    const spec = npmPackageSpec(packageVersion());
+    const name = mcpServerName(path.resolve(dir));
+    const add = claudeMcpAddLines(spec, path.resolve(dir), name);
+    const remove = claudeMcpRemoveLines(name);
+    for (const line of [...add, ...remove]) expect(r.stdout).toContain(`  ${line}`);
+    const addAt = r.stdout.indexOf(add[add.length - 1]!);
     const pasteAt = r.stdout.indexOf(INIT_PROMPTS.mcpPaste);
     expect(addAt).toBeGreaterThanOrEqual(0);
     expect(pasteAt).toBeGreaterThan(addAt);
-    expect(r.stdout).toMatch(/user-scope -- (cmd \/\/c npx|cmd \/c npx|npx) -y "@facthouse\/mcp/);
-    expect(r.stdout).not.toMatch(/CLAUDE_CONFIG_DIR\); register each profile/);
+    expect(r.stdout).not.toMatch(/CLAUDE_CONFIG_DIR/);
   });
 
   it("names the Claude Code profile when CLAUDE_CONFIG_DIR is set", () => {
@@ -349,6 +356,28 @@ describe.skipIf(!runnable)("cli entry — init output", () => {
     expect(r.stdout).toContain(
       `Claude Code profile at ${profile} (CLAUDE_CONFIG_DIR); register each profile separately.`,
     );
+  });
+
+  it("prefixes the command with the profile the store copies when the shell names another", () => {
+    const dir = path.join(root, "user-scope-copies");
+    const copied = path.join(root, "claude-work");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path.join(dir, "config.json"),
+      JSON.stringify({ sources: [{ kind: "claude-code", home: copied }] }),
+    );
+    const r = run(["init", dir, "--yes"], { CLAUDE_CONFIG_DIR: path.join(root, "claude-other") });
+    expect(r.status).toBe(0);
+    const spec = npmPackageSpec(packageVersion());
+    const name = mcpServerName(path.resolve(dir));
+    for (const line of [
+      ...claudeMcpAddLines(spec, path.resolve(dir), name, process.platform, copied),
+      ...claudeMcpRemoveLines(name, process.platform, copied),
+    ]) {
+      expect(r.stdout).toContain(`  ${line}`);
+    }
+    expect(r.stdout).toContain("CLAUDE_CONFIG_DIR='");
+    expect(r.stdout).toMatch(/sets CLAUDE_CONFIG_DIR to the Claude Code profile this store copies/);
   });
 
   it("prints the MCP snippet before the initialised report, and a PreCompact hook after", () => {

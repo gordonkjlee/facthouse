@@ -764,25 +764,52 @@ export const INIT_PROMPTS = {
     `npx -y @facthouse/mcp with no -p / ${CLI_NAME} is the server; do not run it as a shell command for init, settings, or stats.`,
   /**
    * Printed as soon as the store exists, before historic copy/extract: the
-   * user-level registration first (one store for all projects). `lines` are
-   * `claudeMcpAddLines` (printed, never run). `profileDir` is a set
-   * `CLAUDE_CONFIG_DIR`: the command registers in that profile only.
+   * user-level registration first (one store for all projects). One block per
+   * Claude Code profile (`claudeProfilesFor`): `add` / `remove` are
+   * `claudeMcpAddLines` / `claudeMcpRemoveLines` (printed, never run); `home`
+   * labels a block when there are several; `prefixed` when a command sets
+   * `CLAUDE_CONFIG_DIR` itself. `shellProfile` is a set `CLAUDE_CONFIG_DIR`.
    */
-  mcpUserScope: (lines: readonly string[], profileDir?: string) =>
-    "Add this server now, once for all your projects. Copy and extract may still run. " +
-    "Use a project file only for a store that belongs to that project.\n" +
-    "Claude Code — run in a terminal:\n" +
-    lines.map((l) => `  ${l}`).join("\n") +
-    "\nA project or local entry with the same name replaces this one, version included." +
-    (profileDir
-      ? `\nThis registers it in the Claude Code profile at ${profileDir} (CLAUDE_CONFIG_DIR); register each profile separately.`
-      : ""),
+  mcpUserScope: (
+    blocks: ReadonlyArray<{
+      home?: string;
+      prefixed?: boolean;
+      add: readonly string[];
+      remove: readonly string[];
+    }>,
+    shellProfile?: string,
+  ) => {
+    const indent = (lines: readonly string[]) => lines.map((l) => `  ${l}`).join("\n");
+    const many = blocks.length > 1;
+    const out = [
+      "Add this server now, once for all your projects. Copy and extract may still run.",
+      "Claude Code — run in a terminal:",
+    ];
+    for (const b of blocks) {
+      if (many && b.home) out.push(`For the Claude Code profile at ${b.home}:`);
+      out.push(indent(b.add));
+      out.push("Already added (for example after an update)? Run this first:");
+      out.push(indent(b.remove));
+    }
+    out.push("A project or local entry with the same name replaces this one, version included.");
+    if (blocks.some((b) => b.prefixed)) {
+      out.push(
+        "The command sets CLAUDE_CONFIG_DIR to the Claude Code profile this store copies; register each profile separately.",
+      );
+    } else if (shellProfile) {
+      out.push(
+        `This registers it in the Claude Code profile at ${shellProfile} (CLAUDE_CONFIG_DIR); register each profile separately.`,
+      );
+    }
+    return out.join("\n");
+  },
   /** The JSON clients, after the Claude Code command. Keeps the project-file route. */
   mcpPaste:
     "Other clients — add this to the config file and keep any other servers already in it:\n" +
     "  Cursor          ~/.cursor/mcp.json (all projects), or .cursor/mcp.json (only this project)\n" +
     "  Claude Desktop  claude_desktop_config.json\n" +
-    "  Claude Code, only this project: .mcp.json in the project directory (not the data directory)",
+    "  Claude Code, only this project: .mcp.json in the project directory (not the data directory)\n" +
+    "Use a project file only for a store that belongs to that project.",
   /** Quick Start: MCP paste is not a shell install. */
   mcpPasteNoCli:
     `The MCP paste starts the server. It does not put ${CLI_NAME} on PATH. ` +
@@ -797,7 +824,7 @@ export const INIT_PROMPTS = {
   quickStartNext:
     "Press Enter to accept each default (copy = Claude Code, Cursor or Grok Build session logs on disk; type record if the assistant should save facts). " +
     "If you picked copy, init asks whether to copy existing logs, then whether to extract and integrate. " +
-    "As soon as the store is written, init prints a command that adds the server to Claude Code once for all your projects, and an MCP snippet for other clients — add it to the client's MCP config while copy/extract run. Restart the client when init finishes.",
+    "As soon as the store is written, init prints a command that adds the server to Claude Code once for all your projects, and an MCP snippet for other clients — run the command, or add the snippet to the client's MCP config, while copy/extract run. Restart the client when init finishes.",
   /** MCP env does not apply to CLI or hooks. Do not write $FACTHOUSE_DATA (hang-safety). */
   mcpEnvNotCli:
     "FACTHOUSE_DATA on an MCP snippet applies only to that server process. " +

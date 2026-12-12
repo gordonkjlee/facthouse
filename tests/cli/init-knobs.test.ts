@@ -78,7 +78,7 @@ describe("init knobs — one definition", () => {
     expect(readme).toContain(INIT_PROMPTS.quickStartNext);
     expect(quick).toContain(INIT_PROMPTS.quickStartNext);
     expect(INIT_PROMPTS.quickStartNext).toMatch(
-      /add it to the client's MCP config/,
+      /run the command, or add the snippet to the client's MCP config/,
     );
     expect(INIT_PROMPTS.quickStartNext).not.toMatch(/\.mcp\.json/);
     expect(readme).toContain(INIT_PROMPTS.mcpEnvNotCli);
@@ -156,17 +156,36 @@ describe("init knobs — one definition", () => {
   });
 
   it("done card leads with one user-level registration for all projects", () => {
-    const lines = ['claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@1.2.3"'];
-    const card = INIT_PROMPTS.mcpUserScope(lines);
+    const add = ['claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@1.2.3"'];
+    const remove = ["claude mcp remove --scope user facthouse"];
+    const card = INIT_PROMPTS.mcpUserScope([{ add, remove }]);
     expect(card).toMatch(/once for all your projects/);
-    expect(card).toMatch(/only for a store that belongs to that project/);
-    expect(card).toContain(`  ${lines[0]}`);
+    expect(card).toContain(`\n  ${add[0]}`);
+    expect(card).toContain("Already added (for example after an update)? Run this first:\n  claude mcp remove --scope user facthouse");
     expect(card).toMatch(/same name replaces this one, version included/);
     expect(card).not.toMatch(/CLAUDE_CONFIG_DIR/);
-    const profiled = INIT_PROMPTS.mcpUserScope(lines, "C:/Users/alex/.claude-work");
-    expect(profiled).toContain(
+    expect(card).not.toMatch(/For the Claude Code profile at/);
+    // The project-file sentence sits with the project-file lines.
+    expect(card).not.toMatch(/belongs to that project/);
+    expect(INIT_PROMPTS.mcpPaste).toMatch(
+      /only this project: \.mcp\.json[^\n]*\nUse a project file only for a store that belongs to that project\./,
+    );
+    const shell = INIT_PROMPTS.mcpUserScope([{ add, remove }], "C:/Users/alex/.claude-work");
+    expect(shell).toContain(
       "Claude Code profile at C:/Users/alex/.claude-work (CLAUDE_CONFIG_DIR); register each profile separately.",
     );
+    const prefixed = INIT_PROMPTS.mcpUserScope(
+      [{ home: "C:/Users/alex/.claude-work", prefixed: true, add, remove }],
+      "C:/Users/alex/.claude",
+    );
+    expect(prefixed).toMatch(/sets CLAUDE_CONFIG_DIR to the Claude Code profile this store copies/);
+    expect(prefixed).not.toMatch(/\(CLAUDE_CONFIG_DIR\); register/);
+    const two = INIT_PROMPTS.mcpUserScope([
+      { home: "C:/Users/alex/.claude", add, remove },
+      { home: "C:/Users/alex/.claude-work", prefixed: true, add, remove },
+    ]);
+    expect(two).toContain("For the Claude Code profile at C:/Users/alex/.claude:");
+    expect(two).toContain("For the Claude Code profile at C:/Users/alex/.claude-work:");
   });
 
   it("kind prompt names every shipped kind and no later adapter", () => {
