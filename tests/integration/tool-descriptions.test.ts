@@ -449,9 +449,12 @@ describe.skipIf(!runnable)("the README names tools that exist", () => {
     const md = readFileSync(README, "utf-8");
     const blocks = [...md.matchAll(/```powershell\r?\n([\s\S]*?)```/gi)].map((m) => m[1]);
     expect(blocks.length).toBeGreaterThan(0);
+    // At least one block is the path-free CLI recipe, quoted.
+    expect(blocks.some((b) => /-p "@facthouse\/mcp/.test(b))).toBe(true);
     for (const block of blocks) {
       expect(block).not.toMatch(/-p @facthouse\//);
-      expect(block).toMatch(/-p "@facthouse\/mcp/);
+      // Any scoped package name in a PowerShell block is quoted.
+      expect(block).not.toMatch(/(^|[^"'])@facthouse\//m);
     }
   });
 
