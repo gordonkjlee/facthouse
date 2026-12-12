@@ -378,7 +378,7 @@ facthouse doctor --json
 facthouse doctor --online    # also asks npm for the latest version
 ```
 
-It checks Claude Code (all-projects, project and local entries, and plugins), Cursor (global, plugins, and this folder), Claude Desktop, VS Code, Copilot and Windsurf, and names the clients it does not check. Problems include two versions on one store (move every pin on that store together), a pin older than the store it uses, and an old package name. It also warns when a project entry silently replaces your all-projects one, when a server is unpinned, and when two stores copy the same conversations. From the client config files it prints only the Facthouse entries; other servers and their settings are never shown.
+It checks Claude Code (all-projects, local and approved project entries, and plugins turned on in the profile), Cursor (global and this folder), Claude Desktop, VS Code, Copilot and Windsurf, and names the clients it does not check. Entries it cannot tell are running (a project server not yet approved, a plugin whose on/off state it cannot read) are listed separately and not counted. Problems include two versions on one store (move every pin on that store together), a pin older than the store it uses, and an old package name. It also warns when a project or local entry silently replaces your all-projects one, when a server is unpinned or asks for a range instead of an exact version, and when two stores copy the same conversations. A server with no store of its own uses `FACTHOUSE_DATA` from the environment it starts in; doctor assumes yours. From the client config files it prints only the Facthouse entries; other servers and their settings are never shown.
 
 `facthouse --version` prints the command line's own version.
 

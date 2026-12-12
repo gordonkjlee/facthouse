@@ -65,19 +65,55 @@ export const STORE_FORMAT_BY_RELEASE: readonly (readonly [string, number])[] = [
   ["0.51.0", 35],
 ];
 
-/** Numeric x.y.z; a pre-release sorts just below its release. Null when not a version. */
-export function parseVersion(v: string): number[] | null {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/.exec(v.trim());
+const VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** An exact x.y.z version (pre-release allowed). Ranges and tags are not. */
+export function parseVersion(v: string): { nums: number[]; pre: string[] } | null {
+  const m = VERSION_RE.exec(v.trim());
   if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ? -1 : 0];
+  return {
+    nums: [Number(m[1]), Number(m[2]), Number(m[3])],
+    pre: m[4] ? m[4].split(".") : [],
+  };
 }
 
+export function isExactVersion(v: string): boolean {
+  return parseVersion(v) !== null;
+}
+
+/**
+ * A total order. Exact versions follow semver precedence (a pre-release sorts
+ * below its release; identifiers compare numerically, then as text). Anything
+ * that is not an exact version sorts below every exact one, and those compare
+ * as text, so a sort never depends on input order.
+ */
 export function compareVersions(a: string, b: string): number {
   const pa = parseVersion(a);
   const pb = parseVersion(b);
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 4; i++) {
-    if (pa[i] !== pb[i]) return pa[i]! < pb[i]! ? -1 : 1;
+  if (!pa || !pb) {
+    if (pa) return 1;
+    if (pb) return -1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  for (let i = 0; i < 3; i++) {
+    if (pa.nums[i] !== pb.nums[i]) return pa.nums[i]! < pb.nums[i]! ? -1 : 1;
+  }
+  if (pa.pre.length === 0 || pb.pre.length === 0) {
+    if (pa.pre.length === pb.pre.length) return 0;
+    return pa.pre.length === 0 ? 1 : -1;
+  }
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
+    const x = pa.pre[i];
+    const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const nx = /^\d+$/.test(x) ? Number(x) : null;
+    const ny = /^\d+$/.test(y) ? Number(y) : null;
+    if (nx !== null && ny !== null) {
+      if (nx !== ny) return nx < ny ? -1 : 1;
+    } else if (nx !== null) return -1;
+    else if (ny !== null) return 1;
+    else if (x !== y) return x < y ? -1 : 1;
   }
   return 0;
 }
@@ -133,6 +169,11 @@ export interface StoreProbe {
   minWriteSchema?: number;
   sizeBytes?: number;
   backups?: number;
+  /**
+   * Node too old to open read-only, and a leftover log was present: closing
+   * the probe may have folded the log into the store file.
+   */
+  logMayFold?: boolean;
   /** Copy sources from config.json, as written. */
   sources?: { kind: string; home: string; cwd?: string }[];
 }
@@ -209,11 +250,25 @@ export const CLIENTS_NOT_CHECKED =
 
 export type Scope = "user" | "local" | "project" | "plugin" | "app";
 
-export type PinKind = "pinned" | "unpinned" | "global-install" | "local-build";
+/**
+ * `pinned`: an exact version. `range`: a range or tag (`^0.51.0`, `next`),
+ * which can change without the person choosing. `unpinned`: no version, or
+ * `latest`.
+ */
+export type PinKind = "pinned" | "range" | "unpinned" | "global-install" | "local-build";
+
+/**
+ * Where a registration's store comes from. `default` and `inherited` depend
+ * on the environment the client starts the server with, which doctor can only
+ * approximate with its own.
+ */
+export type StoreFrom = "entry" | "inherited" | "default";
 
 export type StoreRef =
-  | { kind: "sqlite"; dir: string }
-  | { kind: "postgres"; url: string };
+  | { kind: "sqlite"; dir: string; from: StoreFrom }
+  | { kind: "postgres"; url: string; from: StoreFrom }
+  /** A relative `--data` / FACTHOUSE_DATA: it resolves against the server's working folder, which doctor cannot know. */
+  | { kind: "relative"; path: string };
 
 export interface Registration {
   client: ClientId;
@@ -227,11 +282,17 @@ export interface Registration {
   /** How it is launched, e.g. `npx`, `cmd /c npx`, `pnpm dlx`. */
   shape: string;
   pinKind: PinKind;
-  /** Version for `pinned`, else null. */
+  /** The version or range as written; null when unpinned or not a package. */
   pin: string | null;
-  /** An old package name (`@factmem/mcp`, `@openmem/mcp`). */
+  /** An old package or binary name (`@factmem/mcp`, `mcp-server-openmemory`). */
   legacy?: string;
   store: StoreRef;
+  /**
+   * Set when doctor cannot tell whether the client runs this entry (a plugin
+   * whose on/off state it cannot read, a project server not yet approved).
+   * Such entries are listed, never counted as a running pin.
+   */
+  mayBeInactive?: string;
 }
 
 interface ServerEntry {
@@ -240,26 +301,38 @@ interface ServerEntry {
   env?: unknown;
 }
 
-const PACKAGE_RE = /^(@facthouse\/mcp|@factmem\/mcp|@openmem\/mcp)(?:@([^\s]+))?$/i;
-const GLOBAL_BIN_RE = /(^|[\\/])mcp-server-facthouse(\.cmd|\.ps1|\.exe)?$/i;
-const LOCAL_BUILD_RE = /facthouse[^\s]*[\\/]dist[\\/]index\.js$/i;
+const PACKAGE_RE = /^(@facthouse\/mcp|@factmem\/mcp|@openmem\/mcp)(?:@(.+))?$/i;
+const GLOBAL_BIN_RE = /(?:^|[\\/])(mcp-server-(?:facthouse|factmem|openmemory))(?:\.cmd|\.ps1|\.exe)?$/i;
+const LOCAL_BUILD_RE = /(?:facthouse|factmem|openmemory)[^\s]*[\\/]dist[\\/]index\.js$/i;
 
 function baseCommand(cmd: string): string {
   const b = cmd.replace(/\\/g, "/").split("/").pop() ?? cmd;
   return b.replace(/\.(cmd|exe|ps1|bat)$/i, "").toLowerCase();
 }
 
-/** Classify one server entry. Null when it does not launch Facthouse. */
+function isAbsoluteish(p: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("/") || p.startsWith("\\") || p === "~" || /^~[\\/]/.test(p);
+}
+
+/**
+ * Classify one server entry. Null when it does not launch Facthouse.
+ * `inherited` is the environment the server would inherit when the entry sets
+ * no store of its own: doctor's own, the nearest it can know.
+ */
 export function matchEntry(
   entry: ServerEntry,
   home: string,
-): Omit<Registration, "client" | "scope" | "file" | "name" | "project"> | null {
+  inherited: Record<string, string | undefined> = {},
+): Omit<Registration, "client" | "scope" | "file" | "name" | "project" | "mayBeInactive"> | null {
   if (!entry || typeof entry !== "object") return null;
   const command = typeof entry.command === "string" ? entry.command : "";
   const args = Array.isArray(entry.args)
     ? entry.args.filter((a): a is string => typeof a === "string")
     : [];
-  const tokens = [command, ...args].map((t) => t.trim().replace(/^["']|["']$/g, ""));
+  const tokens = [command, ...args].map((t) => {
+    const bare = t.trim().replace(/^["']|["']$/g, "");
+    return bare.startsWith("--package=") ? bare.slice("--package=".length) : bare;
+  });
   let pinKind: PinKind | null = null;
   let pin: string | null = null;
   let legacy: string | undefined;
@@ -268,16 +341,21 @@ export function matchEntry(
     if (m) {
       const name = m[1]!.toLowerCase();
       if (name !== NPM_PACKAGE) legacy = name;
-      if (m[2] && m[2] !== "latest") {
+      const spec = m[2]?.trim();
+      if (!spec || spec.toLowerCase() === "latest") pinKind = "unpinned";
+      else if (isExactVersion(spec)) {
         pinKind = "pinned";
-        pin = m[2];
+        pin = spec.replace(/^v/, "");
       } else {
-        pinKind = "unpinned";
+        pinKind = "range";
+        pin = spec;
       }
       break;
     }
-    if (GLOBAL_BIN_RE.test(t)) {
+    const bin = GLOBAL_BIN_RE.exec(t);
+    if (bin) {
       pinKind = "global-install";
+      if (bin[1]!.toLowerCase() !== "mcp-server-facthouse") legacy = bin[1]!.toLowerCase();
       break;
     }
     if (LOCAL_BUILD_RE.test(t)) {
@@ -299,40 +377,123 @@ export function matchEntry(
     entry.env && typeof entry.env === "object"
       ? (entry.env as Record<string, unknown>)
       : {};
-  const envStr = (k: string): string | undefined => {
+  const own = (k: string): string | undefined => {
     const v = env[k];
     return typeof v === "string" && v.trim() ? v.trim() : undefined;
   };
-  let store: StoreRef;
+  const outer = (k: string): string | undefined => {
+    const v = inherited[k];
+    return typeof v === "string" && v.trim() ? v.trim() : undefined;
+  };
   const dataIdx = args.findIndex((a) => a === "--data");
   const dataArg =
     dataIdx >= 0 && args[dataIdx + 1]
       ? args[dataIdx + 1]
       : args.find((a) => a.startsWith("--data="))?.slice("--data=".length);
-  if (envStr(envName("STORAGE")) === "postgres") {
-    store = { kind: "postgres", url: redactUrl(envStr(envName("POSTGRES_URL")) ?? "") };
+
+  const storageOwn = own(envName("STORAGE"));
+  const storage = storageOwn ?? outer(envName("STORAGE"));
+  let store: StoreRef;
+  if (storage === "postgres") {
+    const url = own(envName("POSTGRES_URL")) ?? outer(envName("POSTGRES_URL")) ?? "";
+    store = { kind: "postgres", url: redactUrl(url), from: storageOwn ? "entry" : "inherited" };
   } else {
-    const dir =
-      dataArg ?? envStr(envName("DATA")) ?? join(home, DEFAULT_DATA_DIRNAME);
-    store = { kind: "sqlite", dir: normPath(dir, home) };
+    const chosen: [string, StoreFrom] | undefined = dataArg
+      ? [dataArg, "entry"]
+      : own(envName("DATA"))
+        ? [own(envName("DATA"))!, "entry"]
+        : outer(envName("DATA"))
+          ? [outer(envName("DATA"))!, "inherited"]
+          : undefined;
+    if (chosen && !isAbsoluteish(chosen[0])) {
+      store = { kind: "relative", path: chosen[0] };
+    } else if (chosen) {
+      store = { kind: "sqlite", dir: normPath(chosen[0], home), from: chosen[1] };
+    } else {
+      store = { kind: "sqlite", dir: join(home, DEFAULT_DATA_DIRNAME), from: "default" };
+    }
   }
   return { shape, pinKind, pin, ...(legacy ? { legacy } : {}), store };
 }
 
-/** Postgres URL with the user and password removed. Empty → "(no URL set)". */
+/**
+ * A Postgres URL reduced to scheme, host, port and database. User, password
+ * and the whole query string (which can carry `password=`, `sslpassword=`,
+ * key paths) are dropped. Empty → "(no URL set)".
+ */
 export function redactUrl(url: string): string {
   if (!url) return "(no URL set)";
   try {
     const u = new URL(url);
-    u.username = "";
-    u.password = "";
-    return u.toString();
+    if (!u.hostname) return "(URL not shown)";
+    const db = u.pathname.split("/").filter(Boolean)[0];
+    return `${u.protocol}//${u.hostname}${u.port ? `:${u.port}` : ""}${db ? `/${db}` : ""}`;
   } catch {
     return "(URL not shown)";
   }
 }
 
-/** Read a JSON object; null when missing or unparseable (never the parser's message). */
+/**
+ * JSON with comments and trailing commas (VS Code and others accept both).
+ * Strips `//` and block comments and a comma before `}` or `]`, all outside
+ * strings. Returns plain JSON text; never throws.
+ */
+export function stripJsonc(text: string): string {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (inString) {
+      out += c;
+      if (c === "\\" && i + 1 < text.length) {
+        out += text[++i];
+      } else if (c === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      out += c;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i++;
+      out += " ";
+    } else {
+      out += c;
+    }
+  }
+  // Trailing commas, now that comments are gone (still string-aware).
+  let result = "";
+  inString = false;
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i]!;
+    if (inString) {
+      result += c;
+      if (c === "\\" && i + 1 < out.length) result += out[++i];
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      result += c;
+      continue;
+    }
+    if (c === ",") {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j]!)) j++;
+      if (out[j] === "}" || out[j] === "]") continue;
+    }
+    result += c;
+  }
+  return result;
+}
+
+/** Read a JSON (or JSONC) object; null when missing or unparseable (never the parser's message). */
 async function readJson(
   p: string,
   ctx: DoctorContext,
@@ -340,15 +501,19 @@ async function readJson(
 ): Promise<Record<string, unknown> | null> {
   const first = ctx.readText(p);
   if (first === null) return null;
-  const parse = (text: string): Record<string, unknown> | null => {
-    try {
-      const v = JSON.parse(text.replace(/^\uFEFF/, ""));
-      return v && typeof v === "object" && !Array.isArray(v)
-        ? (v as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
+  const parse = (raw: string): Record<string, unknown> | null => {
+    const text = raw.replace(/^\uFEFF/, "");
+    for (const candidate of [text, stripJsonc(text)]) {
+      try {
+        const v = JSON.parse(candidate);
+        return v && typeof v === "object" && !Array.isArray(v)
+          ? (v as Record<string, unknown>)
+          : null;
+      } catch {
+        // Try the next form.
+      }
     }
+    return null;
   };
   const once = parse(first);
   if (once) return once;
@@ -372,36 +537,12 @@ function serversOf(doc: Record<string, unknown> | null): Record<string, ServerEn
   return out;
 }
 
-function collect(
-  doc: Record<string, unknown> | null,
-  base: Pick<Registration, "client" | "scope" | "file" | "project">,
-  home: string,
-  into: Registration[],
-): void {
-  for (const [name, entry] of Object.entries(serversOf(doc))) {
-    const m = matchEntry(entry, home);
-    if (m) into.push({ ...base, name, ...m });
-  }
+function stringList(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
 /** Project folders checked for a `.mcp.json`, at most. */
 export const MAX_PROJECTS_CHECKED = 50;
-
-/** Plugin folders are walked this deep, at most. */
-const PLUGIN_DEPTH = 6;
-
-function findPluginMcpFiles(root: string, ctx: DoctorContext, depth = 0, out: string[] = []): string[] {
-  if (depth > PLUGIN_DEPTH || out.length >= 200 || !ctx.isDir(root)) return out;
-  for (const name of ctx.listDir(root)) {
-    const full = join(root, name);
-    if (name === ".mcp.json" || name === "mcp.json") {
-      if (!ctx.isDir(full)) out.push(full);
-    } else if (!name.startsWith(".") || name === ".claude-plugin" || name === ".cursor-plugin") {
-      if (ctx.isDir(full)) findPluginMcpFiles(full, ctx, depth + 1, out);
-    }
-  }
-  return out;
-}
 
 export interface Discovery {
   registrations: Registration[];
@@ -429,86 +570,144 @@ export async function discoverRegistrations(ctx: DoctorContext): Promise<Discove
     if (doc) checkedFiles++;
     return doc;
   };
+  const collect = (
+    doc: Record<string, unknown> | null,
+    base: Pick<Registration, "client" | "scope" | "file" | "project">,
+    opts: { only?: (name: string) => "on" | "off" | string } = {},
+  ): void => {
+    for (const [name, entry] of Object.entries(serversOf(doc))) {
+      const state = opts.only ? opts.only(name) : "on";
+      if (state === "off") continue;
+      const m = matchEntry(entry, home, ctx.env);
+      if (!m) continue;
+      regs.push({ ...base, name, ...m, ...(state !== "on" ? { mayBeInactive: state } : {}) });
+    }
+  };
 
   // Claude Code: user and local scopes live in the profile's state file.
-  const claudeDir = ctx.env.CLAUDE_CONFIG_DIR?.trim()
-    ? normPath(ctx.env.CLAUDE_CONFIG_DIR, home)
-    : join(home, ".claude");
-  const stateFile = ctx.env.CLAUDE_CONFIG_DIR?.trim()
-    ? join(claudeDir, ".claude.json")
-    : join(home, ".claude.json");
+  const configDirSet = ctx.env.CLAUDE_CONFIG_DIR?.trim();
+  const claudeDir = configDirSet ? normPath(configDirSet, home) : join(home, ".claude");
+  const stateFile = configDirSet ? join(claudeDir, ".claude.json") : join(home, ".claude.json");
   const state = await read(stateFile);
-  collect(state, { client: "claude-code", scope: "user", file: stateFile }, home, regs);
+  collect(state, { client: "claude-code", scope: "user", file: stateFile });
+  const projectState = new Map<string, Record<string, unknown>>();
   const projectPaths: string[] = [];
   const projects = state?.projects;
   if (projects && typeof projects === "object" && !Array.isArray(projects)) {
     for (const [proj, value] of Object.entries(projects as Record<string, unknown>)) {
-      if (value && typeof value === "object") {
-        collect(
-          value as Record<string, unknown>,
-          { client: "claude-code", scope: "local", file: stateFile, project: normPath(proj, home) },
-          home,
-          regs,
-        );
+      const p = normPath(proj, home);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        projectState.set(pathKey(p, ctx), value as Record<string, unknown>);
+        collect(value as Record<string, unknown>, { client: "claude-code", scope: "local", file: stateFile, project: p });
       }
-      projectPaths.push(proj);
+      projectPaths.push(p);
     }
   }
   const cwd = normPath(ctx.cwd, home);
   const seenProjects = new Set<string>();
-  const candidates = [cwd, ...projectPaths.map((p) => normPath(p, home))];
   let checkedProjects = 0;
-  for (const proj of candidates) {
+  for (const proj of [cwd, ...projectPaths]) {
     const key = pathKey(proj, ctx);
     if (seenProjects.has(key)) continue;
     seenProjects.add(key);
+    const listed = proj !== cwd || projectState.has(key);
     if (isUncOrWsl(proj) || checkedProjects >= MAX_PROJECTS_CHECKED || !ctx.isDir(proj)) {
-      projectsSkipped++;
+      if (listed) projectsSkipped++;
       continue;
     }
     checkedProjects++;
+    // A project's servers run only once approved: listed as enabled, or all
+    // enabled; a disabled one never runs. Unknown means "may not be active".
+    const ps = projectState.get(key);
+    const local = await read(join(proj, ".claude", "settings.local.json"));
+    const enabledList = [...stringList(ps?.enabledMcpjsonServers), ...stringList(local?.enabledMcpjsonServers)];
+    const disabledList = [...stringList(ps?.disabledMcpjsonServers), ...stringList(local?.disabledMcpjsonServers)];
+    const all = ps?.enableAllProjectMcpServers === true || local?.enableAllProjectMcpServers === true;
     const f = join(proj, ".mcp.json");
-    collect(await read(f), { client: "claude-code", scope: "project", file: f, project: proj }, home, regs);
-  }
-  // The cwd itself is not a "listed project": do not count it as skipped.
-  if (!ctx.isDir(cwd) || isUncOrWsl(cwd)) projectsSkipped = Math.max(0, projectsSkipped - 1);
-  for (const f of findPluginMcpFiles(join(claudeDir, "plugins"), ctx)) {
-    collect(await read(f), { client: "claude-code", scope: "plugin", file: f }, home, regs);
+    collect(await read(f), { client: "claude-code", scope: "project", file: f, project: proj }, {
+      only: (name) =>
+        disabledList.includes(name)
+          ? "off"
+          : all || enabledList.includes(name)
+            ? "on"
+            : "Claude Code project server not yet approved for this folder",
+    });
   }
 
-  // Cursor: global, plugins, this folder's project file.
+  // Claude Code plugins: only installed ones, and only when the profile's
+  // settings say they are on. Marketplace copies and old cache versions are
+  // never read.
+  const installed = await read(join(claudeDir, "plugins", "installed_plugins.json"));
+  const settings = await read(join(claudeDir, "settings.json"));
+  const enabled =
+    settings?.enabledPlugins && typeof settings.enabledPlugins === "object" && !Array.isArray(settings.enabledPlugins)
+      ? (settings.enabledPlugins as Record<string, unknown>)
+      : null;
+  const plugins = installed?.plugins;
+  if (plugins && typeof plugins === "object" && !Array.isArray(plugins)) {
+    for (const [key, value] of Object.entries(plugins as Record<string, unknown>)) {
+      const on = enabled && key in enabled ? (enabled[key] === true ? "on" : "off") : "unknown";
+      if (on === "off") continue;
+      const installs = Array.isArray(value) ? value : [value];
+      for (const inst of installs) {
+        const installPath =
+          inst && typeof inst === "object" && typeof (inst as Record<string, unknown>).installPath === "string"
+            ? normPath((inst as Record<string, unknown>).installPath as string, home)
+            : null;
+        if (!installPath) continue;
+        const state =
+          on === "on" ? () => "on" : () => "Claude Code plugin not listed as turned on in this profile";
+        const mcp = join(installPath, ".mcp.json");
+        collect(await read(mcp), { client: "claude-code", scope: "plugin", file: mcp }, { only: state });
+        const manifest = join(installPath, ".claude-plugin", "plugin.json");
+        const doc = await read(manifest);
+        const inline = doc?.mcpServers;
+        if (inline && typeof inline === "object" && !Array.isArray(inline)) {
+          collect({ mcpServers: inline }, { client: "claude-code", scope: "plugin", file: manifest }, { only: state });
+        }
+      }
+    }
+  }
+
+  // Cursor: global, this folder's project file, and local plugins. Whether a
+  // local plugin is turned on is not recorded where doctor can read it.
   const cursorDir = join(home, ".cursor");
   const cursorGlobal = join(cursorDir, "mcp.json");
-  collect(await read(cursorGlobal), { client: "cursor", scope: "user", file: cursorGlobal }, home, regs);
-  for (const f of findPluginMcpFiles(join(cursorDir, "plugins"), ctx)) {
-    collect(await read(f), { client: "cursor", scope: "plugin", file: f }, home, regs);
-  }
+  collect(await read(cursorGlobal), { client: "cursor", scope: "user", file: cursorGlobal });
   const cursorProject = join(cwd, ".cursor", "mcp.json");
-  collect(await read(cursorProject), { client: "cursor", scope: "project", file: cursorProject, project: cwd }, home, regs);
+  collect(await read(cursorProject), { client: "cursor", scope: "project", file: cursorProject, project: cwd });
+  const localPlugins = join(cursorDir, "plugins", "local");
+  if (ctx.isDir(localPlugins)) {
+    for (const name of ctx.listDir(localPlugins)) {
+      for (const file of ["mcp.json", ".mcp.json"]) {
+        const f = join(localPlugins, name, file);
+        collect(await read(f), { client: "cursor", scope: "plugin", file: f }, {
+          only: () => "Cursor plugin; doctor cannot tell whether it is turned on",
+        });
+      }
+    }
+  }
 
   // Per-user application config folders.
-  const appData = ctx.env.APPDATA?.trim()
-    ? normPath(ctx.env.APPDATA, home)
-    : join(home, "AppData", "Roaming");
   const appRoot =
     ctx.platform === "win32"
-      ? appData
+      ? ctx.env.APPDATA?.trim()
+        ? normPath(ctx.env.APPDATA, home)
+        : join(home, "AppData", "Roaming")
       : ctx.platform === "darwin"
         ? join(home, "Library", "Application Support")
         : ctx.env.XDG_CONFIG_HOME?.trim()
           ? normPath(ctx.env.XDG_CONFIG_HOME, home)
           : join(home, ".config");
   const desktop = join(appRoot, "Claude", "claude_desktop_config.json");
-  collect(await read(desktop), { client: "claude-desktop", scope: "app", file: desktop }, home, regs);
+  collect(await read(desktop), { client: "claude-desktop", scope: "app", file: desktop });
   const vscode = join(appRoot, "Code", "User", "mcp.json");
-  collect(await read(vscode), { client: "vscode", scope: "user", file: vscode }, home, regs);
-  const copilotHome = ctx.env.COPILOT_HOME?.trim()
-    ? normPath(ctx.env.COPILOT_HOME, home)
-    : join(home, ".copilot");
+  collect(await read(vscode), { client: "vscode", scope: "user", file: vscode });
+  const copilotHome = ctx.env.COPILOT_HOME?.trim() ? normPath(ctx.env.COPILOT_HOME, home) : join(home, ".copilot");
   const copilot = join(copilotHome, "mcp-config.json");
-  collect(await read(copilot), { client: "copilot", scope: "user", file: copilot }, home, regs);
+  collect(await read(copilot), { client: "copilot", scope: "user", file: copilot });
   const windsurf = join(home, ".codeium", "windsurf", "mcp_config.json");
-  collect(await read(windsurf), { client: "windsurf", scope: "user", file: windsurf }, home, regs);
+  collect(await read(windsurf), { client: "windsurf", scope: "user", file: windsurf });
 
   return { registrations: regs, unreadable, projectsSkipped, checkedFiles };
 }
@@ -517,7 +716,15 @@ export async function discoverRegistrations(ctx: DoctorContext): Promise<Discove
 // Stores
 // ---------------------------------------------------------------------------
 
-/** Read-only probe: `query_only`, never a migration, never a write. */
+/** `DatabaseSync`'s `readOnly` option exists from Node 22.12 (silently ignored before). */
+export function supportsReadOnlyOpen(nodeVersion: string = process.versions.node): boolean {
+  const [major = 0, minor = 0] = nodeVersion.split(".").map(Number);
+  return major > 22 || (major === 22 && minor >= 12);
+}
+
+const READ_ONLY_OPEN = supportsReadOnlyOpen();
+
+/** Read-only probe: a read-only connection plus `query_only`, never a migration, never a write. */
 export function probeStoreOnDisk(dir: string): StoreProbe {
   let provider: "sqlite" | "postgres" = "sqlite";
   let sources: StoreProbe["sources"];
@@ -540,11 +747,19 @@ export function probeStoreOnDisk(dir: string): StoreProbe {
   if (provider === "postgres") return { provider, ...(sources ? { sources } : {}) };
   const dbPath = path.join(dir, "memory.db");
   if (!existsSync(dbPath)) return { provider, missing: true, ...(sources ? { sources } : {}) };
+  // Size is the file plus any write-ahead log not yet folded into it.
   let sizeBytes: number | undefined;
+  let walBytes = 0;
   try {
     sizeBytes = statSync(dbPath).size;
   } catch {
     // Size is informational.
+  }
+  try {
+    walBytes = statSync(dbPath + "-wal").size;
+    if (sizeBytes !== undefined) sizeBytes += walBytes;
+  } catch {
+    // No log.
   }
   let backups = 0;
   try {
@@ -554,7 +769,11 @@ export function probeStoreOnDisk(dir: string): StoreProbe {
   }
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath);
+    // A read-only connection never checkpoints, so a leftover log stays as it
+    // is. Older Node (before 22.12) ignores `readOnly`; there `query_only`
+    // still refuses writes, but closing the last connection may fold a
+    // leftover log into the store file (same data, different bytes).
+    db = READ_ONLY_OPEN ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
     db.exec("PRAGMA query_only = ON");
     const schema = Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     let minWriteSchema: number | undefined;
@@ -571,6 +790,7 @@ export function probeStoreOnDisk(dir: string): StoreProbe {
     return {
       provider,
       schema,
+      ...(!READ_ONLY_OPEN && walBytes > 0 ? { logMayFold: true } : {}),
       ...(minWriteSchema !== undefined ? { minWriteSchema } : {}),
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       backups,
@@ -601,7 +821,7 @@ export interface Finding {
 
 export interface StoreReport extends StoreProbe {
   dir: string;
-  /** Registrations (indexes into `registrations`) that use this store. */
+  /** Running registrations (indexes into `registrations`) that use this store. */
   usedBy: number[];
   /** This command line's own store. */
   cli: boolean;
@@ -610,8 +830,12 @@ export interface StoreReport extends StoreProbe {
 export interface DoctorReport {
   engine: { version: string | null; store_format: number; latest?: string | null };
   stores: StoreReport[];
-  postgres: { url: string; usedBy: number[] }[];
+  /** Postgres stores and relative paths: grouped for pin checks, never opened. */
+  other_stores: { label: string; usedBy: number[] }[];
+  /** Entries doctor counts as running. */
   registrations: Registration[];
+  /** Entries doctor found but cannot tell are running; never counted as a pin. */
+  may_be_inactive: Registration[];
   findings: Finding[];
   unreadable: string[];
   projects_skipped: number;
@@ -636,12 +860,29 @@ function pinLabel(r: Registration): string {
   switch (r.pinKind) {
     case "pinned":
       return r.pin!;
+    case "range":
+      return `${r.pin} (a range or tag, not an exact version)`;
     case "unpinned":
       return "unpinned (whatever npx has cached)";
     case "global-install":
       return "the global install";
     case "local-build":
       return "a local build";
+  }
+}
+
+function storeLabel(s: StoreRef): string {
+  switch (s.kind) {
+    case "sqlite":
+      return s.from === "default"
+        ? `${s.dir} (unless FACTHOUSE_DATA is set for your account)`
+        : s.from === "inherited"
+          ? `${s.dir} (from FACTHOUSE_DATA in your environment)`
+          : s.dir;
+    case "postgres":
+      return `Postgres ${s.url}${s.from === "inherited" ? " (from your environment)" : ""}`;
+    case "relative":
+      return `${s.path} (a relative path: it depends on the folder the client starts the server in)`;
   }
 }
 
@@ -672,16 +913,100 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+const list = (rs: Registration[], withPin = true) =>
+  rs.map((r) => (withPin && r.pin ? `${regLabel(r)} ${r.pin}` : regLabel(r))).join("; ");
+
+/** Pin checks for every group of tools on one store, opened or not. */
+function pinFindings(
+  label: string,
+  users: Registration[],
+  probe: { schema?: number; minWriteSchema?: number } | null,
+  ctx: DoctorContext,
+): Finding[] {
+  const out: Finding[] = [];
+  const pinned = users.filter((r) => r.pinKind === "pinned");
+  const distinct = [...new Set(pinned.map((r) => r.pin!))].sort(compareVersions);
+  const schema = probe?.schema;
+  // A fix names a version that can change the store: the newest pin, raised
+  // to the first release that writes the store's format.
+  const floor = schema !== undefined ? firstReleaseForFormat(schema, ctx.cliVersion) : null;
+  const newest = distinct[distinct.length - 1] ?? null;
+  const target = !floor ? newest : !newest ? floor : compareVersions(newest, floor) >= 0 ? newest : floor;
+  const towards = target ? `to ${target} or later` : "to one exact version";
+  const older =
+    schema === undefined
+      ? []
+      : pinned.filter((r) => {
+          const speaks = formatForVersion(r.pin!, ctx.cliVersion);
+          return speaks !== null && speaks < schema;
+        });
+  const olderSentence = (rs: Registration[], namesOnly: boolean) =>
+    `${namesOnly && rs.length === pinned.length ? "All of them are" : `${list(rs, !namesOnly)} ${rs.length === 1 ? "is" : "are"}`} older than the store (format ${schema}) and may change it with older rules.`;
+
+  if (distinct.length > 1) {
+    out.push({
+      severity: "problem",
+      text:
+        `${label} is used by different versions: ${list(pinned)}.` +
+        (older.length > 0 ? ` ${olderSentence(older, true)}` : ""),
+      fix: `Move every pin on that store together, ${towards}, in one sitting, then restart those tools.`,
+    });
+  } else if (older.length > 0) {
+    out.push({
+      severity: "problem",
+      text: `${olderSentence(older, false).replace("the store", label)}`,
+      fix: `Move ${older.length === 1 ? "its pin" : "those pins"} ${towards}.`,
+    });
+  }
+  if (probe?.minWriteSchema !== undefined) {
+    const blocked = pinned.filter((r) => {
+      const speaks = formatForVersion(r.pin!, ctx.cliVersion);
+      return speaks !== null && speaks < probe.minWriteSchema!;
+    });
+    if (blocked.length > 0) {
+      out.push({
+        severity: "problem",
+        text: `${list(blocked)} can read ${label} but can no longer save to it.`,
+        fix: `Move ${blocked.length === 1 ? "its pin" : "those pins"} ${towards}.`,
+      });
+    }
+  }
+  for (const r of users) {
+    if (r.pinKind === "unpinned") {
+      out.push({
+        severity: "warn",
+        text: `${regLabel(r)} runs Facthouse unpinned on ${label}: it starts whatever version npx has cached, and can upgrade the store without you choosing.`,
+        fix: `Pin it (${NPM_PACKAGE}@<version>) to the same exact version as the other tools on that store.`,
+      });
+    } else if (r.pinKind === "range") {
+      out.push({
+        severity: "warn",
+        text: `${regLabel(r)} asks for ${r.pin} on ${label}, a range or tag rather than an exact version: what it runs can change, and upgrade the store, without you choosing.`,
+        fix: `Pin an exact version (${NPM_PACKAGE}@<x.y.z>), the same as the other tools on that store.`,
+      });
+    }
+    if (r.legacy) {
+      out.push({
+        severity: "problem",
+        text: `${regLabel(r)} still launches the old ${r.legacy}.`,
+        fix: `Replace it with ${NPM_PACKAGE}@<version>.`,
+      });
+    }
+  }
+  return out;
+}
+
 export async function runDoctor(
   ctx: DoctorContext,
   opts: { online?: boolean } = {},
 ): Promise<DoctorReport> {
   const home = normPath(ctx.home, ctx.home);
   const disc = await discoverRegistrations(ctx);
-  const regs = disc.registrations;
+  const regs = disc.registrations.filter((r) => !r.mayBeInactive);
+  const maybe = disc.registrations.filter((r) => r.mayBeInactive);
   const findings: Finding[] = [];
 
-  // Stores: this command line's, every store a registration uses, and the home default.
+  // Stores: this command line's, every store a running registration uses, the home default.
   const storeMap = new Map<string, StoreReport>();
   const addStore = (dir: string, cli = false): StoreReport => {
     const n = normPath(dir, home);
@@ -695,13 +1020,14 @@ export async function runDoctor(
     return s;
   };
   addStore(ctx.cliStore, true);
-  const postgres = new Map<string, { url: string; usedBy: number[] }>();
+  const others = new Map<string, { label: string; usedBy: number[] }>();
   regs.forEach((r, i) => {
     if (r.store.kind === "sqlite") addStore(r.store.dir).usedBy.push(i);
     else {
-      const p = postgres.get(r.store.url) ?? { url: r.store.url, usedBy: [] };
-      p.usedBy.push(i);
-      postgres.set(r.store.url, p);
+      const label = r.store.kind === "postgres" ? `Postgres ${r.store.url}` : r.store.path;
+      const o = others.get(label) ?? { label, usedBy: [] };
+      o.usedBy.push(i);
+      others.set(label, o);
     }
   });
   const homeStore = join(home, DEFAULT_DATA_DIRNAME);
@@ -722,96 +1048,35 @@ export async function runDoctor(
   }
 
   if (regs.length === 0) {
-    findings.push({
-      severity: "info",
-      text: "No tool checked here launches Facthouse.",
-    });
+    findings.push({ severity: "info", text: "No tool checked here launches Facthouse." });
   }
 
   for (const s of stores) {
     const users = s.usedBy.map((i) => regs[i]!);
     const cmd = (verb: string) => storeCommand(verb, s.dir);
+    const probe = s.missing || s.unreadable || s.provider === "postgres" ? null : s;
+    findings.push(...pinFindings(s.dir, users, probe, ctx));
     if (s.missing) {
       if (users.length > 0) {
         findings.push({
           severity: "info",
-          text: `${s.dir} has no store yet; ${users.map(regLabel).join(", ")} will create it when it starts.`,
+          text: `${s.dir} has no store yet; ${list(users, false)} will create it when it starts.`,
         });
       }
       continue;
     }
+    if (s.logMayFold) {
+      findings.push({
+        severity: "info",
+        text: `${s.dir} had a write-ahead log open; on this Node version (before 22.12) reading it may fold that log into the store file. What the store holds is unchanged.`,
+      });
+    }
     if (s.unreadable) {
-      findings.push({
-        severity: "warn",
-        text: `${s.dir}: the store could not be opened to read its format.`,
-      });
-    }
-
-    // Versions on this store. A fix names a version that can change it: the
-    // newest pin, raised to the first release that writes the store's format.
-    const pinned = users.filter((r) => r.pinKind === "pinned");
-    const distinct = [...new Set(pinned.map((r) => r.pin!))].sort(compareVersions);
-    const floor = s.schema !== undefined ? firstReleaseForFormat(s.schema, ctx.cliVersion) : null;
-    const target = (() => {
-      const newest = distinct[distinct.length - 1] ?? null;
-      if (!floor) return newest;
-      if (!newest) return floor;
-      return compareVersions(newest, floor) >= 0 ? newest : floor;
-    })();
-    const towards = target ? `to ${target} or later` : "to one version";
-    if (distinct.length > 1) {
-      findings.push({
-        severity: "problem",
-        text: `${s.dir} is used by different versions: ${pinned
-          .map((r) => `${regLabel(r)} ${r.pin}`)
-          .join("; ")}.`,
-        fix: `Move every pin on that store together, ${towards}, in one sitting, then restart those tools.`,
-      });
-    }
-    for (const r of users) {
-      if (r.pinKind === "unpinned") {
-        findings.push({
-          severity: "warn",
-          text: `${regLabel(r)} runs Facthouse unpinned on ${s.dir}: it starts whatever version npx has cached, and can upgrade the store without you choosing.`,
-          fix: `Pin it (${NPM_PACKAGE}@<version>) to the same version as the other tools on that store.`,
-        });
-      }
-      if (r.legacy) {
-        findings.push({
-          severity: "problem",
-          text: `${regLabel(r)} still launches the old package ${r.legacy}.`,
-          fix: `Replace it with ${NPM_PACKAGE}@<version>.`,
-        });
-      }
-    }
-    if (s.schema !== undefined) {
-      const older = pinned.filter((r) => {
-        const speaks = formatForVersion(r.pin!, ctx.cliVersion);
-        return speaks !== null && speaks < s.schema!;
-      });
-      if (older.length > 0) {
-        findings.push({
-          severity: "problem",
-          text: `${older.map((r) => `${regLabel(r)} ${r.pin}`).join("; ")} ${older.length === 1 ? "is" : "are"} older than ${s.dir} (format ${s.schema}) and may change it with older rules.`,
-          fix: `Move ${older.length === 1 ? "its pin" : "those pins"} ${towards}.`,
-        });
-      }
-    }
-    if (s.minWriteSchema !== undefined) {
-      const blocked = pinned.filter((r) => {
-        const speaks = formatForVersion(r.pin!, ctx.cliVersion);
-        return speaks !== null && speaks < s.minWriteSchema!;
-      });
-      if (blocked.length > 0) {
-        findings.push({
-          severity: "problem",
-          text: `${blocked.map((r) => `${regLabel(r)} ${r.pin}`).join("; ")} can read ${s.dir} but can no longer save to it.`,
-          fix: `Move ${blocked.length === 1 ? "its pin" : "those pins"} ${towards}.`,
-        });
-      }
+      findings.push({ severity: "warn", text: `${s.dir}: the store could not be opened to read its format.` });
     }
 
     // This command line would upgrade the store past the tools on it.
+    const pinned = users.filter((r) => r.pinKind === "pinned");
     if (ctx.cliVersion && s.schema !== undefined && pinned.length > 0) {
       const cliFormat = formatForVersion(ctx.cliVersion, ctx.cliVersion);
       const behind = pinned.filter((r) => {
@@ -821,17 +1086,13 @@ export async function runDoctor(
       if (cliFormat !== null && cliFormat > s.schema && behind.length > 0) {
         findings.push({
           severity: "warn",
-          text: `This command line is ${ctx.cliVersion} (format ${cliFormat}); ${s.dir} is format ${s.schema}. A command that changes this store, such as ${cmd("consolidate")}, would upgrade it past ${behind.map((r) => `${regLabel(r)} ${r.pin}`).join("; ")}.`,
+          text: `This command line is ${ctx.cliVersion} (format ${cliFormat}); ${s.dir} is format ${s.schema}. A command that changes this store, such as ${cmd("consolidate")}, would upgrade it past ${list(behind)}.`,
           fix: `Move those pins to ${ctx.cliVersion} first, or run the command line at their version.`,
         });
       }
     }
-
-    if (users.length === 0 && !s.missing) {
-      findings.push({
-        severity: "info",
-        text: `${s.dir} is not used by any tool checked here.`,
-      });
+    if (users.length === 0) {
+      findings.push({ severity: "info", text: `${s.dir} is not used by any tool checked here.` });
     }
     if (s.schema !== undefined && s.schema > SCHEMA_VERSION) {
       findings.push({
@@ -841,17 +1102,33 @@ export async function runDoctor(
       });
     }
   }
+  for (const o of others.values()) {
+    findings.push(...pinFindings(o.label, o.usedBy.map((i) => regs[i]!), null, ctx));
+  }
 
-  // Claude Code: a project or local entry replaces the all-projects entry of the same name.
-  const userNames = new Set(
-    regs.filter((r) => r.client === "claude-code" && r.scope === "user").map((r) => r.name),
-  );
+  // Claude Code uses one entry per name: local, else project, else all-projects.
+  const byProject = new Map<string, Registration[]>();
   for (const r of regs) {
-    if (r.client === "claude-code" && (r.scope === "local" || r.scope === "project") && userNames.has(r.name)) {
+    if (r.client === "claude-code" && (r.scope === "local" || r.scope === "project") && r.project) {
+      const k = pathKey(r.project, ctx);
+      byProject.set(k, [...(byProject.get(k) ?? []), r]);
+    }
+  }
+  const userEntries = regs.filter((r) => r.client === "claude-code" && r.scope === "user");
+  for (const entries of byProject.values()) {
+    const names = new Set(entries.map((r) => r.name));
+    for (const name of names) {
+      const local = entries.find((r) => r.scope === "local" && r.name === name);
+      const project = entries.find((r) => r.scope === "project" && r.name === name);
+      const user = userEntries.find((r) => r.name === name);
+      const chain = [local, project, user].filter((r): r is Registration => !!r);
+      if (chain.length < 2) continue;
+      const [winner, ...losers] = chain;
+      const scopeWord = (r: Registration) => (r.scope === "user" ? "all-projects" : r.scope);
       findings.push({
         severity: "warn",
-        text: `In ${r.project}, Claude Code's ${r.scope} entry "${r.name}" replaces your all-projects entry there, including its version and store.`,
-        fix: `Remove the ${r.scope} entry unless that project should use a different store.`,
+        text: `In ${winner!.project}, Claude Code uses the ${scopeWord(winner!)} entry "${name}"; it replaces the ${losers.map(scopeWord).join(" and ")} ${losers.length === 1 ? "entry" : "entries"} there, including version and store.`,
+        fix: `Remove the ${scopeWord(winner!)} entry unless that project should use a different store.`,
       });
     }
   }
@@ -876,11 +1153,11 @@ export async function runDoctor(
   }
 
   for (const f of disc.unreadable) {
-    findings.push({ severity: "warn", text: `${f} exists but is not valid JSON; it was not checked.` });
+    findings.push({ severity: "warn", text: `${f} exists but could not be read as JSON; it was not checked.` });
   }
 
   if (regs.length > 0 && !findings.some((f) => f.severity === "problem" || f.severity === "warn")) {
-    findings.unshift({ severity: "ok", text: "Every tool found is on one version per store." });
+    findings.unshift({ severity: "ok", text: "Every tool found is on one exact version per store." });
   }
 
   return {
@@ -890,8 +1167,9 @@ export async function runDoctor(
       ...(latest !== undefined ? { latest } : {}),
     },
     stores,
-    postgres: [...postgres.values()],
+    other_stores: [...others.values()],
     registrations: regs,
+    may_be_inactive: maybe,
     findings,
     unreadable: disc.unreadable,
     projects_skipped: disc.projectsSkipped,
@@ -918,7 +1196,7 @@ export function formatDoctor(report: DoctorReport): string {
   );
   lines.push("");
   lines.push("  Stores");
-  if (report.stores.length === 0 && report.postgres.length === 0) lines.push("    none found");
+  if (report.stores.length === 0 && report.other_stores.length === 0) lines.push("    none found");
   for (const s of report.stores) {
     const bits: string[] = [];
     if (s.missing) bits.push("not created yet");
@@ -934,22 +1212,30 @@ export function formatDoctor(report: DoctorReport): string {
     lines.push(`    ${s.dir}`);
     lines.push(`      ${bits.join(" · ")}`);
   }
-  for (const p of report.postgres) {
-    lines.push(`    Postgres ${p.url}`);
+  for (const o of report.other_stores) {
+    lines.push(`    ${o.label}`);
     lines.push(`      not opened`);
   }
   lines.push("");
   lines.push("  Tools that launch Facthouse");
   if (report.registrations.length === 0) lines.push("    none found");
   for (const r of report.registrations) {
-    const store = r.store.kind === "sqlite" ? r.store.dir : `Postgres ${r.store.url}`;
-    lines.push(`    ${regLabel(r)}: ${pinLabel(r)} → ${store}`);
+    lines.push(`    ${regLabel(r)}: ${pinLabel(r)} → ${storeLabel(r.store)}`);
     lines.push(`      ${r.file} · "${r.name}" · ${r.shape}`);
   }
-  lines.push(`    Not checked: ${report.not_checked}.`);
+  if (report.may_be_inactive.length > 0) {
+    lines.push("");
+    lines.push("  Found, may not be active (not counted above)");
+    for (const r of report.may_be_inactive) {
+      lines.push(`    ${regLabel(r)}: ${pinLabel(r)} → ${storeLabel(r.store)}`);
+      lines.push(`      ${r.file} · "${r.name}" · ${r.mayBeInactive}`);
+    }
+  }
+  lines.push("");
+  lines.push(`  Not checked: ${report.not_checked}.`);
   if (report.projects_skipped > 0) {
     lines.push(
-      `    ${report.projects_skipped} project folder${report.projects_skipped === 1 ? "" : "s"} Claude Code lists were not checked (missing, network paths, or over ${MAX_PROJECTS_CHECKED}).`,
+      `  ${report.projects_skipped} project folder${report.projects_skipped === 1 ? "" : "s"} Claude Code lists ${report.projects_skipped === 1 ? "was" : "were"} not checked (missing, network paths, or over ${MAX_PROJECTS_CHECKED}).`,
     );
   }
   lines.push("");

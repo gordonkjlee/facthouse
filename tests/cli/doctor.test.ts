@@ -17,8 +17,10 @@ import {
   formatForVersion,
   matchEntry,
   probeStoreOnDisk,
+  supportsReadOnlyOpen,
   redactUrl,
   runDoctor,
+  stripJsonc,
   type DoctorContext,
   type StoreProbe,
 } from "../../src/cli/doctor.js";
@@ -151,16 +153,40 @@ describe("matching a server entry", () => {
   });
 
   it("resolves the store: --data, then FACTHOUSE_DATA, then the home default", () => {
-    expect(matchEntry(npx("0.51.0"), HOME)!.store).toEqual({ kind: "sqlite", dir: STORE });
+    expect(matchEntry(npx("0.51.0"), HOME)!.store).toEqual({ kind: "sqlite", dir: STORE, from: "default" });
     expect(
       matchEntry(npx("0.51.0", { FACTHOUSE_DATA: "C:\\dev\\app\\.facthouse" }), HOME)!.store,
-    ).toEqual({ kind: "sqlite", dir: "C:/dev/app/.facthouse" });
+    ).toEqual({ kind: "sqlite", dir: "C:/dev/app/.facthouse", from: "entry" });
     expect(
       matchEntry(
         { command: "npx", args: ["-y", "@facthouse/mcp@0.51.0", "--data", "D:/stores/work"], env: { FACTHOUSE_DATA: "C:/x" } },
         HOME,
       )!.store,
-    ).toEqual({ kind: "sqlite", dir: "D:/stores/work" });
+    ).toEqual({ kind: "sqlite", dir: "D:/stores/work", from: "entry" });
+  });
+
+  it("falls back to the inherited environment, and never probes a relative path", () => {
+    expect(matchEntry(npx("0.51.0"), HOME, { FACTHOUSE_DATA: "E:/shared/store" })!.store).toEqual({
+      kind: "sqlite",
+      dir: "E:/shared/store",
+      from: "inherited",
+    });
+    // The entry's own setting beats the inherited one.
+    expect(
+      matchEntry(npx("0.51.0", { FACTHOUSE_DATA: "C:/own" }), HOME, { FACTHOUSE_DATA: "E:/shared" })!.store,
+    ).toEqual({ kind: "sqlite", dir: "C:/own", from: "entry" });
+    expect(matchEntry(npx("0.51.0", { FACTHOUSE_DATA: ".facthouse" }), HOME)!.store).toEqual({
+      kind: "relative",
+      path: ".facthouse",
+    });
+    expect(
+      matchEntry({ command: "npx", args: ["-y", "@facthouse/mcp@0.51.0", "--data=./store"] }, HOME)!.store,
+    ).toEqual({ kind: "relative", path: "./store" });
+    const pg = matchEntry(npx("0.51.0"), HOME, {
+      FACTHOUSE_STORAGE: "postgres",
+      FACTHOUSE_POSTGRES_URL: "postgres://alex:pw@db.example.com/memory",
+    })!.store;
+    expect(pg).toEqual({ kind: "postgres", url: "postgres://db.example.com/memory", from: "inherited" });
   });
 
   it("redacts Postgres credentials", () => {
@@ -177,6 +203,14 @@ describe("matching a server entry", () => {
     expect(url).not.toContain("alex");
     expect(url).toContain("db.example.com");
     expect(redactUrl("not a url with secret")).toBe("(URL not shown)");
+    expect(redactUrl("postgres://db.example.com:5432/memory?password=hunter2&sslmode=require")).toBe(
+      "postgres://db.example.com:5432/memory",
+    );
+    expect(redactUrl("postgresql://alex@db.example.com/memory?sslpassword=p4ss&sslkey=/home/alex/k.pem")).toBe(
+      "postgresql://db.example.com/memory",
+    );
+    expect(redactUrl("postgres://alex:pw@db.example.com/memory/extra#frag")).toBe("postgres://db.example.com/memory");
+    expect(redactUrl("postgres:///memory?host=/var/run/postgresql&password=x")).toBe("(URL not shown)");
   });
 });
 
@@ -251,29 +285,64 @@ describe("doctor", () => {
     expect(doctorExitCode(report)).toBe(0);
   });
 
-  it("warns when a project or local entry replaces the all-projects entry", async () => {
+  it("names which Claude Code entry wins: local, then project, then all-projects", async () => {
     const report = await runDoctor(
       ctxFor({
         files: {
           [`${HOME}/.claude.json`]: json({
             mcpServers: { facthouse: npx("0.51.0") },
             projects: {
-              "C:\\dev\\app": { mcpServers: {} },
-              "C:\\dev\\site": { mcpServers: { facthouse: npx("0.51.0") } },
+              "C:\\dev\\app": { enabledMcpjsonServers: ["facthouse"] },
+              "C:\\dev\\site": { mcpServers: { facthouse: npx("0.51.0") }, enabledMcpjsonServers: ["facthouse"] },
             },
           }),
           "C:/dev/app/.mcp.json": json({ mcpServers: { facthouse: npx("0.51.0") } }),
+          "C:/dev/site/.mcp.json": json({ mcpServers: { facthouse: npx("0.51.0") } }),
         },
         dirs: ["C:/dev/app", "C:/dev/site"],
         stores: { [STORE]: { provider: "sqlite", schema: 35 } },
       }),
     );
-    const shadows = report.findings.filter((f) => /replaces your all-projects entry/.test(f.text));
-    expect(shadows.map((f) => f.text).sort()).toEqual([
-      expect.stringContaining("In C:/dev/app, Claude Code's project entry"),
-      expect.stringContaining("In C:/dev/site, Claude Code's local entry"),
+    const shadows = report.findings.filter((f) => /Claude Code uses the/.test(f.text)).map((f) => f.text).sort();
+    expect(shadows).toEqual([
+      'In C:/dev/app, Claude Code uses the project entry "facthouse"; it replaces the all-projects entry there, including version and store.',
+      'In C:/dev/site, Claude Code uses the local entry "facthouse"; it replaces the project and all-projects entries there, including version and store.',
     ]);
-    expect(shadows.every((f) => f.severity === "warn")).toBe(true);
+  });
+
+  it("skips a disabled project server and lists an unapproved one as maybe inactive", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({
+            mcpServers: { facthouse: npx("0.51.0") },
+            projects: { "C:/dev/app": { disabledMcpjsonServers: ["facthouse"] }, "C:/dev/site": {} },
+          }),
+          "C:/dev/app/.mcp.json": json({ mcpServers: { facthouse: npx("0.40.0") } }),
+          "C:/dev/site/.mcp.json": json({ mcpServers: { facthouse: npx("0.40.0") } }),
+        },
+        dirs: ["C:/dev/app", "C:/dev/site"],
+        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+      }),
+    );
+    expect(report.registrations.map((r) => `${r.scope}`)).toEqual(["user"]);
+    expect(report.may_be_inactive.map((r) => `${r.scope} ${r.project}`)).toEqual(["project C:/dev/site"]);
+    expect(report.findings.some((f) => /different versions/.test(f.text))).toBe(false);
+    expect(formatDoctor(report)).toContain("Found, may not be active");
+  });
+
+  it("approves project servers from the folder's own local settings too", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        cwd: "C:/dev/app",
+        files: {
+          "C:/dev/app/.claude/settings.local.json": json({ enableAllProjectMcpServers: true }),
+          "C:/dev/app/.mcp.json": json({ mcpServers: { facthouse: npx("0.51.0") } }),
+        },
+        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+      }),
+    );
+    expect(report.registrations.map((r) => r.scope)).toEqual(["project"]);
   });
 
   it("warns on unpinned and fails on an old package name", async () => {
@@ -289,7 +358,7 @@ describe("doctor", () => {
       }),
     );
     expect(report.findings.find((f) => /unpinned/.test(f.text))?.severity).toBe("warn");
-    expect(report.findings.find((f) => /old package @openmem\/mcp/.test(f.text))?.severity).toBe("problem");
+    expect(report.findings.find((f) => /still launches the old @openmem\/mcp/.test(f.text))?.severity).toBe("problem");
   });
 
   it("warns when two stores copy the same client folder", async () => {
@@ -300,6 +369,7 @@ describe("doctor", () => {
           "C:/dev/app/.mcp.json": json({
             mcpServers: { "facthouse-app": npx("0.51.0", { FACTHOUSE_DATA: "C:/dev/app/.facthouse" }) },
           }),
+          "C:/dev/app/.claude/settings.local.json": json({ enabledMcpjsonServers: ["facthouse-app"] }),
         },
         cwd: "C:/dev/app",
         dirs: ["C:/dev/app"],
@@ -330,6 +400,7 @@ describe("doctor", () => {
           "C:/dev/app/.mcp.json": json({
             mcpServers: { "facthouse-app": npx("0.51.0", { FACTHOUSE_DATA: "C:/dev/app/.facthouse" }) },
           }),
+          "C:/dev/app/.claude/settings.local.json": json({ enabledMcpjsonServers: ["facthouse-app"] }),
         },
         cwd: "C:/dev/app",
         dirs: ["C:/dev/app"],
@@ -375,30 +446,69 @@ describe("doctor", () => {
     expect(reads).not.toContain(`${HOME}/.claude.json`);
   });
 
-  it("checks Desktop, VS Code, Copilot, Windsurf and plugins", async () => {
+  it("checks Desktop, VS Code, Copilot, Windsurf and enabled plugins only", async () => {
+    const reads: string[] = [];
+    const plugin = `${HOME}/.claude/plugins/cache/market/facthouse/0.51.0`;
     const report = await runDoctor(
-      ctxFor({
-        files: {
-          [`${HOME}/AppData/Roaming/Claude/claude_desktop_config.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
-          [`${HOME}/AppData/Roaming/Code/User/mcp.json`]: json({ servers: { facthouse: npx("0.51.0") } }),
-          [`${HOME}/.copilot/mcp-config.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
-          [`${HOME}/.codeium/windsurf/mcp_config.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
-          [`${HOME}/.claude/plugins/cache/market/facthouse/0.51.0/.mcp.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
-          [`${HOME}/.cursor/plugins/local/facthouse/mcp.json`]: json({ mcpServers: { facthouse: npx("0.49.0") } }),
+      ctxFor(
+        {
+          files: {
+            [`${HOME}/AppData/Roaming/Claude/claude_desktop_config.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
+            // VS Code accepts comments and trailing commas.
+            [`${HOME}/AppData/Roaming/Code/User/mcp.json`]: `{
+  // Facthouse
+  "servers": { "facthouse": { "command": "npx", "args": ["-y", "@facthouse/mcp@0.51.0",], }, /* end */ },
+}`,
+            [`${HOME}/.copilot/mcp-config.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
+            [`${HOME}/.codeium/windsurf/mcp_config.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
+            [`${HOME}/.claude/plugins/installed_plugins.json`]: json({
+              version: 2,
+              plugins: {
+                "facthouse@market": [{ scope: "user", installPath: plugin, version: "0.51.0" }],
+                "off@market": [{ scope: "user", installPath: `${HOME}/.claude/plugins/cache/market/off/1.0.0` }],
+              },
+            }),
+            [`${HOME}/.claude/settings.json`]: json({ enabledPlugins: { "facthouse@market": true, "off@market": false } }),
+            [`${plugin}/.mcp.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
+            [`${HOME}/.claude/plugins/cache/market/off/1.0.0/.mcp.json`]: json({ mcpServers: { facthouse: npx("0.20.0") } }),
+            // An old cached version and a marketplace copy: never read.
+            [`${HOME}/.claude/plugins/cache/market/facthouse/0.40.0/.mcp.json`]: json({ mcpServers: { facthouse: npx("0.40.0") } }),
+            [`${HOME}/.claude/plugins/marketplaces/market/plugins/facthouse/.mcp.json`]: json({ mcpServers: { facthouse: npx("0.39.0") } }),
+            [`${HOME}/.cursor/plugins/local/facthouse/mcp.json`]: json({ mcpServers: { facthouse: npx("0.49.0") } }),
+          },
+          stores: { [STORE]: { provider: "sqlite", schema: 35 } },
         },
-        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
-      }),
+        reads,
+      ),
     );
     expect(report.registrations.map((r) => `${r.client}/${r.scope}`).sort()).toEqual([
       "claude-code/plugin",
       "claude-desktop/app",
       "copilot/user",
-      "cursor/plugin",
       "vscode/user",
       "windsurf/user",
     ]);
-    // The Cursor plugin pins older: a problem on the shared store.
-    expect(doctorExitCode(report)).toBe(1);
+    expect(reads.some((p) => p.includes("/0.40.0/") || p.includes("/marketplaces/") || p.includes("/off/"))).toBe(false);
+    // The Cursor plugin is listed, never counted: no mixed-pin problem from it.
+    expect(report.may_be_inactive.map((r) => `${r.client}/${r.scope} ${r.pin}`)).toEqual(["cursor/plugin 0.49.0"]);
+    expect(doctorExitCode(report)).toBe(0);
+  });
+
+  it("lists a Claude Code plugin the profile does not mention as maybe inactive", async () => {
+    const plugin = `${HOME}/.claude/plugins/cache/market/facthouse/0.51.0`;
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude/plugins/installed_plugins.json`]: json({
+            plugins: { "facthouse@market": { installPath: plugin, version: "0.51.0" } },
+          }),
+          [`${plugin}/.claude-plugin/plugin.json`]: json({ name: "facthouse", mcpServers: { facthouse: npx("0.51.0") } }),
+        },
+        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+      }),
+    );
+    expect(report.registrations).toEqual([]);
+    expect(report.may_be_inactive.map((r) => r.file)).toEqual([`${plugin}/.claude-plugin/plugin.json`]);
   });
 
   it("counts a file once when the current folder is the home folder", async () => {
@@ -451,7 +561,7 @@ describe("doctor", () => {
       for (const secret of ["oauth-SECRET-1", "sk-SECRET-2", "tok-SECRET-3", "alex@example.com", "Robin", "some-server", "Unexpected", "JSON at position"]) {
         expect(out).not.toContain(secret);
       }
-      expect(report.findings.some((f) => f.text === `${HOME}/.cursor/mcp.json exists but is not valid JSON; it was not checked.`)).toBe(true);
+      expect(report.findings.some((f) => f.text === `${HOME}/.cursor/mcp.json exists but could not be read as JSON; it was not checked.`)).toBe(true);
     });
 
     it("retries a file that did not parse once, then accepts a good second read", async () => {
@@ -538,6 +648,107 @@ describe("doctor", () => {
   });
 });
 
+describe("review follow-ups", () => {
+  it("orders versions totally: pre-releases, numeric identifiers, and non-versions", () => {
+    const shuffled = ["0.51.0", "next", "0.51.0-rc.10", "0.10.0", "0.51.0-rc.2", "^0.51.0", "0.9.0", "0.51.0-beta"];
+    const sorted = [...shuffled].sort(compareVersions);
+    expect(sorted).toEqual(["^0.51.0", "next", "0.9.0", "0.10.0", "0.51.0-beta", "0.51.0-rc.2", "0.51.0-rc.10", "0.51.0"]);
+    expect([...shuffled].reverse().sort(compareVersions)).toEqual(sorted);
+  });
+
+  it("reads --package= and -p, and names ranges and tags as ranges", () => {
+    expect(matchEntry({ command: "npx", args: ["--package=@facthouse/mcp@0.51.0", "mcp-server-facthouse"] }, HOME)).toMatchObject({
+      pinKind: "pinned",
+      pin: "0.51.0",
+    });
+    expect(matchEntry({ command: "npx", args: ["-y", "-p", "@facthouse/mcp@0.50.0", "mcp-server-facthouse"] }, HOME)).toMatchObject({
+      pinKind: "pinned",
+      pin: "0.50.0",
+    });
+    for (const spec of ["^0.51.0", "~0.51", "0.51", "next", ">=0.50.0"]) {
+      expect(matchEntry({ command: "npx", args: ["-y", `@facthouse/mcp@${spec}`] }, HOME)).toMatchObject({ pinKind: "range", pin: spec });
+    }
+    expect(matchEntry({ command: "mcp-server-openmemory.cmd" }, HOME)).toMatchObject({
+      pinKind: "global-install",
+      legacy: "mcp-server-openmemory",
+    });
+    expect(matchEntry({ command: "node", args: ["C:/dev/openmemory/dist/index.js"] }, HOME)!.pinKind).toBe("local-build");
+  });
+
+  it("warns on a range and never counts it as a distinct version", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
+          [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: { command: "npx", args: ["-y", "@facthouse/mcp@^0.51.0"] } } }),
+        },
+        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+      }),
+    );
+    expect(report.findings.find((f) => /a range or tag rather than an exact version/.test(f.text))?.severity).toBe("warn");
+    expect(report.findings.some((f) => /different versions/.test(f.text))).toBe(false);
+  });
+
+  it("runs pin checks on a store not created yet and on Postgres", async () => {
+    const pgEnv = { FACTHOUSE_STORAGE: "postgres", FACTHOUSE_POSTGRES_URL: "postgres://alex:pw@db.example.com/memory" };
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({
+            mcpServers: { facthouse: npx("0.51.0"), pg: npx("0.51.0", pgEnv) },
+          }),
+          [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: npx("0.50.0"), pg: npx("0.49.0", pgEnv) } }),
+        },
+      }),
+    );
+    const mixed = report.findings.filter((f) => /different versions/.test(f.text)).map((f) => f.text.split(" is used by")[0]);
+    expect(mixed.sort()).toEqual([STORE, "Postgres postgres://db.example.com/memory"]);
+    expect(JSON.stringify(report)).not.toContain("pw@");
+  });
+
+  it("says a default store depends on the account's environment", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: { [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }) },
+        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+      }),
+    );
+    expect(formatDoctor(report)).toContain(`→ ${STORE} (unless FACTHOUSE_DATA is set for your account)`);
+  });
+
+  it("does not repeat the same pins in a mixed-version and an older-than-store finding", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.49.2") } }),
+          [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: npx("0.49.0") } }),
+        },
+        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+      }),
+    );
+    const problems = report.findings.filter((f) => f.severity === "problem");
+    expect(problems).toHaveLength(1);
+    expect(problems[0]!.text).toBe(
+      `${STORE} is used by different versions: Claude Code (all projects) 0.49.2; Cursor (all projects) 0.49.0. All of them are older than the store (format 35) and may change it with older rules.`,
+    );
+  });
+
+  it("strips comments and trailing commas outside strings only", () => {
+    const text = `{
+  // a comment with "quotes"
+  "url": "http://x.test/a//b", /* block, ] */
+  "list": [1, 2,],
+  "s": "keep // this and /* this */ and ,]",
+}`;
+    expect(JSON.parse(stripJsonc(text))).toEqual({
+      url: "http://x.test/a//b",
+      list: [1, 2],
+      s: "keep // this and /* this */ and ,]",
+    });
+    expect(JSON.parse(stripJsonc('{"a": "esc \\" // c", "b": 1}'))).toEqual({ a: 'esc " // c', b: 1 });
+  });
+});
+
 describe("probing a store on disk", () => {
   let dir: string | undefined;
   afterEach(() => {
@@ -577,6 +788,51 @@ describe("probing a store on disk", () => {
     expect(probe).toMatchObject({ schema: 37, minWriteSchema: 36, backups: 1 });
     expect(probe.sources).toEqual([{ kind: "claude-code", home: "C:/Users/alex/.claude" }]);
     expect(probe.sizeBytes).toBeGreaterThan(0);
+  });
+
+  it("leaves a leftover write-ahead log and the store file untouched", async () => {
+    const { copyFileSync, readFileSync, statSync, existsSync, utimesSync } = await import("node:fs");
+    const live = mkdtempSync(path.join(tmpdir(), "fh-doctor-live-"));
+    dir = mkdtempSync(path.join(tmpdir(), "fh-doctor-"));
+    try {
+      // A writer with checkpoints off: its changes sit in the log only.
+      const w = new DatabaseSync(path.join(live, "memory.db"));
+      w.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+      w.exec("CREATE TABLE facts (id TEXT); INSERT INTO facts VALUES ('a'); PRAGMA user_version = 20;");
+      // Copy the files while the writer is open: a store left with a log.
+      for (const suffix of ["", "-wal", "-shm"]) {
+        copyFileSync(path.join(live, "memory.db" + suffix), path.join(dir, "memory.db" + suffix));
+      }
+      w.close();
+    } finally {
+      rmSync(live, { recursive: true, force: true });
+    }
+    const db = path.join(dir, "memory.db");
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(db, past, past);
+    const before = { bytes: readFileSync(db), mtime: statSync(db).mtimeMs, wal: readFileSync(db + "-wal") };
+    expect(before.wal.length).toBeGreaterThan(0);
+
+    const probe = probeStoreOnDisk(dir);
+    // The format lives in the log; a reader sees it.
+    expect(probe.schema).toBe(20);
+    expect(probe.sizeBytes).toBe(before.bytes.length + before.wal.length);
+    if (supportsReadOnlyOpen()) {
+      expect(readFileSync(db).equals(before.bytes)).toBe(true);
+      expect(statSync(db).mtimeMs).toBe(before.mtime);
+      expect(existsSync(db + "-wal")).toBe(true);
+      expect(readFileSync(db + "-wal").equals(before.wal)).toBe(true);
+      expect(probe.logMayFold).toBeUndefined();
+    } else {
+      expect(probe.logMayFold).toBe(true);
+    }
+  });
+
+  it("knows which Node versions open read-only", () => {
+    expect(supportsReadOnlyOpen("22.5.0")).toBe(false);
+    expect(supportsReadOnlyOpen("22.11.9")).toBe(false);
+    expect(supportsReadOnlyOpen("22.12.0")).toBe(true);
+    expect(supportsReadOnlyOpen("24.0.0")).toBe(true);
   });
 
   it("does not create a store that is not there", async () => {

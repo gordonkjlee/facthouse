@@ -65,7 +65,7 @@ import {
   formatConsolidate,
   getStats,
 } from "./query.js";
-import { packageVersion } from "./package-version.js";
+import { packageVersion } from "../package-version.js";
 import { runInspect } from "./inspect.js";
 import { prunableEvents, pruneEvents, vacuum } from "../db/prune.js";
 import { applySqliteDiskBudget, getBoundDiskBudget } from "../db/disk-budget.js";
@@ -874,7 +874,8 @@ async function runDoctorCmd() {
   });
   const report = await runDoctor(ctx, { online: Boolean(values.online) });
   console.log(values.json ? JSON.stringify(report, null, 2) : formatDoctor(report));
-  process.exit(doctorExitCode(report));
+  // exitCode, not exit(): let stdout drain (a large --json report piped to a file).
+  process.exitCode = doctorExitCode(report);
 }
 
 async function runInspectCmd() {

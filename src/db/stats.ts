@@ -7,7 +7,7 @@
 
 import { countCopySkips } from "./copy-skips.js";
 import { getSchemaVersion } from "./schema.js";
-import { packageVersion } from "../cli/package-version.js";
+import { packageVersion } from "../package-version.js";
 import { composeBriefing, DEFAULT_BRIEFING_TOKENS, estimateTokens } from "../tools/briefing.js";
 import { checkCounts } from "./fact-checks.js";
 import { openConflictCount } from "./open-conflicts.js";

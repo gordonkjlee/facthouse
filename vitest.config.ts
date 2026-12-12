@@ -7,6 +7,9 @@ export default defineConfig({
     // (process scripts, staged CI files). They are not the product; a stray
     // *.spec.ts there must not join the suite.
     exclude: [...configDefaults.exclude, ".claude/**", ".grok/**"],
+    // No test resolves the developer's real store: FACTHOUSE_DATA points at a
+    // folder that does not exist unless a test chooses one.
+    setupFiles: ["tests/helpers/store-guard.ts"],
     // GitHub Windows runners sometimes run the whole suite 3-6x slower than
     // usual (one run: cli-entry 251s against a typical 87s, init 131s against
     // 22s). Spawn-heavy tests that take ~3s on a quiet runner then crossed a

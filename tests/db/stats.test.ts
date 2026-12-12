@@ -68,7 +68,7 @@ describe("getStats", () => {
 
   it("reports the engine version and the store format", async () => {
     const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
-    const { packageVersion } = await import("../../src/cli/package-version.js");
+    const { packageVersion } = await import("../../src/package-version.js");
     const s = await getStats(db);
     expect(s.engine).toEqual({ version: packageVersion(), store_schema: SCHEMA_VERSION });
     expect(s.engine!.version).toMatch(/^\d+\.\d+\.\d+/);

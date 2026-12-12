@@ -161,7 +161,7 @@ describe.skipIf(!runnable)("cli entry — version and doctor", () => {
   it("exits 0 with nothing found in an empty home", () => {
     const home = path.join(root, "empty-home");
     mkdirSync(home, { recursive: true });
-    const r = run(["doctor"], fakeHomeEnv(home), home);
+    const r = run(["doctor", "--data", path.join(home, "no-store")], fakeHomeEnv(home), home);
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("Facthouse doctor");
     expect(r.stdout).toContain("No tool checked here launches Facthouse.");
@@ -666,9 +666,12 @@ describe.skipIf(!runnable)("cli entry — search and stats", () => {
     mkdirSync(fakeHome, { recursive: true });
     await seed(store);
 
+    // The suite guard's FACTHOUSE_DATA is cleared so the walk-up is what
+    // resolves: it stops at the seeded store, two folders up, long before any
+    // real home.
     const r = run(
       ["inspect", "--graph"],
-      { HOME: fakeHome, USERPROFILE: fakeHome },
+      { HOME: fakeHome, USERPROFILE: fakeHome, FACTHOUSE_DATA: "" },
       nested,
     );
     expect(r.status).toBe(0);
