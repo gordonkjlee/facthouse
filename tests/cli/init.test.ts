@@ -5,6 +5,8 @@ import path from "node:path";
 
 
 const {
+  claudeMcpAddCommand,
+  claudeMcpAddLines,
   initDataDir,
   mcpConfigSnippet,
   mcpServerName,
@@ -243,6 +245,52 @@ describe("mcpConfigSnippet", () => {
     expect(parsed.mcpServers.facthouse.env.FACTHOUSE_DATA).toBe(
       "C:/Users/someone/AppData/Local/facthouse",
     );
+  });
+
+  describe("claude mcp add (user level, printed only)", () => {
+    const spec = "@facthouse/mcp@1.2.3";
+
+    it("registers the home store at user scope with a quoted package", () => {
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", "posix")).toBe(
+        'claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@1.2.3"',
+      );
+    });
+
+    it("names another store with --env after the name (it takes several values), forward slashes", () => {
+      expect(
+        claudeMcpAddCommand(spec, "C:\\Users\\alex\\.facthouse-work", "facthouse-work", "powershell"),
+      ).toBe(
+        'claude mcp add --scope user facthouse-work --env FACTHOUSE_DATA=C:/Users/alex/.facthouse-work -- cmd /c npx -y "@facthouse/mcp@1.2.3"',
+      );
+    });
+
+    it("Git Bash gets cmd //c so /c is not rewritten into a path", () => {
+      const line = claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash");
+      expect(line).toContain(" -- cmd //c npx -y ");
+      expect(line).not.toContain(" cmd /c ");
+    });
+
+    it("quotes a path with a space or a dollar so both shells read it literally", () => {
+      expect(claudeMcpAddCommand(spec, "/home/alex/my store", "facthouse-my-store", "posix")).toContain(
+        "facthouse-my-store --env 'FACTHOUSE_DATA=/home/alex/my store' --",
+      );
+      expect(claudeMcpAddCommand(spec, "/home/alex/$store", "facthouse-store", "posix")).toContain(
+        "--env 'FACTHOUSE_DATA=/home/alex/$store' --",
+      );
+      expect(claudeMcpAddCommand(spec, "/home/alex/al's store", "facthouse-al-s-store", "posix")).toContain(
+        `--env "FACTHOUSE_DATA=/home/alex/al's store" --`,
+      );
+    });
+
+    it("prints one line off Windows and labelled Git Bash + PowerShell lines on Windows", () => {
+      expect(claudeMcpAddLines(spec, undefined, "facthouse", "linux")).toEqual([
+        'claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@1.2.3"',
+      ]);
+      const win = claudeMcpAddLines(spec, undefined, "facthouse", "win32");
+      expect(win).toHaveLength(2);
+      expect(win[0]).toMatch(/^Git Bash: +claude mcp add .* -- cmd \/\/c npx /);
+      expect(win[1]).toMatch(/^PowerShell: +claude mcp add .* -- cmd \/c npx /);
+    });
   });
 
   it("leaves a POSIX path with a backslash in the name unchanged", () => {

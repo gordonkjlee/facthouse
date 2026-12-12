@@ -90,6 +90,65 @@ export function mcpConfigSnippet(
 }
 
 /**
+ * Quote one argument so bash and PowerShell both read it literally. Single
+ * quotes are literal in both (no `$` or backtick expansion); a value that
+ * itself holds a single quote falls back to double quotes.
+ */
+function shellQuoteBoth(value: string): string {
+  if (!/[\s"'`$&|;()<>]/.test(value)) return value;
+  return value.includes("'") ? `"${value}"` : `'${value}'`;
+}
+
+/** Which shell a printed `claude mcp add` line is for. */
+export type McpAddShell = "posix" | "gitbash" | "powershell";
+
+/**
+ * The client's own first-party writer for a user-level registration:
+ * `claude mcp add --scope user <name> [--env FACTHOUSE_DATA=…] -- npx -y "<spec>"`.
+ * The name comes before `--env` (the client's own example order): `--env`
+ * takes several values, so a name after it would be read as one.
+ * Printed by init, never run (Facthouse does not edit another tool's config).
+ *
+ * - The package is quoted: PowerShell reads a bare `@facthouse` as a splat.
+ * - Native Windows starts npx through `cmd /c`; Git Bash rewrites a bare `/c`
+ *   into a drive path, so its line is `cmd //c`.
+ * - `--env` only for a store other than the home default (same rule as the
+ *   JSON snippet), with forward slashes; quoted when the path has a space.
+ */
+export function claudeMcpAddCommand(
+  spec: string,
+  dataDir: string | undefined,
+  name: string,
+  shell: McpAddShell,
+): string {
+  const launcher =
+    shell === "gitbash" ? "cmd //c npx" : shell === "powershell" ? "cmd /c npx" : "npx";
+  let env = "";
+  if (dataDir) {
+    const pair = `${envName("DATA")}=${mcpSnippetEnvPath(dataDir)}`;
+    env = ` --env ${shellQuoteBoth(pair)}`;
+  }
+  return `claude mcp add --scope user ${name}${env} -- ${launcher} -y "${spec}"`;
+}
+
+/**
+ * The command lines init prints: one line off Windows; on Windows the
+ * Git Bash and PowerShell lines, labelled (the only difference is `//c`).
+ */
+export function claudeMcpAddLines(
+  spec: string,
+  dataDir: string | undefined,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (platform !== "win32") return [claudeMcpAddCommand(spec, dataDir, name, "posix")];
+  return [
+    `Git Bash:     ${claudeMcpAddCommand(spec, dataDir, name, "gitbash")}`,
+    `PowerShell:   ${claudeMcpAddCommand(spec, dataDir, name, "powershell")}`,
+  ];
+}
+
+/**
  * PreCompact command. Always `--data`: hooks do not see mcp.json env.
  * `pathFreeCli` quotes the package; `cliDataArg` uses forward slashes
  * and quotes spaces. JSON.stringify then escapes the command for the document.

@@ -329,6 +329,28 @@ describe.skipIf(!runnable)("cli entry — init output", () => {
     expect(r.stdout).not.toMatch(/Paste this into the client/);
   });
 
+  it("leads the done card with a user-level claude mcp add for this store", () => {
+    const dir = path.join(root, "user-scope");
+    const r = run(["init", dir, "--yes"], { CLAUDE_CONFIG_DIR: "" });
+    expect(r.status).toBe(0);
+    const addAt = r.stdout.indexOf("claude mcp add --scope user facthouse-user-scope --env FACTHOUSE_DATA=");
+    const pasteAt = r.stdout.indexOf(INIT_PROMPTS.mcpPaste);
+    expect(addAt).toBeGreaterThanOrEqual(0);
+    expect(pasteAt).toBeGreaterThan(addAt);
+    expect(r.stdout).toMatch(/user-scope -- (cmd \/\/c npx|cmd \/c npx|npx) -y "@facthouse\/mcp/);
+    expect(r.stdout).not.toMatch(/CLAUDE_CONFIG_DIR\); register each profile/);
+  });
+
+  it("names the Claude Code profile when CLAUDE_CONFIG_DIR is set", () => {
+    const dir = path.join(root, "user-scope-profile");
+    const profile = path.join(root, "claude-work");
+    const r = run(["init", dir, "--yes"], { CLAUDE_CONFIG_DIR: profile });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain(
+      `Claude Code profile at ${profile} (CLAUDE_CONFIG_DIR); register each profile separately.`,
+    );
+  });
+
   it("prints the MCP snippet before the initialised report, and a PreCompact hook after", () => {
     const dir = path.join(root, "paste-early");
     const r = run(["init", dir, "--yes"]);

@@ -142,11 +142,31 @@ describe("init knobs — one definition", () => {
   it("done-card CTA names the three MCP config files and does not replace", () => {
     expect(INIT_PROMPTS.mcpPaste).toMatch(/\.mcp\.json/);
     expect(INIT_PROMPTS.mcpPaste).toMatch(/\.cursor\/mcp\.json/);
+    // Global Cursor file first; the project file is the narrower choice.
+    expect(INIT_PROMPTS.mcpPaste.indexOf("~/.cursor/mcp.json")).toBeGreaterThanOrEqual(0);
+    expect(INIT_PROMPTS.mcpPaste.indexOf("~/.cursor/mcp.json")).toBeLessThan(
+      INIT_PROMPTS.mcpPaste.indexOf("or .cursor/mcp.json (only this project)"),
+    );
+    expect(INIT_PROMPTS.mcpPaste).toMatch(/only this project: \.mcp\.json/);
     expect(INIT_PROMPTS.mcpPaste).toMatch(/claude_desktop_config\.json/);
     expect(INIT_PROMPTS.mcpPaste).toMatch(/not the data directory/);
-    expect(INIT_PROMPTS.mcpPaste).toMatch(/Keep any other servers/);
+    expect(INIT_PROMPTS.mcpPaste).toMatch(/keep any other servers/);
     expect(INIT_PROMPTS.mcpPaste).not.toMatch(/facthouse-store/);
     expect(INIT_PROMPTS.mcpPaste).not.toContain(INIT_PROMPTS.mcpVsCli);
+  });
+
+  it("done card leads with one user-level registration for all projects", () => {
+    const lines = ['claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@1.2.3"'];
+    const card = INIT_PROMPTS.mcpUserScope(lines);
+    expect(card).toMatch(/once for all your projects/);
+    expect(card).toMatch(/only for a store that belongs to that project/);
+    expect(card).toContain(`  ${lines[0]}`);
+    expect(card).toMatch(/same name replaces this one, version included/);
+    expect(card).not.toMatch(/CLAUDE_CONFIG_DIR/);
+    const profiled = INIT_PROMPTS.mcpUserScope(lines, "C:/Users/alex/.claude-work");
+    expect(profiled).toContain(
+      "Claude Code profile at C:/Users/alex/.claude-work (CLAUDE_CONFIG_DIR); register each profile separately.",
+    );
   });
 
   it("kind prompt names every shipped kind and no later adapter", () => {
@@ -218,6 +238,7 @@ describe("init knobs — one definition", () => {
         "mcpPaste",
         "mcpPasteNoCli",
         "mcpRestart",
+        "mcpUserScope",
         "mcpVsCli",
         "quickStartNext",
         "mixCopyRecord",

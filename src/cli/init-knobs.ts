@@ -762,13 +762,27 @@ export const INIT_PROMPTS = {
     "quote the package so PowerShell does not splat. " +
     "-p and -- stop an older global binary winning. " +
     `npx -y @facthouse/mcp with no -p / ${CLI_NAME} is the server; do not run it as a shell command for init, settings, or stats.`,
-  /** Printed as soon as the store exists, before historic copy/extract. */
+  /**
+   * Printed as soon as the store exists, before historic copy/extract: the
+   * user-level registration first (one store for all projects). `lines` are
+   * `claudeMcpAddLines` (printed, never run). `profileDir` is a set
+   * `CLAUDE_CONFIG_DIR`: the command registers in that profile only.
+   */
+  mcpUserScope: (lines: readonly string[], profileDir?: string) =>
+    "Add this server now, once for all your projects. Copy and extract may still run. " +
+    "Use a project file only for a store that belongs to that project.\n" +
+    "Claude Code — run in a terminal:\n" +
+    lines.map((l) => `  ${l}`).join("\n") +
+    "\nA project or local entry with the same name replaces this one, version included." +
+    (profileDir
+      ? `\nThis registers it in the Claude Code profile at ${profileDir} (CLAUDE_CONFIG_DIR); register each profile separately.`
+      : ""),
+  /** The JSON clients, after the Claude Code command. Keeps the project-file route. */
   mcpPaste:
-    "Add this server to the client's MCP config now. Copy and extract may still run.\n" +
-    "  Claude Code     .mcp.json in the project directory (not the data directory)\n" +
-    "  Cursor          .cursor/mcp.json\n" +
+    "Other clients — add this to the config file and keep any other servers already in it:\n" +
+    "  Cursor          ~/.cursor/mcp.json (all projects), or .cursor/mcp.json (only this project)\n" +
     "  Claude Desktop  claude_desktop_config.json\n" +
-    "Keep any other servers already in that file.",
+    "  Claude Code, only this project: .mcp.json in the project directory (not the data directory)",
   /** Quick Start: MCP paste is not a shell install. */
   mcpPasteNoCli:
     `The MCP paste starts the server. It does not put ${CLI_NAME} on PATH. ` +
@@ -783,7 +797,7 @@ export const INIT_PROMPTS = {
   quickStartNext:
     "Press Enter to accept each default (copy = Claude Code, Cursor or Grok Build session logs on disk; type record if the assistant should save facts). " +
     "If you picked copy, init asks whether to copy existing logs, then whether to extract and integrate. " +
-    "Init prints an MCP snippet as soon as the store is written — add it to the client's MCP config while copy/extract run. Restart the client when init finishes.",
+    "As soon as the store is written, init prints a command that adds the server to Claude Code once for all your projects, and an MCP snippet for other clients — add it to the client's MCP config while copy/extract run. Restart the client when init finishes.",
   /** MCP env does not apply to CLI or hooks. Do not write $FACTHOUSE_DATA (hang-safety). */
   mcpEnvNotCli:
     "FACTHOUSE_DATA on an MCP snippet applies only to that server process. " +

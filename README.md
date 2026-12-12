@@ -25,7 +25,7 @@ If npm install -g fails because a command named mcp already exists, remove that 
 
 `facthouse init --web` is the same setup as a browser form — it prints a 127.0.0.1 URL and does not open a browser.
 
-Press Enter to accept each default (copy = Claude Code, Cursor or Grok Build session logs on disk; type record if the assistant should save facts). If you picked copy, init asks whether to copy existing logs, then whether to extract and integrate. Init prints an MCP snippet as soon as the store is written — add it to the client's MCP config while copy/extract run. Restart the client when init finishes.
+Press Enter to accept each default (copy = Claude Code, Cursor or Grok Build session logs on disk; type record if the assistant should save facts). If you picked copy, init asks whether to copy existing logs, then whether to extract and integrate. As soon as the store is written, init prints a command that adds the server to Claude Code once for all your projects, and an MCP snippet for other clients — add it to the client's MCP config while copy/extract run. Restart the client when init finishes.
 
 In the client, state something durable in ordinary conversation — there is no remember command.
 
@@ -66,9 +66,23 @@ facthouse consolidate --all --data ~/.facthouse
 
 **More than one Claude profile?** If you keep separate Claude homes (for example one for work and one for personal), give each its own store. Run init once per profile: type a different data directory each time, and type that profile's folder when init asks where the logs live. (Init's default for that question is `CLAUDE_CONFIG_DIR` when it is set, so setting it first also works.)
 
-**3. Add the server to your client.** As soon as the store is written, init prints an MCP snippet and where it goes (Claude Code: `.mcp.json` in the project folder; Cursor: `.cursor/mcp.json`; Claude Desktop: `claude_desktop_config.json`). Paste it in and keep any other servers already in that file. Restart the client. Optional rules, tool permissions and the copy kinds per client: [Integration](#integration).
+**3. Add the server to your client, once for all your projects.** As soon as the store is written, init prints what to add. Your knowledge is not about one repository, so register the server where every project sees it:
 
-**4. Check it worked.** In Claude Code, type `/mcp`. The server is named `facthouse` for the default store and `facthouse-<folder name>` for another one; Claude Code may first ask you to approve a server from a project `.mcp.json`, and it stays pending until you do. Once approved it should show as connected. From the terminal:
+- **Claude Code:** init prints a `claude mcp add --scope user …` command. Run it in a terminal (init prints it; it does not run it). On Windows it prints a Git Bash line and a PowerShell line; use the one for your terminal. For the default store it looks like this:
+
+  <!-- x-release-please-start-version -->
+  ```bash
+  claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@0.51.0"
+  ```
+  <!-- x-release-please-end -->
+
+  A project `.mcp.json` or a local entry with the same name replaces this one, version included, so remove an old project entry when you move to the user-level one. If you set `CLAUDE_CONFIG_DIR`, the command registers in that profile; register each profile separately.
+- **Cursor:** paste the snippet into `~/.cursor/mcp.json` (all projects), or `.cursor/mcp.json` in a project for that project only.
+- **Claude Desktop:** paste the snippet into `claude_desktop_config.json`.
+
+Keep any other servers already in a file you paste into. Use a project file only for a store that belongs to that project. Restart the client. Optional rules, tool permissions and the copy kinds per client: [Integration](#integration).
+
+**4. Check it worked.** In Claude Code, type `/mcp`. The server is named `facthouse` for the default store and `facthouse-<folder name>` for another one; a server added with `claude mcp add --scope user` needs no approval; one from a project `.mcp.json` waits for you to approve it. Once approved it should show as connected. From the terminal:
 
 ```bash
 facthouse stats --data ~/.facthouse
@@ -80,7 +94,7 @@ facthouse inspect --data ~/.facthouse
 
 **5. Git Bash notes (Windows).** Ctrl+C stops the running command; it does not copy text. If text you paste starts showing `^[[200~` after leaving an interactive program, run `reset` and paste again.
 
-**6. Undo.** Remove the facthouse entry from the client's MCP config, and any optional PreCompact hook, rules or tool permissions you added from [Integration](#integration) or [Hooks](#hooks); restart the client. Deleting the store folder removes everything Facthouse saved, permanently:
+**6. Undo.** Remove the facthouse entry from the client's MCP config (for the user-level Claude Code entry: `claude mcp remove --scope user facthouse`), and any optional PreCompact hook, rules or tool permissions you added from [Integration](#integration) or [Hooks](#hooks); restart the client. Deleting the store folder removes everything Facthouse saved, permanently:
 
 ```bash
 rm -rf ~/.facthouse
@@ -158,7 +172,7 @@ Compact (recommended): `facthouse notify compaction` — we do not install the h
 
 ## MCP
 
-Works with any MCP-compatible tool. Default store: `~/.facthouse`. A different path is `"env": { "FACTHOUSE_DATA": "/absolute/path" }` on the MCP snippet. JSON accepts forward slashes on Windows.
+Works with any MCP-compatible tool. Register it once for all your projects where the client allows it (Claude Code: `claude mcp add --scope user`; Cursor: `~/.cursor/mcp.json`). Default store: `~/.facthouse`. A different path is `"env": { "FACTHOUSE_DATA": "/absolute/path" }` on the MCP snippet. JSON accepts forward slashes on Windows.
 
 Cursor consumes tools but not resources until a later adapter exists — `search_knowledge` and `get_entity` still work there; call `get_session_context` at session start.
 
@@ -372,9 +386,11 @@ facthouse inspect --entity Helios --limit 20 --output ~/inspect.html
 
 ### Another store
 
-The store is this directory. Clients share it by using the same path. A second store is a second directory, not a second install. The default MCP server name is `facthouse`. Splitting is not a filter on which client wrote the row. Work and personal is one reason to split, not a required setup.
+The store is this directory. Clients share it by using the same path. A second store is a second directory, not a second install. The default MCP server name is `facthouse`. Splitting is not a filter on which client wrote the row.
 
-A non-default data directory prints a distinct MCP server name so two stores can share one `mcp.json`. Init against each extra directory prints that snippet. Example:
+One store for all your projects is the default. Make a second store only when knowledge must not mix — for example work for a client kept apart from personal — not to keep projects tidy: every fact already records the conversation it came from.
+
+A non-default data directory prints a distinct MCP server name, so two stores can both be registered: init against each extra directory prints its own `claude mcp add` command (with `--env FACTHOUSE_DATA=…` after the name) and its own snippet. Example for a JSON config:
 
 <!-- x-release-please-start-version -->
 ```json
