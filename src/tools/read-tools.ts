@@ -361,6 +361,9 @@ export function registerReadTools(
       `budget (max_tokens; 0 means it is off), and how many facts it shows ` +
       `(facts_shown) of the current facts stored (facts_total). The rest are ` +
       `reached by search.\n\n` +
+      `\`engine\` is this server's Facthouse version and the store's format ` +
+      `number; \`min_write_schema\`, when present, is the oldest format allowed ` +
+      `to change the store.\n\n` +
       `\`intelligence\` is billed consolidation spend (calls, tokens, elapsed), ` +
       `broken down by stage and provider for the last 24 hours, all time, and ` +
       `the last few runs. Embeddings are not this number — they are a separate ` +
