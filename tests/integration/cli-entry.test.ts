@@ -592,7 +592,8 @@ describe.skipIf(!runnable)("cli entry — subprocess recursion guard", () => {
 describe.skipIf(!runnable)("cli entry — search and stats", () => {
   /** Seed synthetic facts into an initialised data dir. */
   async function seed(dir: string) {
-    run(["init", dir]);
+    const init = run(["init", dir]);
+    expect(init.status).toBe(0);
     const { openDatabase, closeDatabase } = await import(
       "../../src/db/connection.js"
     );
@@ -665,6 +666,9 @@ describe.skipIf(!runnable)("cli entry — search and stats", () => {
     mkdirSync(nested, { recursive: true });
     mkdirSync(fakeHome, { recursive: true });
     await seed(store);
+    // The walk-up below must stop at this store; without its config.json it
+    // would carry on towards a real home.
+    expect(existsSync(path.join(store, "config.json"))).toBe(true);
 
     // The suite guard's FACTHOUSE_DATA is cleared so the walk-up is what
     // resolves: it stops at the seeded store, two folders up, long before any
