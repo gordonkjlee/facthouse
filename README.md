@@ -31,7 +31,66 @@ In the client, state something durable in ordinary conversation — there is no 
 
 Ask it back in the next session, or `facthouse search`. That is the store.
 
-Copy from Claude Code, Cursor or Grok Build logs, or record from any MCP client: [How conversations get in](#how-conversations-get-in). Replay: [facthouse.dev/demo.html](https://facthouse.dev/demo.html). CLI: [below](#cli).
+Copy from Claude Code, Cursor or Grok Build logs, or record from any MCP client: [How conversations get in](#how-conversations-get-in). Replay: [facthouse.dev/demo.html](https://facthouse.dev/demo.html). CLI: [below](#cli). New to this? [First run, step by step](#first-run-step-by-step).
+
+## First run, step by step
+
+The same two commands, with what to expect at each step. The examples use the default store, `~/.facthouse`; if you typed another data directory, use that path after `--data`.
+
+**1. Open a terminal.** Any terminal, in any folder. On Windows, Git Bash or PowerShell both work. Check Node first; it needs 22.5 or 24+:
+
+```bash
+node --version
+```
+
+**2. Install and run init** (the two Quick Start lines). Init asks one question at a time and shows the default in `[brackets]`; Enter accepts it. For a Claude Code user, the common answers are:
+
+| Init asks | What it means | Common answer |
+|---|---|---|
+| Data directory | Where this store lives | Enter (`~/.facthouse`) |
+| How do conversations get in? | Copy your session logs, or let the assistant save facts as you talk | Enter (copy) |
+| Which client writes those logs? | Claude Code, Cursor or Grok Build | Enter (Claude Code) |
+| Where those logs live | The client's home folder, such as `C:\Users\alex\.claude` or `~/.claude` | Enter, if the default is right; to type one, use forward slashes (`C:/Users/alex/.claude`) |
+| Copy all of them, including projects you start later? | Every project in that home, now and later; `pick` chooses projects | Y |
+| More settings? | Semantic search, models, optional local extract | Enter (N). Models and local extract can be changed later with `facthouse settings --data ~/.facthouse`; semantic search is `embedding.provider` in the store's `config.json` |
+| Copy existing logs now? | Read your past conversations into the store | Y |
+| Turn N copied line(s) into knowledge now? | Read them with a model and save the facts | `all` (the default) for everything. `7d` / `30d` keep only recent history: older lines are skipped for good. `N` decides later. A choice of 500 or more lines asks you to type it again |
+
+Automated runs (`claude -p`, Agent SDK, GitHub action) are left out: their prompts were written by a program, not by you.
+
+Turning lines into knowledge makes model calls, so it costs usage and takes a while; how long depends on how much history you choose. The screen shows each step, a clock and the time left. Ctrl+C stops it: conversations already read are kept (integrating starts over). When lines remain, the stop line prints the command that carries on, for example:
+
+```bash
+facthouse consolidate --all --data ~/.facthouse
+```
+
+**More than one Claude profile?** If you keep separate Claude homes (for example one for work and one for personal), give each its own store. Run init once per profile: type a different data directory each time, and type that profile's folder when init asks where the logs live. (Init's default for that question is `CLAUDE_CONFIG_DIR` when it is set, so setting it first also works.)
+
+**3. Add the server to your client.** As soon as the store is written, init prints an MCP snippet and where it goes (Claude Code: `.mcp.json` in the project folder; Cursor: `.cursor/mcp.json`; Claude Desktop: `claude_desktop_config.json`). Paste it in and keep any other servers already in that file. Restart the client. Optional rules, tool permissions and the copy kinds per client: [Integration](#integration).
+
+**4. Check it worked.** In Claude Code, type `/mcp`. The server is named `facthouse` for the default store and `facthouse-<folder name>` for another one; Claude Code may first ask you to approve a server from a project `.mcp.json`, and it stays pending until you do. Once approved it should show as connected. From the terminal:
+
+```bash
+facthouse stats --data ~/.facthouse
+facthouse search "Acme" --data ~/.facthouse
+facthouse inspect --data ~/.facthouse
+```
+
+`stats` counts what is stored, `search` finds facts, and `inspect` writes a page you can open in a browser (read-only).
+
+**5. Git Bash notes (Windows).** Ctrl+C stops the running command; it does not copy text. If text you paste starts showing `^[[200~` after leaving an interactive program, run `reset` and paste again.
+
+**6. Undo.** Remove the facthouse entry from the client's MCP config, and any optional PreCompact hook, rules or tool permissions you added from [Integration](#integration) or [Hooks](#hooks); restart the client. Deleting the store folder removes everything Facthouse saved, permanently:
+
+```bash
+rm -rf ~/.facthouse
+npm uninstall -g @facthouse/mcp
+```
+
+```powershell
+Remove-Item -Recurse -Force "$env:USERPROFILE\.facthouse"
+npm uninstall -g "@facthouse/mcp"
+```
 
 ## What you get
 
@@ -171,7 +230,7 @@ npx -y -p "@facthouse/mcp@0.51.0" -- facthouse inspect
 
 The walk-through is how a human first-run writes `config.json`. Skip it and the server still creates the directory on first MCP boot.
 
-On a terminal, init asks data directory, **copy transcripts vs assistant records** (default copy), semantic search, and More settings. `--yes` never prompts and leaves `sources` empty. `--web` prints a `127.0.0.1` URL and does not open a browser; `--yes` refuses `--web`. On a terminal, `--force` still asks those questions, then replaces the whole file; `--yes --force` is the silent reset. `--force` does not merge with the previous file.
+On a terminal, init asks data directory, **copy transcripts vs assistant records** (default copy), and More settings (semantic search and models live inside More). `--yes` never prompts and leaves `sources` empty. `--web` prints a `127.0.0.1` URL and does not open a browser; `--yes` refuses `--web`. On a terminal, `--force` still asks those questions, then replaces the whole file; `--yes --force` is the silent reset. `--force` does not merge with the previous file.
 
 ```bash
 facthouse init --yes
