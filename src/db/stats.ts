@@ -5,6 +5,7 @@
  * can never disagree about what the store contains.
  */
 
+import { readStoreMeta } from "./store-guard.js";
 import { countCopySkips } from "./copy-skips.js";
 import { composeBriefing, DEFAULT_BRIEFING_TOKENS, estimateTokens } from "../tools/briefing.js";
 import { checkCounts } from "./fact-checks.js";
@@ -142,6 +143,18 @@ export interface KnowledgeStats {
    * omits it — the process answering the tool *is* the listener.
    */
   listener?: boolean;
+  /**
+   * The store's write guard: the lowest Facthouse store format that may
+   * change this store (older versions can only read it). 0 on a Postgres or
+   * SQLite store from before the guard.
+   */
+  min_write_schema?: number;
+  /**
+   * Lines `record` held on disk because this store could not be changed when
+   * the hook ran; the next Facthouse that can change it inserts them. Present
+   * only when any (CLI only: it is a folder beside the store).
+   */
+  held_events?: { files: number; bytes: number };
 }
 
 /** Currently-true facts. One definition: `currencyClause` in facts.ts. */
@@ -258,6 +271,7 @@ export async function getStats(
     domains: await count(db, `SELECT COUNT(*) as count FROM domains`),
     consolidations: await count(db, `SELECT COUNT(*) as count FROM consolidations`),
     domain_distribution: domainDistribution,
+    min_write_schema: (await readStoreMeta(db)).minWrite,
     embeddings: embeddingCoverage,
     ...(semantic ? { semantic } : {}),
     events: { ...eventVolume, reclaimable },

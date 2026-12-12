@@ -10,6 +10,7 @@
  * scripting.
  */
 
+import { heldEventsPath } from "../db/held-events.js";
 import { storeConfigPath } from "../config.js";
 import type { Db } from "../db/connection.js";
 import { searchWithProvider } from "../search/index.js";
@@ -476,6 +477,18 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   } else {
     lines.push("", "  Token budget");
     for (const line of TOKEN_BUDGET_HOW_TO.split("\n")) lines.push(`    ${line}`);
+  }
+
+  if (stats.min_write_schema) {
+    lines.push(
+      "",
+      `  Store guard     changes need store format ${stats.min_write_schema} or later; older versions can only read`,
+    );
+  }
+  if (stats.held_events && stats.held_events.files > 0) {
+    lines.push(
+      `  Held lines      ${stats.held_events.files} waiting in ${heldEventsPath(dataDir)} for a version that can change this store`,
+    );
   }
 
   if (stats.facts.total === 0) {

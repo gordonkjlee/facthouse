@@ -18,8 +18,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { closeDatabase, type Db } from "./db/connection.js";
 import { openStore } from "./db/store.js";
-import { applySchema } from "./db/schema.js";
+import { inspectStore, prepareStore, setReadOnly } from "./db/store-open.js";
+import { readStoreMeta, storeTooNewMessage } from "./db/store-guard.js";
 import { ensureSelfEntity } from "./db/entities.js";
+import { createStoreGate, gateServer, type StoreGate } from "./tools/store-gate.js";
 import { loadStoreVocabulary } from "./db/domains.js";
 import { createEmbeddingProvider, semanticIntentOf } from "./embedding/provider.js";
 import { createSessionManager, registerSessionReadTools } from "./tools/session-manager.js";
@@ -102,11 +104,32 @@ async function main() {
     return;
   }
   db = database;
-  await applySchema(database);
+
+  // How this server may use the store (see store-open.ts). A new store is
+  // created here; a store this engine may only read, or not open at all, is
+  // settled now. An existing older store is upgraded only after the handshake
+  // (below), so the client's start-up timeout never covers a backup or a
+  // rescore: until then every tool waits on the gate.
+  const first = await inspectStore(database);
+  const deferUpgrade = first.needsUpgrade && first.storeSchema > 0;
+  let gate: StoreGate;
+  if (deferUpgrade) {
+    gate = createStoreGate("upgrading");
+  } else {
+    try {
+      const state = await prepareStore(database, dataDir, { purpose: "write" });
+      gate = createStoreGate(state.mode, state.message);
+    } catch (err) {
+      gate = createStoreGate("refused", err instanceof Error ? err.message : String(err));
+    }
+  }
+  if (gate.mode !== "write" && gate.mode !== "upgrading" && gate.message) {
+    console.error(`[facthouse] ${gate.message}`);
+  }
   // Also here, not only in `facthouse init` — init is optional, and a store the
   // server created on first boot needs the anchor just as much as one that was
-  // set up ahead of time. Idempotent.
-  await ensureSelfEntity(database);
+  // set up ahead of time. Idempotent. Only on a store this engine may change.
+  if (gate.mode === "write") await ensureSelfEntity(database);
 
   // ---------------------------------------------------------------------------
   // MCP Server
@@ -133,6 +156,18 @@ async function main() {
     },
   );
 
+  // Every tool and resource registered from here on goes through the gate.
+  gateServer(server, gate, async () =>
+    storeTooNewMessage(await readStoreMeta(database), pkg.version ?? null, "read"),
+  );
+  gate.onReadOnly(() => {
+    // Another engine raised the store's stamp: stop writing for good, and give
+    // the notify pipe to a server that can still act on it.
+    void setReadOnly(database).catch(() => undefined);
+    if (ipcListener) void ipcListener.close().catch(() => undefined);
+    console.error(`[facthouse] ${gate.message ?? ""}`);
+  });
+
   const clientSessionId = envValue("CLIENT_SESSION") ?? null;
 
   const sessionManager = createSessionManager(database, clientSessionId);
@@ -140,7 +175,10 @@ async function main() {
 
   // A store that has just switched to bi-temporal mode gets `bitemporal_since`
   // stamped here — historical supersessions cannot be backfilled.
-  const config = ensureBitemporalSince(dataDir, loadedConfig);
+  const config =
+    gate.mode === "write" || gate.mode === "upgrading"
+      ? ensureBitemporalSince(dataDir, loadedConfig)
+      : loadedConfig;
   const triggerSet = new Set(config.consolidation.triggers);
   triggers = triggerSet;
 
@@ -148,9 +186,10 @@ async function main() {
   // the CLI provider: subprocess `claude -p` for real LLM consolidation
   // via the user's own subscription. The FACTHOUSE_PROVIDER env var overrides
   // the config.json choice (kill-switch, e.g. FACTHOUSE_PROVIDER=heuristic).
-  const storeVocabulary = await loadStoreVocabulary(
-    database,
-    config.domains ?? [],
+  // Read from the store as it is now. An upgrade does not change the domain
+  // rows, and a store this engine may not open contributes none.
+  const storeVocabulary = await loadStoreVocabulary(database, config.domains ?? []).catch(
+    () => config.domains ?? [],
   );
   const heuristic = createHeuristicProvider(storeVocabulary);
   const intelligence = createIntelligenceProvider(config.intelligence, {
@@ -183,6 +222,8 @@ async function main() {
     },
   });
   const beforeRead = async () => {
+    // Copying writes: only on a store this engine may change.
+    if (gate.mode !== "write") return;
     try {
       await heartbeat.copyIfGrown();
     } catch {
@@ -241,11 +282,14 @@ async function main() {
 
   const sched = startScheduler({
     db: database,
-    runConsolidate: (steps) =>
-      factManager.runConsolidate(steps, {
+    runConsolidate: async (steps) => {
+      // The scheduler treats a throw as "no run".
+      if (gate.mode !== "write") throw new Error(gate.message ?? "store not writable");
+      return factManager.runConsolidate(steps, {
         trigger: "scheduler",
         project: envValue("PROJECT") ?? null,
-      }),
+      });
+    },
     threshold: config.consolidation.threshold,
   });
   scheduler = sched;
@@ -254,6 +298,12 @@ async function main() {
 
   // Start session when the MCP handshake completes.
   server.server.oninitialized = async () => {
+    // Session, notify listener and session-start consolidation all write:
+    // wait for the store's mode, and do none of them on a store this engine
+    // may not change (a read-only server must not take the notify pipe from
+    // one that can act on it).
+    await gate.ready;
+    if (gate.mode !== "write") return;
     const clientInfo = server.server.getClientVersion();
     const clientName = clientInfo?.name ?? null;
     // A failed session write must not take the server down after the handshake.
@@ -333,6 +383,23 @@ async function main() {
   };
 
   await server.connect(transport);
+
+  if (deferUpgrade) {
+    // After the handshake: back up and upgrade, then open the gate.
+    try {
+      console.error("[facthouse] Upgrading this store; tools wait until it is done.");
+      const state = await prepareStore(database, dataDir, { purpose: "write" });
+      if (state.mode === "write") await ensureSelfEntity(database);
+      gate.settle(state.mode, state.message);
+      if (state.upgraded?.backup) {
+        console.error(`[facthouse] Store upgraded; a copy from before is at ${state.upgraded.backup}.`);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[facthouse] ${message}`);
+      gate.settle("refused", message);
+    }
+  }
 }
 
 // Graceful shutdown — same path for SIGINT and SIGTERM.

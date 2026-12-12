@@ -1,6 +1,6 @@
 /**
  * Schema creation and versioning.
- * SQLite: PRAGMA user_version, incremental applyVN.
+ * SQLite: PRAGMA user_version, one ordered list of steps (MIGRATIONS).
  * Postgres: schema_migrations, current version in one shot.
  */
 
@@ -8,130 +8,205 @@ import { clearLegacyCaptureDefault, recomputeAllConfidence } from "../intelligen
 import { backfillSaidAt } from "../intelligence/said-at-backfill.js";
 import { pragmaRead, pragmaWrite } from "./connection.js";
 import type { Db } from "./connection.js";
-import { applyPostgresSchema, postgresSchemaVersion } from "./postgres-schema.js";
+import { applyPostgresSchema, postgresSchemaVersionSafe } from "./postgres-schema.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
 import { placeWatermarks } from "./watermarks.js";
+import { packageVersion } from "../cli/package-version.js";
+import {
+  GUARD_SINCE,
+  META_MIN_READ,
+  META_MIN_WRITE,
+  META_TRANSITION,
+  ensureGuards,
+  raiseStamp,
+  readStoreMeta,
+  recordUpgrade,
+} from "./store-guard.js";
 export { SCHEMA_VERSION } from "./schema-version.js";
 
 /** Read the current schema version from the database. */
 export async function getSchemaVersion(db: Db): Promise<number> {
-  if (db.dialect === "postgres") return postgresSchemaVersion(db);
+  if (db.dialect === "postgres") return postgresSchemaVersionSafe(db);
   return pragmaRead(db, "user_version");
 }
 
-/** Apply any pending schema migrations. */
-export async function applySchema(db: Db): Promise<void> {
+/**
+ * Which engines a migration stops. Required from the first entry after the
+ * guard (37) on, where "writers" is the default and "none" must carry a `why`.
+ *
+ * - `none`: older engines may still read and write the store after this step.
+ * - `writers`: older engines may read the store but must not change it (a
+ *   renamed or dropped column, a NOT NULL column without a safe default, a new
+ *   table or invariant writers must keep, rows whose meaning changed for
+ *   writers). Raises `min_write_schema`.
+ * - `readers`: older engines would misreport what the store holds; they must
+ *   not open it. Raises `min_read_schema` (and `min_write_schema`).
+ */
+export type MigrationBreaks = "none" | "writers" | "readers";
+
+export interface Migration {
+  /** Schema this step reaches. Contiguous from 1. */
+  to: number;
+  /** The step. `from` is the schema the whole run started at (0 = new store). */
+  apply: (db: Db, from: number) => Promise<void>;
+  /**
+   * Rebuilds a table with foreign keys off. The pragma cannot change inside a
+   * transaction, so it is set before BEGIN and restored after COMMIT (SQLite's
+   * documented table-alter procedure); the step still runs in its transaction.
+   */
+  foreignKeysOff?: boolean;
+  breaks?: MigrationBreaks;
+  /** Why a `none` step is safe for older writers. */
+  why?: string;
+}
+
+/**
+ * Every SQLite migration, in order. One definition: `SCHEMA_VERSION` must
+ * equal the last entry's `to` (a test holds them together; the constant stays
+ * a literal in schema-version.ts because the connection layer and the
+ * Postgres adapter import it without importing these bodies).
+ */
+export const MIGRATIONS: readonly Migration[] = [
+  { to: 1, apply: (db) => applyV1(db) },
+  { to: 2, apply: (db) => applyV2(db), foreignKeysOff: true },
+  { to: 3, apply: (db) => applyV3(db) },
+  { to: 4, apply: (db) => applyV4(db) },
+  { to: 5, apply: (db) => applyV5(db) },
+  { to: 6, apply: (db) => applyV6(db) },
+  { to: 7, apply: (db) => applyV7(db), foreignKeysOff: true },
+  { to: 8, apply: (db) => applyV8(db) },
+  { to: 9, apply: (db) => applyV9(db) },
+  { to: 10, apply: (db) => applyV10(db) },
+  { to: 11, apply: (db) => applyV11(db) },
+  { to: 12, apply: (db) => applyV12(db) },
+  { to: 13, apply: (db) => applyV13(db) },
+  { to: 14, apply: (db) => applyV14(db) },
+  { to: 15, apply: (db) => applyV15(db) },
+  { to: 16, apply: (db) => applyV16(db) },
+  { to: 17, apply: (db) => applyV17(db) },
+  { to: 18, apply: (db) => applyV18(db) },
+  { to: 19, apply: (db) => applyV19(db) },
+  { to: 20, apply: (db) => applyV20(db) },
+  { to: 21, apply: (db) => applyV21(db) },
+  { to: 22, apply: (db) => applyV22(db) },
+  { to: 23, apply: (db) => applyV23(db), foreignKeysOff: true },
+  { to: 24, apply: (db) => applyV24(db) },
+  { to: 25, apply: (db) => applyV25(db) },
+  { to: 26, apply: (db) => applyV26(db) },
+  { to: 27, apply: (db) => applyV27(db) },
+  { to: 28, apply: (db, from) => applyV28(db, from) },
+  { to: 29, apply: (db) => applyV29(db) },
+  { to: 30, apply: (db, from) => applyV30(db, from) },
+  { to: 31, apply: (db) => applyV31(db) },
+  { to: 32, apply: (db) => applyV32(db) },
+  { to: 33, apply: (db, from) => applyV33(db, from) },
+  { to: 34, apply: (db) => applyV34(db) },
+  { to: 35, apply: (db) => applyV35(db) },
+  // The guard itself: from here an engine without the guard function cannot
+  // change the store, and every later entry says whom it breaks.
+  { to: 36, apply: (db) => applyV36(db) },
+];
+
+/**
+ * The stamps a store at `version` carries: the guard's own schema, raised by
+ * every later `writers` / `readers` step (a missing `breaks` counts as
+ * `writers`). Derived from {@link MIGRATIONS}; never written by hand.
+ */
+export function stampsAt(version: number): { minWrite: number; minRead: number } {
+  let minWrite = 0;
+  let minRead = 0;
+  for (const m of MIGRATIONS) {
+    if (m.to > version || m.to < GUARD_SINCE) continue;
+    const breaks = m.to === GUARD_SINCE ? "writers" : (m.breaks ?? "writers");
+    if (breaks === "writers" || breaks === "readers") minWrite = m.to;
+    if (breaks === "readers") minRead = m.to;
+  }
+  return { minWrite, minRead };
+}
+
+export interface ApplySchemaOptions {
+  /**
+   * Facthouse version recorded in the store's upgrade history. Defaults to
+   * this package's version.
+   */
+  engine?: string | null;
+}
+
+/**
+ * Apply any pending schema migrations.
+ *
+ * Each step runs in its own write transaction (BEGIN IMMEDIATE), re-reads the
+ * schema inside it and skips a step another process already applied, so two
+ * engines opening one old store cannot both migrate it, and a crash leaves the
+ * store at the last whole step. From the guard on, each step also raises the
+ * store's stamps, extends its upgrade history and re-asserts the guard
+ * triggers (a rebuilt table loses them) in the same transaction.
+ *
+ * A store newer than this engine is left alone. Backups and whether the store
+ * may be written at all are the caller's (see store-open.ts).
+ */
+export async function applySchema(db: Db, opts: ApplySchemaOptions = {}): Promise<void> {
+  const engine = opts.engine === undefined ? packageVersion() : opts.engine;
   if (db.dialect === "postgres") {
-    await applyPostgresSchema(db);
+    await applyPostgresSchema(db, engine);
     return;
   }
-  const version = await getSchemaVersion(db);
+  const start = await getSchemaVersion(db);
+  for (const step of MIGRATIONS) {
+    if (step.to <= start) continue;
+    await runStep(db, step, start, engine);
+  }
+}
 
-  if (version < 1) {
-    await applyV1(db);
+async function runStep(
+  db: Db,
+  step: Migration,
+  start: number,
+  engine: string | null,
+): Promise<void> {
+  if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = OFF");
+  try {
+    await db.transaction(async () => {
+      // Another process may have applied this step while we waited for the lock.
+      if ((await getSchemaVersion(db)) >= step.to) return;
+      await step.apply(db, start);
+      await pragmaWrite(db, `user_version = ${step.to}`);
+      if (step.to >= GUARD_SINCE) await afterGuardedStep(db, step.to, start, engine);
+    });
+  } finally {
+    if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = ON");
   }
-  if (version < 2) {
-    await applyV2(db);
+}
+
+/**
+ * Stamps, history and guards for a step at or after the guard. Shared with
+ * the Postgres path so both dialects stamp from the same list.
+ */
+export async function afterGuardedStep(
+  db: Db,
+  to: number,
+  start: number,
+  engine: string | null,
+): Promise<void> {
+  const before = await readStoreMeta(db);
+  const stamps = stampsAt(to);
+  await raiseStamp(db, META_MIN_WRITE, stamps.minWrite);
+  await raiseStamp(db, META_MIN_READ, stamps.minRead);
+  await recordUpgrade(db, engine, start, to);
+  if (start > 0 && stamps.minWrite > before.minWrite) {
+    // An existing store just stopped older engines writing. The briefing says
+    // so for a while (see transitionNotice); a new store has nobody to tell.
+    await db
+      .prepare(`INSERT OR IGNORE INTO store_meta (key, value) VALUES (?, '')`)
+      .run(META_TRANSITION);
+    await db
+      .prepare(`UPDATE store_meta SET value = ? WHERE key = ?`)
+      .run(
+        JSON.stringify({ engine, at: new Date().toISOString(), min_write: stamps.minWrite }),
+        META_TRANSITION,
+      );
   }
-  if (version < 3) {
-    await applyV3(db);
-  }
-  if (version < 4) {
-    await applyV4(db);
-  }
-  if (version < 5) {
-    await applyV5(db);
-  }
-  if (version < 6) {
-    await applyV6(db);
-  }
-  if (version < 7) {
-    await applyV7(db);
-  }
-  if (version < 8) {
-    await applyV8(db);
-  }
-  if (version < 9) {
-    await applyV9(db);
-  }
-  if (version < 10) {
-    await applyV10(db);
-  }
-  if (version < 11) {
-    await applyV11(db);
-  }
-  if (version < 12) {
-    await applyV12(db);
-  }
-  if (version < 13) {
-    await applyV13(db);
-  }
-  if (version < 14) {
-    await applyV14(db);
-  }
-  if (version < 15) {
-    await applyV15(db);
-  }
-  if (version < 16) {
-    await applyV16(db);
-  }
-  if (version < 17) {
-    await applyV17(db);
-  }
-  if (version < 18) {
-    await applyV18(db);
-  }
-  if (version < 19) {
-    await applyV19(db);
-  }
-  if (version < 20) {
-    await applyV20(db);
-  }
-  if (version < 21) {
-    await applyV21(db);
-  }
-  if (version < 22) {
-    await applyV22(db);
-  }
-  if (version < 23) {
-    await applyV23(db);
-  }
-  if (version < 24) {
-    await applyV24(db);
-  }
-  if (version < 25) {
-    await applyV25(db);
-  }
-  if (version < 26) {
-    await applyV26(db);
-  }
-  if (version < 27) {
-    await applyV27(db);
-  }
-  if (version < 28) {
-    await applyV28(db, version);
-  }
-  if (version < 29) {
-    await applyV29(db);
-  }
-  if (version < 30) {
-    await applyV30(db, version);
-  }
-  if (version < 31) {
-    await applyV31(db);
-  }
-  if (version < 32) {
-    await applyV32(db);
-  }
-  if (version < 33) {
-    await applyV33(db, version);
-  }
-  if (version < 34) {
-    await applyV34(db);
-  }
-  if (version < 35) {
-    await applyV35(db);
-  }
+  await ensureGuards(db);
 }
 
 // ---------------------------------------------------------------------------
@@ -174,9 +249,8 @@ async function applyV1(db: Db): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function applyV2(db: Db): Promise<void> {
-  // foreign_keys pragma cannot be changed inside a transaction.
-  await pragmaWrite(db, "foreign_keys = OFF");
-
+  // Foreign keys are off for this step: MIGRATIONS marks it, and the runner
+  // sets the pragma outside the step's transaction.
   await db.exec(`
     CREATE TABLE session_events_new (
       id TEXT PRIMARY KEY,
@@ -206,7 +280,6 @@ async function applyV2(db: Db): Promise<void> {
     CREATE INDEX idx_session_events_client ON session_events(client_session_id);
   `);
 
-  await pragmaWrite(db, "foreign_keys = ON");
   await pragmaWrite(db, "user_version = 2");
 }
 
@@ -440,7 +513,6 @@ async function applyV6(db: Db): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function applyV7(db: Db): Promise<void> {
-  await pragmaWrite(db, "foreign_keys = OFF");
   await db.exec(`
     CREATE TABLE consolidations_new (
       id TEXT PRIMARY KEY,
@@ -471,7 +543,6 @@ async function applyV7(db: Db): Promise<void> {
 
     CREATE INDEX IF NOT EXISTS idx_consolidations_created ON consolidations(created_at);
   `);
-  await pragmaWrite(db, "foreign_keys = ON");
   await pragmaWrite(db, "user_version = 7");
 }
 
@@ -923,7 +994,6 @@ async function applyV23(db: Db): Promise<void> {
     .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
     .all()) as Array<{ name: string }>;
   const names = new Set(tables.map((t) => t.name));
-  await pragmaWrite(db, "foreign_keys = OFF");
   if (names.has("facts")) {
     await db.exec(`
     DROP TRIGGER IF EXISTS facts_ai;
@@ -1059,7 +1129,6 @@ async function applyV23(db: Db): Promise<void> {
     SELECT rowid, content FROM session_facts;
   `);
   }
-  await pragmaWrite(db, "foreign_keys = ON");
   await pragmaWrite(db, "user_version = 23");
 }
 
@@ -1353,4 +1422,20 @@ async function applyV35(db: Db): Promise<void> {
     );
   `);
   await pragmaWrite(db, "user_version = 35");
+}
+
+/**
+ * v36: the store's write guard. `store_meta` holds the stamps (which engines
+ * may change or read this store) and the upgrade history; the runner raises
+ * `min_write_schema` to 36 and puts guard triggers on every base table, so an
+ * engine released before the guard can still read the store but no longer
+ * change it.
+ */
+async function applyV36(db: Db): Promise<void> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS store_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `);
 }

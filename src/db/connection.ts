@@ -19,6 +19,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue, StatementSync } from "node:sqlite";
+import { SCHEMA_VERSION } from "./schema-version.js";
+import { STORE_GUARD_FUNCTION } from "./store-guard.js";
 
 /**
  * A value bindable to a `?` placeholder. Re-exported so callers building
@@ -122,6 +124,10 @@ export function openDatabase(dbPath: string): Db {
   raw.exec("PRAGMA journal_mode = WAL");
   raw.exec("PRAGMA foreign_keys = ON");
   raw.exec("PRAGMA busy_timeout = 5000");
+  // The store's write guard compares this with `store_meta.min_write_schema`
+  // inside every write (see store-guard.ts). Registered on every connection:
+  // a connection without it cannot write a guarded store at all.
+  raw.function(STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
 
   return new SqliteDb(raw);
 }

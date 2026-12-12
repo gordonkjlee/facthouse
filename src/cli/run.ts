@@ -69,8 +69,10 @@ import { runInspect } from "./inspect.js";
 import { prunableEvents, pruneEvents, vacuum } from "../db/prune.js";
 import { applySqliteDiskBudget, getBoundDiskBudget } from "../db/disk-budget.js";
 import { closeDatabase, type Db } from "../db/connection.js";
-import { applySchema } from "../db/schema.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
+import { prepareStore, type StoreState } from "../db/store-open.js";
+import { heldEventCounts } from "../db/held-events.js";
+import { ensureGuards, transitionLine, unguardedTables } from "../db/store-guard.js";
 import {
   consolidate,
   type ConsolidationResult,
@@ -205,6 +207,8 @@ async function main() {
     await runInspectCmd();
   } else if (subcommand === "prune") {
     await runPruneCmd();
+  } else if (subcommand === "upgrade") {
+    await runUpgradeCmd();
   } else {
     console.error(usageText());
     process.exit(1);
@@ -240,6 +244,8 @@ function usageText(): string {
     ``,
     `Housekeeping`,
     `  prune           Reclaim raw lines nothing can reach (dry run by default)`,
+    `  upgrade         Upgrade the store to this version's format, after a backup`,
+    `                  (--no-backup: skip the copy; older versions can then only read it)`,
     ``,
     `--data defaults to ${CLI_STORE_DEFAULT_HELP}.`,
   ].join("\n");
@@ -708,6 +714,7 @@ function storeMissingMessage(dataDir: string): string | null {
 async function withDb<T>(
   dataDir: string,
   fn: (db: Db) => T | Promise<T>,
+  purpose: "write" | "read" = "write",
 ): Promise<T> {
   const missing = storeMissingMessage(dataDir);
   if (missing) {
@@ -717,7 +724,7 @@ async function withDb<T>(
   const config = loadShippedStoreConfig(dataDir);
   const db = await openStore(dataDir, config);
   try {
-    await applySchema(db);
+    await prepareForCli(db, dataDir, purpose);
     return await fn(db);
   } finally {
     await closeDatabase(db);
@@ -730,8 +737,47 @@ async function withDb<T>(
 async function withDbAsync<T>(
   dataDir: string,
   fn: (db: Db) => Promise<T>,
+  purpose: "write" | "read" = "write",
 ): Promise<T> {
-  return withDb(dataDir, fn);
+  return withDb(dataDir, fn, purpose);
+}
+
+/**
+ * Every CLI open of a store goes through here (see store-open.ts): upgrade an
+ * older store inline with one line on stderr, refuse a store this Facthouse
+ * may not use, and let a read verb read a store it may only read. A verb that
+ * writes exits 1 with the reason.
+ */
+export async function prepareForCli(
+  db: Db,
+  dataDir: string,
+  purpose: "write" | "read",
+): Promise<StoreState> {
+  let state: StoreState;
+  try {
+    state = await prepareStore(db, dataDir, {
+      purpose,
+      onUpgradeStart: ({ from, to, backupDir }) => {
+        console.error(
+          backupDir
+            ? `Upgrading this store (format ${from} to ${to}); a copy of it goes to ${backupDir} first.`
+            : `Upgrading this store (format ${from} to ${to}).`,
+        );
+      },
+    });
+  } catch (err) {
+    console.error(errorMessage(err));
+    process.exit(1);
+  }
+  if (state.upgraded && state.meta.transition && process.stderr.isTTY) {
+    console.error(transitionLine(state.meta.transition.engine));
+  }
+  if (state.mode === "refused" || (state.mode === "read" && purpose === "write")) {
+    console.error(state.message ?? "This Facthouse cannot use this store.");
+    process.exit(1);
+  }
+  if (state.mode === "read" && state.message) console.error(state.message);
+  return state;
 }
 
 async function runSearchCmd() {
@@ -805,6 +851,7 @@ async function runSearchCmd() {
       },
       config.interlocutor,
     ),
+    "read",
   );
   if (asOfSystemTime) {
     response.system_time_warning = systemTimeWarning(
@@ -836,8 +883,11 @@ async function runStatsCmd() {
       semanticIntentOf(config.embedding),
       resolveBriefingTokens(config.briefing?.max_tokens),
     ),
+    "read",
   );
   stats.listener = await isServerListening(dataDir);
+  const held = heldEventCounts(dataDir);
+  if (held.files > 0) stats.held_events = held;
   const payload = { ...stats, package_version: packageVersion() };
 
   console.log(values.json ? JSON.stringify(payload, null, 2) : formatStats(stats, dataDir));
@@ -879,10 +929,72 @@ async function runInspectCmd() {
       });
       if (result.stdout) console.log(result.stdout);
       if (result.path) console.log(result.path);
-    });
+    }, "read");
   } catch (err: unknown) {
     console.error(errorMessage(err));
     process.exit(1);
+  }
+}
+
+/**
+ * `upgrade`: bring a store to this Facthouse's format now, rather than on the
+ * next open. A copy goes to the store's backups folder first unless
+ * --no-backup. Also re-creates any guard a hand edit removed. The other
+ * openers do the same upgrade inline; this is the explicit form their
+ * messages name.
+ */
+async function runUpgradeCmd() {
+  const { values } = parseArgs({
+    args: process.argv.slice(3),
+    options: {
+      data: { type: "string", default: cliStoreDir() },
+      "no-backup": { type: "boolean", default: false },
+    },
+    strict: true,
+  });
+  const dataDir = resolveUserPath(values.data as string);
+  const missing = storeMissingMessage(dataDir);
+  if (missing) {
+    console.error(missing);
+    process.exit(1);
+  }
+  const db = await openStore(dataDir, loadShippedStoreConfig(dataDir));
+  try {
+    let state: StoreState;
+    try {
+      state = await prepareStore(db, dataDir, {
+        purpose: "write",
+        backup: !(values["no-backup"] as boolean),
+        onUpgradeStart: ({ from, to, backupDir }) => {
+          console.log(
+            backupDir
+              ? `Upgrading this store (format ${from} to ${to}); a copy of it goes to ${backupDir} first.`
+              : `Upgrading this store (format ${from} to ${to}) without a backup.`,
+          );
+        },
+      });
+    } catch (err) {
+      console.error(errorMessage(err));
+      process.exit(1);
+    }
+    if (state.mode !== "write") {
+      console.error(state.message ?? "This Facthouse cannot change this store.");
+      process.exit(1);
+    }
+    const repaired = await unguardedTables(db);
+    if (repaired.length > 0) await ensureGuards(db);
+    if (state.upgraded) {
+      console.log(`Upgraded this store to format ${state.upgraded.to}.`);
+      if (state.upgraded.backup) console.log(`The copy from before is at ${state.upgraded.backup}.`);
+      if (state.meta.transition) console.log(transitionLine(state.meta.transition.engine));
+    } else {
+      console.log(`This store is already at format ${state.storeSchema}; nothing to upgrade.`);
+    }
+    if (repaired.length > 0) {
+      console.log(`Put back the write guard on ${repaired.length} table(s).`);
+    }
+  } finally {
+    await closeDatabase(db);
   }
 }
 
@@ -927,7 +1039,7 @@ async function runPruneCmd() {
       }
     }
     return stats;
-  });
+  }, apply ? "write" : "read");
 
   if (values.json) {
     console.log(JSON.stringify({ ...result, applied: apply }, null, 2));
@@ -1134,7 +1246,7 @@ export async function consolidateInProcess(
   const db = await openStore(dataDir, storeConfig);
 
   try {
-    await applySchema(db);
+    await prepareForCli(db, dataDir, "write");
     const result = await consolidate(db, provider, config, embedding, steps, {
       trigger: "cli",
       project: envValue("PROJECT") ?? null,
@@ -1318,7 +1430,7 @@ async function runRecord() {
   }
 
   try {
-    const event = await recordEvent({
+    const outcome = await recordEvent({
       role,
       eventType,
       content,
@@ -1328,7 +1440,19 @@ async function runRecord() {
       dataDir: resolveUserPath(values.data as string),
     });
 
-    console.log(JSON.stringify({ event_id: event.id, sequence: event.sequence }));
+    if (outcome.kind === "inserted") {
+      console.log(
+        JSON.stringify({ event_id: outcome.event.id, sequence: outcome.event.sequence }),
+      );
+    } else if (outcome.kind === "held") {
+      // Exit 0: a failing hook can block the client. The line is saved; it
+      // reaches the store when a Facthouse that can change it next opens it.
+      console.error(`${outcome.reason} This line is held until then.`);
+      console.log(JSON.stringify({ event_id: outcome.id, held: true }));
+    } else {
+      console.error(outcome.reason);
+      console.log(JSON.stringify({ event_id: null, held: false }));
+    }
   } catch (err: unknown) {
     console.error(errorMessage(err));
     process.exit(1);

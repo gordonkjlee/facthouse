@@ -12,7 +12,7 @@ Facthouse is a local memory engine for AI tools. Most “memory” products inde
 
 ## Quick Start
 
-Needs Node 22.5 or 24+. Your AI client starts the server itself with `npx -y @facthouse/mcp` — init prints that snippet. In a terminal, install the `facthouse` command and run init:
+Needs Node 22.13 or 24+. Your AI client starts the server itself with `npx -y @facthouse/mcp` — init prints that snippet. In a terminal, install the `facthouse` command and run init:
 
 <!-- x-release-please-start-version -->
 ```bash
@@ -37,7 +37,7 @@ Copy from Claude Code, Cursor or Grok Build logs, or record from any MCP client:
 
 The same two commands, with what to expect at each step. The examples use the default store, `~/.facthouse`; if you typed another data directory, use that path after `--data`.
 
-**1. Open a terminal.** Any terminal, in any folder. On Windows, Git Bash or PowerShell both work. Check Node first; it needs 22.5 or 24+:
+**1. Open a terminal.** Any terminal, in any folder. On Windows, Git Bash or PowerShell both work. Check Node first; it needs 22.13 or 24+:
 
 ```bash
 node --version
@@ -396,6 +396,25 @@ A non-default data directory prints a distinct MCP server name so two stores can
 <!-- x-release-please-end -->
 
 Point each store's `sources.cwd` (or hook `--data`) at that store only. Two directories do not isolate anything if both copy the same home. The reverse is deliberate too: one store can copy from several client directories (`facthouse settings`, add another), and their conversations are then combined in that store.
+
+### Upgrades and older versions
+
+Each store records which Facthouse versions may change it, and the database itself enforces it. Several tools can share one store while pinned to different versions; that is safe, but only the newest of them can save.
+
+When a newer version opens an older store, it first copies it into the store's `backups` folder (the newest two copies are kept), then upgrades it one step at a time, each step whole or not at all. Two tools opening the store together do not both upgrade it. If the copy cannot be made (a full disk, say), nothing is changed and the message says what to do. An MCP server answers its client straight away and upgrades in the background; tools wait for it.
+
+After an upgrade, a tool still pinned to an older version can read the store but not change it. Facthouse 0.51 and earlier fail when they try to save, with `no such function: update_facthouse_engine_schema_check` or a message that no session is active (they cannot save their session either); later versions say the store needs a newer Facthouse. For a while after the upgrade, the session briefing says so too. **Move every tool that uses one store to the same version together.**
+
+```bash
+facthouse upgrade --data ~/.facthouse              # upgrade now, after a copy
+facthouse upgrade --data ~/.facthouse --no-backup  # upgrade without the copy
+```
+
+To go back, stop every tool that uses the store, then replace `memory.db` with a copy from `backups` and delete `memory.db-wal` and `memory.db-shm` beside it. That discards everything saved since the copy was made, and a version older than the copy's own format still cannot change it.
+
+Other SQLite tools can read the store but cannot change it. `facthouse record`, run from a hook, never upgrades a store: when it cannot write, it keeps the line in the store's `pending` folder (raw conversation text, outside the database) and the next version that can change the store adds it. `facthouse stats` shows how many are waiting.
+
+On Postgres the same rule holds, set on each connection. No copy is made: the database is yours to back up. A pooler that hands out connections per transaction (PgBouncer in transaction mode) drops per-connection settings, so connect to Postgres directly.
 
 ### Postgres (optional)
 

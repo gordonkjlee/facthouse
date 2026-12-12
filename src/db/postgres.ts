@@ -15,6 +15,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runCloseHooks } from "./connection.js";
 import type { Db, Dialect, RunResult, SqlParam, Statement } from "./connection.js";
+import { SCHEMA_VERSION } from "./schema-version.js";
+import { POSTGRES_ENGINE_SETTING } from "./store-guard.js";
 
 /** Minimal backend: PGlite in tests, `pg` in production. */
 export interface PostgresBackend {
@@ -34,13 +36,47 @@ export interface PostgresBackend {
 
 const sessionOpeners = new WeakMap<object, () => Promise<PostgresBackend>>();
 
-export function attachPostgres(backend: PostgresBackend): Db {
+export function attachPostgres(rawBackend: PostgresBackend): Db {
+  const backend = withEngineSetting(rawBackend);
   const db = new PostgresDb(backend);
   if (backend.openSession) {
     const open = backend.openSession.bind(backend);
     sessionOpeners.set(db, () => open());
   }
   return db;
+}
+
+/**
+ * Every session says which engine schema it runs, before its first statement,
+ * so the store's write guard (see store-guard.ts) can compare it with
+ * `store_meta.min_write_schema`. A session that never set it reads as -1 and
+ * cannot write a guarded store. Production clients also pass it as a startup
+ * option; this covers every backend, including the in-process test engine.
+ */
+function withEngineSetting(inner: PostgresBackend): PostgresBackend {
+  let ready: Promise<void> | null = null;
+  const prelude = (): Promise<void> => {
+    ready ??= inner.exec(
+      `SELECT set_config('${POSTGRES_ENGINE_SETTING}', '${SCHEMA_VERSION}', false)`,
+    );
+    return ready;
+  };
+  const wrapped: PostgresBackend = {
+    async query(sql, params) {
+      await prelude();
+      return inner.query(sql, params);
+    },
+    async exec(sql) {
+      await prelude();
+      return inner.exec(sql);
+    },
+    close: () => inner.close(),
+  };
+  if (inner.openSession) {
+    const open = inner.openSession.bind(inner);
+    wrapped.openSession = async () => withEngineSetting(await open());
+  }
+  return wrapped;
 }
 
 /** Dedicated session factory, when this handle can open one. */

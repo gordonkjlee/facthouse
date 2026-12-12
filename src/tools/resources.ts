@@ -17,6 +17,7 @@
  * so it should read as prose, not as a payload to parse.
  */
 
+import { readStoreMeta, transitionNotice } from "../db/store-guard.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   SubscribeRequestSchema,
@@ -141,7 +142,11 @@ export async function buildBriefing(
   db: Db,
   maxTokens: number = DEFAULT_BRIEFING_TOKENS,
 ): Promise<string> {
-  return (await composeBriefing(db, maxTokens, () => emptyStoreNextStep(db))).text;
+  const text = (await composeBriefing(db, maxTokens, () => emptyStoreNextStep(db))).text;
+  // For a while after an upgrade stopped older Facthouse versions changing
+  // this store, say so: those tools can only show SQLite's own error text.
+  const notice = transitionNotice(await readStoreMeta(db));
+  return notice ? `${notice}\n\n${text}` : text;
 }
 
 // ---------------------------------------------------------------------------

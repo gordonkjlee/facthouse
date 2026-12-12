@@ -6,7 +6,7 @@ Cursor plugin and Claude Code plugin for the local `@facthouse/mcp` server. Grok
 
 ## Requirements
 
-Node.js 22.5+ or 24+.
+Node.js 22.13+ or 24+.
 
 ## Network
 
