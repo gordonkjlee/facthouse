@@ -757,6 +757,7 @@ export async function prepareForCli(
   try {
     state = await prepareStore(db, dataDir, {
       purpose,
+      audience: "cli",
       onUpgradeStart: (info) => console.error(upgradeStartLine(info)),
     });
   } catch (err) {
@@ -959,6 +960,7 @@ async function runUpgradeCmd() {
       state = await prepareStore(db, dataDir, {
         purpose: "write",
         backup: !(values["no-backup"] as boolean),
+        audience: "cli",
         onUpgradeStart: (info) => console.log(upgradeStartLine(info)),
       });
     } catch (err) {

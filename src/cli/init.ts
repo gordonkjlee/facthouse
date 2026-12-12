@@ -412,6 +412,7 @@ export async function initDataDir(args: InitArgs): Promise<InitResult> {
   try {
     const state = await prepareStore(db, dataDir, {
       purpose: "write",
+      audience: "cli",
       onUpgradeStart: (info) => process.stderr.write(`${upgradeStartLine(info)}\n`),
     });
     if (state.mode !== "write") {

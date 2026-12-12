@@ -123,6 +123,8 @@ export function gateServer(
   gate: StoreGate,
   onGuardRefusal: () => Promise<string>,
   waitMs: number = UPGRADE_WAIT_MS,
+  /** Called when a handler finds the store upgrading (starts it if nothing has). */
+  onUpgradingCall?: () => void,
 ): void {
   const tool = server.tool.bind(server) as (...args: unknown[]) => unknown;
   (server as unknown as { tool: (...args: unknown[]) => unknown }).tool = (...args: unknown[]) => {
@@ -131,6 +133,7 @@ export function gateServer(
     const handler = args[last];
     if (typeof handler === "function") {
       args[last] = async (...callArgs: unknown[]) => {
+        if (gate.mode === "upgrading") onUpgradingCall?.();
         await waitForUpgrade(gate, waitMs);
         if (gate.mode === "upgrading") return errorResult(UPGRADING_MESSAGE);
         if (gate.mode === "refused") return errorResult(gate.message ?? UPGRADING_MESSAGE);
@@ -162,6 +165,7 @@ export function gateServer(
     const read = args[last];
     if (typeof read === "function") {
       args[last] = async (...callArgs: unknown[]) => {
+        if (gate.mode === "upgrading") onUpgradingCall?.();
         await waitForUpgrade(gate, waitMs);
         if (gate.mode === "upgrading") throw new Error(UPGRADING_MESSAGE);
         if (gate.mode === "refused") throw new Error(gate.message ?? UPGRADING_MESSAGE);

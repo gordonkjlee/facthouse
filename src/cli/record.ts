@@ -100,10 +100,19 @@ export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome>
     // A hook never upgrades an existing store (a backup and a rescore do not
     // fit in a hook) and cannot write one this Facthouse may not change. In
     // both cases the event is held on disk for the next opener that can.
-    const state = await prepareStore(db, args.dataDir, { purpose: "record" });
+    const state = await prepareStore(db, args.dataDir, { purpose: "record", audience: "cli" });
     if (state.mode !== "write") {
       await rememberSession(db, ev);
       outcome = holdOrDrop(args.dataDir, ev, state.message ?? "");
+    } else if (state.heldWaiting > 0) {
+      // Earlier lines are still held (one could not be added just now): hold
+      // this one behind them, so the lines go in in the order they were said.
+      await rememberSession(db, ev);
+      outcome = holdOrDrop(
+        args.dataDir,
+        ev,
+        `${state.heldWaiting === 1 ? "An earlier line is" : `${state.heldWaiting} earlier lines are`} still waiting to be added.`,
+      );
     } else {
       try {
         outcome = { kind: "inserted", event: await insertRecordedEvent(db, ev) };
@@ -112,7 +121,7 @@ export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome>
         if (!isStoreGuardError(err)) throw err;
         const meta = await readStoreMeta(db);
         await rememberSession(db, ev);
-        outcome = holdOrDrop(args.dataDir, ev, storeTooNewMessage(meta, packageVersion(), "read"));
+        outcome = holdOrDrop(args.dataDir, ev, storeTooNewMessage(meta, packageVersion(), "read", "cli"));
       }
     }
   } finally {

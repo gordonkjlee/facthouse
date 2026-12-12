@@ -325,22 +325,23 @@ export function storeTooNewMessage(
   meta: StoreMeta,
   thisEngine: string | null,
   mode: "read" | "refused",
+  audience: "app" | "cli" = "app",
 ): string {
   const needed = mode === "refused" ? meta.minRead : meta.minWrite;
   const by = neededEngine(meta, needed);
   const upgraded = by
     ? `This store was upgraded by Facthouse ${by}.`
     : `This store was upgraded by a newer Facthouse (store format ${needed}).`;
-  const runs = thisEngine
-    ? `The app using it runs Facthouse ${thisEngine}`
-    : "The app using it runs an older Facthouse";
+  // A tool's answer speaks of the app running it; a terminal line speaks of
+  // the facthouse command the person just ran.
+  const who = audience === "cli" ? "This facthouse command" : "The app using it";
+  const whose = audience === "cli" ? "this facthouse command" : "that app's Facthouse";
+  const runs = thisEngine ? `${who} runs Facthouse ${thisEngine}` : `${who} runs an older Facthouse`;
   const can =
     mode === "read"
       ? `${runs}, which can read it but not change it.`
       : `${runs}, which cannot read it.`;
-  const fix = by
-    ? `Update that app's Facthouse to ${by} or later.`
-    : `Update that app's Facthouse to the newest release.`;
+  const fix = by ? `Update ${whose} to ${by} or later.` : `Update ${whose} to the newest release.`;
   return `${upgraded} ${can} ${fix}`;
 }
 

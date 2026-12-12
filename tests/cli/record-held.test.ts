@@ -257,4 +257,19 @@ describe("adding held lines", () => {
     )) as { last_activity_at: string };
     expect(later.last_activity_at).toBe("2099-01-01T00:00:00.000Z");
   });
+
+  it("holds a new line behind earlier ones still waiting, so the order is kept", async () => {
+    await withDb((db) => applySchema(db));
+    held.holdEvent(dataDir, heldLine("cannot go in", { role: "nobody" as never }));
+    await new Promise((r) => setTimeout(r, 5));
+    held.holdEvent(dataDir, heldLine("said first"));
+    await new Promise((r) => setTimeout(r, 5));
+    // The bad line is set aside, but "said first" is behind it and still waits.
+    const out = await recordEvent({ ...line("said second"), sessionId: "conv-1" });
+    expect(out.kind).toBe("held");
+    if (out.kind === "held") expect(out.reason).toContain("earlier line");
+    await withDb((db) => prepareStore(db, dataDir, { purpose: "write" }));
+    const rows = await withDb(events);
+    expect(rows.map((r) => r.content)).toEqual(["said first", "said second"]);
+  });
 });

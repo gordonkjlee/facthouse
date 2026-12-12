@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -486,3 +486,62 @@ function existsSyncSafe(p: string): boolean {
     return false;
   }
 }
+
+describe("polish: one copy per process, stale copies, wording", () => {
+  it("reuses this process's copy when an upgrade is retried after a busy lock", async () => {
+    const old = await storeAt(dbPath, 35);
+    const step = MIGRATIONS[MIGRATIONS.length - 1] as { apply: (db: Db, from: number) => Promise<void> };
+    const original = step.apply;
+    let calls = 0;
+    step.apply = async (db, from) => {
+      calls += 1;
+      if (calls === 1) throw new Error("database is locked");
+      return original(db, from);
+    };
+    try {
+      await expect(prepareStore(old, dir, { purpose: "write" })).rejects.toThrow(/database is locked/);
+      const first = readdirSync(path.join(dir, BACKUPS_DIR));
+      expect(first).toHaveLength(1);
+      const state = await prepareStore(old, dir, { purpose: "write" });
+      expect(state.mode).toBe("write");
+      expect(readdirSync(path.join(dir, BACKUPS_DIR))).toEqual(first);
+      expect(path.basename(state.upgraded?.backup ?? "")).toBe(first[0]);
+    } finally {
+      step.apply = original;
+    }
+  });
+
+  it("removes a copy a crashed process left half-written, but not a fresh one", async () => {
+    const db = openAt(dbPath);
+    await applySchema(db);
+    const backups = path.join(dir, BACKUPS_DIR);
+    mkdirSync(backups, { recursive: true });
+    const stale = path.join(backups, "memory.v35.old-1-aa.db.tmp");
+    const fresh = path.join(backups, "memory.v35.now-2-bb.db.tmp");
+    writeFileSync(stale, "half");
+    writeFileSync(fresh, "half");
+    const hourAgo = new Date(Date.now() - 3_600_000);
+    utimesSync(stale, hourAgo, hourAgo);
+    await backupStore(db, backups, 36);
+    const left = readdirSync(backups);
+    expect(left).not.toContain(path.basename(stale));
+    expect(left).toContain(path.basename(fresh));
+  });
+
+  it("asks for disk space only when space ran out", () => {
+    expect(backupFailedMessage(dir, "ENOSPC: no space left on device")).toContain("Free some disk space");
+    const other = backupFailedMessage(dir, "EACCES: permission denied");
+    expect(other).not.toContain("disk space");
+    expect(other).toContain("Fix the error above");
+    expect(mcpStoreMessage(new StoreBackupError(dir, "EACCES: permission denied"))).not.toContain("disk space");
+    expect(mcpStoreMessage(new StoreBackupError(dir, "ENOSPC: no space left"))).toContain("disk space");
+  });
+
+  it("speaks of the facthouse command on a terminal and of the app in a tool", () => {
+    const meta = { minWrite: 40, minRead: 0, upgradedBy: [{ engine: "0.53.0", from: 36, to: 40, at: "x" }], transition: null };
+    expect(guard.storeTooNewMessage(meta, "0.52.0", "read", "cli")).toBe(
+      "This store was upgraded by Facthouse 0.53.0. This facthouse command runs Facthouse 0.52.0, which can read it but not change it. Update this facthouse command to 0.53.0 or later.",
+    );
+    expect(guard.storeTooNewMessage(meta, "0.52.0", "read")).toContain("The app using it runs Facthouse 0.52.0");
+  });
+});

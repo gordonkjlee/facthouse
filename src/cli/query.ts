@@ -11,6 +11,7 @@
  */
 
 import { heldEventsPath } from "../db/held-events.js";
+import { SCHEMA_VERSION } from "../db/schema-version.js";
 import { storeConfigPath } from "../config.js";
 import type { Db } from "../db/connection.js";
 import { searchWithProvider } from "../search/index.js";
@@ -488,14 +489,19 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   if (stats.held_events && (stats.held_events.files > 0 || stats.held_events.setAside > 0)) {
     const h = stats.held_events;
     const folder = heldEventsPath(dataDir).replace(/\\/g, "/");
+    const waits = h.files === 1 ? "1 line waits" : `${h.files} lines wait`;
     if (h.files > 0) {
+      // This version can change the store: its next change adds them.
+      const canWrite = (stats.min_write_schema ?? 0) <= SCHEMA_VERSION;
       lines.push(
-        `  Held lines      ${h.files === 1 ? "1 line waits" : `${h.files} lines wait`} in ${folder} for a version that can change this store (${formatDiskBudget(h.bytes)})`,
+        canWrite
+          ? `  Held lines      ${waits} in ${folder} (${formatDiskBudget(h.bytes)}); the next change from this facthouse (record or consolidate) adds them`
+          : `  Held lines      ${waits} in ${folder} for a version that can change this store (${formatDiskBudget(h.bytes)})`,
       );
     }
     if (h.setAside > 0) {
       lines.push(
-        `                  ${h.setAside === 1 ? "1 file was" : `${h.setAside} files were`} set aside there unread (.bad or .tmp); they hold conversation text`,
+        `                  ${h.setAside === 1 ? "1 file was" : `${h.setAside} files were`} set aside there unread (.bad or .tmp); they hold conversation text. Rename a .bad file back to .json to try it again.`,
       );
     }
   }

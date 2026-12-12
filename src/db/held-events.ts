@@ -41,9 +41,10 @@ import {
 } from "./sessions.js";
 import type { SessionEvent } from "../types/data.js";
 import { isStoreGuardError } from "./store-guard.js";
+import { DiskBudgetError } from "./disk-budget.js";
 
 /** Folder under the data directory. One definition. */
-export const HELD_EVENTS_DIR = "pending";
+export const HELD_EVENTS_DIR = "held";
 
 /** At most this many held events… */
 export const HELD_EVENTS_MAX_FILES = 1000;
@@ -198,8 +199,10 @@ export interface IngestResult {
  * Best-effort, never throws: it stops at the first line that fails and leaves
  * the rest for the next opener. A file that does not parse, or whose insert
  * fails for a reason other than the store's guard, is renamed `.bad` and left
- * for a person (never retried for ever, never silently deleted). A guard
- * refusal (another version raised the stamp meanwhile) leaves the file as it is.
+ * for a person (never retried for ever, never silently deleted; renaming it
+ * back to `.json` puts it in the queue again). A refusal by the store itself
+ * (another version raised the stamp, a busy lock, a full disk cap) leaves the
+ * file as it is.
  */
 export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestResult> {
   const dir = heldEventsPath(dataDir);
@@ -226,8 +229,14 @@ export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestR
       await insertRecordedEvent(db, ev);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      if (!isStoreGuardError(err) && !/database is locked|SQLITE_BUSY/i.test(reason)) setAside(file);
-      return { inserted, failed: 1, waiting: names.length - i - 1, reason };
+      // The store refused for now (guard, busy, disk cap full): the line stays
+      // where it is and counts as waiting. Anything else is this file's fault.
+      const transient =
+        isStoreGuardError(err) ||
+        err instanceof DiskBudgetError ||
+        /database is locked|SQLITE_BUSY/i.test(reason);
+      if (!transient) setAside(file);
+      return { inserted, failed: 1, waiting: names.length - i - (transient ? 0 : 1), reason };
     }
     inserted += 1;
     try {

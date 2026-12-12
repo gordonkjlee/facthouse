@@ -29,6 +29,9 @@ import {
 import { isStoreGuardError, readStoreMeta, storeTooNewMessage } from "./db/store-guard.js";
 import { ingestHeldEvents } from "./db/held-events.js";
 
+/** When no `initialized` arrives, the upgrade starts this long after connect. */
+const UPGRADE_FALLBACK_START_MS = 3_000;
+
 /** How long a busy store is retried before the server says it is busy. */
 const UPGRADE_BUSY_RETRY_MS = 120_000;
 import { ensureSelfEntity } from "./db/entities.js";
@@ -170,7 +173,11 @@ async function main() {
   // Every tool and resource registered from here on goes through the gate.
   const readOnlyMessage = async () =>
     storeTooNewMessage(await readStoreMeta(database), pkg.version ?? null, "read");
-  gateServer(server, gate, readOnlyMessage);
+  // Started once: from `initialized` (the normal path), from the first tool
+  // call, or by a short timer after connect when a client never sends
+  // `initialized`. Defined below; declared here so the gate can reach it.
+  let startUpgradeOnce: () => void = () => undefined;
+  gateServer(server, gate, readOnlyMessage, undefined, () => startUpgradeOnce());
   /** A write the store's guard refused: this server is read-only from now on. */
   const onWriteError = (err: unknown): void => {
     if (!isStoreGuardError(err)) return;
@@ -322,6 +329,11 @@ async function main() {
   const transport = new StdioServerTransport();
 
   let upgradeStarted = false;
+  startUpgradeOnce = () => {
+    if (!deferUpgrade || upgradeStarted) return;
+    upgradeStarted = true;
+    setImmediate(() => void runDeferredUpgrade());
+  };
   /**
    * Back up and upgrade an older store, then open the gate. Another app may
    * hold the store's write lock for a while: retry with a growing pause for up
@@ -365,10 +377,7 @@ async function main() {
     // `initialize` answer: node:sqlite is synchronous, so a backup or a rescore
     // started any earlier would hold that answer back until it finished. The
     // macrotask yield lets the transport flush first.
-    if (deferUpgrade && !upgradeStarted) {
-      upgradeStarted = true;
-      setImmediate(() => void runDeferredUpgrade());
-    }
+    startUpgradeOnce();
     // Session, notify listener and session-start consolidation all write:
     // wait for the store's mode, and do none of them on a store this engine
     // may not change (a read-only server must not take the notify pipe from
@@ -463,7 +472,9 @@ async function main() {
   };
 
   await server.connect(transport);
-
+  // A client that never sends `initialized` (and calls no tool) still gets
+  // its store upgraded.
+  if (deferUpgrade) setTimeout(() => startUpgradeOnce(), UPGRADE_FALLBACK_START_MS);
 }
 
 // Graceful shutdown — same path for SIGINT and SIGTERM.

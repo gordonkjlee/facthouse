@@ -176,7 +176,8 @@ async function runStep(
       if (step.foreignKeysOff && step.to > GUARD_SINCE) {
         const broken = (await db.prepare(`PRAGMA foreign_key_check`).all()) as unknown[];
         if (broken.length > 0) {
-          throw new Error(`step ${step.to} left ${broken.length} broken foreign key reference(s)`);
+          const refs = broken.length === 1 ? "1 broken foreign key reference" : `${broken.length} broken foreign key references`;
+          throw new Error(`step ${step.to} left ${refs}`);
         }
       }
       await pragmaWrite(db, `user_version = ${step.to}`);
