@@ -111,18 +111,21 @@ export function shellQuote(value: string, shell: McpAddShell): string {
 /**
  * Which Claude Code profile a printed command must reach when the shell's own
  * profile is a different one: `{ dir }` sets `CLAUDE_CONFIG_DIR` to that
- * folder; `"default"` unsets it, because the default profile is reached only
- * with the variable unset (set to `~/.claude`, Claude Code reads and writes
- * `~/.claude/.claude.json`, which the default profile never reads).
+ * folder; `"default"` empties `CLAUDE_CONFIG_DIR` for that one command, which
+ * Claude Code reads as the default profile (`~/.claude.json`). Setting it to
+ * `~/.claude` instead would be a different profile: Claude Code would read and
+ * write `~/.claude/.claude.json`, which the default profile never reads.
  */
 export type ClaudeProfileTarget = { dir: string } | "default";
 
 /**
  * Wrap one command so it runs against `profile`, for that command only.
- * POSIX / Git Bash: an assignment before the command (empty means unset).
- * PowerShell: save, set or remove, run, restore (assigning `$null` back
- * removes the variable again). Values are always single-quoted: PowerShell
- * reads an unquoted right-hand side as a command.
+ * POSIX / Git Bash: an assignment before the command; `CLAUDE_CONFIG_DIR=`
+ * (empty) for the default profile. PowerShell has no per-command assignment:
+ * save the variable in `$facthouseCfg`, set it (or set it to `$null`, which
+ * removes it and is silent when it is already unset), run, and restore it.
+ * Values are always single-quoted: PowerShell reads an unquoted right-hand
+ * side as a command.
  */
 function withProfile(
   command: string,
@@ -133,9 +136,9 @@ function withProfile(
   if (shell === "powershell") {
     const change =
       profile === "default"
-        ? "Remove-Item Env:CLAUDE_CONFIG_DIR"
+        ? "$env:CLAUDE_CONFIG_DIR=$null"
         : `$env:CLAUDE_CONFIG_DIR='${mcpSnippetEnvPath(profile.dir).replace(/'/g, "''")}'`;
-    return `$p=$env:CLAUDE_CONFIG_DIR; ${change}; ${command}; $env:CLAUDE_CONFIG_DIR=$p`;
+    return `$facthouseCfg=$env:CLAUDE_CONFIG_DIR; ${change}; ${command}; $env:CLAUDE_CONFIG_DIR=$facthouseCfg`;
   }
   if (profile === "default") return `CLAUDE_CONFIG_DIR= ${command}`;
   return `CLAUDE_CONFIG_DIR='${mcpSnippetEnvPath(profile.dir).replace(/'/g, `'\\''`)}' ${command}`;
@@ -229,8 +232,8 @@ function samePath(a: string, b: string): boolean {
  * The Claude Code profiles the done card registers in: each distinct
  * claude-code source home. `prefix` is set when the shell's own profile
  * (`CLAUDE_CONFIG_DIR`, else `~/.claude`) is a different folder, so the
- * printed command lands where the store copies from: `"default"` (unset the
- * variable) for `~/.claude`, else `{ dir: home }`. No claude-code source
+ * printed command lands where the store copies from: `"default"` (empty the
+ * variable for that command) for `~/.claude`, else `{ dir: home }`. No claude-code source
  * (record, Cursor, Grok): one entry with no prefix — the shell's profile.
  */
 export function claudeProfilesFor(

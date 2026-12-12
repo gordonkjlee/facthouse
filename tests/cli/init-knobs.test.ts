@@ -178,8 +178,8 @@ describe("init knobs — one definition", () => {
       [{ home: "C:/Users/alex/.claude-work", prefixed: true, add, remove }],
       "C:/Users/alex/.claude",
     );
-    expect(prefixed).toMatch(
-      /Each prefixed command sets CLAUDE_CONFIG_DIR, for that command only, to the Claude Code profile this store copies \(unset for the default\)/,
+    expect(prefixed).toContain(
+      "Each prefixed command sets CLAUDE_CONFIG_DIR for that one command to the profile this store copies, or empties it, which Claude Code reads as the default profile; register each profile separately.",
     );
     expect(prefixed).not.toMatch(/\(CLAUDE_CONFIG_DIR\); register/);
     const two = INIT_PROMPTS.mcpUserScope([

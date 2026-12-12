@@ -308,7 +308,7 @@ describe("mcpConfigSnippet", () => {
       );
       // PowerShell has no per-command assignment: save, set, run, restore.
       expect(claudeMcpAddCommand(spec, undefined, "facthouse", "powershell", profile)).toBe(
-        `$p=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@1.2.3"; $env:CLAUDE_CONFIG_DIR=$p`,
+        `$facthouseCfg=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@1.2.3"; $env:CLAUDE_CONFIG_DIR=$facthouseCfg`,
       );
       expect(claudeMcpRemoveCommand("facthouse", "posix")).toBe(
         "claude mcp remove --scope user facthouse",
@@ -317,11 +317,11 @@ describe("mcpConfigSnippet", () => {
         "CLAUDE_CONFIG_DIR='/home/alex/.claude-work' claude mcp remove --scope user facthouse",
       );
       expect(claudeMcpRemoveCommand("facthouse", "powershell", profile)).toBe(
-        "$p=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp remove --scope user facthouse; $env:CLAUDE_CONFIG_DIR=$p",
+        "$facthouseCfg=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp remove --scope user facthouse; $env:CLAUDE_CONFIG_DIR=$facthouseCfg",
       );
     });
 
-    it("reaches the default profile by unsetting CLAUDE_CONFIG_DIR, never by setting it to ~/.claude", () => {
+    it("reaches the default profile by emptying CLAUDE_CONFIG_DIR for that command, never by setting it to ~/.claude", () => {
       expect(claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash", "default")).toBe(
         `CLAUDE_CONFIG_DIR= claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@1.2.3"`,
       );
@@ -329,7 +329,7 @@ describe("mcpConfigSnippet", () => {
         "CLAUDE_CONFIG_DIR= claude mcp remove --scope user facthouse",
       );
       expect(claudeMcpRemoveCommand("facthouse", "powershell", "default")).toBe(
-        "$p=$env:CLAUDE_CONFIG_DIR; Remove-Item Env:CLAUDE_CONFIG_DIR; claude mcp remove --scope user facthouse; $env:CLAUDE_CONFIG_DIR=$p",
+        "$facthouseCfg=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR=$null; claude mcp remove --scope user facthouse; $env:CLAUDE_CONFIG_DIR=$facthouseCfg",
       );
       for (const sh of ["posix", "gitbash", "powershell"] as const) {
         expect(claudeMcpAddCommand(spec, undefined, "facthouse", sh, "default")).not.toMatch(/\.claude/);

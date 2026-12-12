@@ -796,7 +796,7 @@ export const INIT_PROMPTS = {
     out.push("A project or local entry with the same name replaces this one, version included.");
     if (blocks.some((b) => b.prefixed)) {
       out.push(
-        "Each prefixed command sets CLAUDE_CONFIG_DIR, for that command only, to the Claude Code profile this store copies (unset for the default); register each profile separately.",
+        "Each prefixed command sets CLAUDE_CONFIG_DIR for that one command to the profile this store copies, or empties it, which Claude Code reads as the default profile; register each profile separately.",
       );
     } else if (shellProfile) {
       out.push(
