@@ -82,6 +82,18 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+/** The first release known to write at least this format, or null. */
+export function firstReleaseForFormat(
+  format: number,
+  cliVersion: string | null,
+  schemaVersion: number = SCHEMA_VERSION,
+): string | null {
+  for (const [release, f] of STORE_FORMAT_BY_RELEASE) {
+    if (f >= format) return release;
+  }
+  return cliVersion && schemaVersion >= format ? cliVersion : null;
+}
+
 /**
  * The store format a release writes, or null when this command line cannot
  * know (a version newer than itself, or between the last table entry and
@@ -735,16 +747,25 @@ export async function runDoctor(
       });
     }
 
-    // Versions on this store.
+    // Versions on this store. A fix names a version that can change it: the
+    // newest pin, raised to the first release that writes the store's format.
     const pinned = users.filter((r) => r.pinKind === "pinned");
     const distinct = [...new Set(pinned.map((r) => r.pin!))].sort(compareVersions);
+    const floor = s.schema !== undefined ? firstReleaseForFormat(s.schema, ctx.cliVersion) : null;
+    const target = (() => {
+      const newest = distinct[distinct.length - 1] ?? null;
+      if (!floor) return newest;
+      if (!newest) return floor;
+      return compareVersions(newest, floor) >= 0 ? newest : floor;
+    })();
+    const towards = target ? `to ${target} or later` : "to one version";
     if (distinct.length > 1) {
       findings.push({
         severity: "problem",
         text: `${s.dir} is used by different versions: ${pinned
           .map((r) => `${regLabel(r)} ${r.pin}`)
           .join("; ")}.`,
-        fix: `Move every pin on that store together, to ${distinct[distinct.length - 1]} or later, in one sitting, then restart those tools.`,
+        fix: `Move every pin on that store together, ${towards}, in one sitting, then restart those tools.`,
       });
     }
     for (const r of users) {
@@ -762,41 +783,47 @@ export async function runDoctor(
           fix: `Replace it with ${NPM_PACKAGE}@<version>.`,
         });
       }
-      if (r.pinKind === "pinned" && s.schema !== undefined) {
+    }
+    if (s.schema !== undefined) {
+      const older = pinned.filter((r) => {
         const speaks = formatForVersion(r.pin!, ctx.cliVersion);
-        if (speaks !== null && speaks < s.schema) {
-          findings.push({
-            severity: "problem",
-            text: `${regLabel(r)} pins ${r.pin}, which is older than this store (format ${s.schema}; ${r.pin} writes format ${speaks}). It may change the store with older rules.`,
-            fix: `Move its pin to the version the other tools on that store use, or newer.`,
-          });
-        }
+        return speaks !== null && speaks < s.schema!;
+      });
+      if (older.length > 0) {
+        findings.push({
+          severity: "problem",
+          text: `${older.map((r) => `${regLabel(r)} ${r.pin}`).join("; ")} ${older.length === 1 ? "is" : "are"} older than ${s.dir} (format ${s.schema}) and may change it with older rules.`,
+          fix: `Move ${older.length === 1 ? "its pin" : "those pins"} ${towards}.`,
+        });
       }
-      if (s.minWriteSchema !== undefined && r.pinKind === "pinned") {
+    }
+    if (s.minWriteSchema !== undefined) {
+      const blocked = pinned.filter((r) => {
         const speaks = formatForVersion(r.pin!, ctx.cliVersion);
-        if (speaks !== null && speaks < s.minWriteSchema) {
-          findings.push({
-            severity: "problem",
-            text: `${regLabel(r)} pins ${r.pin}, which can read ${s.dir} but can no longer save to it.`,
-            fix: `Move its pin to a version that writes format ${s.minWriteSchema} or later.`,
-          });
-        }
+        return speaks !== null && speaks < s.minWriteSchema!;
+      });
+      if (blocked.length > 0) {
+        findings.push({
+          severity: "problem",
+          text: `${blocked.map((r) => `${regLabel(r)} ${r.pin}`).join("; ")} can read ${s.dir} but can no longer save to it.`,
+          fix: `Move ${blocked.length === 1 ? "its pin" : "those pins"} ${towards}.`,
+        });
       }
     }
 
-    // This command line against the tools on this store.
-    if (ctx.cliVersion && distinct.length > 0) {
-      const newest = distinct[distinct.length - 1]!;
-      if (compareVersions(ctx.cliVersion, newest) > 0) {
-        const cliFormat = formatForVersion(ctx.cliVersion, ctx.cliVersion);
-        const newestFormat = formatForVersion(newest, ctx.cliVersion);
-        if (cliFormat !== null && newestFormat !== null && cliFormat > newestFormat) {
-          findings.push({
-            severity: "warn",
-            text: `This command line is ${ctx.cliVersion}; tools on ${s.dir} pin ${newest} or older. A command that changes this store, such as ${cmd("consolidate")}, would upgrade it past them.`,
-            fix: `Move those pins to ${ctx.cliVersion} first, or run the command line at their version.`,
-          });
-        }
+    // This command line would upgrade the store past the tools on it.
+    if (ctx.cliVersion && s.schema !== undefined && pinned.length > 0) {
+      const cliFormat = formatForVersion(ctx.cliVersion, ctx.cliVersion);
+      const behind = pinned.filter((r) => {
+        const speaks = formatForVersion(r.pin!, ctx.cliVersion);
+        return speaks !== null && cliFormat !== null && speaks < cliFormat;
+      });
+      if (cliFormat !== null && cliFormat > s.schema && behind.length > 0) {
+        findings.push({
+          severity: "warn",
+          text: `This command line is ${ctx.cliVersion} (format ${cliFormat}); ${s.dir} is format ${s.schema}. A command that changes this store, such as ${cmd("consolidate")}, would upgrade it past ${behind.map((r) => `${regLabel(r)} ${r.pin}`).join("; ")}.`,
+          fix: `Move those pins to ${ctx.cliVersion} first, or run the command line at their version.`,
+        });
       }
     }
 

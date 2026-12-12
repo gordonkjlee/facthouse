@@ -205,10 +205,13 @@ describe("doctor", () => {
         stores: { [STORE]: { provider: "sqlite", schema: 35 } },
       }),
     );
-    const older = report.findings.find((f) => /older than this store/.test(f.text));
+    const older = report.findings.find((f) => /is older than/.test(f.text));
     expect(older?.severity).toBe("problem");
-    expect(older!.text).toContain("format 35");
-    expect(older!.text).toContain("writes format 33");
+    expect(older!.text).toBe(
+      "Claude Code (all projects) 0.49.2 is older than C:/Users/alex/.facthouse (format 35) and may change it with older rules.",
+    );
+    // The fix names a version that writes the store's format, not the stale pin.
+    expect(older!.fix).toBe("Move its pin to 0.51.0 or later.");
     expect(doctorExitCode(report)).toBe(1);
   });
 
@@ -477,10 +480,37 @@ describe("doctor", () => {
         stores: { [STORE]: { provider: "sqlite", schema: 33 } },
       }),
     );
-    const f = report.findings.find((x) => /would upgrade it past them/.test(x.text));
+    const f = report.findings.find((x) => /would upgrade it past/.test(x.text));
     expect(f?.severity).toBe("warn");
     // A printed command names its store.
     expect(f!.text).toContain("facthouse consolidate --data C:/Users/alex/.facthouse");
+  });
+
+  it("does not warn about upgrading a store the command line already matches", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        cliVersion: "0.51.0",
+        files: { [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.49.2") } }) },
+        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+      }),
+    );
+    expect(report.findings.some((x) => /would upgrade it past/.test(x.text))).toBe(false);
+  });
+
+  it("raises the mixed-pin fix to a version that writes the store's format", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.49.2") } }),
+          [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: npx("0.49.0") } }),
+        },
+        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+      }),
+    );
+    const mixed = report.findings.find((f) => /different versions/.test(f.text));
+    expect(mixed!.fix).toMatch(/together, to 0\.51\.0 or later,/);
+    // Older pins on one store are one finding, not one per tool.
+    expect(report.findings.filter((f) => /is older than|are older than/.test(f.text))).toHaveLength(1);
   });
 
   it("reports the latest version only with --online", async () => {
