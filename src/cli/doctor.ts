@@ -342,7 +342,7 @@ async function readJson(
   if (first === null) return null;
   const parse = (text: string): Record<string, unknown> | null => {
     try {
-      const v = JSON.parse(text.replace(/^﻿/, ""));
+      const v = JSON.parse(text.replace(/^\uFEFF/, ""));
       return v && typeof v === "object" && !Array.isArray(v)
         ? (v as Record<string, unknown>)
         : null;
