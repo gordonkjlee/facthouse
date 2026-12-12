@@ -50,7 +50,14 @@ describe.skipIf(!runnable)("facthouse upgrade", () => {
   it("upgrades after a copy, then has nothing to do", async () => {
     root = mkdtempSync(path.join(tmpdir(), "fh-cli-upgrade-"));
     await storeAt35(root);
+    const recorded = spawnSync(process.execPath, [CLI, "record", "--data", root, "--content", "Alex prefers green tea."], {
+      env: { ...withoutStoreEnv(process.env), FACTHOUSE_PROVIDER: "heuristic" },
+      encoding: "utf-8",
+    });
+    expect(recorded.status, recorded.stderr).toBe(0);
+    expect(recorded.stderr).toContain("This line is held until then.");
     const first = cli("upgrade", "--data", root);
+    expect(first.stdout).toContain("Added 1 held line(s)");
     expect(first.status, first.stderr).toBe(0);
     expect(first.stdout).toContain(`format 35 to ${SCHEMA_VERSION}`);
     expect(first.stdout).toContain("The copy from before is at");

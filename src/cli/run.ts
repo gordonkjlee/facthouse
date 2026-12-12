@@ -993,6 +993,9 @@ async function runUpgradeCmd() {
     if (repaired.length > 0) {
       console.log(`Put back the write guard on ${repaired.length} table(s).`);
     }
+    if (state.ingested > 0) {
+      console.log(`Added ${state.ingested} held line(s) that hooks recorded while it could not be changed.`);
+    }
   } finally {
     await closeDatabase(db);
   }
