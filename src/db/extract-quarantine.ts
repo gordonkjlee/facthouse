@@ -167,6 +167,29 @@ export async function deleteQuarantineRow(db: Db, row: QuarantineRow): Promise<v
     .run(row.kind, row.conversation_id, row.start_sequence);
 }
 
+/**
+ * A quarantined chunk that has had its one automatic re-read. HTTP extract
+ * before overflow was classified parked chunks that were only too big for the
+ * host's window; an HTTP-extract run re-reads each parked chunk once, and a
+ * chunk that fails that re-read carries this mark so it is never re-read
+ * automatically again (`consolidate --retry-quarantine` still re-reads it).
+ */
+export const AUTO_RETRIED_PREFIX = "auto-retried:";
+
+export function isAutoRetried(row: QuarantineRow): boolean {
+  return row.last_kind.startsWith(AUTO_RETRIED_PREFIX);
+}
+
+export async function markAutoRetried(db: Db, row: QuarantineRow): Promise<void> {
+  if (isAutoRetried(row)) return;
+  await db
+    .prepare(
+      `UPDATE extract_quarantine SET last_kind = ?
+        WHERE kind = ? AND conversation_id = ? AND start_sequence = ?`,
+    )
+    .run(`${AUTO_RETRIED_PREFIX}${row.last_kind}`, row.kind, row.conversation_id, row.start_sequence);
+}
+
 export async function listQuarantined(db: Db): Promise<QuarantineRow[]> {
   const rows = (await db
     .prepare(

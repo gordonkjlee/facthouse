@@ -733,7 +733,7 @@ export const INIT_PROMPTS = {
   extractDegradedKept: (through: number, dataDir: string) =>
     `Extraction stopped after a failed call. Facts from earlier examined lines were kept and the watermark advanced to ${through}. Remaining lines are still eligible. Re-run ${storeCommand("consolidate", dataDir)} to continue.`,
   extractDegradedHeld: (dataDir: string) =>
-    `Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${storeCommand("consolidate", dataDir)} when the CLI provider can run.`,
+    `Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${storeCommand("consolidate", dataDir)} once the cause above is fixed.`,
   /** After the init offer ran extract + integrate. Same channel as the prompts. */
   integrated: (facts: number, remaining: number, dataDir: string, elapsedMs?: number) => {
     const took = elapsedMs != null ? ` in ${formatDuration(elapsedMs)}` : "";
