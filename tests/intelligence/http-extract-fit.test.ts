@@ -7,7 +7,7 @@
  * would look like a clean, empty extract. Synthetic content only.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Db } from "../../src/db/connection.js";
 import type { SessionEvent } from "../../src/types/data.js";
 import type { HttpFetcher } from "../../src/intelligence/http.js";
@@ -526,9 +526,11 @@ describe("HTTP extract outcomes", () => {
     await p.extractFactsFromEvents([event("Alex prefers tea.")], [], null, [], { session });
     expect(session.window).toBeNull();
     expect(psCalls).toBe(2);
-    // The third probe (before the next call) finds it.
+    // No probe before later calls (another client's load could show there);
+    // the probe after the next call finds it and confirms it.
     await p.extractFactsFromEvents([event("Robin prefers coffee.")], [], null, [], { session });
     expect(session.window).toBe(8192);
+    expect(session.windowConfirmed).toBe(true);
     expect(psCalls).toBe(3);
   });
 
@@ -1129,14 +1131,14 @@ describe("fitExtractPrompt", () => {
     expect(buildExtractPrompt(fitted.parts)).toBe(buildExtractPrompt(parts as never));
   });
 
-  it("shrinks every context part toward its floor, never the candidates, and keeps the vocabulary floor", () => {
+  it("shrinks every context part toward its floor, never the candidates", () => {
     const parts = bigParts();
-    const floor = [domain("work")];
-    const full = Math.ceil(buildExtractPrompt(parts as never).length / 3);
-    const fitted = fitExtractPrompt(parts as never, Math.floor(full / 3), 3, floor);
+    // Just above the floors: every part must shrink close to its floor.
+    const budget = fitExtractPrompt(parts as never, 0, 3).estimate + 100;
+    const fitted = fitExtractPrompt(parts as never, budget, 3);
     expect(fitted.fits).toBe(true);
     expect(fitted.shrunk).toBe(true);
-    expect(fitted.estimate).toBeLessThanOrEqual(Math.floor(full / 3));
+    expect(fitted.estimate).toBeLessThanOrEqual(budget);
     expect(fitted.parts.candidates).toEqual(parts.candidates);
     expect(fitted.parts.evidence.length).toBeLessThan(parts.evidence.length);
     expect(fitted.parts.evidence.length).toBeGreaterThanOrEqual(EXTRACT_FIT_FLOORS.evidence);
@@ -1144,18 +1146,40 @@ describe("fitExtractPrompt", () => {
     expect(fitted.parts.evidence.at(-1)).toBe(parts.evidence.at(-1));
     expect(fitted.parts.related[0]).toBe(parts.related[0]);
     expect(fitted.parts.segments.at(-1)).toBe(parts.segments.at(-1));
-    expect(fitted.parts.vocabulary.map((d) => d.name)).toContain("work");
+    // The newest part of the summary, marked as shortened.
+    expect(fitted.parts.summary!.startsWith("…")).toBe(true);
+    expect(parts.summary.endsWith(fitted.parts.summary!.slice(1))).toBe(true);
+  });
+
+  it("never drops the store's domains or entity types, even at the floors", () => {
+    // A store whose config names no domain: shrinking its list would tell the
+    // model the store has none, and it would coin synonyms.
+    const parts = bigParts();
+    const fitted = fitExtractPrompt(parts as never, 500, 3);
+    expect(fitted.parts.vocabulary).toEqual(parts.vocabulary);
+    expect(fitted.parts.entityTypes).toEqual(parts.entityTypes);
+    expect(buildExtractPrompt(fitted.parts)).not.toMatch(/no domains yet/);
   });
 
   it("returns the floors with fits false when even they are too big", () => {
     const parts = bigParts();
-    const fitted = fitExtractPrompt(parts as never, 500, 3, [domain("work")]);
+    const fitted = fitExtractPrompt(parts as never, 500, 3);
     expect(fitted.fits).toBe(false);
     expect(fitted.parts.evidence).toHaveLength(EXTRACT_FIT_FLOORS.evidence);
     expect(fitted.parts.related).toHaveLength(EXTRACT_FIT_FLOORS.related);
     expect(fitted.parts.segments).toHaveLength(EXTRACT_FIT_FLOORS.segments);
     expect(fitted.parts.referents).toHaveLength(EXTRACT_FIT_FLOORS.referents);
-    expect(fitted.parts.vocabulary.map((d) => d.name)).toEqual(["work"]);
+  });
+
+  it("builds the prompt text it always has (pinned)", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+    try {
+      const parts = bigParts(2);
+      expect(buildExtractPrompt({ ...parts, summary: "Short summary.", entityTypes: ["person", "project"] } as never)).toMatchSnapshot();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1231,6 +1255,28 @@ describe("fitting calls to the window", () => {
     expect(session.windowConfirmed).toBe(true);
     expect(out.degraded).toBe(true);
     expect(out.cut).toBe(true);
+  });
+
+  it("does not put back the old topic's referents after a topic shift", async () => {
+    const parts = bigParts();
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) => ({
+        content: JSON.stringify({
+          facts: req.candidates.map((c) => ({ content: c })),
+          referents: [{ phrase: "the new thing", binding: "Robin's draft" }],
+          topic_shifted: true,
+        }),
+      }),
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      [event("Alex prefers green tea.")],
+      parts.evidence.map((e, i) => event(e.content!, i + 10)),
+      parts.summary,
+      parts.related.map((r) => ({ ...r }) as never),
+      { session: confirmed(8192), now: parts.now, referents: parts.referents, segments: parts.segments as never, entityTypes: parts.entityTypes },
+    );
+    expect((out.referents ?? []).map((r) => r.phrase)).toEqual(["the new thing"]);
   });
 
   it("puts back referents the fit did not send, after the answer's own", async () => {

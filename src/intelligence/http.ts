@@ -812,7 +812,9 @@ export function createHttpProvider(
    * At most WINDOW_PROBE_TRIES probes per run; concurrent calls share one.
    */
   function probeWindow(session: ExtractSession, when: "before" | "after" | "after-cut"): Promise<void> {
-    if (when === "before" && (session.window != null || session.windowConfirmed)) {
+    // Before our very first call only: afterwards the host may show another
+    // client's load, so only a probe after one of our calls confirms.
+    if (when === "before" && (session.window != null || session.windowConfirmed || (session.calls ?? 0) > 0)) {
       return Promise.resolve();
     }
     if (when === "after" && session.windowConfirmed) return Promise.resolve();
@@ -826,11 +828,7 @@ export function createHttpProvider(
     const probe = (async () => {
       const w = await probeOllamaWindow(baseUrl, model, fetchImpl);
       if (when === "before") {
-        if (w != null && session.window == null && !session.windowConfirmed) {
-          session.window = w;
-          // After one of our calls the loaded model is ours: confirmed.
-          if ((session.calls ?? 0) > 0) session.windowConfirmed = true;
-        }
+        if (w != null && session.window == null && !session.windowConfirmed) session.window = w;
         return;
       }
       if (w != null) {
@@ -920,7 +918,6 @@ export function createHttpProvider(
         given,
         Math.floor(session.window * 0.9) - maxTokens,
         charsPerTokenOf(session),
-        extras?.vocabularyFloor ?? given.vocabulary,
       );
       if (!fitted.fits && !single && !isReread) {
         // Too big even with its context at the floors: split, no call spent.
@@ -1210,7 +1207,8 @@ export function createHttpProvider(
       // The fit sent fewer referents than the board holds: the ones never
       // sent go back after the answer's own, so a fit cannot shrink the board
       // (a referent the model saw and dropped stays dropped).
-      if (outcome.referents && parts.referents.length < given.referents.length) {
+      // After a topic shift the old board is closed with its segment: nothing to restore.
+      if (outcome.referents && !outcome.topic_shifted && parts.referents.length < given.referents.length) {
         const unsent = given.referents.filter((r) => !parts.referents.includes(r));
         const phrases = new Set(outcome.referents.map((r) => r.phrase));
         outcome.referents = [

@@ -136,11 +136,6 @@ export interface ExtractExtras {
    */
   session?: ExtractSession;
   /**
-   * Domains the fit never drops when it shrinks the vocabulary: the configured
-   * ones and those this run has used. Absent → the whole vocabulary is kept.
-   */
-  vocabularyFloor?: import("../types/config.js").DomainDef[];
-  /**
    * Which provider serves this call when extract has a fallback. Consolidate
    * decides once per run after a provider stop; the router only reads it.
    */
@@ -175,7 +170,7 @@ export interface ExtractSession {
   windowConfirmed?: boolean;
   /** Smallest characters-per-token seen on whole calls under a confirmed window. */
   ratioMin?: number;
-  /** Calls this run has made to the host (a window seen after one is ours). */
+  /** Calls this run has made to the host (the window is probed before the first only). */
   calls?: number;
 }
 

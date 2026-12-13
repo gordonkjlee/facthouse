@@ -272,7 +272,6 @@ export const EXTRACT_FIT_FLOORS = {
   summaryChars: 600,
   segments: 1,
   referents: 4,
-  entityTypes: 10,
   reminder: 0,
 } as const;
 
@@ -294,29 +293,26 @@ export interface ExtractFit {
  * candidates. Everything fits as given → returned unchanged. Otherwise one
  * factor scales every part from what was given toward its floor (counts, then
  * the summary's length), keeping the parts nearest the candidates: the newest
- * evidence, segments and reminder lines, the best related facts, the
- * most-used entity types, and every domain in `vocabularyFloor`. If even the
- * floors do not fit, the floors are returned with `fits: false`; whether to
- * split or send anyway is the caller's decision.
+ * evidence, segments and reminder lines, the newest part of the summary, and
+ * the best related facts. The store's domain list and entity types are never
+ * shrunk: they cost a few characters and are what keeps the model from coining
+ * synonyms (a fact filed under "health" beside an existing "medical" stays
+ * there). If even the floors do not fit, the floors are returned with
+ * `fits: false`; whether to split or send anyway is the caller's decision.
  */
 export function fitExtractPrompt(
   parts: ExtractPromptParts,
   budgetTokens: number,
   charsPerToken: number,
-  vocabularyFloor: DomainDef[] = parts.vocabulary,
 ): ExtractFit {
   const estimate = (p: ExtractPromptParts): number =>
     Math.ceil(buildExtractPrompt(p).length / charsPerToken);
   const full = estimate(parts);
   if (full <= budgetTokens) return { parts, estimate: full, fits: true, shrunk: false };
 
-  const floorNames = new Set(vocabularyFloor.map((d) => d.name));
   const scaled = (s: number): ExtractPromptParts => {
     const keep = (len: number, floor: number): number =>
       Math.min(len, floor + Math.round(s * Math.max(0, len - floor)));
-    const others = parts.vocabulary.filter((d) => !floorNames.has(d.name));
-    const keepOthers = Math.round(s * others.length);
-    const keptOthers = new Set(others.slice(0, keepOthers).map((d) => d.name));
     const summary = parts.summary;
     const summaryLen =
       summary && summary.length > EXTRACT_FIT_FLOORS.summaryChars
@@ -328,14 +324,11 @@ export function fitExtractPrompt(
       ...parts,
       evidence: last(parts.evidence, keep(parts.evidence.length, EXTRACT_FIT_FLOORS.evidence)),
       related: parts.related.slice(0, keep(parts.related.length, EXTRACT_FIT_FLOORS.related)),
-      summary: summary ? summary.slice(0, summaryLen) : summary,
+      // The newest part of the rolling summary, marked as shortened.
+      summary:
+        summary && summaryLen < summary.length ? `…${summary.slice(summary.length - summaryLen)}` : summary,
       segments: last(parts.segments, keep(parts.segments.length, EXTRACT_FIT_FLOORS.segments)),
       referents: parts.referents.slice(0, keep(parts.referents.length, EXTRACT_FIT_FLOORS.referents)),
-      entityTypes: parts.entityTypes.slice(
-        0,
-        keep(parts.entityTypes.length, EXTRACT_FIT_FLOORS.entityTypes),
-      ),
-      vocabulary: parts.vocabulary.filter((d) => floorNames.has(d.name) || keptOthers.has(d.name)),
       reminder: last(parts.reminder, keep(parts.reminder.length, EXTRACT_FIT_FLOORS.reminder)),
     };
   };
