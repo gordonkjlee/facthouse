@@ -239,10 +239,12 @@ export function formatConsolidate(
     lines.push(`  Extraction         degraded — see the message above`);
   }
   if (r.extractFit) {
-    lines.push(
-      `  Fitted             ${r.extractFit.splits} chunk(s) split to fit the model's window` +
-        (r.extractFit.cuts > 0 ? `; ${r.extractFit.cuts} cut prompt(s) read again in smaller parts` : ""),
-    );
+    const { splits, cuts } = r.extractFit;
+    const fitted = [
+      splits > 0 ? `${splits} ${splits === 1 ? "chunk" : "chunks"} split to fit the model's window` : "",
+      cuts > 0 ? `${cuts} ${cuts === 1 ? "answer" : "answers"} not used and read again (the host cut the prompt)` : "",
+    ].filter(Boolean);
+    lines.push(`  Fitted             ${fitted.join("; ")}`);
   }
   if (r.quarantine) {
     const q = r.quarantine;

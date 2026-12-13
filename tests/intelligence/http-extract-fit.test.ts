@@ -520,6 +520,24 @@ describe("HTTP extract outcomes", () => {
     expect(out.degradedDetail).not.toMatch(/Nothing usable/);
   });
 
+  it("counts a half-window cut confirmed by the resend as a half-window cut", async () => {
+    // The host cuts to W/2 + 2 whatever is sent: the resend comes back at the same count.
+    const cutting = fakeOllama({
+      window: 8192,
+      reply: () => ({ content: '{"facts":[]}', promptTokens: 4098 }),
+    });
+    const session = newExtractSession();
+    await provider(cutting.fetch).extractFactsFromEvents(
+      [event("Alex wrote: " + "Alex keeps the Acme rota on paper and prefers green tea. ".repeat(100))],
+      [event("Robin moved the Acme rota to Tuesdays.", 9)],
+      null,
+      [],
+      { session },
+    );
+    expect(cutting.chats).toHaveLength(2);
+    expect(session.events?.cuts).toEqual({ prompt: 0, answer: 0, shift: 0, half: 1 });
+  });
+
   it("probes the window again after a probe that found nothing, so the half-window check comes back", async () => {
     let psCalls = 0;
     const host = fakeOllama({ window: 8192 });

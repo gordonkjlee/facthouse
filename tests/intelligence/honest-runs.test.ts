@@ -1,6 +1,6 @@
 /**
- * Honest extract runs: a held conversation's unread lines go back to the
- * `--limit` budget, the closing line says what was held (not that the run
+ * Honest extract runs: a paused conversation's unread lines go back to the
+ * `--limit` budget, the closing line says what was paused (not that the run
  * stopped), provider events are one summary line, and the last run's facts
  * are recorded for display only — never read by the fit.
  *
@@ -22,7 +22,7 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
 const { readExtractLastRun, META_EXTRACT_LAST_RUN } = await import("../../src/db/extract-health.js");
 const { INIT_PROMPTS } = await import("../../src/cli/init-knobs.js");
-const { extractRunLine, cutRule, extractDebugEnabled } = await import("../../src/intelligence/http.js");
+const { extractRunLines, wrapRunLines, cutRule, extractDebugEnabled } = await import("../../src/intelligence/http.js");
 const { newExtractEventCounts } = await import("../../src/intelligence/types.js");
 
 let dbs: Db[] = [];
@@ -92,7 +92,7 @@ async function readCount(db: Db, id: string): Promise<number> {
   return Number(row.n);
 }
 
-describe("the --limit budget when a conversation is held", () => {
+describe("the --limit budget when a conversation is paused", () => {
   it("one at a time: the lines planned after a failed chunk go to the next conversation", async () => {
     // c0: 10 lines, its 3rd fails (chunk 2 = lines 3–4). c1: 10 clean lines.
     const db = await storeWith([lines("a", 10, 2), lines("b", 10)]);
@@ -100,14 +100,14 @@ describe("the --limit budget when a conversation is held", () => {
       extractLimit: 12,
     });
     expect(r.extractionDegraded).toBe(true);
-    // c0 is held after its first clean chunk (lines 1–2).
+    // c0 is paused after its first clean chunk (lines 1–2).
     expect(await readCount(db, "c0")).toBe(2);
     // Charged: 4 lines of c0 (the clean chunk and the failed one). The 6
     // after the failed chunk return, so c1 gets 12 - 4 = 8, not 12 - 10 = 2.
     expect(await readCount(db, "c1")).toBe(8);
   });
 
-  it("three at a time: the refund lands at the held conversation's commit, in order", async () => {
+  it("three at a time: the refund lands at the paused conversation's commit, in order", async () => {
     const db = await storeWith([lines("a", 10, 2), lines("b", 5), lines("c", 10)]);
     const r = await consolidate(db, provider(3) as never, CONFIG as never, null, EXTRACT_ONLY, {
       extractLimit: 15,
@@ -120,17 +120,34 @@ describe("the --limit budget when a conversation is held", () => {
   });
 });
 
-describe("what was held", () => {
-  it("counts held conversations, by kind, and which failures count toward quarantine", async () => {
-    // A failure followed by a clean call was the chunk's, so it counts.
-    const db = await storeWith([lines("a", 4, 0), lines("b", 4)]);
+describe("what was paused", () => {
+  it("counts paused conversations, kept prefixes, others read, and the quarantine stage", async () => {
+    // c0 fails on its first chunk (nothing kept); a clean call follows, so it counts.
+    const db = await storeWith([lines("a", 4, 0), lines("b", 4), lines("c", 4)]);
     const r = await consolidate(db, provider(1) as never, CONFIG as never, null, EXTRACT_ONLY, {
       extractLimit: null,
     });
-    expect(r.extractHeld).toEqual({ conversations: 1, counting: 1, kinds: { other: 1 } });
+    expect(r.extractPaused).toEqual({ conversations: 1, kept: 0, others: 2, atRisk: 1, parking: 0, kinds: { other: 1 } });
+    // The same chunk fails again: it has now failed in two runs in a row.
+    const again = await consolidate(db, provider(1) as never, CONFIG as never, null, EXTRACT_ONLY, {
+      extractLimit: null,
+    });
+    expect(again.extractPaused?.parking).toBe(1);
+    expect(again.extractPaused?.atRisk).toBe(0);
   });
 
-  it("a provider stop holds the conversation without counting it", async () => {
+  it("keeps the prefix per paused conversation", async () => {
+    // c0 fails on its second chunk (first kept); c1 fails on its first (none kept).
+    const db = await storeWith([lines("a", 4, 2), lines("b", 4, 0), lines("c", 2)]);
+    const r = await consolidate(db, provider(1) as never, CONFIG as never, null, EXTRACT_ONLY, {
+      extractLimit: null,
+    });
+    expect(r.extractPaused?.conversations).toBe(2);
+    expect(r.extractPaused?.kept).toBe(1);
+    expect(r.extractPaused?.others).toBe(1);
+  });
+
+  it("a provider stop pauses the conversation without counting it toward quarantine", async () => {
     const db = await storeWith([lines("a", 4), lines("b", 4)]);
     const p = {
       ...createHeuristicProvider(PERSONAL_VOCABULARY),
@@ -139,55 +156,74 @@ describe("what was held", () => {
       },
     };
     const r = await consolidate(db, p as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null });
-    expect(r.extractHeld?.conversations).toBe(1);
-    expect(r.extractHeld?.counting).toBe(0);
+    expect(r.extractPaused?.conversations).toBe(1);
+    expect(r.extractPaused?.atRisk).toBe(0);
+    expect(r.extractPaused?.parking).toBe(0);
   });
 
-  it("a clean run holds nothing", async () => {
+  it("a clean run pauses nothing", async () => {
     const db = await storeWith([lines("a", 4), lines("b", 4)]);
     const r = await consolidate(db, provider(1) as never, CONFIG as never, null, EXTRACT_ONLY, {
       extractLimit: null,
     });
-    expect(r.extractHeld).toBeUndefined();
+    expect(r.extractPaused).toBeUndefined();
   });
 });
 
 describe("the closing line", () => {
   const store = "C:/Users/alex/.facthouse";
+  const one = { conversations: 1, kept: 1, others: 3, atRisk: 0, parking: 0 };
 
-  it("says conversations were held and the others read — never that the run stopped", () => {
-    const line = INIT_PROMPTS.extractHeld({ conversations: 1, counting: 0 }, true, false, store);
-    expect(line).toMatch(/^1 conversation was held at a chunk that failed; the other conversations were read as usual\./);
-    expect(line).toContain("Facts from the lines before each failed chunk were kept.");
-    expect(line).not.toMatch(/stopped after a failed call|watermark/);
-    expect(line).not.toMatch(/quarantined/);
+  it("says one conversation paused and the others were read — never that the run stopped", () => {
+    const line = INIT_PROMPTS.extractPaused(one, "none", store);
+    expect(line).toMatch(/^1 conversation was paused at a chunk that failed; the other 3 were read as usual\./);
+    expect(line).toContain("Facts from the lines before the failed chunk were kept.");
+    expect(line).toContain("Its lines are read again next run.");
+    expect(line).not.toMatch(/stopped after a failed call|watermark|held|quarantined/);
     expect(line).toContain(`facthouse consolidate --data ${store}`);
   });
 
-  it("names quarantine only for failures that count, with the count", () => {
-    const line = INIT_PROMPTS.extractHeld({ conversations: 3, counting: 2 }, false, false, store);
-    expect(line).toMatch(/^3 conversations were held/);
-    expect(line).toContain("set aside (quarantined); 2 of these count.");
+  it("names no other conversations when it was the only one", () => {
+    const line = INIT_PROMPTS.extractPaused({ ...one, others: 0, kept: 0 }, "none", store);
+    expect(line).toMatch(/^1 conversation was paused at a chunk that failed\. Its lines/);
     expect(line).not.toContain("were kept");
   });
 
-  it("says when the model stopped and no more conversations were read", () => {
-    const line = INIT_PROMPTS.extractHeld({ conversations: 1, counting: 0 }, false, true, store);
+  it("plurals, a partial kept count, and both quarantine stages", () => {
+    const line = INIT_PROMPTS.extractPaused(
+      { conversations: 3, kept: 2, others: 1, atRisk: 2, parking: 1 },
+      "none",
+      store,
+    );
+    expect(line).toMatch(/^3 conversations were each paused at a chunk that failed; the other 1 was read as usual\./);
+    expect(line).toContain("In 2 of them, facts from the lines before the failed chunk were kept.");
+    expect(line).toContain("2 of these chunks will be set aside (quarantined) if they fail again next run.");
+    expect(line).toContain("1 of these chunks has failed in 2 runs in a row and will be set aside (quarantined) next run.");
+  });
+
+  it("says when the model stopped, and keeps 'once the cause above is fixed'", () => {
+    const line = INIT_PROMPTS.extractPaused({ ...one, atRisk: 1 }, "stopped", store);
     expect(line).toContain("the model then stopped, so no more conversations were read this run");
+    expect(line).toContain("Its lines are read again once the cause above is fixed.");
+    expect(line).toContain("1 of these chunks will be set aside (quarantined) if it fails again next run.");
+  });
+
+  it("says when the rest went to the CLI", () => {
+    expect(INIT_PROMPTS.extractPaused(one, "cli", store)).toContain("; the rest went to the CLI.");
   });
 });
 
-describe("one summary line per run", () => {
+describe("the per-run summary", () => {
   const base = { model: "http/qwen2.5:7b", calls: 40, probes: 1, splits: 0 };
 
-  it("names the window and where it came from", () => {
-    const line = extractRunLine({ ...base, window: 8192, windowSource: "host-confirmed", events: newExtractEventCounts() });
-    expect(line).toBe("http/qwen2.5:7b: window 8,192 tokens (reported by the host after a call).");
-    const unknown = extractRunLine({ ...base, window: null, events: newExtractEventCounts() });
-    expect(unknown).toContain("window unknown (the host did not say)");
+  it("a short first line: the window and where it came from", () => {
+    const lines = extractRunLines({ ...base, window: 8192, windowSource: "host-confirmed", events: newExtractEventCounts() });
+    expect(lines).toEqual(["http/qwen2.5:7b: window 8,192 tokens (reported by the host after a call)."]);
+    const unknown = extractRunLines({ ...base, window: null, events: newExtractEventCounts() });
+    expect(unknown[0]).toContain("window unknown (the host did not say)");
   });
 
-  it("counts every event instead of one line each, and cuts by how they were detected", () => {
+  it("one line per part, cuts by how they were detected, singular for one", () => {
     const events = newExtractEventCounts();
     events.penaltyRereads = 23;
     events.contextFreeRereads = 13;
@@ -195,20 +231,40 @@ describe("one summary line per run", () => {
     events.cuts.answer = 20;
     events.cuts.prompt = 3;
     events.cuts.shift = 1;
-    const line = extractRunLine({ ...base, splits: 25, window: 8192, windowSource: "host-confirmed", probes: 3, events })!;
-    expect(line).toContain("checked 3 times");
-    expect(line).toContain("25 chunks were read in smaller parts because the prompt was too long.");
-    expect(line).toContain(
-      "24 answers were not used because the host did not read the whole prompt, and that chunk was read again in smaller parts " +
-        "(20 the answer ran into the window; 3 the host cut the prompt; 1 the host stopped the answer early).",
-    );
-    expect(line).toContain("Read again: 23 lines with a repetition penalty after the answer looped; 13 lines without the surrounding conversation.");
-    expect(line).toContain("Also: 1 answer not JSON.");
-    expect(line).not.toMatch(/discarded/);
+    const prior = process.env.FACTHOUSE_DEBUG;
+    delete process.env.FACTHOUSE_DEBUG;
+    try {
+      const lines = extractRunLines({ ...base, splits: 25, window: 8192, windowSource: "host-confirmed", probes: 3, events });
+      expect(lines[0]).toBe("http/qwen2.5:7b: window 8,192 tokens (reported by the host after a call, checked 3 times).");
+      expect(lines).toContain("25 chunks were read in smaller parts because the prompt was too long.");
+      expect(lines).toContain(
+        "24 answers were not used and their chunks were read again (split or with less context): " +
+          "20 ran into the window, 3 had their prompt cut by the host, 1 was stopped early by the host.",
+      );
+      expect(lines).toContain("Read again: 23 lines with a repetition penalty after the answer looped; 13 lines without the surrounding conversation.");
+      expect(lines).toContain("Also: 1 answer not JSON.");
+      expect(lines.at(-1)).toBe("Set FACTHOUSE_DEBUG=1 to see each one as it happens.");
+      const single = newExtractEventCounts();
+      single.cuts.half = 1;
+      expect(extractRunLines({ ...base, window: 8192, windowSource: "host-confirmed", events: single })).toContain(
+        "1 answer was not used and its chunk was read again (split or with less context): 1 got only half the window from the host.",
+      );
+    } finally {
+      if (prior !== undefined) process.env.FACTHOUSE_DEBUG = prior;
+    }
   });
 
-  it("says nothing for a run with no HTTP call", () => {
-    expect(extractRunLine({ ...base, calls: 0, window: null, events: newExtractEventCounts() })).toBeNull();
+  it("nothing for a run with no HTTP call", () => {
+    expect(extractRunLines({ ...base, calls: 0, window: null, events: newExtractEventCounts() })).toEqual([]);
+  });
+
+  it("indents the parts under the first line and wraps below the terminal width", () => {
+    const lines = ["first line.", "a ".repeat(60).trim() + "."];
+    const out = wrapRunLines(lines, 80);
+    expect(out[0]).toBe("first line.");
+    for (const line of out) expect(line.length).toBeLessThanOrEqual(80 - 1 - 12);
+    expect(out.slice(1).every((l) => l.startsWith("  "))).toBe(true);
+    expect(wrapRunLines(lines, undefined)).toEqual(["first line.", "  " + lines[1]]);
   });
 
   it("tells R1 (prompt cut) from an answer that ran into the window", () => {
@@ -219,6 +275,7 @@ describe("one summary line per run", () => {
   it("per-event lines only with FACTHOUSE_DEBUG", () => {
     expect(extractDebugEnabled({})).toBe(false);
     expect(extractDebugEnabled({ FACTHOUSE_DEBUG: "0" })).toBe(false);
+    expect(extractDebugEnabled({ FACTHOUSE_DEBUG: " " })).toBe(false);
     expect(extractDebugEnabled({ FACTHOUSE_DEBUG: "1" })).toBe(true);
   });
 });

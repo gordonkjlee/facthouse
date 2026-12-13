@@ -5,7 +5,7 @@
  * embedding provider — those fail differently.
  */
 
-import { LOG_PREFIX } from "../identity.js";
+import { envValue, LOG_PREFIX } from "../identity.js";
 import {
   HTTP_DEFAULT_BASE_URL,
   HTTP_EXTRACT_MIN_WINDOW,
@@ -609,8 +609,8 @@ export async function probeOllamaWindow(
 
 /** Per-event extract lines on stderr (otherwise one summary per run). */
 export function extractDebugEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const v = (env.FACTHOUSE_DEBUG ?? "").trim().toLowerCase();
-  return v !== "" && v !== "0" && v !== "false" && v !== "no";
+  const v = envValue("DEBUG", env)?.toLowerCase();
+  return v !== undefined && v !== "0" && v !== "false" && v !== "no";
 }
 
 /** How a cut prompt was detected (see `checkPromptWhole`). */
@@ -637,11 +637,12 @@ const WINDOW_SOURCE_WORDS: Record<ExtractWindowSource, string> = {
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
 
 /**
- * Once per HTTP run: what the model's window was and where that came from,
- * what had to be fitted to it, and every provider event, counted. Null when
+ * Once per HTTP run: a short first line (the window and where it came from),
+ * then one line for each part that has something to say: what had to be
+ * fitted, prompts the host cut, lines read again, other problems. Empty when
  * the run made no HTTP extract call.
  */
-export function extractRunLine(r: {
+export function extractRunLines(r: {
   model: string;
   calls: number;
   window: number | null;
@@ -649,11 +650,11 @@ export function extractRunLine(r: {
   probes: number;
   splits: number;
   events: ExtractEventCounts;
-}): string | null {
-  if (r.calls === 0) return null;
-  const parts: string[] = [];
+}): string[] {
+  if (r.calls === 0) return [];
+  const lines: string[] = [];
   const probed = r.probes > 1 ? `, checked ${r.probes} times` : "";
-  parts.push(
+  lines.push(
     r.window != null && r.windowSource
       ? `${r.model}: window ${formatTokens(r.window)} tokens (${WINDOW_SOURCE_WORDS[r.windowSource]}${probed}).`
       : `${r.model}: window unknown (the host did not say${probed}).`,
@@ -661,18 +662,20 @@ export function extractRunLine(r: {
   const e = r.events;
   const cuts = totalCuts(e.cuts);
   if (r.splits > 0) {
-    parts.push(`${plural(r.splits, "chunk was", "chunks were")} read in smaller parts because the prompt was too long.`);
+    lines.push(`${plural(r.splits, "chunk was", "chunks were")} read in smaller parts because the prompt was too long.`);
   }
   if (cuts > 0) {
     const why = [
-      e.cuts.answer > 0 ? `${e.cuts.answer} the answer ran into the window` : "",
-      e.cuts.prompt > 0 ? `${e.cuts.prompt} the host cut the prompt` : "",
-      e.cuts.half > 0 ? `${e.cuts.half} the host read only half the window` : "",
-      e.cuts.shift > 0 ? `${e.cuts.shift} the host stopped the answer early` : "",
+      e.cuts.answer > 0 ? `${e.cuts.answer} ran into the window` : "",
+      e.cuts.prompt > 0 ? `${e.cuts.prompt} had their prompt cut by the host` : "",
+      e.cuts.half > 0 ? `${e.cuts.half} got only half the window from the host` : "",
+      e.cuts.shift > 0 ? `${e.cuts.shift} ${e.cuts.shift === 1 ? "was" : "were"} stopped early by the host` : "",
     ].filter(Boolean);
-    parts.push(
-      `${plural(cuts, "answer was", "answers were")} not used because the host did not read the whole prompt, ` +
-        `and that chunk was read again in smaller parts (${why.join("; ")}).`,
+    lines.push(
+      (cuts === 1
+        ? "1 answer was not used and its chunk was read again (split or with less context): "
+        : `${cuts} answers were not used and their chunks were read again (split or with less context): `) +
+        `${why.join(", ")}.`,
     );
   }
   const reread = [
@@ -683,7 +686,7 @@ export function extractRunLine(r: {
       ? `${plural(e.contextFreeRereads, "line", "lines")} without the surrounding conversation`
       : "",
   ].filter(Boolean);
-  if (reread.length > 0) parts.push(`Read again: ${reread.join("; ")}.`);
+  if (reread.length > 0) lines.push(`Read again: ${reread.join("; ")}.`);
   const problems = [
     e.malformedDropped > 0 ? `${plural(e.malformedDropped, "malformed item", "malformed items")} dropped` : "",
     e.notJson > 0 ? `${plural(e.notJson, "answer", "answers")} not JSON` : "",
@@ -691,11 +694,40 @@ export function extractRunLine(r: {
     e.timeouts > 0 ? `${plural(e.timeouts, "call", "calls")} with no answer in time` : "",
     e.hostErrors > 0 ? `${plural(e.hostErrors, "host error", "host errors")}` : "",
   ].filter(Boolean);
-  if (problems.length > 0) parts.push(`Also: ${problems.join("; ")}.`);
-  if (extractDebugEnabled() === false && (cuts > 0 || reread.length > 0 || problems.length > 0)) {
-    parts.push("FACTHOUSE_DEBUG=1 prints each one as it happens.");
+  if (problems.length > 0) lines.push(`Also: ${problems.join("; ")}.`);
+  if (!extractDebugEnabled() && lines.length > 1) {
+    lines.push("Set FACTHOUSE_DEBUG=1 to see each one as it happens.");
   }
-  return parts.join(" ");
+  return lines;
+}
+
+/**
+ * The run lines for a terminal: the first as it is, the rest indented under
+ * it, each wrapped below the terminal's width (a line that reaches the last
+ * column wraps badly on some terminals). No width (piped): not wrapped.
+ */
+export function wrapRunLines(lines: string[], columns: number | undefined, prefixWidth = 12): string[] {
+  const out: string[] = [];
+  lines.forEach((line, i) => {
+    const indent = i === 0 ? "" : "  ";
+    const max = columns && columns > 0 ? Math.max(30, columns - 1 - prefixWidth) : Infinity;
+    if (indent.length + line.length <= max) {
+      out.push(indent + line);
+      return;
+    }
+    let current = indent;
+    for (const word of line.split(" ")) {
+      const next = current.trim() === "" ? `${current}${word}` : `${current} ${word}`;
+      if (next.length > max && current.trim() !== "") {
+        out.push(current);
+        current = `${indent}  ${word}`;
+      } else {
+        current = next;
+      }
+    }
+    if (current.trim() !== "") out.push(current);
+  });
+  return out;
 }
 
 const formatTokens = (n: number): string => n.toLocaleString("en-GB");
@@ -1245,10 +1277,12 @@ export function createHttpProvider(
         window: session.window,
         finishReason: out.finishReason,
       });
+      let halfConfirmed = false;
       if (check === "half-window" && halfWindowTokens != null) {
         // The confirm resend: a cut comes back at the same size whatever was
         // sent; a different count means the first prompt arrived whole.
-        check = out.input_tokens === halfWindowTokens ? "cut" : "whole";
+        halfConfirmed = out.input_tokens === halfWindowTokens;
+        check = halfConfirmed ? "cut" : "whole";
       } else if (check === "half-window" && emptyContext()) {
         halfWindowTokens = out.input_tokens ?? null;
         prompt = buildExtractPrompt(parts);
@@ -1316,7 +1350,10 @@ export function createHttpProvider(
       }
       if (check !== "whole") {
         // A detected cut: the host may have reloaded the model smaller.
-        countCut(counts.cuts, check === "half-window" ? "half" : cutRule(prompt.length, out.input_tokens));
+        countCut(
+          counts.cuts,
+          halfConfirmed || check === "half-window" ? "half" : cutRule(prompt.length, out.input_tokens),
+        );
         await probeWindow(session, "after-cut");
         if (emptyContext() || halveReminder()) {
           prompt = buildExtractPrompt(parts);

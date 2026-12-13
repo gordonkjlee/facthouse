@@ -75,8 +75,8 @@ export interface InitBackfillConsolidateResult {
   extractionDegraded?: boolean;
   prefixCommitted?: boolean;
   examinedThrough?: number;
-  /** Conversations held at a failed chunk (see ConsolidationResult.extractHeld). */
-  extractHeld?: { conversations: number; counting: number };
+  /** Conversations paused at a failed chunk (see ConsolidationResult.extractPaused). */
+  extractPaused?: { conversations: number; kept: number; others: number; atRisk: number; parking: number };
   /** The provider stopped; `switchedTo` null means nothing took over. */
   extractStop?: { switchedTo: "cli" | null };
   aborted?: boolean;
@@ -195,11 +195,14 @@ export async function offerInitBackfill(
       }
       if (result?.extractionDegraded) {
         io.write(
-          result.extractHeld
-            ? INIT_PROMPTS.extractHeld(
-                result.extractHeld,
-                result.prefixCommitted === true,
-                result.extractStop !== undefined && result.extractStop.switchedTo === null,
+          result.extractPaused
+            ? INIT_PROMPTS.extractPaused(
+                result.extractPaused,
+                result.extractStop === undefined
+                  ? "none"
+                  : result.extractStop.switchedTo === "cli"
+                    ? "cli"
+                    : "stopped",
                 dataDir,
               )
             : INIT_PROMPTS.extractDegradedHeld(dataDir),
