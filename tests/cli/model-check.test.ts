@@ -32,8 +32,11 @@ function fakeIo(answers: string[], isTTY = true): InitIo & { out: string[]; prom
 
 interface Scripted {
   version?: string | null;
-  caps?: Record<string, string[] | null>;
+  caps?: Record<string, string[] | null | "failed">;
   loads?: boolean;
+  /** /api/ps before any load (already loaded by someone else). */
+  before?: OllamaLoadedRow | null;
+  /** /api/ps after our load. */
   loaded?: OllamaLoadedRow | null;
 }
 
@@ -53,8 +56,14 @@ function scriptedCheck(s: Scripted): OllamaCheck & { calls: string[] } {
       calls.push(`load:${model}`);
       return s.loads ?? true;
     },
+    async unload(_b, model) {
+      calls.push(`unload:${model}`);
+      return true;
+    },
     async loaded(_b, model) {
       calls.push(`loaded:${model}`);
+      const didLoad = calls.includes(`load:${model}`);
+      if (!didLoad) return s.before ?? null;
       return s.loaded === undefined ? null : s.loaded;
     },
   };
@@ -115,6 +124,18 @@ describe("surveyLocalModels", () => {
     expect(io.out).toContain(INIT_PROMPTS.modelCheckRecommend(true));
   });
 
+  it("tells a failed /api/show apart from an older Ollama that does not describe models", async () => {
+    const io = fakeIo([]);
+    await surveyLocalModels(
+      io,
+      scriptedCheck({ caps: { "a:1b": "failed", "b:1b": null, "c:1b": ["completion"] } }),
+      BASE,
+      ["a:1b", "b:1b", "c:1b"],
+    );
+    expect(io.out).toContain(INIT_PROMPTS.modelCheckUnread(["a:1b"]));
+    expect(io.out).toContain(INIT_PROMPTS.modelCheckUnknown("0.40.22", ["b:1b"]));
+  });
+
   it("names the pull command for the measured model when it is not installed", async () => {
     const io = fakeIo([]);
     await surveyLocalModels(io, scriptedCheck({ caps: CAPS }), BASE, ["qwen2.5vl:7b"]);
@@ -145,46 +166,95 @@ describe("checkChosenLocalModel", () => {
     expect(check.calls).toEqual([]);
   });
 
-  it("repeats the vision warning for the chosen model and loads nothing on the default answer", async () => {
+  it("does not repeat the survey's vision warning, and loads nothing on the default answer", async () => {
     const io = fakeIo([""]);
     const check = scriptedCheck({ caps: CAPS });
     await checkChosenLocalModel(io, check, BASE, "qwen2.5vl:7b", await survey(["qwen2.5vl:7b"]), "win32");
-    expect(io.out).toEqual([INIT_PROMPTS.modelCheckChosen("qwen2.5vl:7b", "vision")]);
+    expect(io.out).toEqual([]);
     expect(io.prompts).toEqual([INIT_PROMPTS.modelCheckLoad("qwen2.5vl:7b")]);
-    expect(check.calls).toEqual([]);
+    expect(check.calls).toEqual(["loaded:qwen2.5vl:7b"]);
   });
 
-  it("on yes, loads the model and names the platform fix for a small context", async () => {
+  it("reads a model that is already loaded as it is: no question, no load, no unload", async () => {
+    const io = fakeIo([]);
+    const check = scriptedCheck({ before: { window: 16384, size: 5e9, sizeVram: 5e9 } });
+    await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
+    expect(io.prompts).toEqual([]);
+    expect(check.calls).toEqual(["loaded:qwen2.5:7b"]);
+    expect(io.out).toEqual([INIT_PROMPTS.modelCheckWindowOk("qwen2.5:7b", 16384)]);
+  });
+
+  it("on yes, says it is loading, loads, reads, unloads, and names the platform fix for a small context", async () => {
     const io = fakeIo(["y"]);
     const check = scriptedCheck({ loaded: { window: 4096, size: 5e9, sizeVram: 5e9 } });
     await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
-    expect(check.calls).toEqual(["load:qwen2.5:7b", "loaded:qwen2.5:7b"]);
+    expect(check.calls).toEqual([
+      "loaded:qwen2.5:7b",
+      "load:qwen2.5:7b",
+      "loaded:qwen2.5:7b",
+      "unload:qwen2.5:7b",
+    ]);
     const line = INIT_PROMPTS.modelCheckWindowSmall("qwen2.5:7b", 4096, "win32");
-    expect(io.out).toEqual([line]);
+    expect(io.out).toEqual([INIT_PROMPTS.modelCheckLoading("qwen2.5:7b"), line]);
     expect(line).toContain("setx OLLAMA_CONTEXT_LENGTH 16384");
     expect(line).toContain(HTTP_EXTRACT_MIN_WINDOW.toLocaleString("en-GB"));
   });
 
-  it("says when the model does not fit on the GPU, with the share on it", async () => {
+  it("unloads even when reading /api/ps throws", async () => {
+    const io = fakeIo(["y"]);
+    const check = scriptedCheck({});
+    const orig = check.loaded.bind(check);
+    let n = 0;
+    check.loaded = async (b, m) => {
+      n += 1;
+      if (n === 2) throw new Error("boom");
+      return orig(b, m);
+    };
+    await expect(
+      checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32"),
+    ).rejects.toThrow("boom");
+    expect(check.calls).toContain("unload:qwen2.5:7b");
+  });
+
+  it("says how much is on the GPU when part runs on the CPU", async () => {
     const io = fakeIo(["yes"]);
     const check = scriptedCheck({ loaded: { window: 16384, size: 8e9, sizeVram: 6e9 } });
     await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "linux");
-    expect(io.out).toEqual([INIT_PROMPTS.modelCheckSpilled("qwen2.5:7b", 75)]);
+    expect(io.out.slice(1)).toEqual([INIT_PROMPTS.modelCheckSpilled("qwen2.5:7b", 75)]);
   });
 
-  it("says it is fine when the context is large enough and the model is all on the GPU", async () => {
+  it("says it runs on the CPU when nothing is on a GPU (no GPU claim)", async () => {
+    const io = fakeIo(["y"]);
+    const check = scriptedCheck({ loaded: { window: 16384, size: 5e9, sizeVram: 0 } });
+    await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "linux");
+    expect(io.out.slice(1)).toEqual([INIT_PROMPTS.modelCheckCpuOnly("qwen2.5:7b")]);
+  });
+
+  it("claims fully on the GPU only when the host says so; otherwise names the context only", async () => {
     const io = fakeIo(["y"]);
     const check = scriptedCheck({ loaded: { window: 16384, size: 5e9, sizeVram: 5e9 } });
     await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "darwin");
-    expect(io.out).toEqual([INIT_PROMPTS.modelCheckWindowOk("qwen2.5:7b", 16384)]);
+    expect(io.out.slice(1)).toEqual([INIT_PROMPTS.modelCheckWindowOk("qwen2.5:7b", 16384)]);
+    const io2 = fakeIo(["y"]);
+    const check2 = scriptedCheck({ loaded: { window: 16384, size: null, sizeVram: null } });
+    await checkChosenLocalModel(io2, check2, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "darwin");
+    expect(io2.out.slice(1)).toEqual([INIT_PROMPTS.modelCheckWindowOnly("qwen2.5:7b", 16384)]);
   });
 
-  it("says it could not read the context when the load fails, and reads nothing", async () => {
+  it("tells a failed load apart from a context the host did not report", async () => {
     const io = fakeIo(["y"]);
     const check = scriptedCheck({ loads: false });
     await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
-    expect(check.calls).toEqual(["load:qwen2.5:7b"]);
-    expect(io.out).toEqual([INIT_PROMPTS.modelCheckNoWindow("qwen2.5:7b")]);
+    expect(check.calls).toEqual(["loaded:qwen2.5:7b", "load:qwen2.5:7b"]);
+    expect(io.out).toEqual([
+      INIT_PROMPTS.modelCheckLoading("qwen2.5:7b"),
+      INIT_PROMPTS.modelCheckLoadFailed("qwen2.5:7b"),
+    ]);
+    const io2 = fakeIo(["y"]);
+    const check2 = scriptedCheck({ loaded: { window: null, size: 5e9, sizeVram: 5e9 } });
+    await checkChosenLocalModel(io2, check2, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
+    expect(io2.out.slice(1)).toEqual([INIT_PROMPTS.modelCheckWindowUnreported("qwen2.5:7b")]);
+    expect(check2.calls).toContain("unload:qwen2.5:7b");
   });
 
   it("asks again on an answer that is not yes or no", async () => {
@@ -192,7 +262,7 @@ describe("checkChosenLocalModel", () => {
     const check = scriptedCheck({});
     await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
     expect(io.prompts.length).toBe(2);
-    expect(check.calls).toEqual([]);
+    expect(check.calls).toEqual(["loaded:qwen2.5:7b"]);
   });
 
   it("checks nothing on a host that is not Ollama", async () => {
@@ -243,6 +313,8 @@ describe("askMoreSettings with the model check", () => {
     expect(io.out).toContain(INIT_PROMPTS.modelCheckVision("qwen2.5vl:7b"));
     expect(io.prompts).toContain(INIT_PROMPTS.modelCheckLoad("qwen2.5vl:7b"));
     expect(check.calls).toContain("load:qwen2.5vl:7b");
+    expect(io.out).toContain(INIT_PROMPTS.modelCheckLoading("qwen2.5vl:7b"));
     expect(io.out).toContain(INIT_PROMPTS.modelCheckWindowOk("qwen2.5vl:7b", 8192));
+    expect(check.calls).toContain("unload:qwen2.5vl:7b");
   });
 });

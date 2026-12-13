@@ -6,7 +6,7 @@
  */
 
 import { HTTP_EXTRACT_MIN_WINDOW, RECOMMENDED_LOCAL_MODEL } from "../types/config.js";
-import { isEmbedOnlyModel, ollamaModelKey } from "../intelligence/http.js";
+import { isEmbedOnlyModel, ollamaModelKey, type OllamaLoadedRow } from "../intelligence/http.js";
 import { modelKind, type ModelKind, type OllamaCheck } from "../intelligence/ollama-check.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
 import { yesNo, type InitIo } from "./init-wizard.js";
@@ -55,11 +55,13 @@ export async function surveyLocalModels(
   ids.forEach((id, i) => kinds.set(id, modelKind(caps[i] ?? null)));
   const chat = ids.filter((id) => {
     const kind = kinds.get(id);
-    // Unknown: the host did not say, so keep today's list rule; never a capability guess.
-    return kind === "unknown" ? !isEmbedOnlyModel(id) : kind !== "embedding";
+    // Unknown or unread: the host did not say, so keep today's list rule; never a capability guess.
+    return kind === "unknown" || kind === "unread" ? !isEmbedOnlyModel(id) : kind !== "embedding";
   });
   const unknown = chat.filter((id) => kinds.get(id) === "unknown");
   if (unknown.length > 0) io.write(INIT_PROMPTS.modelCheckUnknown(version, unknown));
+  const unread = chat.filter((id) => kinds.get(id) === "unread");
+  if (unread.length > 0) io.write(INIT_PROMPTS.modelCheckUnread(unread));
   for (const id of chat) {
     const kind = kinds.get(id);
     if (kind === "vision") io.write(INIT_PROMPTS.modelCheckVision(id));
@@ -71,11 +73,13 @@ export async function surveyLocalModels(
 }
 
 /**
- * After the local-model question, on an Ollama host only: repeat a vision or
- * thinking warning for the chosen model, say how to install it when it is not
- * there, and — only on an explicit yes, because it loads the model on the
- * person's GPU — load it and read the context it gets and whether it fits on
- * the GPU (GET /api/ps), naming the fix. Never changes the host.
+ * After the local-model question, on an Ollama host only: say how to install
+ * the chosen model when it is not there; otherwise read the context it gets
+ * and whether it fits on the GPU (GET /api/ps), naming the fix. A model that
+ * is already loaded is read as it is. Otherwise it is loaded only on an
+ * explicit yes and unloaded straight after (`keep_alive: 0`), so the check
+ * leaves nothing loaded. Never changes the host's settings. (The vision or
+ * thinking warning was already given for every listed model.)
  */
 export async function checkChosenLocalModel(
   io: InitIo,
@@ -92,28 +96,56 @@ export async function checkChosenLocalModel(
     io.write(INIT_PROMPTS.modelCheckNotInstalled(model));
     return;
   }
-  const kind = survey.kinds.get(id);
-  if (kind === "vision" || kind === "thinking") {
-    io.write(INIT_PROMPTS.modelCheckChosen(model, kind));
+  let row = await check.loaded(baseUrl, id);
+  if (row == null) {
+    for (;;) {
+      const yn = yesNo(await io.question(INIT_PROMPTS.modelCheckLoad(model)), "no");
+      if (yn === "retry") continue;
+      if (yn === "no") return;
+      break;
+    }
+    io.write(INIT_PROMPTS.modelCheckLoading(model));
+    if (!(await check.load(baseUrl, id))) {
+      io.write(INIT_PROMPTS.modelCheckLoadFailed(model));
+      return;
+    }
+    try {
+      row = await check.loaded(baseUrl, id);
+    } finally {
+      await check.unload(baseUrl, id);
+    }
   }
-  for (;;) {
-    const yn = yesNo(await io.question(INIT_PROMPTS.modelCheckLoad(model)), "no");
-    if (yn === "retry") continue;
-    if (yn === "no") return;
-    break;
-  }
-  const row = (await check.load(baseUrl, id)) ? await check.loaded(baseUrl, id) : null;
-  if (!row || row.window == null) {
-    io.write(INIT_PROMPTS.modelCheckNoWindow(model));
+  reportLoadedModel(io, model, row, platform);
+}
+
+/** What /api/ps said about the chosen model, as one or two plain lines. */
+function reportLoadedModel(
+  io: InitIo,
+  model: string,
+  row: OllamaLoadedRow | null,
+  platform: NodeJS.Platform,
+): void {
+  if (row == null || row.window == null) {
+    io.write(INIT_PROMPTS.modelCheckWindowUnreported(model));
     return;
   }
   const small = row.window < HTTP_EXTRACT_MIN_WINDOW;
-  const spilled = row.size != null && row.sizeVram != null && row.sizeVram < row.size;
   if (small) io.write(INIT_PROMPTS.modelCheckWindowSmall(model, row.window, platform));
-  if (spilled) {
-    const pct = Math.floor(((row.sizeVram ?? 0) / (row.size ?? 1)) * 100);
-    io.write(INIT_PROMPTS.modelCheckSpilled(model, pct));
+  const known = row.size != null && row.sizeVram != null;
+  if (known && row.sizeVram === 0) {
+    io.write(INIT_PROMPTS.modelCheckCpuOnly(model));
+    return;
   }
-  if (!small && !spilled) io.write(INIT_PROMPTS.modelCheckWindowOk(model, row.window));
+  if (known && row.sizeVram! < row.size!) {
+    const pct = Math.floor((row.sizeVram! / row.size!) * 100);
+    io.write(INIT_PROMPTS.modelCheckSpilled(model, pct));
+    return;
+  }
+  if (small) return;
+  io.write(
+    known && row.sizeVram === row.size
+      ? INIT_PROMPTS.modelCheckWindowOk(model, row.window)
+      : INIT_PROMPTS.modelCheckWindowOnly(model, row.window),
+  );
 }
 

@@ -40,6 +40,9 @@ describe("ollamaCheck", () => {
     expect(JSON.parse(f.seen[0]!.body!)).toEqual({ model: "qwen2.5vl:7b" });
     const old = host({ "/api/show": { body: { details: { family: "qwen2" } } } });
     expect(await ollamaCheck(old).capabilities(BASE, "qwen2.5:7b")).toBeNull();
+    // A failed request is not the same as an absent field.
+    expect(await ollamaCheck(host({ "/api/show": "throw" })).capabilities(BASE, "x")).toBe("failed");
+    expect(await ollamaCheck(host({})).capabilities(BASE, "x")).toBe("failed");
   });
 
   it("loads with an empty prompt (no generation) and reports failure", async () => {
@@ -48,6 +51,12 @@ describe("ollamaCheck", () => {
     expect(JSON.parse(ok.seen[0]!.body!)).toEqual({ model: "qwen2.5:7b", prompt: "", stream: false });
     const missing = host({ "/api/generate": { status: 404, body: { error: "model not found" } } });
     expect(await ollamaCheck(missing).load(BASE, "nope")).toBe(false);
+  });
+
+  it("unloads with keep_alive 0", async () => {
+    const f = host({ "/api/generate": { body: { done: true, done_reason: "unload" } } });
+    expect(await ollamaCheck(f).unload(BASE, "qwen2.5:7b")).toBe(true);
+    expect(JSON.parse(f.seen[0]!.body!)).toEqual({ model: "qwen2.5:7b", keep_alive: 0 });
   });
 
   it("reads the window from /api/ps, never the training maximum from /api/show", async () => {
@@ -116,6 +125,7 @@ describe("parseOllamaPs (one definition with the extract window probe)", () => {
 describe("modelKind", () => {
   it("decides embedding, then vision, then thinking, else text; null is unknown", () => {
     expect(modelKind(null)).toBe("unknown");
+    expect(modelKind("failed")).toBe("unread");
     expect(modelKind(["embedding", "completion"])).toBe("embedding");
     expect(modelKind(["completion", "vision", "thinking"])).toBe("vision");
     expect(modelKind(["completion", "thinking"])).toBe("thinking");

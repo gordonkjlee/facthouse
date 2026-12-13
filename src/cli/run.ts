@@ -754,7 +754,7 @@ async function runSettingsCmd() {
           stdinIsTTY: true,
           io: bindInitIo(rl),
           probeHttp: (baseUrl) => probeHttpModels(baseUrl),
-        ollama: ollamaCheck(),
+          ollama: ollamaCheck(),
         });
       } finally {
         rl.removeListener("SIGINT", onSigint);

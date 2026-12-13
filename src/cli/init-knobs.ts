@@ -520,9 +520,9 @@ export function contextFixLine(platform: NodeJS.Platform): string {
     );
   }
   return (
-    `Set it to ${shown}: sudo systemctl edit ollama, add Environment="OLLAMA_CONTEXT_LENGTH=${n}" ` +
-    `under [Service], then sudo systemctl restart ollama (or start it by hand with ` +
-    `OLLAMA_CONTEXT_LENGTH=${n} ollama serve).`
+    `Set it to ${shown}:\n` +
+    `  sudo systemctl edit ollama, add Environment="OLLAMA_CONTEXT_LENGTH=${n}" under [Service],\n` +
+    `  then sudo systemctl restart ollama (or start it by hand: OLLAMA_CONTEXT_LENGTH=${n} ollama serve).`
   );
 }
 
@@ -637,13 +637,18 @@ export const INIT_PROMPTS = {
     return `Local chat model  [${fallback}]: `;
   },
   /** Model check: the host does not answer GET /api/version like Ollama. */
-  modelCheckNoHost: "No model check for this host: it does not answer like Ollama.",
+  modelCheckNoHost: "No model check: the host did not answer like Ollama (is it running?).",
   /** Model check: capabilities absent (Ollama before 0.6.4). Names listed, never guessed. */
   modelCheckUnknown: (version: string, names: string[]) =>
     `Ollama ${version} does not report what these models are (0.6.4 or later does), ` +
     `so they are not checked: ${names.join(", ")}.`,
+  /** Model check: the request about these models failed (not the same as an older Ollama). */
+  modelCheckUnread: (names: string[]) =>
+    `Could not ask the host about these models, so they are not checked: ${names.join(", ")}.`,
+  /** Backed by Facthouse's measurement on one laptop GPU (see the README's local-model section). */
   modelCheckVision: (name: string) =>
-    `  ${name}: built for images; a text model is faster and more reliable here.`,
+    `  ${name}: built for images; in Facthouse's measurement a text model read faster and ` +
+    "without the vision model's failures.",
   modelCheckThinking: (name: string) =>
     `  ${name}: a thinking model; not recommended (unmeasured with Facthouse).`,
   modelCheckRecommend: (installed: boolean) =>
@@ -651,18 +656,22 @@ export const INIT_PROMPTS = {
       ? `Recommended: ${RECOMMENDED_LOCAL_MODEL} (measured with Facthouse), installed.`
       : `Recommended: ${RECOMMENDED_LOCAL_MODEL} (measured with Facthouse). ` +
         `To install it: ollama pull ${RECOMMENDED_LOCAL_MODEL}  (${RECOMMENDED_LOCAL_MODEL_SIZE})`,
-  modelCheckChosen: (name: string, kind: "vision" | "thinking") =>
-    kind === "vision"
-      ? `${name} is built for images; a text model is faster and more reliable for extract.`
-      : `${name} is a thinking model; not recommended for extract (unmeasured).`,
   modelCheckNotInstalled: (name: string) =>
     `${name} is not on this host yet; install it with: ollama pull ${name}`,
   modelCheckLoad: (name: string) =>
-    `Load ${name} now to check the context it gets? It uses your GPU for a moment.  [y/N]: `,
-  modelCheckNoWindow: (name: string) =>
-    `Could not read ${name}'s context: it did not load. Check that Ollama is running.`,
+    `Load ${name} once to read the context it gets? It is unloaded straight after.  [y/N]: `,
+  modelCheckLoading: (name: string) => `Loading ${name} (up to 2 minutes; Ctrl+C stops)…`,
+  modelCheckLoadFailed: (name: string) =>
+    `Could not load ${name}. Check that Ollama is running and the model is installed.`,
+  modelCheckWindowUnreported: (name: string) =>
+    `${name} loaded, but the host did not report its context.`,
   modelCheckWindowOk: (name: string, window: number) =>
     `${name} gets a ${window.toLocaleString("en-GB")}-token context and runs fully on the GPU.`,
+  /** Window known, GPU share not reported: say only what is known. */
+  modelCheckWindowOnly: (name: string, window: number) =>
+    `${name} gets a ${window.toLocaleString("en-GB")}-token context.`,
+  modelCheckCpuOnly: (name: string) =>
+    `${name} runs on the CPU (nothing on a GPU), so extract will be slow.`,
   modelCheckWindowSmall: (name: string, window: number, platform: NodeJS.Platform) =>
     `${name} gets a ${window.toLocaleString("en-GB")}-token context; extract needs at least ` +
     `${HTTP_EXTRACT_MIN_WINDOW.toLocaleString("en-GB")}. ${contextFixLine(platform)}`,
