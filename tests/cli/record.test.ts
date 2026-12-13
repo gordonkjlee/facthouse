@@ -187,6 +187,16 @@ describe("recordEvent attributes every event to a session", () => {
   });
 
   it("stamps occurred_at as hook time, not null", async () => {
+    // Create the store first, through the same path: the first record into a
+    // new folder also builds and migrates the store between the two stamps,
+    // which on a slow runner takes longer than the gap this test is about.
+    await recordEvent({
+      role: "user",
+      eventType: "message",
+      content: "creates the store",
+      sessionId: "client-warm-up",
+      dataDir,
+    });
     const before = new Date().toISOString();
     await recordEvent({
       role: "user",
