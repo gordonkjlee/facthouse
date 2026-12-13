@@ -6,7 +6,7 @@
 import { mkdirSync } from "node:fs";
 import { closeDatabase, type Db } from "../db/connection.js";
 import { getLatestSession } from "../db/sessions.js";
-import { packageVersion } from "./package-version.js";
+import { packageVersion } from "../package-version.js";
 import { openStore } from "../db/store.js";
 import { humanPath, prepareStore } from "../db/store-open.js";
 import { isStoreGuardError, readStoreMeta, storeTooNewMessage } from "../db/store-guard.js";

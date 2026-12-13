@@ -73,6 +73,22 @@ export const HTTP_WELL_KNOWN_BASE_URLS = [
 /** OpenAI-compatible chat host. Ollama's default /v1 port. */
 export const HTTP_DEFAULT_BASE_URL = HTTP_WELL_KNOWN_BASE_URLS[0].base_url;
 
+/**
+ * The smallest context window HTTP extract runs on (tokens). The prompt with
+ * its default context is about 5k tokens before a single candidate line;
+ * below 8k each call carries so little context that extract quality falls,
+ * so a smaller window holds the lines and names this number.
+ */
+export const HTTP_EXTRACT_MIN_WINDOW = 8192;
+
+/** Answer cap (tokens) when the host's window is not known yet. */
+export const HTTP_UNKNOWN_WINDOW_MAX_TOKENS = 4096;
+
+/** Tokens kept free for the answer in a window of `window` tokens. */
+export function httpAnswerReserve(window: number): number {
+  return Math.max(1024, Math.round(window * 0.2));
+}
+
 export type IntelligenceStageName =
   | "extract"
   | "summarise"

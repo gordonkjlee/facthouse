@@ -24,7 +24,7 @@ import {
   cursorListingMcpJson,
   formatCursorDirectoryListing,
 } from "../../src/cli/cursor-listing.js";
-import { packageVersion } from "../../src/cli/package-version.js";
+import { packageVersion } from "../../src/package-version.js";
 import { DEFAULT_CONFIG } from "../../src/types/config.js";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));

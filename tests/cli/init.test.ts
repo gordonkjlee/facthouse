@@ -5,6 +5,12 @@ import path from "node:path";
 
 
 const {
+  claudeMcpAddCommand,
+  claudeMcpAddLines,
+  claudeMcpRemoveCommand,
+  claudeMcpRemoveLines,
+  claudeProfilesFor,
+  shellQuote,
   initDataDir,
   mcpConfigSnippet,
   mcpServerName,
@@ -243,6 +249,149 @@ describe("mcpConfigSnippet", () => {
     expect(parsed.mcpServers.facthouse.env.FACTHOUSE_DATA).toBe(
       "C:/Users/someone/AppData/Local/facthouse",
     );
+  });
+
+  describe("claude mcp add (user level, printed only)", () => {
+    const spec = "@facthouse/mcp@1.2.3";
+
+    it("registers the home store at user scope with a quoted package", () => {
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", "posix")).toBe(
+        'claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@1.2.3"',
+      );
+    });
+
+    it("names another store with --env after the name (it takes several values), forward slashes", () => {
+      expect(
+        claudeMcpAddCommand(spec, "C:\\Users\\alex\\.facthouse-work", "facthouse-work", "powershell"),
+      ).toBe(
+        'claude mcp add --scope user facthouse-work --env FACTHOUSE_DATA=C:/Users/alex/.facthouse-work -- cmd /c npx -y "@facthouse/mcp@1.2.3"',
+      );
+    });
+
+    it("Git Bash gets cmd //c so /c is not rewritten into a path", () => {
+      const line = claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash");
+      expect(line).toContain(" -- cmd //c npx -y ");
+      expect(line).not.toContain(" cmd /c ");
+    });
+
+    it("leaves allowlisted text bare and quotes everything else per shell", () => {
+      expect(shellQuote("FACTHOUSE_DATA=C:/Users/alex/.facthouse-work", "posix")).toBe(
+        "FACTHOUSE_DATA=C:/Users/alex/.facthouse-work",
+      );
+      const cases: Array<[string, string, string]> = [
+        ["/home/alex/my store", "'/home/alex/my store'", "'/home/alex/my store'"],
+        ["/home/alex/{a,b}", "'/home/alex/{a,b}'", "'/home/alex/{a,b}'"],
+        ["/home/alex/hi!", "'/home/alex/hi!'", "'/home/alex/hi!'"],
+        ["/home/alex/*", "'/home/alex/*'", "'/home/alex/*'"],
+        ["/home/alex/al's $HOME", "'/home/alex/al'\\''s $HOME'", "'/home/alex/al''s $HOME'"],
+      ];
+      for (const [raw, bash, ps] of cases) {
+        expect(shellQuote(raw, "posix")).toBe(bash);
+        expect(shellQuote(raw, "gitbash")).toBe(bash);
+        expect(shellQuote(raw, "powershell")).toBe(ps);
+      }
+    });
+
+    it("quotes the --env pair with the shell's own rules", () => {
+      expect(claudeMcpAddCommand(spec, "/home/alex/al's store", "facthouse-x", "posix")).toContain(
+        "--env 'FACTHOUSE_DATA=/home/alex/al'\\''s store' --",
+      );
+      expect(claudeMcpAddCommand(spec, "C:/Users/al's store", "facthouse-x", "powershell")).toContain(
+        "--env 'FACTHOUSE_DATA=C:/Users/al''s store' --",
+      );
+    });
+
+    it("sets CLAUDE_CONFIG_DIR for that command only, per shell, and the remove line matches", () => {
+      const profile = { dir: "C:\\Users\\alex\\.claude-work" };
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash", profile)).toBe(
+        `CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work' claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@1.2.3"`,
+      );
+      // PowerShell has no per-command assignment: save, set, run, restore.
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", "powershell", profile)).toBe(
+        `$facthouseCfg=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@1.2.3"; $env:CLAUDE_CONFIG_DIR=$facthouseCfg`,
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "posix")).toBe(
+        "claude mcp remove --scope user facthouse",
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "posix", { dir: "/home/alex/.claude-work" })).toBe(
+        "CLAUDE_CONFIG_DIR='/home/alex/.claude-work' claude mcp remove --scope user facthouse",
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "powershell", profile)).toBe(
+        "$facthouseCfg=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work'; claude mcp remove --scope user facthouse; $env:CLAUDE_CONFIG_DIR=$facthouseCfg",
+      );
+    });
+
+    it("reaches the default profile by emptying CLAUDE_CONFIG_DIR for that command, never by setting it to ~/.claude", () => {
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash", "default")).toBe(
+        `CLAUDE_CONFIG_DIR= claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@1.2.3"`,
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "posix", "default")).toBe(
+        "CLAUDE_CONFIG_DIR= claude mcp remove --scope user facthouse",
+      );
+      expect(claudeMcpRemoveCommand("facthouse", "powershell", "default")).toBe(
+        "$facthouseCfg=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR=$null; claude mcp remove --scope user facthouse; $env:CLAUDE_CONFIG_DIR=$facthouseCfg",
+      );
+      for (const sh of ["posix", "gitbash", "powershell"] as const) {
+        expect(claudeMcpAddCommand(spec, undefined, "facthouse", sh, "default")).not.toMatch(/\.claude/);
+      }
+    });
+
+    it("prints one line off Windows; on Windows a label line then the indented command", () => {
+      expect(claudeMcpAddLines(spec, undefined, "facthouse", "linux")).toEqual([
+        'claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@1.2.3"',
+      ]);
+      const win = claudeMcpAddLines(spec, undefined, "facthouse", "win32");
+      expect(win).toEqual([
+        "Git Bash:",
+        '  claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@1.2.3"',
+        "PowerShell:",
+        '  claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@1.2.3"',
+      ]);
+      // Same text in both shells: one unlabelled line.
+      expect(claudeMcpRemoveLines("facthouse", "win32")).toEqual([
+        "claude mcp remove --scope user facthouse",
+      ]);
+      expect(
+        claudeMcpRemoveLines("facthouse", "win32", { dir: "C:/Users/alex/.claude-work" }),
+      ).toHaveLength(4);
+    });
+
+    it("names a profile only when the store copies a Claude home other than the shell's", () => {
+      const home = path.resolve("/home/alex");
+      const def = path.join(home, ".claude");
+      const work = path.join(home, ".claude-work");
+      // No claude-code source: the shell's own profile, no prefix.
+      expect(claudeProfilesFor([], {}, home)).toEqual([{}]);
+      expect(claudeProfilesFor([{ kind: "cursor", home: "~/.cursor" }], {}, home)).toEqual([{}]);
+      // The default home, shell unset: no prefix.
+      expect(claudeProfilesFor([{ kind: "claude-code", home: "~/.claude" }], {}, home)).toEqual([
+        { home: def },
+      ]);
+      // Another home, shell unset: prefix it.
+      expect(claudeProfilesFor([{ kind: "claude-code", home: work }], {}, home)).toEqual([
+        { home: work, prefix: { dir: work } },
+      ]);
+      // Shell already names that profile: no prefix.
+      expect(
+        claudeProfilesFor([{ kind: "claude-code", home: work }], { CLAUDE_CONFIG_DIR: work }, home),
+      ).toEqual([{ home: work }]);
+      // Default home while the shell names another profile: unset the variable.
+      expect(
+        claudeProfilesFor([{ kind: "claude-code", home: "~/.claude" }], { CLAUDE_CONFIG_DIR: work }, home),
+      ).toEqual([{ home: def, prefix: "default" }]);
+      // Two entries in one home collapse; two homes give two blocks.
+      expect(
+        claudeProfilesFor(
+          [
+            { kind: "claude-code", home: work },
+            { kind: "claude-code", home: work },
+            { kind: "claude-code", home: "~/.claude" },
+          ],
+          {},
+          home,
+        ),
+      ).toEqual([{ home: work, prefix: { dir: work } }, { home: def }]);
+    });
   });
 
   it("leaves a POSIX path with a backslash in the name unchanged", () => {

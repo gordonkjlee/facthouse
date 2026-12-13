@@ -19,7 +19,7 @@
 
 import { readStoreMeta, storeTooNewMessage, transitionNotice } from "../db/store-guard.js";
 import { SCHEMA_VERSION } from "../db/schema-version.js";
-import { packageVersion } from "../cli/package-version.js";
+import { packageVersion } from "../package-version.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   SubscribeRequestSchema,

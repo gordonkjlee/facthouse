@@ -25,7 +25,7 @@ If npm install -g fails because a command named mcp already exists, remove that 
 
 `facthouse init --web` is the same setup as a browser form — it prints a 127.0.0.1 URL and does not open a browser.
 
-Press Enter to accept each default (copy = Claude Code, Cursor or Grok Build session logs on disk; type record if the assistant should save facts). If you picked copy, init asks whether to copy existing logs, then whether to extract and integrate. Init prints an MCP snippet as soon as the store is written — add it to the client's MCP config while copy/extract run. Restart the client when init finishes.
+Press Enter to accept each default (copy = Claude Code, Cursor or Grok Build session logs on disk; type record if the assistant should save facts). If you picked copy, init asks whether to copy existing logs, then whether to extract and integrate. As soon as the store is written, init prints a command that adds the server to Claude Code once for all your projects, and an MCP snippet for other clients — run the command, or add the snippet to the client's MCP config, while copy/extract run. Restart the client when init finishes.
 
 In the client, state something durable in ordinary conversation — there is no remember command.
 
@@ -64,11 +64,43 @@ Turning lines into knowledge makes model calls, so it costs usage and takes a wh
 facthouse consolidate --all --data ~/.facthouse
 ```
 
-**More than one Claude profile?** If you keep separate Claude homes (for example one for work and one for personal), give each its own store. Run init once per profile: type a different data directory each time, and type that profile's folder when init asks where the logs live. (Init's default for that question is `CLAUDE_CONFIG_DIR` when it is set, so setting it first also works.)
+**More than one Claude profile?** If you keep separate Claude homes (for example one for work and one for personal), give each its own store. Run init once per profile: type a different data directory each time, and type that profile's folder when init asks where the logs live. (Init's default for that question is `CLAUDE_CONFIG_DIR` when it is set, so setting it first also works.) Registering the server (step 3) also goes into one profile at a time: `claude mcp add` writes to the profile `CLAUDE_CONFIG_DIR` names in that terminal. The default profile, `~/.claude`, is what Claude Code uses when the variable is empty or unset; set to `~/.claude`, it is a different profile. When the store copies a different profile from the terminal's, init's printed command sets `CLAUDE_CONFIG_DIR` for that one command, or empties it for that one command, which Claude Code reads as the default profile; otherwise set it to that profile (or empty it for the default) before running the printed command.
 
-**3. Add the server to your client.** As soon as the store is written, init prints an MCP snippet and where it goes (Claude Code: `.mcp.json` in the project folder; Cursor: `.cursor/mcp.json`; Claude Desktop: `claude_desktop_config.json`). Paste it in and keep any other servers already in that file. Restart the client. Optional rules, tool permissions and the copy kinds per client: [Integration](#integration).
+**3. Add the server to your client, once for all your projects.** As soon as the store is written, init prints what to add. Your knowledge is not about one repository, so register the server where every project sees it:
 
-**4. Check it worked.** In Claude Code, type `/mcp`. The server is named `facthouse` for the default store and `facthouse-<folder name>` for another one; Claude Code may first ask you to approve a server from a project `.mcp.json`, and it stays pending until you do. Once approved it should show as connected. From the terminal:
+- **Claude Code:** init prints a `claude mcp add --scope user …` command for your system. Run it in a terminal (init prints it; it does not run it). For the default store it looks like this.
+
+  macOS / Linux:
+
+  <!-- x-release-please-start-version -->
+  ```bash
+  claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@0.51.0"
+  ```
+  <!-- x-release-please-end -->
+
+  Windows, Git Bash:
+
+  <!-- x-release-please-start-version -->
+  ```bash
+  claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@0.51.0"
+  ```
+  <!-- x-release-please-end -->
+
+  Windows, PowerShell:
+
+  <!-- x-release-please-start-version -->
+  ```powershell
+  claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@0.51.0"
+  ```
+  <!-- x-release-please-end -->
+
+  Already added (for example after an update)? Run `claude mcp remove --scope user facthouse` first (another store's own server name in place of `facthouse`; init prints the exact line). A project `.mcp.json` or a local entry with the same name replaces this one, version included, so remove an old project entry when you move to the user-level one. The command registers in one Claude Code profile: the one `CLAUDE_CONFIG_DIR` names in that terminal, or the default `~/.claude` when the variable is empty or unset. When the store copies another profile, init's printed command sets `CLAUDE_CONFIG_DIR` for that one command, or empties it for that one command, which Claude Code reads as the default profile; register each profile separately.
+- **Cursor:** paste the snippet into `~/.cursor/mcp.json` (all projects), or `.cursor/mcp.json` in a project for that project only.
+- **Claude Desktop:** paste the snippet into `claude_desktop_config.json`.
+
+Keep any other servers already in a file you paste into. Use a project file only for a store that belongs to that project. Restart the client. Optional rules, tool permissions and the copy kinds per client: [Integration](#integration).
+
+**4. Check it worked.** In Claude Code, type `/mcp`. The server is named `facthouse` for the default store and `facthouse-<folder name>` for another one; a server added with `claude mcp add --scope user` needs no approval; one from a project `.mcp.json` waits for you to approve it. Once approved it should show as connected. From the terminal:
 
 ```bash
 facthouse stats --data ~/.facthouse
@@ -80,7 +112,7 @@ facthouse inspect --data ~/.facthouse
 
 **5. Git Bash notes (Windows).** Ctrl+C stops the running command; it does not copy text. If text you paste starts showing `^[[200~` after leaving an interactive program, run `reset` and paste again.
 
-**6. Undo.** Remove the facthouse entry from the client's MCP config, and any optional PreCompact hook, rules or tool permissions you added from [Integration](#integration) or [Hooks](#hooks); restart the client. Deleting the store folder removes everything Facthouse saved, permanently:
+**6. Undo.** Remove the facthouse entry from the client's MCP config (for the user-level Claude Code entry: `claude mcp remove --scope user facthouse`), and any optional PreCompact hook, rules or tool permissions you added from [Integration](#integration) or [Hooks](#hooks); restart the client. Deleting the store folder removes everything Facthouse saved, permanently:
 
 ```bash
 rm -rf ~/.facthouse
@@ -158,7 +190,7 @@ Compact (recommended): `facthouse notify compaction` — we do not install the h
 
 ## MCP
 
-Works with any MCP-compatible tool. Default store: `~/.facthouse`. A different path is `"env": { "FACTHOUSE_DATA": "/absolute/path" }` on the MCP snippet. JSON accepts forward slashes on Windows.
+Works with any MCP-compatible tool. Register it once for all your projects where the client allows it (Claude Code: `claude mcp add --scope user`; Cursor: `~/.cursor/mcp.json`). Default store: `~/.facthouse`. A different path is `"env": { "FACTHOUSE_DATA": "/absolute/path" }` on the MCP snippet. JSON accepts forward slashes on Windows.
 
 Cursor consumes tools but not resources until a later adapter exists — `search_knowledge` and `get_entity` still work there; call `get_session_context` at session start.
 
@@ -352,7 +384,7 @@ facthouse stats
 facthouse stats --json
 ```
 
-Facts are immutable — superseded facts, and facts the user said were never right, are kept — so the current count and the total legitimately differ once anything has been superseded or rejected. `--json` includes the answering binary's package version. Intelligence spend is calls, tokens, and elapsed time for extract / classify / entities / reconcile / supersede / summarise, with provider and model per stage. Embeddings are not that number.
+Facts are immutable — superseded facts, and facts the user said were never right, are kept — so the current count and the total legitimately differ once anything has been superseded or rejected. The Engine line shows this command line's version and the store's format number; `--json` includes the answering binary's package version. Intelligence spend is calls, tokens, and elapsed time for extract / classify / entities / reconcile / supersede / summarise, with provider and model per stage. Embeddings are not that number.
 
 #### `facthouse inspect`
 
@@ -368,13 +400,29 @@ facthouse inspect --entity Helios --limit 20 --output ~/inspect.html
 
 `--layer health|d|i|k|entities|graph|all` prints terminal tables (newest-first, capped). `--graph` (the default when no `--layer` / `--json`) writes `inspect.html`. `--limit` is 10 for tables and 50 for the canvas. `--all` draws every node — a hairball, explicit. Search and type filter in the page can still reach a node that was outside the cap.
 
+#### `facthouse doctor`
+
+Lists every tool on this machine that launches Facthouse, the version each one pins and the store each one uses, and says what is out of step. It reads only: it never upgrades or changes a store, writes no file, and makes no model calls. It exits 1 when it finds a problem.
+
+```bash
+facthouse doctor
+facthouse doctor --json
+facthouse doctor --online    # also asks npm for the latest version
+```
+
+It checks Claude Code (all-projects, local and approved project entries, and plugins turned on in the profile), Cursor (global and this folder), Claude Desktop, VS Code, Copilot and Windsurf, and names the clients it does not check. Entries it cannot tell are running (a project server not yet approved, a plugin whose on/off state it cannot read) are listed separately and not counted. Problems include two versions on one store (move every pin on that store together), a pin older than the store it uses, and an old package name. It also warns when a project or local entry silently replaces your all-projects one, when a server is unpinned or asks for a range instead of an exact version, and when two stores copy the same conversations. A server with no store of its own uses `FACTHOUSE_DATA` from the environment it starts in; doctor assumes yours. From the client config files it prints only the Facthouse entries; other servers and their settings are never shown.
+
+`facthouse --version` prints the command line's own version.
+
 ## Advanced
 
 ### Another store
 
-The store is this directory. Clients share it by using the same path. A second store is a second directory, not a second install. The default MCP server name is `facthouse`. Splitting is not a filter on which client wrote the row. Work and personal is one reason to split, not a required setup.
+The store is this directory. Clients share it by using the same path. A second store is a second directory, not a second install. The default MCP server name is `facthouse`. Splitting is not a filter on which client wrote the row.
 
-A non-default data directory prints a distinct MCP server name so two stores can share one `mcp.json`. Init against each extra directory prints that snippet. Example:
+One store for all your projects is the default. Make a second store only when knowledge must not mix — for example work for a client kept apart from personal — not to keep projects tidy: every fact already records the conversation it came from.
+
+A non-default data directory prints a distinct MCP server name, so two stores can both be registered: init against each extra directory prints its own `claude mcp add` command (with `--env FACTHOUSE_DATA=…` after the name) and its own snippet. Example for a JSON config:
 
 <!-- x-release-please-start-version -->
 ```json
@@ -521,7 +569,7 @@ PreCompact `notify compaction` asks the running server to consolidate: copy the 
 
 Frequent incremental copying interleaves conversations on the global sequence: a long chat kept open is sliced between other chats. Extract progress is per conversation, so a timeout in one chat does not discard another. Shrinking `extraction.batch_size` means more extract calls (more chances of a timeout), not a store-wide hold-all. `facthouse stats` reports unextracted lines against that extract watermark. A chunk that fails in two runs in a row, while other calls in those runs succeed, is skipped so its conversation carries on; its lines are kept, `stats` and `consolidate` report it, and `facthouse consolidate --retry-quarantine` reads it again.
 
-If the MCP server does not start, or lists no tools, check the package version the client actually spawned. A global `facthouse` on PATH can be years behind the pin in this README. Diagnose with `facthouse stats --data <dir>` (the CLI prints whether the scheduler is listening) and by inspecting `serverInfo.version` from `initialize` plus `tools/list` over stdio. `0.2.x` answers `initialize` then throws on `tools/list`.
+If the MCP server does not start, or lists no tools, check the package version the client actually spawned. A global `facthouse` on PATH can be years behind the pin in this README. `facthouse doctor` lists the version every tool pins. Diagnose with `facthouse stats --data <dir>` (the CLI prints whether the scheduler is listening) and by inspecting `serverInfo.version` from `initialize` plus `tools/list` over stdio. `0.2.x` answers `initialize` then throws on `tools/list`.
 
 ### Embeddings, model, timeout, bitemporal
 
@@ -539,7 +587,7 @@ Set `temporal.mode` to `bitemporal` to record when the system retracted a belief
 
 `facthouse stats` and `get_stats` report billed consolidation calls: tokens, elapsed time, and the provider plus model on each stage (extract, classify, entities, reconcile, supersede, summarise). A run that did not report tokens omits those fields rather than showing zero. Embeddings are a different API and are not this number.
 
-Optional `intelligence.token_budget` caps billed extract per provider on rolling windows (`cli`, `sampling`, and `api`). Unset is unlimited. Local HTTP extract is not billed and never trips the cap.
+Optional `intelligence.token_budget` caps billed extract per provider on rolling windows (`cli`, `sampling`, and `api`). Unset is unlimited. Local HTTP extract is not billed. When it stops and the CLI takes over for the rest of a run, those CLI calls are billed and count against the cap, checked after every batch.
 
 At the start of a run, if the window is already full, consolidate skips extract, holds every mark where it was, and does not fall back to the heuristic. During a run it checks again after each extract batch. The batch already in flight finishes (so a run can go past the cap by one batch), then extract stops before the next batch. Marks stay on the last batch that finished — they are not moved over events that were not examined. Integrate is checked once, before it starts: if the cap is already reached, it does not start, and the session facts from this run stay unclaimed for a later run. If integrate has started, it finishes even when that step crosses the cap.
 
@@ -568,7 +616,7 @@ Optional local intelligence is a different switch from embeddings. Add `intellig
 
 The model string is whatever that host lists. `GET {base_url}/models` prints the names. `nomic-embed-text` is embed-only and will not extract. If the host is up and serves exactly one chat model, Facthouse uses it for this run and tells you to pin `intelligence.http.model`. If several chat models are listed, set that field; extract will not guess.
 
-Extract and summarise then use that host; reconcile and supersede stay on the CLI unless you list `intelligence.stages`. Each stage can set on-fail to cli, http, or none (see the JSON below). HTTP extract defaults to retrying on the CLI (counts against the CLI token budget). Contradiction defaults to none — no provider switch. none holds the extract watermark — it does not fall through to the heuristic. First-run More settings (Y, after the recommended path) can set the host, model, and extract on-fail. Later, `facthouse settings` merges those knobs into an existing file without resetting it. `facthouse inspect` Spend shows the same knobs and copies JSON; it does not save `config.json`.
+Extract and summarise then use that host; reconcile and supersede stay on the CLI unless you list `intelligence.stages`. Each stage can set on-fail to cli, http, or none (see the JSON below). When HTTP extract stops for a run (the host is down, or the model cannot follow the extract format), the rest of that run goes to the CLI by default (counts against the CLI token budget). A prompt that does not fit the host's context window is split and read again on the same host, never sent to the CLI. Some hosts cut an over-long prompt and answer anyway: Facthouse checks each answer against the prompt size the host reports, and on Ollama against the window the host has loaded, and discards an answer whose prompt was cut. A window known to be under 8,192 tokens holds the lines and says so; raise the context length on the host. Contradiction defaults to none — no provider switch. none holds the extract watermark — it does not fall through to the heuristic. First-run More settings (Y, after the recommended path) can set the host, model, and extract on-fail. Later, `facthouse settings` merges those knobs into an existing file without resetting it. `facthouse inspect` Spend shows the same knobs and copies JSON; it does not save `config.json`.
 
 The live script `npm run test:http-intelligence` has passed on `qwen2.5vl:7b`.
 

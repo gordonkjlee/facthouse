@@ -49,6 +49,8 @@ export interface ProviderContext {
   fetch?: HttpFetcher;
   /** Injected CLI provider (tests). Production constructs one per model. */
   cli?: IntelligenceProvider;
+  /** Pause before an HTTP retry (tests inject a no-op). */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /**

@@ -11,7 +11,7 @@ import type { Db } from "./connection.js";
 import { applyPostgresSchema, postgresSchemaVersionSafe } from "./postgres-schema.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
 import { placeWatermarks } from "./watermarks.js";
-import { packageVersion } from "../cli/package-version.js";
+import { packageVersion } from "../package-version.js";
 import {
   GUARD_SINCE,
   META_MIN_READ,

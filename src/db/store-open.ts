@@ -28,7 +28,7 @@ import {
   type StoreMode,
 } from "./store-guard.js";
 import { ingestHeldEvents, type IngestResult } from "./held-events.js";
-import { packageVersion } from "../cli/package-version.js";
+import { packageVersion } from "../package-version.js";
 import { storeCommand } from "../identity.js";
 
 /** Folder of pre-upgrade backups, under the data directory. One definition. */

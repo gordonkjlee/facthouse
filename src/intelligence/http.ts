@@ -9,16 +9,25 @@ import { LOG_PREFIX } from "../identity.js";
 import {
   CLI_DEFAULT_TIMEOUT_MS,
   HTTP_DEFAULT_BASE_URL,
+  HTTP_EXTRACT_MIN_WINDOW,
+  HTTP_UNKNOWN_WINDOW_MAX_TOKENS,
   HTTP_WELL_KNOWN_BASE_URLS,
+  httpAnswerReserve,
   type DomainDef,
   type HttpProviderConfig,
 } from "../types/config.js";
-import type {
-  ExtractedEntity,
-  ExtractedFact,
-  IntelligenceProvider,
-  Referent,
+import {
+  newExtractSession,
+  type ExtractDegradedKind,
+  type ExtractExtras,
+  type ExtractSession,
+  type ExtractedEntity,
+  type ExtractedFact,
+  type ExtractionOutcome,
+  type IntelligenceProvider,
+  type Referent,
 } from "./types.js";
+import type { Fact, SessionEvent } from "../types/data.js";
 import { parseExtractedIso } from "./extract-prompt.js";
 import {
   EXTRACT_CONTEXT_CONTRACT,
@@ -142,7 +151,7 @@ export function wellKnownHttpUrlHint(): string {
 
 export function httpExtractFailHint(baseUrl: string): string {
   return (
-    `Nothing usable at ${baseUrl}. OpenAI-compat chat is POST /v1/chat/completions; ` +
+    `Nothing usable at ${printableUrl(baseUrl)}. OpenAI-compat chat is POST /v1/chat/completions; ` +
     `typical roots: ${wellKnownHttpUrlHint()}. A running host lists names at GET {base}/models ` +
     `(chat models, not nomic-embed-text). Set intelligence.http.base_url and ` +
     `intelligence.http.model in this store's config.json.`
@@ -260,7 +269,18 @@ export interface HttpProviderOpts {
   timeoutMs?: number;
   fetch?: HttpFetcher;
   abort?: AbortSignal;
+  /** Pause before a retry. Injected by tests; real time otherwise. */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+/** Window probes per run before the run carries on without one. */
+export const WINDOW_PROBE_TRIES = 3;
+
+/** Pause before retrying a host that timed out, reset, or refused (ms). */
+export const HTTP_RETRY_PAUSE_MS = 2000;
+
+const realSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
 
 function asFiniteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -287,16 +307,39 @@ export function parseHttpUsage(body: Record<string, unknown>): {
   };
 }
 
-export async function httpChatJson(
-  opts: {
-    baseUrl: string;
-    model: string;
-    prompt: string;
-    timeoutMs: number;
-    fetchImpl: HttpFetcher;
-    abort?: AbortSignal;
-  },
-): Promise<HttpChatResult> {
+/** One chat call, classified. Nothing here decides what a failure means for a run. */
+export type HttpCallOutcome =
+  | {
+      kind: "ok";
+      content: string | undefined;
+      finishReason?: string;
+      input_tokens?: number;
+      output_tokens?: number;
+      elapsed_ms: number;
+    }
+  | { kind: "http-error"; status: number; body: string; elapsed_ms: number }
+  | { kind: "network"; unreachable: boolean; message: string; elapsed_ms: number }
+  | { kind: "timeout"; elapsed_ms: number }
+  | { kind: "aborted"; elapsed_ms: number }
+  | { kind: "bad-envelope"; elapsed_ms: number };
+
+/** The host's error text, shortened to one line for a log. Never prompt content. */
+export function bodySnippet(body: string, max = 300): string {
+  const flat = body.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+const UNREACHABLE_NETWORK = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|fetch failed/i;
+
+export async function httpChatCall(opts: {
+  baseUrl: string;
+  model: string;
+  prompt: string;
+  timeoutMs: number;
+  fetchImpl: HttpFetcher;
+  abort?: AbortSignal;
+  maxTokens?: number;
+}): Promise<HttpCallOutcome> {
   const started = Date.now();
   const url = `${opts.baseUrl}/chat/completions`;
   const timeout = AbortSignal.timeout(opts.timeoutMs);
@@ -313,50 +356,253 @@ export async function httpChatJson(
         model: opts.model,
         temperature: 0,
         response_format: { type: "json_object" },
+        ...(opts.maxTokens != null ? { max_tokens: opts.maxTokens } : {}),
         messages: [{ role: "user", content: opts.prompt }],
       }),
       signal,
     });
   } catch (err) {
     const elapsed_ms = Date.now() - started;
-    if (opts.abort?.aborted) {
-      throw Object.assign(new Error("http aborted"), { elapsed_ms, aborted: true });
-    }
+    if (opts.abort?.aborted) return { kind: "aborted", elapsed_ms };
     const name = err instanceof Error ? err.name : "";
-    if (name === "TimeoutError" || name === "AbortError") {
-      throw Object.assign(new Error("http timeout"), { elapsed_ms });
-    }
-    throw Object.assign(
-      new Error(err instanceof Error ? err.message : String(err)),
-      { elapsed_ms },
-    );
+    if (name === "TimeoutError" || name === "AbortError") return { kind: "timeout", elapsed_ms };
+    const cause = err instanceof Error ? (err as Error & { cause?: { code?: string } }).cause : undefined;
+    const message = `${err instanceof Error ? err.message : String(err)}${cause?.code ? ` (${cause.code})` : ""}`;
+    return { kind: "network", unreachable: UNREACHABLE_NETWORK.test(message), message, elapsed_ms };
   }
   const elapsed_ms = Date.now() - started;
   const text = await response.text();
-  if (!response.ok) {
-    throw Object.assign(new Error(`http ${response.status}`), { elapsed_ms });
-  }
+  if (!response.ok) return { kind: "http-error", status: response.status, body: text, elapsed_ms };
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(text) as Record<string, unknown>;
   } catch {
-    throw Object.assign(new Error("http non-json envelope"), { elapsed_ms });
+    return { kind: "bad-envelope", elapsed_ms };
   }
   const choices = body.choices;
-  const content =
+  const first =
     Array.isArray(choices) && choices[0] && typeof choices[0] === "object"
-      ? (choices[0] as { message?: { content?: unknown } }).message?.content
+      ? (choices[0] as { message?: { content?: unknown }; finish_reason?: unknown })
       : undefined;
-  if (typeof content !== "string") {
+  const content = first?.message?.content;
+  return {
+    kind: "ok",
+    content: typeof content === "string" ? content : undefined,
+    ...(typeof first?.finish_reason === "string" ? { finishReason: first.finish_reason } : {}),
+    elapsed_ms,
+    ...parseHttpUsage(body),
+  };
+}
+
+export async function httpChatJson(
+  opts: {
+    baseUrl: string;
+    model: string;
+    prompt: string;
+    timeoutMs: number;
+    fetchImpl: HttpFetcher;
+    abort?: AbortSignal;
+  },
+): Promise<HttpChatResult> {
+  const out = await httpChatCall(opts);
+  const elapsed_ms = out.elapsed_ms;
+  switch (out.kind) {
+    case "aborted":
+      throw Object.assign(new Error("http aborted"), { elapsed_ms, aborted: true });
+    case "timeout":
+      throw Object.assign(new Error("http timeout"), { elapsed_ms });
+    case "network":
+      throw Object.assign(new Error(out.message), { elapsed_ms });
+    case "http-error":
+      throw Object.assign(new Error(`http ${out.status}: ${bodySnippet(out.body)}`), {
+        elapsed_ms,
+      });
+    case "bad-envelope":
+      throw Object.assign(new Error("http non-json envelope"), { elapsed_ms });
+    case "ok":
+      break;
+  }
+  if (typeof out.content !== "string") {
     throw Object.assign(new Error("http empty content"), { elapsed_ms });
   }
   let json: unknown;
   try {
-    json = JSON.parse(content);
+    json = JSON.parse(out.content);
   } catch {
     throw Object.assign(new Error("http non-json content"), { elapsed_ms });
   }
-  return { json, elapsed_ms, ...parseHttpUsage(body) };
+  return {
+    json,
+    elapsed_ms,
+    ...(out.input_tokens != null ? { input_tokens: out.input_tokens } : {}),
+    ...(out.output_tokens != null ? { output_tokens: out.output_tokens } : {}),
+  };
+}
+
+/**
+ * What each host says when a prompt does not fit its window (lower case).
+ * Ollama (models with a projector), llama.cpp, vLLM (prompt or completion),
+ * LM Studio.
+ */
+const OVERFLOW_PHRASES = [
+  "longer than the context length",
+  "exceed_context_size_error",
+  "exceeds the available context size",
+  "input is too large",
+  "maximum context length",
+  "context length of only",
+];
+
+export type HttpFailureClass =
+  | "overflow"
+  | "unreachable"
+  | "max-tokens"
+  | "transient"
+  | "other";
+
+/** Classify a non-2xx answer from its status and the host's own error text. */
+export function classifyHttpFailure(status: number, body: string): HttpFailureClass {
+  const text = body.toLowerCase();
+  if (OVERFLOW_PHRASES.some((p) => text.includes(p))) return "overflow";
+  // A host whose wording is not listed above: a refusal about the context and
+  // its tokens is still a size failure, never a reason to park the chunk.
+  if ((status === 400 || status === 413) && /context/.test(text) && /token|length/.test(text)) {
+    return "overflow";
+  }
+  if (
+    status === 404 ||
+    (status >= 400 && status < 500 && /not found|does not support chat/.test(text))
+  ) {
+    return "unreachable";
+  }
+  if (status >= 400 && status < 500 && /max_tokens|max_completion_tokens/.test(text)) {
+    return "max-tokens";
+  }
+  if (status >= 500) return "transient";
+  return "other";
+}
+
+/** A window a host named in its overflow error (llama.cpp, vLLM), else null. */
+export function windowFromBody(body: string): number | null {
+  const patterns = [
+    /"n_ctx"\s*:\s*(\d+)/,
+    /available context size \((\d+) tokens\)/i,
+    /maximum context length is (\d+) tokens/i,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(body);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return null;
+}
+
+/**
+ * Did the host read the whole prompt? Judged only from what the host itself
+ * reported, never from an estimate of tokens: one store's lines run from about
+ * 1.8 to 4.7 characters per token, so an estimate-based check discards good
+ * prompts.
+ *
+ * - `length`: the answer was cut at max_tokens (or the host evicted the prompt
+ *   while writing it and stopped there).
+ * - `no-usage`: the host did not say how many tokens it read; unverifiable.
+ * - `cut`: far fewer tokens than any text produces (no text runs above six
+ *   characters per token), or prompt plus answer overran a known window.
+ * - `half-window`: a known window, and the count sits just above half of it
+ *   with more than half the window's worth sent. Ollama cuts an over-long
+ *   prompt to exactly half its window plus a few kept tokens and answers 200.
+ */
+export type PromptCheck = "whole" | "length" | "no-usage" | "cut" | "half-window";
+
+export function checkPromptWhole(opts: {
+  chars: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  window: number | null;
+  finishReason?: string;
+}): PromptCheck {
+  if (opts.finishReason === "length") return "length";
+  const p = opts.promptTokens;
+  if (p == null || p <= 0) return "no-usage";
+  if (p < opts.chars / 6) return "cut";
+  if (opts.window != null) {
+    if (p + (opts.completionTokens ?? 0) > opts.window) return "cut";
+    const half = opts.window / 2;
+    if (p >= half && p <= half + 64 && opts.chars > half) return "half-window";
+  }
+  return "whole";
+}
+
+/** A base URL fit to print: any user:password in it is removed. */
+export function printableUrl(baseUrl: string): string {
+  return baseUrl.replace(/^(\w+:\/\/)[^/@]*@/, "$1");
+}
+
+/** The host root for non-OpenAI routes: one trailing /v1 removed, any proxy prefix kept. */
+export function hostRoot(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+}
+
+function ollamaModelKey(name: string): string {
+  const n = name.trim().toLowerCase();
+  return n.includes(":") ? n : `${n}:latest`;
+}
+
+/**
+ * The window Ollama has loaded this model with (GET /api/ps), or null when the
+ * host is not Ollama, the model is not loaded, or the answer has no field.
+ * Never the model's training maximum.
+ */
+export async function probeOllamaWindow(
+  baseUrl: string,
+  model: string,
+  fetchImpl: HttpFetcher = fetch,
+  timeoutMs = HTTP_PROBE_TIMEOUT_MS,
+): Promise<number | null> {
+  try {
+    const res = await fetchImpl(`${hostRoot(baseUrl)}/api/ps`, {
+      method: "GET",
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const body = JSON.parse(await res.text()) as { models?: unknown };
+    if (!Array.isArray(body.models)) return null;
+    const want = ollamaModelKey(model);
+    let found: number | null = null;
+    for (const row of body.models as Array<Record<string, unknown>>) {
+      const names = [row.name, row.model].filter((v): v is string => typeof v === "string");
+      if (!names.some((n) => ollamaModelKey(n) === want)) continue;
+      const ctx = row.context_length;
+      if (typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0) {
+        found = found == null ? ctx : Math.min(found, ctx);
+      }
+    }
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+/** Once per run: prompts that did not fit the HTTP host's window. */
+export function extractFittedLine(splits: number, cuts: number): string {
+  return (
+    `Some prompts did not fit the model's context window: ${splits} chunk(s) were read in smaller parts` +
+    (cuts > 0
+      ? `, and ${cuts} answer(s) were discarded because the host cut the prompt instead of refusing it.`
+      : ".")
+  );
+}
+
+/** The sentence for a window too small for one line. */
+export function contextTooSmallLine(model: string, window: number | null): string {
+  const how =
+    "Raise the context length on the host (Ollama: the app's Context length setting, or OLLAMA_CONTEXT_LENGTH for the server).";
+  return window != null
+    ? `${model} serves a ${window}-token window; extract needs at least ${HTTP_EXTRACT_MIN_WINDOW}. ${how}`
+    : `${model}'s context window is too small for one line of extract. ${how}`;
 }
 
 export function createHttpProvider(
@@ -368,7 +614,284 @@ export function createHttpProvider(
   const model = userOpts.model;
   const timeoutMs = userOpts.timeoutMs ?? CLI_DEFAULT_TIMEOUT_MS;
   const fetchImpl = userOpts.fetch ?? fetch;
+  const sleep = userOpts.sleep ?? realSleep;
   const usageAcc = new UsageAccumulator({ provider: "http", model });
+
+  /**
+   * Learn the window after a call has loaded the model. A probe that finds
+   * nothing (a slow host, a proxy) is tried again on later calls, up to
+   * WINDOW_PROBE_TRIES per run: without the window the half-window check that
+   * catches dense cuts cannot run.
+   */
+  function ensureWindow(session: ExtractSession): Promise<void> {
+    if (session.window != null) return Promise.resolve();
+    if (session.windowProbe) return session.windowProbe;
+    if ((session.windowProbes ?? 0) >= WINDOW_PROBE_TRIES) return Promise.resolve();
+    session.windowProbes = (session.windowProbes ?? 0) + 1;
+    const probe = (async () => {
+      const w = await probeOllamaWindow(baseUrl, model, fetchImpl);
+      if (w != null && session.window == null) session.window = w;
+    })();
+    session.windowProbe = probe.finally(() => {
+      session.windowProbe = null;
+    });
+    return session.windowProbe;
+  }
+
+  function extractPrompt(
+    events: SessionEvent[],
+    workingMemory: SessionEvent[],
+    sessionSummary: string | null | undefined,
+    longTermMemory: Fact[] | undefined,
+    extras: ExtractExtras | undefined,
+  ): string {
+    return (
+      EXTRACT_DURABLE_JOB +
+      " " +
+      `${domainRoutingInstruction(extras?.vocabulary ?? vocabulary)} ` +
+      "optional subdomain, confidence 0-1, importance 0-1, and any named " +
+      "things mentioned (people, organisations, places, projects, products, " +
+      "systems, concepts — whatever the fact concerns), each with a short lowercase type. " +
+      `${entityTypeInstruction(extras?.entityTypes ?? [])} ` +
+      SUBJECT_MARKING_CONTRACT +
+      " " +
+      EXTRACT_CONTEXT_CONTRACT +
+      " " +
+      "If an entity matches one of the entities referenced in long_term_memory (by name or " +
+      "clear reference), set existing_id to the matching id; otherwise omit existing_id " +
+      "(= new entity). " +
+      "Return strictly {facts: [...], session_now?, referents?, topic_shifted?, confidence?}." +
+      `\n\nINPUT:\n${JSON.stringify({
+        session_now: extras?.now ?? null,
+        referents: extras?.referents ?? [],
+        topic_segments: extras?.segments ?? [],
+        session_summary: sessionSummary ?? null,
+        long_term_memory: (longTermMemory ?? []).map((f) => ({
+          id: f.id,
+          content: f.content,
+          domain: f.domain,
+        })),
+        extract_today: extractTodayUtcDate(),
+        recent_events: workingMemory.map(extractEventPayload),
+        reminder_events: (extras?.reminderEvents ?? []).map(extractEventPayload),
+        candidate_events: events.map(extractEventPayload),
+      })}`
+    );
+  }
+
+  /**
+   * One extract call, made only when the host provably read the whole prompt.
+   * Never trims a candidate line; a size failure is the caller's to repair
+   * (split), and one line that cannot fit stops this provider for the run.
+   */
+  async function extractOnce(
+    events: SessionEvent[],
+    workingMemory: SessionEvent[],
+    sessionSummary: string | null | undefined,
+    longTermMemory: Fact[] | undefined,
+    extras: ExtractExtras | undefined,
+  ): Promise<ExtractionOutcome> {
+    const session = extras?.session ?? newExtractSession();
+    const single = events.length === 1;
+    const fail = (
+      kind: ExtractDegradedKind,
+      more: Partial<ExtractionOutcome> = {},
+    ): ExtractionOutcome => ({ facts: [], degraded: true, degradedKind: kind, ...more });
+    const tooSmall = (): ExtractionOutcome =>
+      fail("context-too-small", {
+        providerStop: true,
+        sizeFailure: true,
+        degradedDetail: contextTooSmallLine(model, session.window),
+      });
+    const sizeFail = (cut: boolean): ExtractionOutcome =>
+      single ? { ...tooSmall(), cut } : fail("overflow", { sizeFailure: true, cut });
+    const log = (what: string): void => {
+      console.error(`${LOG_PREFIX} http stage-1-extract: ${what}`);
+    };
+
+    // Context the confirm resend may drop, most expendable first.
+    let wm = workingMemory;
+    let ltm = longTermMemory;
+    let summary = sessionSummary;
+    let ex = extras;
+    const reduce = (): boolean => {
+      if (wm.length > 0) {
+        wm = wm.slice(Math.ceil(wm.length / 2));
+        return true;
+      }
+      if ((ltm?.length ?? 0) > 0) {
+        ltm = ltm!.slice(Math.ceil(ltm!.length / 2));
+        ex = ex ? { ...ex, relatedFacts: ltm } : ex;
+        return true;
+      }
+      if (summary) {
+        summary = null;
+        return true;
+      }
+      if ((ex?.segments?.length ?? 0) > 0) {
+        ex = { ...ex, segments: [] };
+        return true;
+      }
+      return false;
+    };
+
+    let prompt = extractPrompt(events, wm, summary, ltm, ex);
+    let maxTokens =
+      session.window != null ? httpAnswerReserve(session.window) : HTTP_UNKNOWN_WINDOW_MAX_TOKENS;
+    let retriedTransient = false;
+    let retriedWindow = false;
+    let retriedMaxTokens = false;
+    let halfWindowTokens: number | null = null;
+
+    for (;;) {
+      const out = await httpChatCall({
+        baseUrl,
+        model,
+        prompt,
+        timeoutMs,
+        fetchImpl,
+        abort: userOpts.abort,
+        maxTokens,
+      });
+      usageAcc.record("stage-1-extract", {
+        provider: "http",
+        model,
+        elapsed_ms: out.elapsed_ms,
+        ...(out.kind === "ok"
+          ? { input_tokens: out.input_tokens, output_tokens: out.output_tokens }
+          : {}),
+      });
+      if (out.kind === "aborted") throw new ConsolidateAbortError();
+
+      if (out.kind === "network") {
+        if (!retriedTransient) {
+          retriedTransient = true;
+          await sleep(HTTP_RETRY_PAUSE_MS);
+          // A host restart or model reload answers again within the pause.
+          if (!out.unreachable || (await probeHttpModels(baseUrl, fetchImpl)).ok) continue;
+        }
+        log(`unreachable — ${out.message}`);
+        return fail("unreachable", {
+          providerStop: true,
+          degradedDetail: httpExtractFailHint(baseUrl),
+        });
+      }
+      if (out.kind === "timeout") {
+        if (!retriedTransient) {
+          retriedTransient = true;
+          await sleep(HTTP_RETRY_PAUSE_MS);
+          continue;
+        }
+        log(`no answer within ${Math.round(timeoutMs / 1000)}s, twice`);
+        return fail("timeout", {
+          providerStop: true,
+          degradedDetail:
+            `${model} at ${printableUrl(baseUrl)} did not answer within ${Math.round(timeoutMs / 1000)}s, twice. ` +
+            "A slow host can be given longer with intelligence.http.timeout_ms.",
+        });
+      }
+      if (out.kind === "bad-envelope") {
+        log("the host's answer was not JSON");
+        return fail("other");
+      }
+      if (out.kind === "http-error") {
+        const cls = classifyHttpFailure(out.status, out.body);
+        if (cls === "overflow") {
+          const named = windowFromBody(out.body);
+          if (named != null) {
+            session.window = named;
+            if (named < HTTP_EXTRACT_MIN_WINDOW) return tooSmall();
+            const reserve = httpAnswerReserve(named);
+            // vLLM counts max_tokens against the window: a smaller answer cap
+            // may be all it needed.
+            if (!retriedWindow && maxTokens > reserve) {
+              retriedWindow = true;
+              maxTokens = reserve;
+              continue;
+            }
+          }
+          return sizeFail(false);
+        }
+        if (cls === "max-tokens" && !retriedMaxTokens) {
+          retriedMaxTokens = true;
+          maxTokens = Math.max(256, Math.floor(maxTokens / 2));
+          continue;
+        }
+        if (cls === "unreachable") {
+          log(`${out.status} ${bodySnippet(out.body)}`);
+          return fail("unreachable", {
+            providerStop: true,
+            degradedDetail: `${printableUrl(baseUrl)} refused ${model}: ${bodySnippet(out.body, 160)}. Check intelligence.http.model.`,
+          });
+        }
+        if (cls === "transient" && !retriedTransient) {
+          retriedTransient = true;
+          await sleep(HTTP_RETRY_PAUSE_MS);
+          continue;
+        }
+        log(`${out.status} ${bodySnippet(out.body)}`);
+        return fail("other");
+      }
+
+      // 200. The answer is read only if the host provably read the whole prompt.
+      await ensureWindow(session);
+      if (session.window != null && session.window < HTTP_EXTRACT_MIN_WINDOW) return tooSmall();
+      let check = checkPromptWhole({
+        chars: prompt.length,
+        promptTokens: out.input_tokens,
+        completionTokens: out.output_tokens,
+        window: session.window,
+        finishReason: out.finishReason,
+      });
+      if (check === "half-window" && halfWindowTokens != null) {
+        // The confirm resend: a cut comes back at the same size whatever was
+        // sent; a different count means the first prompt arrived whole.
+        check = out.input_tokens === halfWindowTokens ? "cut" : "whole";
+      } else if (check === "half-window" && single && reduce()) {
+        halfWindowTokens = out.input_tokens ?? null;
+        prompt = extractPrompt(events, wm, summary, ltm, ex);
+        continue;
+      }
+      if (check === "no-usage") {
+        log("the host reported no token usage");
+        return fail("no-usage", {
+          providerStop: true,
+          degradedDetail:
+            `${printableUrl(baseUrl)} does not report token usage, so Facthouse cannot tell whether ${model} ` +
+            "read the whole prompt. Use a host that reports usage (Ollama, llama.cpp, vLLM, LM Studio).",
+        });
+      }
+      if (check !== "whole") return sizeFail(check !== "length");
+
+      let json: unknown;
+      try {
+        json = typeof out.content === "string" ? JSON.parse(out.content) : null;
+      } catch {
+        json = null;
+      }
+      if (!json || typeof json !== "object") {
+        log("the answer was not JSON");
+        return fail("other");
+      }
+      const facts = (json as { facts?: unknown }).facts;
+      const shaped =
+        Array.isArray(facts) &&
+        facts.every(
+          (f) =>
+            !!f &&
+            typeof f === "object" &&
+            typeof (f as { content?: unknown }).content === "string" &&
+            typeof (f as { domain?: unknown }).domain === "string",
+        );
+      if (!shaped) {
+        log("the answer did not have the extract format");
+        return fail("model-shape", {
+          degradedDetail: `${model} did not return the extract format.`,
+        });
+      }
+      return toOutcome(json as Record<string, unknown>, facts as unknown[]);
+    }
+  }
 
   async function runStage(stageName: string, prompt: string): Promise<unknown | null> {
     try {
@@ -406,53 +929,11 @@ export function createHttpProvider(
         `${LOG_PREFIX} http ${stageName}:`,
         err instanceof Error ? err.message : err,
       );
-      if (stageName === "stage-1-extract") {
-        console.error(`${LOG_PREFIX} ${httpExtractFailHint(baseUrl)}`);
-      }
       return null;
     }
   }
 
-  return {
-    async extractFactsFromEvents(events, workingMemory, sessionSummary, longTermMemory, extras) {
-      if (events.length === 0) return { facts: [], degraded: false };
-      const json = await runStage(
-        "stage-1-extract",
-        EXTRACT_DURABLE_JOB +
-          " " +
-          `${domainRoutingInstruction(extras?.vocabulary ?? vocabulary)} ` +
-          "optional subdomain, confidence 0-1, importance 0-1, and any named " +
-          "things mentioned (people, organisations, places, projects, products, " +
-          "systems, concepts — whatever the fact concerns), each with a short lowercase type. " +
-          `${entityTypeInstruction(extras?.entityTypes ?? [])} ` +
-          SUBJECT_MARKING_CONTRACT +
-          " " +
-          EXTRACT_CONTEXT_CONTRACT +
-          " " +
-          "If an entity matches one of the entities referenced in long_term_memory (by name or " +
-          "clear reference), set existing_id to the matching id; otherwise omit existing_id " +
-          "(= new entity). " +
-          "Return strictly {facts: [...], session_now?, referents?, topic_shifted?, confidence?}." +
-          `\n\nINPUT:\n${JSON.stringify({
-            session_now: extras?.now ?? null,
-            referents: extras?.referents ?? [],
-            topic_segments: extras?.segments ?? [],
-            session_summary: sessionSummary ?? null,
-            long_term_memory: (longTermMemory ?? []).map((f) => ({
-              id: f.id,
-              content: f.content,
-              domain: f.domain,
-            })),
-            extract_today: extractTodayUtcDate(),
-            recent_events: workingMemory.map(extractEventPayload),
-            reminder_events: (extras?.reminderEvents ?? []).map(extractEventPayload),
-            candidate_events: events.map(extractEventPayload),
-          })}`,
-      );
-      const facts = (json as { facts?: unknown } | null)?.facts;
-      if (!json || !Array.isArray(facts)) {
-        return { facts: [], degraded: true };
-      }
+  function toOutcome(json: Record<string, unknown>, facts: unknown[]): ExtractionOutcome {
       const extracted: ExtractedFact[] = facts.map((raw) => {
         const f = raw as {
           content: string;
@@ -505,6 +986,12 @@ export function createHttpProvider(
         confidence:
           typeof result.confidence === "number" ? result.confidence : undefined,
       };
+  }
+
+  return {
+    async extractFactsFromEvents(events, workingMemory, sessionSummary, longTermMemory, extras) {
+      if (events.length === 0) return { facts: [], degraded: false };
+      return extractOnce(events, workingMemory, sessionSummary, longTermMemory, extras);
     },
 
     async classifyFacts(facts, sessionContext) {

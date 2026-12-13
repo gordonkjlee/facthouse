@@ -66,6 +66,27 @@ describe("getStats", () => {
     expect(s.intelligence.all_time.calls).toBe(0);
   });
 
+  it("reports the engine version and the store format", async () => {
+    const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
+    const { packageVersion } = await import("../../src/package-version.js");
+    const s = await getStats(db);
+    expect(s.engine).toEqual({
+      version: packageVersion(),
+      store_schema: SCHEMA_VERSION,
+      // Every store from format 36 records its write floor (the store guard).
+      min_write_schema: 36,
+    });
+    expect(s.engine!.version).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  it("reports the write floor the store records", async () => {
+    expect((await getStats(db)).engine!.min_write_schema).toBe(36);
+    const { formatStats } = await import("../../src/cli/query.js");
+    expect(formatStats(await getStats(db), "C:/Users/alex/.facthouse")).toMatch(
+      /Engine {10}\d+\.\d+\.\d+.* · store format \d+ · changes need format 36\+/,
+    );
+  });
+
   it("counts a captured fact as both current and total", async () => {
     await fact("Prefers dark roast coffee");
     const s = await getStats(db);

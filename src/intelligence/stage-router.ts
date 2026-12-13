@@ -17,7 +17,12 @@ import {
 } from "../types/config.js";
 import type { IntelligenceProvider } from "./types.js";
 import type { IntelligenceUsage } from "./usage.js";
-import { addOptional } from "./usage.js";
+import {
+  STAGE_PROVIDER_SEPARATOR,
+  addOptional,
+  sumStageUsage,
+  usageStageName,
+} from "./usage.js";
 import { createCliProvider } from "./cli.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
@@ -25,6 +30,7 @@ import {
   httpBaseUrlOf,
   httpIsOptedIn,
   httpModelOf,
+  printableUrl,
   resolveHttpChatTarget,
   type HttpFetcher,
 } from "./http.js";
@@ -169,8 +175,22 @@ function stageForMethod(
   }
 }
 
-function mergeUsage(
+/** The configured stage a usage key belongs to (classify and entities follow extract). */
+function configStageOfUsageKey(key: string): IntelligenceStageName {
+  if (key === "summarise" || key === "reconcile" || key === "supersede") return key;
+  return "extract";
+}
+
+
+/**
+ * One run's usage across the router's providers. A stage two providers ran
+ * (HTTP extract, then the CLI after a provider stop) keeps both: the stage's
+ * configured provider under the plain key, any other as `<stage>@<provider>`.
+ * The token cap reads every entry by its provider, so no billed call is lost.
+ */
+export function mergeUsage(
   parts: Array<IntelligenceUsage | null | undefined>,
+  configuredProvider: (stage: IntelligenceStageName) => string = () => "",
 ): IntelligenceUsage | null {
   const present = parts.filter((p): p is IntelligenceUsage => Boolean(p));
   if (present.length === 0) return null;
@@ -184,7 +204,24 @@ function mergeUsage(
     elapsed += part.elapsed_ms;
     input = addOptional(input, part.input_tokens);
     output = addOptional(output, part.output_tokens);
-    Object.assign(stages, part.stages);
+    for (const [key, stage] of Object.entries(part.stages)) {
+      const plain = usageStageName(key);
+      const own = stage.provider === configuredProvider(configStageOfUsageKey(plain));
+      const existing = stages[plain];
+      let target: string;
+      if (!existing || existing.provider === stage.provider) {
+        target = plain;
+      } else if (own) {
+        // The configured provider takes the plain key; the other moves aside.
+        const moved = `${plain}${STAGE_PROVIDER_SEPARATOR}${existing.provider}`;
+        stages[moved] = stages[moved] ? sumStageUsage(stages[moved]!, existing) : existing;
+        delete stages[plain];
+        target = plain;
+      } else {
+        target = `${plain}${STAGE_PROVIDER_SEPARATOR}${stage.provider}`;
+      }
+      stages[target] = stages[target] ? sumStageUsage(stages[target]!, stage) : { ...stage };
+    }
   }
   return {
     calls,
@@ -195,19 +232,6 @@ function mergeUsage(
   };
 }
 
-/**
- * When HTTP extract cannot run, retry on the CLI (default on). Consolidate
- * turns this off when the CLI token cap would refuse the steal.
- */
-const cliExtractFallback = new WeakMap<object, boolean>();
-
-export function setHttpExtractCliFallback(
-  provider: IntelligenceProvider,
-  allowed: boolean,
-): void {
-  cliExtractFallback.set(provider, allowed);
-}
-
 export interface StageRouterContext {
   heuristic?: IntelligenceProvider;
   vocabulary?: DomainDef[];
@@ -216,6 +240,8 @@ export interface StageRouterContext {
   /** Injected CLI provider (tests). Production constructs one per model. */
   cli?: IntelligenceProvider;
   abort?: AbortSignal;
+  /** Pause before an HTTP retry (tests inject a no-op). */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export function createStageRouter(
@@ -225,6 +251,8 @@ export function createStageRouter(
   const vocabulary = ctx.vocabulary ?? [];
   const heuristic = ctx.heuristic ?? createHeuristicProvider(vocabulary);
   const env = ctx.env ?? process.env;
+  const configuredProvider = (stage: IntelligenceStageName): string =>
+    resolveStageProviderType(config, stage, env);
   let resolvedModel = httpModelOf(config.http);
   let baseUrl = httpBaseUrlOf(config.http);
   // One discovery per router. Concurrent callers share it, so a second caller
@@ -257,7 +285,7 @@ export function createStageRouter(
     const existing = httpByModel.get(model);
     if (existing) return existing;
     const created = createHttpProvider(
-      { baseUrl, model, timeoutMs, fetch: ctx.fetch, abort: ctx.abort },
+      { baseUrl, model, timeoutMs, fetch: ctx.fetch, abort: ctx.abort, sleep: ctx.sleep },
       heuristic,
       vocabulary,
     );
@@ -312,35 +340,36 @@ export function createStageRouter(
     },
     async extractFactsFromEvents(...args) {
       const type = resolveStageProviderType(config, "extract", env);
-      let out;
+      const extras = args[4];
       if (type === "http") {
+        // HTTP-primary extract never retries a chunk elsewhere here: a chunk
+        // sized for the HTTP host must not reach the CLI, and a size failure
+        // is consolidate's to repair. After a provider stop, consolidate
+        // routes the rest of the run to the fallback.
+        if (extras?.route === "fallback") {
+          return cliFor(config.cli?.model).extractFactsFromEvents(...args);
+        }
         const model =
           config.stages?.extract?.model?.trim() || (await ensureHttpModel());
         if (!model) {
-          return { facts: [], degraded: true };
+          return {
+            facts: [],
+            degraded: true,
+            degradedKind: "unreachable",
+            providerStop: true,
+            degradedDetail: `No chat model to use at ${printableUrl(baseUrl)}. Set intelligence.http.model.`,
+          };
         }
-        out = await httpFor(model).extractFactsFromEvents(...args);
-      } else {
-        out = await pick("extractFactsFromEvents").extractFactsFromEvents(
-          ...args,
-        );
+        return httpFor(model).extractFactsFromEvents(...args);
       }
+      const out = await pick("extractFactsFromEvents").extractFactsFromEvents(
+        ...args,
+      );
       if (out.aborted) return out;
       if (!out.degraded) return out;
       const fail = resolveStageOnFail(config, "extract", env);
-      if (fail === "none" || fail === type) return out;
-      if (fail === "cli") {
-        if (!(cliExtractFallback.get(self) ?? true)) {
-          console.error(
-            `${LOG_PREFIX} http extract failed — CLI fallback is blocked`,
-          );
-          return out;
-        }
-        console.error(
-          `${LOG_PREFIX} extract failed — retrying on the CLI`,
-        );
-        return cliFor(config.cli?.model).extractFactsFromEvents(...args);
-      }
+      // CLI-primary extract whose on_fail is HTTP keeps its per-chunk retry.
+      if (fail !== "http") return out;
       const model = await ensureHttpModel();
       if (!model) return out;
       console.error(`${LOG_PREFIX} extract failed — retrying on HTTP`);
@@ -381,18 +410,24 @@ export function createStageRouter(
       return httpFor(model).summarise(...args);
     },
     takeUsage(): IntelligenceUsage | null {
-      return mergeUsage([
-        ...[...cliByModel.values()].map((p) => p.takeUsage?.() ?? null),
-        ...[...httpByModel.values()].map((p) => p.takeUsage?.() ?? null),
-        ctx.cli?.takeUsage?.() ?? null,
-      ]);
+      return mergeUsage(
+        [
+          ...[...cliByModel.values()].map((p) => p.takeUsage?.() ?? null),
+          ...[...httpByModel.values()].map((p) => p.takeUsage?.() ?? null),
+          ctx.cli?.takeUsage?.() ?? null,
+        ],
+        configuredProvider,
+      );
     },
     peekUsage(): IntelligenceUsage | null {
-      return mergeUsage([
-        ...[...cliByModel.values()].map((p) => p.peekUsage?.() ?? null),
-        ...[...httpByModel.values()].map((p) => p.peekUsage?.() ?? null),
-        ctx.cli?.peekUsage?.() ?? null,
-      ]);
+      return mergeUsage(
+        [
+          ...[...cliByModel.values()].map((p) => p.peekUsage?.() ?? null),
+          ...[...httpByModel.values()].map((p) => p.peekUsage?.() ?? null),
+          ctx.cli?.peekUsage?.() ?? null,
+        ],
+        configuredProvider,
+      );
     },
   };
   return self;
