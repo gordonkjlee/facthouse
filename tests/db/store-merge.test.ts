@@ -415,18 +415,18 @@ describe("entities and domains", () => {
 
   it("renames domains through the map, and suggests punctuation twins with the existing fold", async () => {
     const a = await newStore("a");
-    await fact(a.db, { id: "p1", content: "Acme margins are thin", domain: "investment-research" });
-    await fact(a.db, { id: "p2", content: "Acme pays a dividend", domain: "investment_research" });
-    await fact(a.db, { id: "p3", content: "Acme is in Leeds", domain: "investment_research" });
+    await fact(a.db, { id: "p1", content: "Acme margins are thin", domain: "garden-plans" });
+    await fact(a.db, { id: "p2", content: "Acme pays a dividend", domain: "garden_plans" });
+    await fact(a.db, { id: "p3", content: "Acme is in Leeds", domain: "garden_plans" });
     const b = await newStore("b");
     const work = mkdtempSync(path.join(root, "w-"));
     await attachSource(b.db, await prepareSourceCopy(a.dir, work));
     const suggested = await suggestDomainMap(b.db);
     await detachSource(b.db);
-    expect(suggested).toEqual([{ from: "investment-research", to: "investment_research", facts: 1 }]);
-    await merge(a.dir, b.db, { domainMap: parseDomainMap("investment-research=investment_research\n") });
-    expect(await count(b.db, `SELECT COUNT(*) AS n FROM facts WHERE domain = 'investment_research'`)).toBe(3);
-    expect(await count(b.db, `SELECT COUNT(*) AS n FROM domains WHERE name = 'investment-research'`)).toBe(0);
+    expect(suggested).toEqual([{ from: "garden-plans", to: "garden_plans", facts: 1 }]);
+    await merge(a.dir, b.db, { domainMap: parseDomainMap("garden-plans=garden_plans\n") });
+    expect(await count(b.db, `SELECT COUNT(*) AS n FROM facts WHERE domain = 'garden_plans'`)).toBe(3);
+    expect(await count(b.db, `SELECT COUNT(*) AS n FROM domains WHERE name = 'garden-plans'`)).toBe(0);
   });
 
   it("copies vectors only for the target's model and dimension", async () => {
@@ -531,8 +531,8 @@ describe("runMerge: refusals, dry run, the lease, an old source", () => {
   it("a dry run leaves the target byte-identical and writes a suggested domain map", async () => {
     const a = await newStore("a");
     await seedSource(a.db);
-    await fact(a.db, { id: "p1", content: "Acme margins are thin", domain: "investment-research" });
-    await fact(a.db, { id: "p2", content: "Acme pays a dividend", domain: "investment_research" });
+    await fact(a.db, { id: "p1", content: "Acme margins are thin", domain: "garden-plans" });
+    await fact(a.db, { id: "p2", content: "Acme pays a dividend", domain: "garden_plans" });
     const b = await newStore("b");
     await closeDatabase(b.db);
     open.splice(open.indexOf(b.db), 1);
@@ -543,7 +543,7 @@ describe("runMerge: refusals, dry run, the lease, an old source", () => {
     expect(fileHash(path.join(b.dir, "memory.db"))).toBe(before);
     expect(o.out.join("")).toContain("nothing was changed");
     const map = readFileSync(path.join(root, "facthouse-domain-map.txt"), "utf8");
-    expect(map).toContain("investment-research=investment_research");
+    expect(map).toContain("garden-plans=garden_plans");
   });
 
   it("keeps the lease across chunks, and stops if it ever loses it", async () => {
