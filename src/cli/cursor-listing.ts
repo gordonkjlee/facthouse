@@ -23,7 +23,7 @@ import {
 import { mcpConfigSnippet } from "./init.js";
 import { INIT_PROMPTS, silentEmbeddingProvider } from "./init-knobs.js";
 import { CURSOR_DIRECTORY_ORIGIN } from "./listings.js";
-import { packageVersion } from "./package-version.js";
+import { packageVersion } from "../package-version.js";
 
 /** Same words as README Quick Start. `package.json` `engines.node` is the constraint. */
 export const NODE_REQUIREMENT_LINE = "Needs Node 22.5 or 24+.";
