@@ -89,14 +89,15 @@ import { type ConversationRef } from "../db/sessions.js";
 import {
   clearPassedStreaks,
   deleteQuarantineRow,
-  isAutoRetried,
+  isFitRetried,
   listQuarantined,
-  markAutoRetried,
+  markFitRetried,
   markQuarantined,
   quarantineCounts,
   recordExtractFailure,
   streaksDue,
   type QuarantineRef,
+  type QuarantineRow,
 } from "../db/extract-quarantine.js";
 import {
   insertFact,
@@ -712,7 +713,8 @@ export async function consolidate(
         {
           fallback: extractFallback,
           // Chunks parked by HTTP extract before overflow was classified get
-          // one automatic re-read (each chunk once; see AUTO_RETRIED_PREFIX).
+          // an automatic re-read (see FIT_RETRIED_PREFIX: each chunk at most
+          // one more, never again once it carries that mark).
           autoRetryParked:
             caller.retryQuarantine !== true &&
             resolveStageProviderType(intel, "extract") === "http",
@@ -2625,6 +2627,10 @@ async function extractFactsFromEvents(
   const fit = { splits: 0, cuts: 0 };
   // Calls whose answer was a clean read of a real chunk.
   let cleanCalls = 0;
+  // Failed automatic re-reads that may say more about the host than the
+  // chunk: marked at the end of the run, and only if it read a real chunk
+  // cleanly (as with the counted failures below).
+  const deferredMarks: Array<{ row: QuarantineRow; kind: string }> = [];
   let modelShapeStrikes = 0;
   /**
    * A provider-level failure: stop this provider for the rest of the run.
@@ -2708,7 +2714,7 @@ async function extractFactsFromEvents(
   if (retryQuarantine || opts.autoRetryParked) {
     // Asked for: every held chunk. Automatic: each chunk at most once.
     const rows = (await listQuarantined(db)).filter(
-      (row) => retryQuarantine || !isAutoRetried(row),
+      (row) => retryQuarantine || !isFitRetried(row),
     );
     if (rows.length > 0) {
       const retryVocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
@@ -2741,6 +2747,8 @@ async function extractFactsFromEvents(
         );
         const got: ExtractPending[] = [];
         let ok = true;
+        let failedKind = "other";
+        let failedCleanOnly = false;
         while (work.length > 0) {
           const chunk = work.shift()!;
           const relatedFacts = await relatedFactsForExtract(db, chunk);
@@ -2802,6 +2810,11 @@ async function extractFactsFromEvents(
           }
           if (outcome.degraded) {
             ok = false;
+            failedKind = outcome.degradedKind ?? "other";
+            failedCleanOnly =
+              outcome.countOnlyWithCleanCall === true ||
+              failedKind === "model-shape" ||
+              failedKind === "answer-limit";
             break;
           }
           lastCleanCall = calls;
@@ -2825,10 +2838,15 @@ async function extractFactsFromEvents(
           retried.push(...got);
           cleared += 1;
         } else if (!retryQuarantine && !providerStop) {
-          // Its one automatic re-read failed on a working provider: it stays
-          // held and is never re-read automatically again.
-          if (await quarantineLeaseLost()) return partial();
-          await markAutoRetried(db, row);
+          // Its automatic re-read failed on a working provider: it stays held,
+          // marked with this re-read's own failure, and is never re-read
+          // automatically again.
+          if (failedCleanOnly) {
+            deferredMarks.push({ row, kind: failedKind });
+          } else {
+            if (await quarantineLeaseLost()) return partial();
+            await markFitRetried(db, row, failedKind);
+          }
         }
         if (providerStop) break;
       }
@@ -2858,6 +2876,8 @@ async function extractFactsFromEvents(
     start: number;
     end: number;
     kind: string;
+    /** Counts only when the run read some real chunk cleanly. */
+    cleanOnly?: boolean;
     /** Which call of the run failed. */
     at: number;
   }> = [];
@@ -3029,7 +3049,12 @@ async function extractFactsFromEvents(
     };
     // The chunk that ended this conversation's walk, for the quarantine count.
     // Recorded at the end of the run, once the run shows the provider works.
-    const noteFailure = (chunk: SessionEvent[], kind: string | undefined, count = true): void => {
+    const noteFailure = (
+      chunk: SessionEvent[],
+      kind: string | undefined,
+      count = true,
+      cleanOnly = false,
+    ): void => {
       if (!count) return;
       const start = chunk[0]?.sequence;
       const end = lastSeq(chunk);
@@ -3039,6 +3064,7 @@ async function extractFactsFromEvents(
         start,
         end,
         kind: kind ?? "other",
+        cleanOnly,
         at: calls,
       });
     };
@@ -3049,11 +3075,12 @@ async function extractFactsFromEvents(
       chunk: SessionEvent[],
       kind: string | undefined,
       count = true,
+      cleanOnly = false,
     ): ConversationWalk => {
       const remaining = [...chunk, ...work.flat()];
       const examined = thisPending.flatMap((p) => p.group.events);
       const honest = prefixIsHonest(examined, remaining);
-      noteFailure(chunk, kind, count);
+      noteFailure(chunk, kind, count, cleanOnly);
       if (kind === "timeout") onTimeout?.();
       onProgress?.(examinedLines, total);
       return {
@@ -3165,7 +3192,9 @@ async function extractFactsFromEvents(
           return degradedWalk(chunk, "model-shape", false);
         }
       }
-      if (outcome.degraded) return degradedWalk(chunk, outcome.degradedKind);
+      if (outcome.degraded) {
+        return degradedWalk(chunk, outcome.degradedKind, true, outcome.countOnlyWithCleanCall === true);
+      }
       if (needsReread(outcome)) {
         const reminder = truncateForPrompt(
           await loadSessionWindow(
@@ -3217,7 +3246,9 @@ async function extractFactsFromEvents(
           work.unshift(chunk.slice(0, mid), chunk.slice(mid));
           continue;
         }
-        if (outcome.degraded) return degradedWalk(chunk, outcome.degradedKind);
+        if (outcome.degraded) {
+        return degradedWalk(chunk, outcome.degradedKind, true, outcome.countOnlyWithCleanCall === true);
+      }
         if (needsReread(outcome)) {
           mergeChunk(thisPending, {
             group: { ref, events: [...chunk] },
@@ -3489,21 +3520,25 @@ async function extractFactsFromEvents(
     throw firstError;
   }
 
+  if (deferredMarks.length > 0 && cleanCalls > 0) {
+    if (await leaseLost()) return lostExtract();
+    for (const m of deferredMarks) await markFitRetried(db, m.row, m.kind);
+  }
+
   if (failures.length > 0) {
     // A failure followed by a clean call was the chunk, not an outage. For
     // failures after the last clean call (an outage may have begun), one
     // small fixed call decides; it is skipped when the budget already stopped
     // the run or the provider already stopped itself. Its output is discarded.
     //
-    // A chunk the model answered in the wrong format counts only when the run
-    // read some real chunk cleanly, before or after it: the tiny check line
-    // proves nothing about a weak model on real chunks.
-    // A wrong-format answer or one that ran to its cap counts only when the
-    // run read some real chunk cleanly: the tiny check line proves nothing
-    // about a weak model on real chunks.
-    const modelBound = (kind: string): boolean => kind === "model-shape" || kind === "answer-limit";
-    const shape = failures.filter((f) => modelBound(f.kind));
-    const others = failures.filter((f) => !modelBound(f.kind));
+    // A wrong-format answer, one that ran to its cap, or one line that did
+    // not fit even without its context counts only when the run read some
+    // real chunk cleanly, before or after it: the tiny check line proves
+    // nothing about real chunks.
+    const modelBound = (f: { kind: string; cleanOnly?: boolean }): boolean =>
+      f.cleanOnly === true || f.kind === "model-shape" || f.kind === "answer-limit";
+    const shape = failures.filter((f) => modelBound(f));
+    const others = failures.filter((f) => !modelBound(f));
     const confirmed = [
       ...(cleanCalls > 0 ? shape : []),
       ...others.filter((f) => f.at < lastCleanCall),
