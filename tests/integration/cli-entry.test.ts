@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
 import { claudeMcpAddLines, claudeMcpRemoveLines, mcpServerName } from "../../src/cli/init.js";
-import { packageVersion } from "../../src/cli/package-version.js";
+import { packageVersion } from "../../src/package-version.js";
 import { npmPackageSpec } from "../../src/identity.js";
 import { PRODUCT_NAME } from "../../src/identity.js";
 import { CLI_STORE_DEFAULT_HELP } from "../../src/paths.js";
