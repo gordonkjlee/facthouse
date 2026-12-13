@@ -1294,3 +1294,25 @@ describe.skipIf(!runnable)("prune", () => {
     expect(r.status).not.toBe(0);
   });
 });
+
+describe("facthouse import --from <store> (merge)", () => {
+  it("routes a store to the merge: dry run changes nothing, the real run merges", () => {
+    const a = path.join(root, "a");
+    const b = path.join(root, "b");
+    expect(run(["init", a, "--yes"]).status).toBe(0);
+    expect(run(["init", b, "--yes"]).status).toBe(0);
+    const dry = run(["import", "--from", a, "--data", b, "--dry-run"], {}, root);
+    expect(dry.stderr).toBe("");
+    expect(dry.status).toBe(0);
+    expect(dry.stdout).toContain("nothing was changed");
+    expect(existsSync(path.join(root, "facthouse-domain-map.txt"))).toBe(true);
+    const real = run(["import", "--from", a, "--data", b], {}, root);
+    expect(real.status).toBe(0);
+    expect(real.stdout).toContain("Merged");
+    expect(real.stdout).toContain("Backup");
+    // Flags for a client directory are refused for a store.
+    const wrong = run(["import", "--from", a, "--data", b, "--since", "30d"], {}, root);
+    expect(wrong.status).toBe(1);
+    expect(wrong.stderr).toContain("a store is merged whole");
+  });
+});

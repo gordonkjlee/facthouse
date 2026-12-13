@@ -47,6 +47,7 @@ import {
 } from "./init-backfill.js";
 import { runSettings } from "./settings.js";
 import { IMPORT_PROMPTS, runImport } from "./import.js";
+import { MERGE_PROMPTS, runMerge } from "./merge.js";
 import { collectInitWebAnswers } from "./web.js";
 import {
   CLI_NAME,
@@ -241,6 +242,8 @@ function usageText(): string {
     `  record          Record one session line (used by hooks; reads stdin)`,
     `  import <dir>    Copy a client directory once (no model calls; saves`,
     `                  nothing in config.json; --from, --kind, --since 30d)`,
+    `                  or merge another store into this one (--from <store>,`,
+    `                  --dry-run, --domain-map <file>; no model calls)`,
     `  notify <moment> Tell the running MCP server a moment happened`,
     `                  (${NOTIFIABLE_MOMENTS.join(", ")})`,
     ``,
@@ -280,6 +283,8 @@ async function runImportCmd() {
       kind: { type: "string" },
       since: { type: "string" },
       json: { type: "boolean", default: false },
+      "dry-run": { type: "boolean", default: false },
+      "domain-map": { type: "string" },
     },
     allowPositionals: true,
     strict: true,
@@ -287,6 +292,16 @@ async function runImportCmd() {
   const fromRaw = (values.from as string | undefined) ?? positionals[0];
   if (!fromRaw) {
     console.error(IMPORT_PROMPTS.usage);
+    console.error(MERGE_PROMPTS.usage(CLI_NAME));
+    process.exit(1);
+  }
+  // Another Facthouse store: a merge, not a transcript import.
+  if (existsSync(sqliteMemoryPath(resolveUserPath(fromRaw)))) {
+    await runMergeCmd(resolveUserPath(fromRaw), values as Record<string, unknown>);
+    return;
+  }
+  if (values["dry-run"] || values["domain-map"] !== undefined) {
+    console.error("--dry-run and --domain-map are for merging another store (--from <store>).");
     process.exit(1);
   }
   const kindRaw = values.kind as string | undefined;
@@ -342,6 +357,36 @@ async function runImportCmd() {
     process.off("SIGINT", onSigint);
   }
   process.exit(process.exitCode ?? 0);
+}
+
+async function runMergeCmd(from: string, values: Record<string, unknown>) {
+  if (values.kind !== undefined || values.since !== undefined) {
+    console.error(MERGE_PROMPTS.flagsNotForStore);
+    process.exit(1);
+  }
+  const dataDir = resolveUserPath(values.data as string);
+  const missing = storeMissingMessage(dataDir);
+  if (missing) {
+    console.error(missing);
+    process.exit(1);
+  }
+  const config = loadShippedStoreConfig(dataDir);
+  const code = await runMerge({
+    from,
+    dataDir,
+    dryRun: Boolean(values["dry-run"]),
+    domainMapPath: values["domain-map"] as string | undefined,
+    json: Boolean(values.json),
+    io: { out: process.stdout, err: process.stderr },
+    config,
+    openTarget: async (dir) => {
+      const db = await openStore(dir, config);
+      await prepareForCli(db, dir, "write");
+      return db;
+    },
+    isListening: (dir) => isServerListening(dir),
+  });
+  process.exit(code);
 }
 
 async function runInit() {

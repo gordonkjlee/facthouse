@@ -17,6 +17,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, statSync, unlinkSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue, StatementSync } from "node:sqlite";
 import { SCHEMA_VERSION } from "./schema-version.js";
@@ -160,6 +161,36 @@ function assertSupportedNode(): void {
     probe.close();
   }
   nodeChecked = true;
+}
+
+/**
+ * Write a consistent copy of a SQLite file without ever opening it for
+ * writing: a read-only connection runs `VACUUM INTO`. The source file (and
+ * its WAL) is left exactly as it was. Used to read another store for a merge.
+ */
+export function snapshotSqliteFile(sourcePath: string, destPath: string): void {
+  assertSupportedNode();
+  // A WAL database read by a read-only connection may leave empty -wal/-shm
+  // files beside it. Remove only ones this call created and left empty.
+  const sides = ["-wal", "-shm"].map((suffix) => `${sourcePath}${suffix}`);
+  const existed = sides.map((p) => existsSync(p));
+  const raw = new DatabaseSync(sourcePath, { readOnly: true });
+  try {
+    raw.prepare("VACUUM INTO ?").run(destPath);
+  } finally {
+    raw.close();
+  }
+  const walPath = sides[0]!;
+  const walEmpty = !existsSync(walPath) || statSync(walPath).size === 0;
+  if (!walEmpty) return;
+  sides.forEach((p, i) => {
+    if (existed[i]) return;
+    try {
+      unlinkSync(p);
+    } catch {
+      // Gone already, or another process opened it meanwhile: leave it.
+    }
+  });
 }
 
 /** Close the database connection. Safe to call multiple times. */
