@@ -623,6 +623,18 @@ export function contextTooSmallLine(model: string, window: number): string {
   );
 }
 
+/** The most confidence a fact read without its surrounding context carries (below the default). */
+export const CONTEXT_FREE_CONFIDENCE = 0.5;
+
+/** The host refused even a small, context-free prompt: its real window is smaller than it says. */
+export function effectiveWindowLine(model: string, window: number): string {
+  return (
+    `${model} refused one line even without its surrounding context, though the host reports a ` +
+    `${formatTokens(window)}-token window: the window it actually gives is smaller. Raise the ` +
+    "context length on the host (Ollama: the app's Context length setting, or OLLAMA_CONTEXT_LENGTH for the server)."
+  );
+}
+
 /** The sentence for one line that does not fit with its context (a chunk failure). */
 export function oneLineTooLongLine(model: string): string {
   return `One line is too long for ${model}'s context window with its surrounding context.`;
@@ -926,25 +938,44 @@ export function createHttpProvider(
       parts = fitted.parts;
     }
 
-    // Context the confirm resend may drop, most expendable first.
-    const reduce = (): boolean => {
-      if (parts.evidence.length > 0) {
-        parts = { ...parts, evidence: parts.evidence.slice(Math.ceil(parts.evidence.length / 2)) };
-        return true;
+    // One line the host refused or cut gets one resend with its surrounding
+    // context emptied (the line itself whole; the current activity and the
+    // referent board kept: they are short and say what "it" means). This is
+    // also the half-window confirm: any change in the reported count shows
+    // the first prompt arrived whole. Never on a reread: a reread keeps the
+    // context the first read had.
+    let emptied = false;
+    const emptyContext = (): boolean => {
+      if (!single || isReread || emptied) return false;
+      emptied = true;
+      parts = { ...parts, evidence: [], related: [], summary: null, segments: [] };
+      return true;
+    };
+    // The emptied line still did not fit. Evidence about the host, not the
+    // line, stops the provider: a confirmed window, and the emptied prompt at
+    // the pessimistic estimate used at most half of what that window leaves.
+    // Anything else is that line's failure, counted only when the run read
+    // some real chunk cleanly (so a host problem cannot park every line).
+    const emptiedStillTooBig = (cut: boolean): ExtractionOutcome => {
+      const w = session.window;
+      if (w != null && session.windowConfirmed) {
+        const usable = Math.floor(w * 0.9) - maxTokens;
+        const estimate = Math.ceil(prompt.length / EXTRACT_START_CHARS_PER_TOKEN);
+        if (estimate <= usable / 2) {
+          return fail("context-too-small", {
+            providerStop: true,
+            sizeFailure: true,
+            cut,
+            degradedDetail: effectiveWindowLine(model, w),
+          });
+        }
       }
-      if (parts.related.length > 0) {
-        parts = { ...parts, related: parts.related.slice(Math.ceil(parts.related.length / 2)) };
-        return true;
-      }
-      if (parts.summary) {
-        parts = { ...parts, summary: null };
-        return true;
-      }
-      if (parts.segments.length > 0) {
-        parts = { ...parts, segments: [] };
-        return true;
-      }
-      return false;
+      return fail("overflow", {
+        sizeFailure: true,
+        cut,
+        countOnlyWithCleanCall: true,
+        degradedDetail: oneLineTooLongLine(model),
+      });
     };
     // A reread the host refused or cut gets one more try with half its reminder.
     let halvedReminder = false;
@@ -1053,11 +1084,16 @@ export function createHttpProvider(
               maxTokens = room;
               continue;
             }
+          } else {
+            // The host loaded the model for our call before refusing it, so
+            // what it lists now is the window our call met.
+            await probeWindow(session, "after");
           }
-          if (halveReminder()) {
+          if (emptyContext() || halveReminder()) {
             prompt = buildExtractPrompt(parts);
             continue;
           }
+          if (emptied) return emptiedStillTooBig(false);
           return sizeFail(false);
         }
         if (cls === "max-tokens" && !retriedMaxTokens) {
@@ -1098,7 +1134,7 @@ export function createHttpProvider(
         // The confirm resend: a cut comes back at the same size whatever was
         // sent; a different count means the first prompt arrived whole.
         check = out.input_tokens === halfWindowTokens ? "cut" : "whole";
-      } else if (check === "half-window" && single && reduce()) {
+      } else if (check === "half-window" && emptyContext()) {
         halfWindowTokens = out.input_tokens ?? null;
         prompt = buildExtractPrompt(parts);
         continue;
@@ -1121,10 +1157,11 @@ export function createHttpProvider(
         // a cut. At the cap with the window unknown: cannot be judged, size.
         if (!atCap) {
           await probeWindow(session, "after-cut");
-          if (halveReminder()) {
+          if (emptyContext() || halveReminder()) {
             prompt = buildExtractPrompt(parts);
             continue;
           }
+          if (emptied) return emptiedStillTooBig(true);
           return sizeFail(true);
         }
         if (session.window == null) return sizeFail(false);
@@ -1164,10 +1201,11 @@ export function createHttpProvider(
       if (check !== "whole") {
         // A detected cut: the host may have reloaded the model smaller.
         await probeWindow(session, "after-cut");
-        if (halveReminder()) {
+        if (emptyContext() || halveReminder()) {
           prompt = buildExtractPrompt(parts);
           continue;
         }
+        if (emptied) return emptiedStillTooBig(true);
         return sizeFail(true);
       }
       // A whole read under a confirmed window teaches the size estimate.
@@ -1203,7 +1241,24 @@ export function createHttpProvider(
           item.confidence = Math.min(item.confidence ?? PENALISED_CONFIDENCE, PENALISED_CONFIDENCE);
         }
       }
+      if (emptied) {
+        // Read with no surrounding context: keep the facts, modestly.
+        log("one line was read again without its surrounding context");
+        for (const item of usable.items) {
+          item.confidence = Math.min(item.confidence ?? CONTEXT_FREE_CONFIDENCE, CONTEXT_FREE_CONFIDENCE);
+        }
+      }
       const outcome = toOutcome(json as Record<string, unknown>, usable.items);
+      if (emptied) {
+        // Without context its view of the conversation is not to be trusted:
+        // no new activity, board or topic shift, and no confidence that could
+        // send it to a reread (which would discard these facts).
+        delete outcome.now;
+        delete outcome.referents;
+        delete outcome.topic_shifted;
+        delete outcome.confidence;
+        return outcome;
+      }
       // The fit sent fewer referents than the board holds: the ones never
       // sent go back after the answer's own, so a fit cannot shrink the board
       // (a referent the model saw and dropped stays dropped).

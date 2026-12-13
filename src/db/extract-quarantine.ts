@@ -168,26 +168,36 @@ export async function deleteQuarantineRow(db: Db, row: QuarantineRow): Promise<v
 }
 
 /**
- * A quarantined chunk that has had its one automatic re-read. HTTP extract
- * before overflow was classified parked chunks that were only too big for the
- * host's window; an HTTP-extract run re-reads each parked chunk once, and a
- * chunk that fails that re-read carries this mark so it is never re-read
- * automatically again (`consolidate --retry-quarantine` still re-reads it).
+ * Automatic re-reads of a quarantined chunk, recorded in `last_kind` as one
+ * prefix that replaces the last (never stacked).
+ *
+ * - `auto-retried:<kind>`: re-read once by a release before the prompt fit
+ *   (0.52.0–0.54.0) and failed. Such a chunk was often parked only because
+ *   the prompt did not fit the host's window, so it gets one more automatic
+ *   re-read now.
+ * - `fit-retried:<kind>`: its automatic re-read with the prompt fit failed
+ *   (`<kind>` is that re-read's own failure). Never re-read automatically
+ *   again; `consolidate --retry-quarantine` still re-reads it.
+ *
+ * A chunk parked from now on gets one automatic re-read and, if it fails,
+ * goes straight to `fit-retried:`.
  */
 export const AUTO_RETRIED_PREFIX = "auto-retried:";
+export const FIT_RETRIED_PREFIX = "fit-retried:";
 
-export function isAutoRetried(row: QuarantineRow): boolean {
-  return row.last_kind.startsWith(AUTO_RETRIED_PREFIX);
+/** The last automatic re-read has happened: never re-read automatically again. */
+export function isFitRetried(row: QuarantineRow): boolean {
+  return row.last_kind.startsWith(FIT_RETRIED_PREFIX);
 }
 
-export async function markAutoRetried(db: Db, row: QuarantineRow): Promise<void> {
-  if (isAutoRetried(row)) return;
+/** Record a failed automatic re-read, with that re-read's own failure kind. */
+export async function markFitRetried(db: Db, row: QuarantineRow, failedKind: string): Promise<void> {
   await db
     .prepare(
       `UPDATE extract_quarantine SET last_kind = ?
         WHERE kind = ? AND conversation_id = ? AND start_sequence = ?`,
     )
-    .run(`${AUTO_RETRIED_PREFIX}${row.last_kind}`, row.kind, row.conversation_id, row.start_sequence);
+    .run(`${FIT_RETRIED_PREFIX}${failedKind}`, row.kind, row.conversation_id, row.start_sequence);
 }
 
 export async function listQuarantined(db: Db): Promise<QuarantineRow[]> {

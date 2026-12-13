@@ -22,6 +22,7 @@ const { createStageRouter, mergeUsage } = await import("../../src/intelligence/s
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const {
   answerLooped,
+  CONTEXT_FREE_CONFIDENCE,
   checkPromptWhole,
   classifyHttpFailure,
   completeFactItems,
@@ -221,6 +222,12 @@ function router(host: FakeHost, cli?: unknown, onFail: "none" | "cli" = "none") 
 
 const extractOnly = { copy: false, extract: true, integrate: false } as const;
 
+/** httpConfig with lines kept whole up to 40,000 characters. */
+function roomyConfig() {
+  const c = httpConfig() as unknown as { extraction: Record<string, unknown> };
+  return { ...c, extraction: { ...c.extraction, max_content_length: 40_000 } } as never;
+}
+
 async function sessionFactCount(): Promise<number> {
   const r = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts`).get()) as { n: number };
   return Number(r.n);
@@ -408,13 +415,15 @@ describe("HTTP extract outcomes", () => {
     expect(ok.degraded).toBe(false);
     expect(ok.facts).toHaveLength(1);
 
-    // A host cut: the count stays at W/2 + 2 whatever is sent.
+    // A host cut: the count stays at W/2 + 2 whatever is sent. The line is
+    // long enough that, even with its context emptied, it needs more than
+    // half of what the window leaves: that line's failure, not the host's.
     const cutting = fakeOllama({
       window: 8192,
       reply: () => ({ content: '{"facts":[]}', promptTokens: 4098 }),
     });
     const bad = await provider(cutting.fetch).extractFactsFromEvents(
-      [event("Alex prefers green tea.")],
+      [event("Alex wrote: " + "Alex keeps the Acme rota on paper and prefers green tea. ".repeat(360))],
       evidence,
       null,
       [],
@@ -752,7 +761,7 @@ describe("consolidate with HTTP extract", () => {
     const left = (await db.prepare(`SELECT last_kind FROM extract_quarantine`).all()) as Array<{
       last_kind: string;
     }>;
-    expect(left.map((r) => r.last_kind)).toEqual(["auto-retried:other"]);
+    expect(left.map((r) => r.last_kind)).toEqual(["fit-retried:other"]);
 
     const before = host.chats.length;
     await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
@@ -1083,9 +1092,9 @@ describe("consolidate with answer-size failures", () => {
           : undefined,
     });
     await line("sess-aaa", "Alex prefers green tea.");
-    await line("sess-bbb", "HUGE line that never fits.");
+    await line("sess-bbb", "HUGE " + "Alex keeps the Acme rota on paper and prefers green tea. ".repeat(600));
     await line("sess-ccc", "Sam prefers cocoa.");
-    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const result = await consolidate(db, router(host) as never, roomyConfig(), null, extractOnly);
     expect(result.extractStop).toBeUndefined();
     // The other conversations were read; the one line is counted, not the host.
     expect(await sessionFactCount()).toBe(2);
@@ -1365,5 +1374,143 @@ describe("consolidate with a fitted window", () => {
     expect(host.cuts).toBe(0);
     expect(result.extractFit).toBeUndefined();
     expect(await quarantineRows()).toBe(0);
+  });
+});
+
+// ── PR 2b: one line that does not fit, and parked chunks ───────────────────
+
+describe("one line that does not fit", () => {
+  const provider = (fetchImpl: HttpFetcher) =>
+    createHttpProvider({ model: MODEL, fetch: fetchImpl, sleep: noSleep });
+  const refuse = { status: 400, body: '{"error":"the prompt is longer than the context length available"}' };
+  const inputOf = (prompt: string) => JSON.parse(prompt.slice(prompt.indexOf("INPUT:\n") + 7));
+  const evidence = Array.from({ length: 6 }, (_, i) => event(longLine(1900, i), i + 2));
+
+  it("resends one refused line with its context emptied, and keeps its facts modestly", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.prompt.length > 9000
+          ? refuse
+          : {
+              content: JSON.stringify({
+                facts: [{ content: "Alex prefers green tea.", domain: "preferences", confidence: 0.95 }],
+                session_now: "Something else entirely.",
+                referents: [{ phrase: "it", binding: "the wrong thing" }],
+                topic_shifted: true,
+                confidence: 0.9,
+              }),
+            },
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers green tea.")], evidence, null, [], {
+      session: newExtractSession(),
+      now: "Planning the Acme rota.",
+      referents: [{ phrase: "the rota", binding: "the Acme rota" }],
+    });
+    expect(host.chats).toHaveLength(2);
+    const first = inputOf(host.chats[0].prompt);
+    const second = inputOf(host.chats[1].prompt);
+    expect(first.recent_events.length).toBeGreaterThan(0);
+    // Emptied: no surrounding lines; the activity, the board and the line kept.
+    expect(second.recent_events ?? []).toHaveLength(0);
+    expect(second.session_now).toBe("Planning the Acme rota.");
+    expect(second.referents).toHaveLength(1);
+    expect(second.candidate_events[0].content).toBe("Alex prefers green tea.");
+    expect(out.degraded).toBe(false);
+    expect(out.facts).toHaveLength(1);
+    expect(out.facts[0].confidence_signal).toBeLessThanOrEqual(CONTEXT_FREE_CONFIDENCE);
+    // Its view of the conversation is not trusted.
+    expect(out.now).toBeUndefined();
+    expect(out.referents).toBeUndefined();
+    expect(out.topic_shifted).toBeUndefined();
+    expect(out.confidence).toBeUndefined();
+  });
+
+  it("stops the provider when a short line is refused even emptied, on a confirmed window", async () => {
+    const host = fakeOllama({ window: 8192, reply: () => refuse });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers green tea.")], evidence, null, [], {
+      session: newExtractSession(),
+    });
+    expect(host.chats).toHaveLength(2);
+    expect(out.providerStop).toBe(true);
+    expect(out.degradedKind).toBe("context-too-small");
+    expect(out.degradedDetail).toMatch(/the window it actually gives is smaller/);
+  });
+
+  it("counts a refused short line against that line when the window is not known", async () => {
+    // /api/ps lists another model: the window is never confirmed.
+    const host = fakeOllama({ window: 8192, psName: "other-model:1b", reply: () => refuse });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers green tea.")], evidence, null, [], {
+      session: newExtractSession(),
+    });
+    expect(host.chats).toHaveLength(2);
+    expect(out.providerStop).toBeUndefined();
+    expect(out.degradedKind).toBe("overflow");
+    expect(out.countOnlyWithCleanCall).toBe(true);
+  });
+
+  it("never empties a reread's context", async () => {
+    const host = fakeOllama({ window: 8192, reply: () => refuse });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers green tea.")], evidence, null, [], {
+      session: newExtractSession(),
+      reminderEvents: [event("Alex said it earlier.", 1), event("Robin agreed.", 2)],
+    });
+    expect(host.chats.length).toBeGreaterThan(0);
+    for (const c of host.chats) expect(inputOf(c.prompt).recent_events.length).toBeGreaterThan(0);
+    expect(out.providerStop).toBeUndefined();
+  });
+});
+
+describe("consolidate with one line that does not fit", () => {
+  const park = async (id: string, seq: number, lastKind: string) =>
+    db
+      .prepare(
+        `INSERT INTO extract_quarantine
+           (kind, conversation_id, start_sequence, end_sequence, consecutive_runs,
+            last_kind, first_failed_at, last_failed_at, quarantined_at)
+         VALUES ('client', ?, ?, ?, 2, ?, '2026-12-01', '2026-12-02', '2026-12-03')`,
+      )
+      .run(id, seq, seq, lastKind);
+
+  it("does not count a line's failure when the run read nothing cleanly", async () => {
+    // The host answers the tiny provider check but refuses the real line:
+    // the check proves nothing about real lines, so nothing is counted.
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.some((c) => c.startsWith("HUGE"))
+          ? { status: 400, body: '{"error":"the prompt is longer than the context length available"}' }
+          : undefined,
+    });
+    await line("sess-bbb", "HUGE " + "Alex keeps the Acme rota on paper and prefers green tea. ".repeat(600));
+    const result = await consolidate(db, router(host) as never, roomyConfig(), null, extractOnly);
+    expect(host.chats.length).toBeGreaterThan(0);
+    expect(result.extractStop).toBeUndefined();
+    const rows = (await db.prepare(`SELECT consecutive_runs FROM extract_quarantine`).all()) as unknown[];
+    expect(rows).toHaveLength(0);
+  });
+
+  it("re-reads a chunk an earlier release had already re-read once more, then never again", async () => {
+    const seqA = await line("sess-aaa", "Alex prefers green tea.");
+    const seqB = await line("sess-bbb", "BAD line the host always rejects.");
+    await park("sess-aaa", seqA, "auto-retried:timeout");
+    await park("sess-bbb", seqB, "auto-retried:other");
+    const { setConversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-aaa" }, seqA);
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-bbb" }, seqB);
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.some((c) => c.startsWith("BAD")) ? { status: 400, body: "bad request" } : undefined,
+    });
+    const first = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(first.quarantine?.retried).toBe(2);
+    expect(first.quarantine?.cleared).toBe(1);
+    const left = (await db.prepare(`SELECT last_kind FROM extract_quarantine`).all()) as Array<{ last_kind: string }>;
+    // One prefix, replaced not stacked, naming this re-read's own failure.
+    expect(left.map((r) => r.last_kind)).toEqual(["fit-retried:other"]);
+    const before = host.chats.length;
+    await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(host.chats.length).toBe(before);
   });
 });

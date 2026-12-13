@@ -91,6 +91,11 @@ export interface ExtractionOutcome {
    */
   preflight?: boolean;
   /**
+   * A chunk failure that counts toward quarantine only when the run read some
+   * real chunk cleanly (it might be the host, not the chunk).
+   */
+  countOnlyWithCleanCall?: boolean;
+  /**
    * 0–1, optional. Absent + !degraded means confident — the heuristic empty
    * extract must not trigger a reread or the watermark would never move.
    * Below EXTRACT_REREAD_CONFIDENCE the caller may show a short reminder.
