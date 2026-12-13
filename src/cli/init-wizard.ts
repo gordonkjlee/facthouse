@@ -41,6 +41,11 @@ import {
   type MoreShown,
 } from "./init-knobs.js";
 import { isStageOnFail } from "../types/config.js";
+import {
+  checkChosenLocalModel,
+  surveyLocalModels,
+  type OllamaCheck,
+} from "./model-check.js";
 
 export const MAX_INIT_QUESTIONS = 20;
 
@@ -94,6 +99,8 @@ export interface InitWizardDeps {
   probeHttp?: (
     baseUrl: string,
   ) => Promise<{ ok: boolean; ids: string[] }>;
+  /** Ollama model check (capabilities, a consented load, /api/ps). Omit in tests that do not script it. */
+  ollama?: OllamaCheck;
 }
 
 export const defaultInitWizardDeps: InitWizardDeps = {
@@ -518,19 +525,23 @@ export async function askMoreSettings(
       case "httpModel": {
         if (!overlay.httpExtract) break;
         const probeBase = overlay.httpBaseUrl ?? shown.httpBaseUrl;
-        let listed: string[] = [];
+        let ids: string[] = [];
         if (deps.probeHttp) {
           const probed = await deps.probeHttp(probeBase);
-          listed = probed.ok
-            ? probed.ids.filter((id) => !/embed/i.test(id))
-            : [];
+          ids = probed.ok ? probed.ids : [];
         }
+        const survey = await surveyLocalModels(io, deps.ollama, probeBase, ids);
+        const listed = survey.chat;
         const raw = (
           await io.question(INIT_PROMPTS.moreHttpModel(shown.httpModel, listed))
         ).trim();
         if (raw !== "") overlay.httpModel = raw;
         else if (!shown.httpExtract && listed.length === 1) {
           overlay.httpModel = listed[0];
+        }
+        const chosen = overlay.httpModel ?? shown.httpModel;
+        if (chosen) {
+          await checkChosenLocalModel(io, deps.ollama, probeBase, chosen, survey, deps.platform());
         }
         break;
       }

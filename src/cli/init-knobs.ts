@@ -15,7 +15,11 @@ import {
   CLI_DEFAULT_TIMEOUT_MS,
   CLI_HISTORIC_TIMEOUT_MS,
   HTTP_DEFAULT_BASE_URL,
+  HTTP_EXTRACT_MIN_WINDOW,
   HTTP_WELL_KNOWN_BASE_URLS,
+  RECOMMENDED_LOCAL_MODEL,
+  RECOMMENDED_LOCAL_MODEL_SIZE,
+  RECOMMENDED_LOCAL_WINDOW,
   type IntelligenceConfig,
   type IntelligenceStageName,
   type StageOnFail,
@@ -495,6 +499,33 @@ const STORE_DIR =
 
 const SETUP_LEAD = "Facthouse setup.";
 
+/**
+ * How to give a local Ollama host a bigger context, for this platform. Named
+ * to the person; Facthouse never changes the host (it reloads the model and
+ * spends their GPU memory).
+ */
+export function contextFixLine(platform: NodeJS.Platform): string {
+  const n = String(RECOMMENDED_LOCAL_WINDOW);
+  const shown = RECOMMENDED_LOCAL_WINDOW.toLocaleString("en-GB");
+  if (platform === "win32") {
+    return (
+      `Set it to ${shown}: Ollama app → Settings → Context length, or run ` +
+      `setx OLLAMA_CONTEXT_LENGTH ${n} and quit and reopen Ollama.`
+    );
+  }
+  if (platform === "darwin") {
+    return (
+      `Set it to ${shown}: Ollama app → Settings → Context length, or run ` +
+      `launchctl setenv OLLAMA_CONTEXT_LENGTH ${n} and quit and reopen Ollama.`
+    );
+  }
+  return (
+    `Set it to ${shown}: sudo systemctl edit ollama, add Environment="OLLAMA_CONTEXT_LENGTH=${n}" ` +
+    `under [Service], then sudo systemctl restart ollama (or start it by hand with ` +
+    `OLLAMA_CONTEXT_LENGTH=${n} ollama serve).`
+  );
+}
+
 export const INIT_PROMPTS = {
   storeDir: STORE_DIR,
   intro:
@@ -605,6 +636,40 @@ export const INIT_PROMPTS = {
     const fallback = shown || listed[0] || "blank if the host serves only one";
     return `Local chat model  [${fallback}]: `;
   },
+  /** Model check: the host does not answer GET /api/version like Ollama. */
+  modelCheckNoHost: "No model check for this host: it does not answer like Ollama.",
+  /** Model check: capabilities absent (Ollama before 0.6.4). Names listed, never guessed. */
+  modelCheckUnknown: (version: string, names: string[]) =>
+    `Ollama ${version} does not report what these models are (0.6.4 or later does), ` +
+    `so they are not checked: ${names.join(", ")}.`,
+  modelCheckVision: (name: string) =>
+    `  ${name}: built for images; a text model is faster and more reliable here.`,
+  modelCheckThinking: (name: string) =>
+    `  ${name}: a thinking model; not recommended (unmeasured with Facthouse).`,
+  modelCheckRecommend: (installed: boolean) =>
+    installed
+      ? `Recommended: ${RECOMMENDED_LOCAL_MODEL} (measured with Facthouse), installed.`
+      : `Recommended: ${RECOMMENDED_LOCAL_MODEL} (measured with Facthouse). ` +
+        `To install it: ollama pull ${RECOMMENDED_LOCAL_MODEL}  (${RECOMMENDED_LOCAL_MODEL_SIZE})`,
+  modelCheckChosen: (name: string, kind: "vision" | "thinking") =>
+    kind === "vision"
+      ? `${name} is built for images; a text model is faster and more reliable for extract.`
+      : `${name} is a thinking model; not recommended for extract (unmeasured).`,
+  modelCheckNotInstalled: (name: string) =>
+    `${name} is not on this host yet; install it with: ollama pull ${name}`,
+  modelCheckLoad: (name: string) =>
+    `Load ${name} now to check the context it gets? It uses your GPU for a moment.  [y/N]: `,
+  modelCheckNoWindow: (name: string) =>
+    `Could not read ${name}'s context: it did not load. Check that Ollama is running.`,
+  modelCheckWindowOk: (name: string, window: number) =>
+    `${name} gets a ${window.toLocaleString("en-GB")}-token context and runs fully on the GPU.`,
+  modelCheckWindowSmall: (name: string, window: number, platform: NodeJS.Platform) =>
+    `${name} gets a ${window.toLocaleString("en-GB")}-token context; extract needs at least ` +
+    `${HTTP_EXTRACT_MIN_WINDOW.toLocaleString("en-GB")}. ${contextFixLine(platform)}`,
+  modelCheckSpilled: (name: string, onGpuPct: number) =>
+    `${name} does not fit on the GPU (${onGpuPct}% on the GPU, the rest on the CPU), so extract ` +
+    `will be slow. A smaller model fits better, or a smaller context (not below ` +
+    `${HTTP_EXTRACT_MIN_WINDOW.toLocaleString("en-GB")}).`,
   moreHttpOnFail: (shown: string) =>
     `If local extract cannot run?  [${shown}]\n` +
     "  cli   retry on the Claude CLI (counts against the CLI token budget)\n" +
