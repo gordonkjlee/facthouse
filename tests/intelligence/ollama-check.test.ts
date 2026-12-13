@@ -84,6 +84,12 @@ describe("ollamaCheck", () => {
     expect(await ollamaCheck(f).loaded(BASE, "qwen2.5:7b")).toBeNull();
   });
 
+  it("says failed — never 'not loaded' — when /api/ps cannot be read", async () => {
+    expect(await ollamaCheck(host({ "/api/ps": "throw" })).loaded(BASE, "m")).toBe("failed");
+    expect(await ollamaCheck(host({})).loaded(BASE, "m")).toBe("failed");
+    expect(await ollamaCheck(host({ "/api/ps": { body: { data: [] } } })).loaded(BASE, "m")).toBe("failed");
+  });
+
   it("takes the smallest window when several copies are loaded", async () => {
     const f = host({
       "/api/ps": {
@@ -95,7 +101,8 @@ describe("ollamaCheck", () => {
         },
       },
     });
-    expect((await ollamaCheck(f).loaded(BASE, "qwen2.5:7b"))!.window).toBe(8192);
+    const row = await ollamaCheck(f).loaded(BASE, "qwen2.5:7b");
+    expect(row !== null && row !== "failed" && row.window).toBe(8192);
   });
 });
 

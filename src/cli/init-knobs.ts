@@ -666,9 +666,11 @@ export const INIT_PROMPTS = {
   /** A copy Facthouse did not load: what it has now, never a verdict on Facthouse's own calls. */
   modelCheckLoadedElsewhere: (name: string, window: number | null) =>
     window == null
-      ? `${name} is currently loaded by another program; the host did not report its context.`
+      ? `${name} is currently loaded (not by this check); the host did not report its context.`
       : `${name} is currently loaded with a ${window.toLocaleString("en-GB")}-token context ` +
-        "(by another program); Facthouse's own calls may get a different context.",
+        "(not by this check); Facthouse's own calls may get a different context.",
+  /** GET /api/ps failed: never read as "not loaded", so nothing is loaded or unloaded. */
+  modelCheckPsUnread: "Could not read what Ollama has loaded, so the context was not checked.",
   modelCheckWindowUnreported: (name: string) =>
     `${name} loaded, but the host did not report its context.`,
   modelCheckWindowOk: (name: string, window: number) =>

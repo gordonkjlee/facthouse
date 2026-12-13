@@ -301,6 +301,7 @@ describe("init knobs — one definition", () => {
         "moreHttpOnFailInvalid",
         "modelCheckLoad",
         "modelCheckNoHost",
+        "modelCheckPsUnread",
         "modelCheckCpuOnly",
         "modelCheckLoadFailed",
         "modelCheckLoadedElsewhere",

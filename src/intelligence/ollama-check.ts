@@ -47,8 +47,12 @@ export interface OllamaCheck {
   load(baseUrl: string, model: string): Promise<boolean>;
   /** Unload the model now (`keep_alive: 0`). True when the host accepted it. */
   unload(baseUrl: string, model: string): Promise<boolean>;
-  /** The loaded copy of the model (GET /api/ps), or null when it is not loaded. */
-  loaded(baseUrl: string, model: string): Promise<OllamaLoadedRow | null>;
+  /**
+   * The loaded copy of the model (GET /api/ps); null when the host answered and
+   * the model is not loaded; `"failed"` when the request failed (timeout,
+   * non-200, not an /api/ps answer) — never read as "not loaded".
+   */
+  loaded(baseUrl: string, model: string): Promise<OllamaLoadedRow | null | "failed">;
 }
 
 async function getJson(
@@ -127,9 +131,10 @@ export function ollamaCheck(fetchImpl: HttpFetcher = fetch): OllamaCheck {
     },
     async loaded(baseUrl, model) {
       const text = await getJson(fetchImpl, `${hostRoot(baseUrl)}/api/ps`, HTTP_PROBE_TIMEOUT_MS);
-      if (text == null) return null;
+      if (text == null) return "failed";
       const rows = parseOllamaPs(text, model);
-      if (!rows || rows.length === 0) return null;
+      if (rows == null) return "failed";
+      if (rows.length === 0) return null;
       // Several loaded copies: the smallest window is the one a call may land on.
       return rows.reduce((a, b) =>
         (b.window ?? Infinity) < (a.window ?? Infinity) ? b : a,

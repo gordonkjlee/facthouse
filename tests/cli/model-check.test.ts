@@ -35,11 +35,11 @@ interface Scripted {
   caps?: Record<string, string[] | null | "failed">;
   loads?: boolean;
   /** /api/ps before any load (already loaded by someone else). */
-  before?: OllamaLoadedRow | null;
+  before?: OllamaLoadedRow | null | "failed";
   /** /api/ps answers before any load, in order (overrides `before`). */
-  beforeSeq?: Array<OllamaLoadedRow | null>;
+  beforeSeq?: Array<OllamaLoadedRow | null | "failed">;
   /** /api/ps after our load. */
-  loaded?: OllamaLoadedRow | null;
+  loaded?: OllamaLoadedRow | null | "failed";
 }
 
 function scriptedCheck(s: Scripted): OllamaCheck & { calls: string[] } {
@@ -267,6 +267,31 @@ describe("checkChosenLocalModel", () => {
     await checkChosenLocalModel(io2, check2, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
     expect(io2.out.slice(1)).toEqual([INIT_PROMPTS.modelCheckWindowUnreported("qwen2.5:7b")]);
     expect(check2.calls).toContain("unload:qwen2.5:7b");
+  });
+
+  it("never treats a failed /api/ps read as not loaded: first read fails → no question, no load", async () => {
+    const io = fakeIo(["y"]);
+    const check = scriptedCheck({ before: "failed" });
+    await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
+    expect(io.prompts).toEqual([]);
+    expect(check.calls).toEqual(["loaded:qwen2.5:7b"]);
+    expect(io.out).toEqual([INIT_PROMPTS.modelCheckPsUnread]);
+  });
+
+  it("re-check fails after the yes → no load, no unload", async () => {
+    const io = fakeIo(["y"]);
+    const check = scriptedCheck({ beforeSeq: [null, "failed"] });
+    await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
+    expect(check.calls).toEqual(["loaded:qwen2.5:7b", "loaded:qwen2.5:7b"]);
+    expect(io.out).toEqual([INIT_PROMPTS.modelCheckPsUnread]);
+  });
+
+  it("read after our own load fails → still unloads, says the context was not checked", async () => {
+    const io = fakeIo(["y"]);
+    const check = scriptedCheck({ loaded: "failed" });
+    await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
+    expect(check.calls).toContain("unload:qwen2.5:7b");
+    expect(io.out).toEqual([INIT_PROMPTS.modelCheckLoading("qwen2.5:7b"), INIT_PROMPTS.modelCheckPsUnread]);
   });
 
   it("asks again on an answer that is not yes or no", async () => {

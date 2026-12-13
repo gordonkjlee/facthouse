@@ -98,6 +98,10 @@ export async function checkChosenLocalModel(
     return;
   }
   const before = await check.loaded(baseUrl, id);
+  if (before === "failed") {
+    io.write(INIT_PROMPTS.modelCheckPsUnread);
+    return;
+  }
   if (before != null) {
     io.write(INIT_PROMPTS.modelCheckLoadedElsewhere(model, before.window));
     return;
@@ -113,6 +117,10 @@ export async function checkChosenLocalModel(
   // the load; if another program loads the model inside it, the unload below
   // can end its copy early (it reloads on its next call).
   const now = await check.loaded(baseUrl, id);
+  if (now === "failed") {
+    io.write(INIT_PROMPTS.modelCheckPsUnread);
+    return;
+  }
   if (now != null) {
     io.write(INIT_PROMPTS.modelCheckLoadedElsewhere(model, now.window));
     return;
@@ -122,11 +130,15 @@ export async function checkChosenLocalModel(
     io.write(INIT_PROMPTS.modelCheckLoadFailed(model));
     return;
   }
-  let row: OllamaLoadedRow | null;
+  let row: OllamaLoadedRow | null | "failed";
   try {
     row = await check.loaded(baseUrl, id);
   } finally {
     await check.unload(baseUrl, id);
+  }
+  if (row === "failed") {
+    io.write(INIT_PROMPTS.modelCheckPsUnread);
+    return;
   }
   reportLoadedModel(io, model, row, platform);
 }
