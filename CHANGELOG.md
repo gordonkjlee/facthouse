@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.52.1](https://github.com/gordonkjlee/facthouse/compare/v0.52.0...v0.52.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **intelligence:** tell a looping answer from a long one; keep facts without a domain ([#410](https://github.com/gordonkjlee/facthouse/issues/410)) ([29f3ba4](https://github.com/gordonkjlee/facthouse/commit/29f3ba4be374466ba169871eed0e0b8e23411197))
+
 ## [0.52.0](https://github.com/gordonkjlee/facthouse/compare/v0.51.0...v0.52.0) (2026-12-13)
 
 
