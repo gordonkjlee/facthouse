@@ -2,6 +2,7 @@
  * Read tools — search and retrieve integrated knowledge.
  */
 
+import { EXTRACT_FAILING_RUNS } from "../db/extract-health.js";
 import { APPLIES_WHEN_RULE, ASSERT_AS_RULE, CONFLICT_WITH_RULE } from "./assert-rule.js";
 import type { Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -349,7 +350,12 @@ export function registerReadTools(
       `(chunks, lines) is present only when extract holds skipped chunks — the ` +
       `same chunks consolidate's quarantine reports. Mention it to the user: ` +
       `those lines are kept but not in memory yet, and re-reading them is ` +
-      `their choice on the command line.\n\n` +
+      `their choice on the command line. \`extract.failing\` is present only ` +
+      `when extract has failed in ${EXTRACT_FAILING_RUNS} or more runs in a row ` +
+      `that tried to extract; \`detail\` says why. Tell the user, so they can ` +
+      `fix the cause: new conversation is kept but not turned into knowledge ` +
+      `meanwhile, unless \`switched_to\` is \`cli\`, which means the CLI ` +
+      `fallback read the lines instead and its model calls were billed.\n\n` +
       `\`checks\` counts the user's latest answer per fact through check_fact ` +
       `(confirmed, denied; a conditional or unconditional answer counts as confirmed), plus supersessions the provider recorded as ` +
       `corrections (its reading of a replacement, not the user's answer); ` +

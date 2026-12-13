@@ -86,6 +86,7 @@ import {
   UTTERED_BY,
 } from "../db/session-facts.js";
 import { type ConversationRef } from "../db/sessions.js";
+import { noteExtractRun } from "../db/extract-health.js";
 import {
   clearPassedStreaks,
   deleteQuarantineRow,
@@ -737,6 +738,17 @@ export async function consolidate(
       extractPending = extracted.pending;
       prefixCommitted = extracted.prefixCommitted;
       if (extracted.lockLost) return await skipLost();
+      if (extracted.calls) {
+        // Whether extract keeps failing run after run (stats, get_stats and
+        // the session briefing report a streak of two or more).
+        await noteExtractRun(db, {
+          calls: extracted.calls.made,
+          cleanCalls: extracted.calls.clean,
+          providerAnswered: extracted.calls.providerAnswered === true,
+          provider: resolveStageProviderType(intel, "extract"),
+          ...(extracted.providerStop ? { providerStop: extracted.providerStop } : {}),
+        });
+      }
       if (extracted.extractStopped && extracted.tokenBreach) {
         tokenBreach = extracted.tokenBreach;
         stoppedForBudget = true;
@@ -2440,6 +2452,11 @@ type ExtractResult = {
   providerStop?: ExtractProviderStop;
   /** Chunks split because they did not fit, and answers discarded as cut. */
   fit?: { splits: number; cuts: number };
+  /**
+   * Extract calls this run made, and how many were clean reads of a real
+   * chunk. Set only when the walk finished normally (the health streak).
+   */
+  calls?: { made: number; clean: number; providerAnswered?: boolean };
 };
 
 /** A provider that stopped mid-run, and what happened next. */
@@ -2631,6 +2648,8 @@ async function extractFactsFromEvents(
   // chunk: marked at the end of the run, and only if it read a real chunk
   // cleanly (as with the counted failures below).
   const deferredMarks: Array<{ row: QuarantineRow; kind: string }> = [];
+  // The provider check after trailing failures came back clean.
+  let providerAnswered = false;
   let modelShapeStrikes = 0;
   /**
    * A provider-level failure: stop this provider for the rest of the run.
@@ -2892,6 +2911,8 @@ async function extractFactsFromEvents(
       cleared,
       providerStop,
       fit,
+      // Re-reads of parked chunks count toward extract health too.
+      calls: { made: calls, clean: cleanCalls },
     };
   }
   const counted = await unexaminedEventCount(db);
@@ -3570,7 +3591,12 @@ async function extractFactsFromEvents(
       );
       throwIfAborted(abort);
       if (probe.aborted) throw new ConsolidateAbortError();
-      if (!probe.degraded) confirmed.push(...trailing);
+      if (!probe.degraded) {
+        confirmed.push(...trailing);
+        // The provider answered the check: these failures are the chunks',
+        // not the provider's, so this run says nothing about extract health.
+        providerAnswered = true;
+      }
     }
     if (confirmed.length > 0) {
       if (await leaseLost()) return lostExtract();
@@ -3592,6 +3618,7 @@ async function extractFactsFromEvents(
     newlyQuarantined,
     retried: retriedRows,
     cleared,
+    calls: { made: calls, clean: cleanCalls, providerAnswered },
   };
 }
 
