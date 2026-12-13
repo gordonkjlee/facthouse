@@ -74,7 +74,7 @@ export function httpIsOptedIn(config: {
   return config.provider === "http";
 }
 
-const HTTP_PROBE_TIMEOUT_MS = 800;
+export const HTTP_PROBE_TIMEOUT_MS = 800;
 
 export function isEmbedOnlyModel(id: string): boolean {
   return /embed/i.test(id);
@@ -566,9 +566,49 @@ export function hostRoot(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
 }
 
-function ollamaModelKey(name: string): string {
+export function ollamaModelKey(name: string): string {
   const n = name.trim().toLowerCase();
   return n.includes(":") ? n : `${n}:latest`;
+}
+
+/** One loaded copy of a model, as GET /api/ps reports it (null: field absent). */
+export interface OllamaLoadedRow {
+  /** The window this copy was loaded with — never the training maximum. */
+  window: number | null;
+  /** Bytes the loaded model takes in all. */
+  size: number | null;
+  /** Bytes of it on the GPU; below `size` means part runs on the CPU. */
+  sizeVram: number | null;
+}
+
+/**
+ * The rows of a GET /api/ps body for one model, or null when the body is not
+ * an /api/ps answer. One definition: the extract window probe and the init
+ * model check both read /api/ps through this.
+ */
+export function parseOllamaPs(text: string, model: string): OllamaLoadedRow[] | null {
+  let body: { models?: unknown };
+  try {
+    body = JSON.parse(text) as { models?: unknown };
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(body.models)) return null;
+  const want = ollamaModelKey(model);
+  const positive = (v: unknown): number | null =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+  const out: OllamaLoadedRow[] = [];
+  for (const row of body.models as Array<Record<string, unknown>>) {
+    const names = [row.name, row.model].filter((v): v is string => typeof v === "string");
+    if (!names.some((n) => ollamaModelKey(n) === want)) continue;
+    const vram = row.size_vram;
+    out.push({
+      window: positive(row.context_length),
+      size: positive(row.size),
+      sizeVram: typeof vram === "number" && Number.isFinite(vram) && vram >= 0 ? vram : null,
+    });
+  }
+  return out;
 }
 
 /**
@@ -589,17 +629,9 @@ export async function probeOllamaWindow(
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return null;
-    const body = JSON.parse(await res.text()) as { models?: unknown };
-    if (!Array.isArray(body.models)) return null;
-    const want = ollamaModelKey(model);
     let found: number | null = null;
-    for (const row of body.models as Array<Record<string, unknown>>) {
-      const names = [row.name, row.model].filter((v): v is string => typeof v === "string");
-      if (!names.some((n) => ollamaModelKey(n) === want)) continue;
-      const ctx = row.context_length;
-      if (typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0) {
-        found = found == null ? ctx : Math.min(found, ctx);
-      }
+    for (const row of parseOllamaPs(await res.text(), model) ?? []) {
+      if (row.window != null) found = found == null ? row.window : Math.min(found, row.window);
     }
     return found;
   } catch {
