@@ -6,7 +6,7 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -96,7 +96,7 @@ describe.skipIf(!runnable)("facthouse upgrade", () => {
     expect(write.stderr).toContain("can read it but not change it");
     const stats = cli("stats", "--data", root);
     expect(stats.status, stats.stderr).toBe(0);
-    expect(stats.stdout).toContain(`changes need store format ${SCHEMA_VERSION + 1}`);
+    expect(stats.stdout).toContain(`changes need format ${SCHEMA_VERSION + 1}+ (older versions can only read)`);
     const upgrade = cli("upgrade", "--data", root);
     expect(upgrade.status).toBe(1);
   });
@@ -112,5 +112,15 @@ describe.skipIf(!runnable)("facthouse upgrade", () => {
     const out = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf-8" });
     expect(out.stdout).toContain(`Facthouse needs Node 22.16 or 24+ (this is ${process.version}).`);
     expect(out.stdout).not.toContain("opened");
+  });
+
+  it("says nothing about upgrading when an empty store file is created", () => {
+    root = mkdtempSync(path.join(tmpdir(), "fh-cli-upgrade-"));
+    // An existing but empty memory.db is format 0: it is created, not upgraded.
+    writeFileSync(path.join(root, "memory.db"), "");
+    const out = cli("stats", "--data", root);
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.stderr).not.toContain("Upgrading");
+    expect(out.stderr).not.toContain("no way back");
   });
 });

@@ -648,6 +648,15 @@ describe("doctor", () => {
     expect(report.findings.some((f) => f.severity === "problem" && /can no longer save to it/.test(f.text))).toBe(true);
     expect(formatDoctor(report)).toContain("changes need format 36+");
   });
+
+  it("counts lines a hook held, and files set aside, on the store line", async () => {
+    const report = await runDoctor(
+      ctxFor({ stores: { [STORE]: { provider: "sqlite", schema: 36, held: 3, heldSetAside: 1 } } }),
+    );
+    const text = formatDoctor(report);
+    expect(text).toContain("3 held lines waiting");
+    expect(text).toContain("1 held file set aside");
+  });
 });
 
 describe("review follow-ups", () => {
@@ -786,8 +795,12 @@ describe("probing a store on disk", () => {
       path.join(dir, "config.json"),
       JSON.stringify({ sources: [{ kind: "claude-code", home: "C:/Users/alex/.claude" }] }),
     );
+    mkdirSync(path.join(dir, "held"));
+    writeFileSync(path.join(dir, "held", "2026-01-01T00-00-00-000Z-1-aa.json"), "{}");
+    writeFileSync(path.join(dir, "held", "2026-01-01T00-00-00-000Z-2-bb.json"), "{}");
+    writeFileSync(path.join(dir, "held", "2026-01-01T00-00-00-000Z-3-cc.json.bad"), "{}");
     const probe = probeStoreOnDisk(dir);
-    expect(probe).toMatchObject({ schema: 37, minWriteSchema: 36, backups: 1 });
+    expect(probe).toMatchObject({ schema: 37, minWriteSchema: 36, backups: 1, held: 2, heldSetAside: 1 });
     expect(probe.sources).toEqual([{ kind: "claude-code", home: "C:/Users/alex/.claude" }]);
     expect(probe.sizeBytes).toBeGreaterThan(0);
   });

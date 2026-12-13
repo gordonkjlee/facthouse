@@ -364,7 +364,8 @@ export function registerReadTools(
       `\`engine\` holds this server's Facthouse version. \`store_schema\` is the ` +
       `store's format number; \`min_write_schema\` is the lowest format a ` +
       `Facthouse version must support to change this store (an app running an ` +
-      `older version can read it but not save to it; 0 means no such limit).\n\n` +
+      `older version can read it but not save to it). It is omitted when the ` +
+      `store records no such limit.\n\n` +
       `\`intelligence\` is billed consolidation spend (calls, tokens, elapsed), ` +
       `broken down by stage and provider for the last 24 hours, all time, and ` +
       `the last few runs. Embeddings are not this number — they are a separate ` +

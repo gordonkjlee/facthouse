@@ -341,7 +341,9 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
     const e = stats.engine;
     lines.push(
       `  Engine          ${e.version ?? "unknown"} · store format ${e.store_schema}` +
-        (e.min_write_schema !== undefined ? ` · changes need format ${e.min_write_schema}+` : ""),
+        (e.min_write_schema !== undefined
+          ? ` · changes need format ${e.min_write_schema}+ (older versions can only read)`
+          : ""),
     );
   }
   if (stats.briefing) {
@@ -500,19 +502,13 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
     for (const line of TOKEN_BUDGET_HOW_TO.split("\n")) lines.push(`    ${line}`);
   }
 
-  if (stats.min_write_schema) {
-    lines.push(
-      "",
-      `  Store guard     changes need store format ${stats.min_write_schema} or later; older versions can only read`,
-    );
-  }
   if (stats.held_events && (stats.held_events.files > 0 || stats.held_events.setAside > 0)) {
     const h = stats.held_events;
     const folder = heldEventsPath(dataDir).replace(/\\/g, "/");
     const waits = h.files === 1 ? "1 line waits" : `${h.files} lines wait`;
     if (h.files > 0) {
       // This version can change the store: its next change adds them.
-      const canWrite = (stats.min_write_schema ?? 0) <= SCHEMA_VERSION;
+      const canWrite = (stats.engine?.min_write_schema ?? 0) <= SCHEMA_VERSION;
       lines.push(
         canWrite
           ? `  Held lines      ${waits} in ${folder} (${formatDiskBudget(h.bytes)}); the next change from this facthouse (record or consolidate) adds them`

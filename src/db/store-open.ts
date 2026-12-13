@@ -286,7 +286,8 @@ async function upgradeStore(
   if ((await getSchemaVersion(db)) >= SCHEMA_VERSION) return null;
   const sqlite = db.dialect === "sqlite";
   const backupDir = sqlite && opts.backup ? path.join(dataDir, BACKUPS_DIR) : null;
-  opts.onUpgradeStart?.({ from, to: SCHEMA_VERSION, backupDir });
+  // A new store (format 0) is being created, not upgraded: nothing to say.
+  if (from > 0) opts.onUpgradeStart?.({ from, to: SCHEMA_VERSION, backupDir });
   let backup: string | null = null;
   if (backupDir) {
     // One copy per process per starting format: a retry after a busy lock

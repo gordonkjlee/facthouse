@@ -19,6 +19,7 @@ import {
 import { homedir } from "node:os";
 import path from "node:path";
 import { SCHEMA_VERSION } from "../db/schema-version.js";
+import { heldEventCounts } from "../db/held-events.js";
 import {
   DEFAULT_DATA_DIRNAME,
   NPM_PACKAGE,
@@ -170,6 +171,10 @@ export interface StoreProbe {
   minWriteSchema?: number;
   sizeBytes?: number;
   backups?: number;
+  /** Lines a hook held in the store's `held` folder, waiting to be added. */
+  held?: number;
+  /** Held files set aside unread (`.bad` / `.tmp`). */
+  heldSetAside?: number;
   /**
    * Node too old to open read-only, and a leftover log was present: closing
    * the probe may have folded the log into the store file.
@@ -768,6 +773,8 @@ export function probeStoreOnDisk(dir: string): StoreProbe {
   } catch {
     // No backups folder.
   }
+  // Counted from file names only: held lines are conversation text.
+  const held = heldEventCounts(dir);
   let db: DatabaseSync | undefined;
   try {
     // A read-only connection never checkpoints, so a leftover log stays as it
@@ -795,6 +802,8 @@ export function probeStoreOnDisk(dir: string): StoreProbe {
       ...(minWriteSchema !== undefined ? { minWriteSchema } : {}),
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       backups,
+      ...(held.files > 0 ? { held: held.files } : {}),
+      ...(held.setAside > 0 ? { heldSetAside: held.setAside } : {}),
       ...(sources ? { sources } : {}),
     };
   } catch {
@@ -1208,6 +1217,8 @@ export function formatDoctor(report: DoctorReport): string {
       if (s.minWriteSchema !== undefined) bits.push(`changes need format ${s.minWriteSchema}+`);
       if (s.sizeBytes !== undefined) bits.push(formatBytes(s.sizeBytes));
       if (s.backups) bits.push(`${s.backups} backup${s.backups === 1 ? "" : "s"}`);
+      if (s.held) bits.push(`${s.held} held line${s.held === 1 ? "" : "s"} waiting`);
+      if (s.heldSetAside) bits.push(`${s.heldSetAside} held file${s.heldSetAside === 1 ? "" : "s"} set aside`);
     }
     if (s.cli) bits.push("this command line's store");
     lines.push(`    ${s.dir}`);
