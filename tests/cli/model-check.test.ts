@@ -36,6 +36,8 @@ interface Scripted {
   loads?: boolean;
   /** /api/ps before any load (already loaded by someone else). */
   before?: OllamaLoadedRow | null;
+  /** /api/ps answers before any load, in order (overrides `before`). */
+  beforeSeq?: Array<OllamaLoadedRow | null>;
   /** /api/ps after our load. */
   loaded?: OllamaLoadedRow | null;
 }
@@ -63,7 +65,7 @@ function scriptedCheck(s: Scripted): OllamaCheck & { calls: string[] } {
     async loaded(_b, model) {
       calls.push(`loaded:${model}`);
       const didLoad = calls.includes(`load:${model}`);
-      if (!didLoad) return s.before ?? null;
+      if (!didLoad) return s.beforeSeq ? (s.beforeSeq.shift() ?? null) : (s.before ?? null);
       return s.loaded === undefined ? null : s.loaded;
     },
   };
@@ -175,13 +177,22 @@ describe("checkChosenLocalModel", () => {
     expect(check.calls).toEqual(["loaded:qwen2.5vl:7b"]);
   });
 
-  it("reads a model that is already loaded as it is: no question, no load, no unload", async () => {
+  it("only describes a copy another program loaded: no question, no load, no unload, no verdict", async () => {
     const io = fakeIo([]);
-    const check = scriptedCheck({ before: { window: 16384, size: 5e9, sizeVram: 5e9 } });
+    const check = scriptedCheck({ before: { window: 4096, size: 5e9, sizeVram: 5e9 } });
     await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
     expect(io.prompts).toEqual([]);
     expect(check.calls).toEqual(["loaded:qwen2.5:7b"]);
-    expect(io.out).toEqual([INIT_PROMPTS.modelCheckWindowOk("qwen2.5:7b", 16384)]);
+    expect(io.out).toEqual([INIT_PROMPTS.modelCheckLoadedElsewhere("qwen2.5:7b", 4096)]);
+    expect(io.out.join("\n")).not.toContain("extract needs at least");
+  });
+
+  it("re-checks right before loading: loaded meanwhile means no load and no unload", async () => {
+    const io = fakeIo(["y"]);
+    const check = scriptedCheck({ beforeSeq: [null, { window: 32768, size: 5e9, sizeVram: 5e9 }] });
+    await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
+    expect(check.calls).toEqual(["loaded:qwen2.5:7b", "loaded:qwen2.5:7b"]);
+    expect(io.out).toEqual([INIT_PROMPTS.modelCheckLoadedElsewhere("qwen2.5:7b", 32768)]);
   });
 
   it("on yes, says it is loading, loads, reads, unloads, and names the platform fix for a small context", async () => {
@@ -189,6 +200,7 @@ describe("checkChosenLocalModel", () => {
     const check = scriptedCheck({ loaded: { window: 4096, size: 5e9, sizeVram: 5e9 } });
     await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
     expect(check.calls).toEqual([
+      "loaded:qwen2.5:7b",
       "loaded:qwen2.5:7b",
       "load:qwen2.5:7b",
       "loaded:qwen2.5:7b",
@@ -207,7 +219,7 @@ describe("checkChosenLocalModel", () => {
     let n = 0;
     check.loaded = async (b, m) => {
       n += 1;
-      if (n === 2) throw new Error("boom");
+      if (n === 3) throw new Error("boom");
       return orig(b, m);
     };
     await expect(
@@ -245,7 +257,7 @@ describe("checkChosenLocalModel", () => {
     const io = fakeIo(["y"]);
     const check = scriptedCheck({ loads: false });
     await checkChosenLocalModel(io, check, BASE, "qwen2.5:7b", await survey(["qwen2.5:7b"]), "win32");
-    expect(check.calls).toEqual(["loaded:qwen2.5:7b", "load:qwen2.5:7b"]);
+    expect(check.calls).toEqual(["loaded:qwen2.5:7b", "loaded:qwen2.5:7b", "load:qwen2.5:7b"]);
     expect(io.out).toEqual([
       INIT_PROMPTS.modelCheckLoading("qwen2.5:7b"),
       INIT_PROMPTS.modelCheckLoadFailed("qwen2.5:7b"),

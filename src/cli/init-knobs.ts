@@ -647,8 +647,8 @@ export const INIT_PROMPTS = {
     `Could not ask the host about these models, so they are not checked: ${names.join(", ")}.`,
   /** Backed by Facthouse's measurement on one laptop GPU (see the README's local-model section). */
   modelCheckVision: (name: string) =>
-    `  ${name}: built for images; in Facthouse's measurement a text model read faster and ` +
-    "without the vision model's failures.",
+    `  ${name}: built for images; in Facthouse's measurement a text model read every ` +
+    "conversation in one call, where a vision model failed on some.",
   modelCheckThinking: (name: string) =>
     `  ${name}: a thinking model; not recommended (unmeasured with Facthouse).`,
   modelCheckRecommend: (installed: boolean) =>
@@ -663,6 +663,12 @@ export const INIT_PROMPTS = {
   modelCheckLoading: (name: string) => `Loading ${name} (up to 2 minutes; Ctrl+C stops)…`,
   modelCheckLoadFailed: (name: string) =>
     `Could not load ${name}. Check that Ollama is running and the model is installed.`,
+  /** A copy Facthouse did not load: what it has now, never a verdict on Facthouse's own calls. */
+  modelCheckLoadedElsewhere: (name: string, window: number | null) =>
+    window == null
+      ? `${name} is currently loaded by another program; the host did not report its context.`
+      : `${name} is currently loaded with a ${window.toLocaleString("en-GB")}-token context ` +
+        "(by another program); Facthouse's own calls may get a different context.",
   modelCheckWindowUnreported: (name: string) =>
     `${name} loaded, but the host did not report its context.`,
   modelCheckWindowOk: (name: string, window: number) =>

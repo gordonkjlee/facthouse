@@ -48,7 +48,13 @@ describe("ollamaCheck", () => {
   it("loads with an empty prompt (no generation) and reports failure", async () => {
     const ok = host({ "/api/generate": { body: { done: true, done_reason: "load" } } });
     expect(await ollamaCheck(ok).load(BASE, "qwen2.5:7b")).toBe(true);
-    expect(JSON.parse(ok.seen[0]!.body!)).toEqual({ model: "qwen2.5:7b", prompt: "", stream: false });
+    // A short keep_alive: if the unload never comes (Ctrl+C, a timed-out load), it leaves on its own.
+    expect(JSON.parse(ok.seen[0]!.body!)).toEqual({
+      model: "qwen2.5:7b",
+      prompt: "",
+      stream: false,
+      keep_alive: "1m",
+    });
     const missing = host({ "/api/generate": { status: 404, body: { error: "model not found" } } });
     expect(await ollamaCheck(missing).load(BASE, "nope")).toBe(false);
   });

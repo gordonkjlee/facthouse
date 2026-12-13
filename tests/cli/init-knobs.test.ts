@@ -303,6 +303,7 @@ describe("init knobs — one definition", () => {
         "modelCheckNoHost",
         "modelCheckCpuOnly",
         "modelCheckLoadFailed",
+        "modelCheckLoadedElsewhere",
         "modelCheckLoading",
         "modelCheckUnread",
         "modelCheckWindowOnly",

@@ -21,6 +21,12 @@ import {
 
 /** Loading a 7B model from disk can take a while on a laptop. */
 export const OLLAMA_LOAD_TIMEOUT_MS = 120_000;
+/**
+ * How long a model the check loads may stay resident if the explicit unload
+ * never runs (Ctrl+C exits the walk without `finally`; a timed-out load).
+ * The normal path unloads at once with `keep_alive: 0`.
+ */
+export const OLLAMA_CHECK_KEEP_ALIVE = "1m";
 /** /api/show reads a manifest; a little more room than the /models probe. */
 const OLLAMA_SHOW_TIMEOUT_MS = 3_000;
 
@@ -33,7 +39,11 @@ export interface OllamaCheck {
    * `"failed"` when the request itself failed (not reachable, not 200, not JSON).
    */
   capabilities(baseUrl: string, model: string): Promise<string[] | null | "failed">;
-  /** Load the model into memory without generating anything (empty prompt). True when it loaded. */
+  /**
+   * Load the model into memory without generating anything (empty prompt),
+   * with `keep_alive: OLLAMA_CHECK_KEEP_ALIVE` so it leaves on its own if the
+   * unload never comes. True when it loaded.
+   */
   load(baseUrl: string, model: string): Promise<boolean>;
   /** Unload the model now (`keep_alive: 0`). True when the host accepted it. */
   unload(baseUrl: string, model: string): Promise<boolean>;
@@ -101,6 +111,7 @@ export function ollamaCheck(fetchImpl: HttpFetcher = fetch): OllamaCheck {
           model,
           prompt: "",
           stream: false,
+          keep_alive: OLLAMA_CHECK_KEEP_ALIVE,
         }),
       );
       return body != null && body.error == null;

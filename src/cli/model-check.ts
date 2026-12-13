@@ -75,10 +75,11 @@ export async function surveyLocalModels(
 /**
  * After the local-model question, on an Ollama host only: say how to install
  * the chosen model when it is not there; otherwise read the context it gets
- * and whether it fits on the GPU (GET /api/ps), naming the fix. A model that
- * is already loaded is read as it is. Otherwise it is loaded only on an
- * explicit yes and unloaded straight after (`keep_alive: 0`), so the check
- * leaves nothing loaded. Never changes the host's settings. (The vision or
+ * and whether it fits on the GPU (GET /api/ps), naming the fix. A copy another
+ * program loaded is only described (no verdict: Facthouse's calls may get a
+ * different context). Otherwise the model is loaded only on an explicit yes
+ * and unloaded straight after (`keep_alive: 0`), so the check leaves nothing
+ * loaded. Never changes the host's settings. (The vision or
  * thinking warning was already given for every listed model.)
  */
 export async function checkChosenLocalModel(
@@ -96,24 +97,36 @@ export async function checkChosenLocalModel(
     io.write(INIT_PROMPTS.modelCheckNotInstalled(model));
     return;
   }
-  let row = await check.loaded(baseUrl, id);
-  if (row == null) {
-    for (;;) {
-      const yn = yesNo(await io.question(INIT_PROMPTS.modelCheckLoad(model)), "no");
-      if (yn === "retry") continue;
-      if (yn === "no") return;
-      break;
-    }
-    io.write(INIT_PROMPTS.modelCheckLoading(model));
-    if (!(await check.load(baseUrl, id))) {
-      io.write(INIT_PROMPTS.modelCheckLoadFailed(model));
-      return;
-    }
-    try {
-      row = await check.loaded(baseUrl, id);
-    } finally {
-      await check.unload(baseUrl, id);
-    }
+  const before = await check.loaded(baseUrl, id);
+  if (before != null) {
+    io.write(INIT_PROMPTS.modelCheckLoadedElsewhere(model, before.window));
+    return;
+  }
+  for (;;) {
+    const yn = yesNo(await io.question(INIT_PROMPTS.modelCheckLoad(model)), "no");
+    if (yn === "retry") continue;
+    if (yn === "no") return;
+    break;
+  }
+  // Another program may have loaded it while the person was answering: re-read
+  // right before loading. A gap of milliseconds remains between this read and
+  // the load; if another program loads the model inside it, the unload below
+  // can end its copy early (it reloads on its next call).
+  const now = await check.loaded(baseUrl, id);
+  if (now != null) {
+    io.write(INIT_PROMPTS.modelCheckLoadedElsewhere(model, now.window));
+    return;
+  }
+  io.write(INIT_PROMPTS.modelCheckLoading(model));
+  if (!(await check.load(baseUrl, id))) {
+    io.write(INIT_PROMPTS.modelCheckLoadFailed(model));
+    return;
+  }
+  let row: OllamaLoadedRow | null;
+  try {
+    row = await check.loaded(baseUrl, id);
+  } finally {
+    await check.unload(baseUrl, id);
   }
   reportLoadedModel(io, model, row, platform);
 }
