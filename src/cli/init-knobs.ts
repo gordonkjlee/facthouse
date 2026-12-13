@@ -766,8 +766,8 @@ export const INIT_PROMPTS = {
     const whose = n === 1 ? "Its" : "Their";
     const again =
       stop === "stopped"
-        ? ` ${whose} lines are read again once the cause above is fixed.`
-        : ` ${whose} lines are read again next run.`;
+        ? ` ${whose} remaining lines are read again once the cause above is fixed.`
+        : ` ${whose} remaining lines are read again next run.`;
     const risk =
       p.atRisk > 0
         ? p.atRisk === 1

@@ -242,7 +242,7 @@ export function formatConsolidate(
     const { splits, cuts } = r.extractFit;
     const fitted = [
       splits > 0 ? `${splits} ${splits === 1 ? "chunk" : "chunks"} split to fit the model's window` : "",
-      cuts > 0 ? `${cuts} ${cuts === 1 ? "answer" : "answers"} not used and read again (the host cut the prompt)` : "",
+      cuts > 0 ? `${cuts} ${cuts === 1 ? "answer" : "answers"} not used and read again` : "",
     ].filter(Boolean);
     lines.push(`  Fitted             ${fitted.join("; ")}`);
   }

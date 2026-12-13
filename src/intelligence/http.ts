@@ -629,9 +629,9 @@ export function totalCuts(cuts: ExtractCutCounts): number {
 }
 
 const WINDOW_SOURCE_WORDS: Record<ExtractWindowSource, string> = {
-  "host-provisional": "listed by the host before Facthouse's first call",
+  "host-provisional": "listed by the host before the first call",
   "host-confirmed": "reported by the host after a call",
-  refusal: "named by the host when it refused a long prompt",
+  refusal: "named by the host when it refused a prompt",
 };
 
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
@@ -653,12 +653,13 @@ export function extractRunLines(r: {
 }): string[] {
   if (r.calls === 0) return [];
   const lines: string[] = [];
-  const probed = r.probes > 1 ? `, checked ${r.probes} times` : "";
   lines.push(
     r.window != null && r.windowSource
-      ? `${r.model}: window ${formatTokens(r.window)} tokens (${WINDOW_SOURCE_WORDS[r.windowSource]}${probed}).`
-      : `${r.model}: window unknown (the host did not say${probed}).`,
+      ? `${r.model}: window ${formatTokens(r.window)} tokens (${WINDOW_SOURCE_WORDS[r.windowSource]}).`
+      : `${r.model}: window unknown (the host did not say).`,
   );
+  // Its own part, so the first line stays short whatever the window.
+  if (r.probes > 1) lines.push(`Window checked ${r.probes} times.`);
   const e = r.events;
   const cuts = totalCuts(e.cuts);
   if (r.splits > 0) {
@@ -695,7 +696,8 @@ export function extractRunLines(r: {
     e.hostErrors > 0 ? `${plural(e.hostErrors, "host error", "host errors")}` : "",
   ].filter(Boolean);
   if (problems.length > 0) lines.push(`Also: ${problems.join("; ")}.`);
-  if (!extractDebugEnabled() && lines.length > 1) {
+  // Only when there were events a debug run would print one by one.
+  if (!extractDebugEnabled() && (cuts > 0 || reread.length > 0 || problems.length > 0)) {
     lines.push("Set FACTHOUSE_DEBUG=1 to see each one as it happens.");
   }
   return lines;
@@ -1022,10 +1024,11 @@ export function createHttpProvider(
     const counts = (session.events ??= newExtractEventCounts());
     // A provider stop: rare, ends HTTP for the run, always said.
     const log = (what: string): void => {
-      console.error(`${LOG_PREFIX} http stage-1-extract: ${what}`);
+      // Same `http/<model>:` lead as the run's summary lines.
+      console.error(`${LOG_PREFIX} http/${model}: ${what}`);
     };
     // Per-event detail: counted on the session and summarised once per run
-    // (extractRunLine); one line each only with FACTHOUSE_DEBUG set.
+    // (extractRunLines); one line each only with FACTHOUSE_DEBUG set.
     const debugLog = (what: string): void => {
       if (extractDebugEnabled()) log(what);
     };

@@ -178,14 +178,14 @@ describe("the closing line", () => {
     const line = INIT_PROMPTS.extractPaused(one, "none", store);
     expect(line).toMatch(/^1 conversation was paused at a chunk that failed; the other 3 were read as usual\./);
     expect(line).toContain("Facts from the lines before the failed chunk were kept.");
-    expect(line).toContain("Its lines are read again next run.");
+    expect(line).toContain("Its remaining lines are read again next run.");
     expect(line).not.toMatch(/stopped after a failed call|watermark|held|quarantined/);
     expect(line).toContain(`facthouse consolidate --data ${store}`);
   });
 
   it("names no other conversations when it was the only one", () => {
     const line = INIT_PROMPTS.extractPaused({ ...one, others: 0, kept: 0 }, "none", store);
-    expect(line).toMatch(/^1 conversation was paused at a chunk that failed\. Its lines/);
+    expect(line).toMatch(/^1 conversation was paused at a chunk that failed\. Its remaining lines/);
     expect(line).not.toContain("were kept");
   });
 
@@ -204,7 +204,7 @@ describe("the closing line", () => {
   it("says when the model stopped, and keeps 'once the cause above is fixed'", () => {
     const line = INIT_PROMPTS.extractPaused({ ...one, atRisk: 1 }, "stopped", store);
     expect(line).toContain("the model then stopped, so no more conversations were read this run");
-    expect(line).toContain("Its lines are read again once the cause above is fixed.");
+    expect(line).toContain("Its remaining lines are read again once the cause above is fixed.");
     expect(line).toContain("1 of these chunks will be set aside (quarantined) if it fails again next run.");
   });
 
@@ -219,8 +219,8 @@ describe("the per-run summary", () => {
   it("a short first line: the window and where it came from", () => {
     const lines = extractRunLines({ ...base, window: 8192, windowSource: "host-confirmed", events: newExtractEventCounts() });
     expect(lines).toEqual(["http/qwen2.5:7b: window 8,192 tokens (reported by the host after a call)."]);
-    const unknown = extractRunLines({ ...base, window: null, events: newExtractEventCounts() });
-    expect(unknown[0]).toContain("window unknown (the host did not say)");
+    const unknown = extractRunLines({ ...base, window: null, probes: 3, events: newExtractEventCounts() });
+    expect(unknown).toEqual(["http/qwen2.5:7b: window unknown (the host did not say).", "Window checked 3 times."]);
   });
 
   it("one line per part, cuts by how they were detected, singular for one", () => {
@@ -235,7 +235,9 @@ describe("the per-run summary", () => {
     delete process.env.FACTHOUSE_DEBUG;
     try {
       const lines = extractRunLines({ ...base, splits: 25, window: 8192, windowSource: "host-confirmed", probes: 3, events });
-      expect(lines[0]).toBe("http/qwen2.5:7b: window 8,192 tokens (reported by the host after a call, checked 3 times).");
+      expect(lines[0]).toBe("http/qwen2.5:7b: window 8,192 tokens (reported by the host after a call).");
+      expect(lines[1]).toBe("Window checked 3 times.");
+      expect(lines[0].length + "[facthouse] ".length).toBeLessThan(100);
       expect(lines).toContain("25 chunks were read in smaller parts because the prompt was too long.");
       expect(lines).toContain(
         "24 answers were not used and their chunks were read again (split or with less context): " +
@@ -251,6 +253,13 @@ describe("the per-run summary", () => {
       );
     } finally {
       if (prior !== undefined) process.env.FACTHOUSE_DEBUG = prior;
+    }
+  });
+
+  it("keeps the first line inside 100 columns for every window source, at any window size", () => {
+    for (const windowSource of ["host-provisional", "host-confirmed", "refusal"] as const) {
+      const [first] = extractRunLines({ ...base, window: 262_144, windowSource, probes: 3, events: newExtractEventCounts() });
+      expect(("[facthouse] " + first).length, windowSource).toBeLessThan(100);
     }
   });
 
