@@ -16,7 +16,7 @@ Needs Node 22.16 or 24+. Your AI client starts the server itself — init prints
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.53.0
+npm install -g @facthouse/mcp@0.54.0
 facthouse init
 ```
 <!-- x-release-please-end -->
@@ -217,17 +217,17 @@ These CLI commands work in bash, zsh, and PowerShell. Quote @facthouse/mcp in Po
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.53.0
+npm install -g @facthouse/mcp@0.54.0
 facthouse init --yes
 ```
 
 If npm install -g fails because a command named mcp already exists, remove that leftover command and retry.
 
 ```bash
-npx -y -p "@facthouse/mcp@0.53.0" -- facthouse init --yes
-npx -y -p "@facthouse/mcp@0.53.0" -- facthouse settings --json
-npx -y -p "@facthouse/mcp@0.53.0" -- facthouse stats
-npx -y -p "@facthouse/mcp@0.53.0" -- facthouse inspect
+npx -y -p "@facthouse/mcp@0.54.0" -- facthouse init --yes
+npx -y -p "@facthouse/mcp@0.54.0" -- facthouse settings --json
+npx -y -p "@facthouse/mcp@0.54.0" -- facthouse stats
+npx -y -p "@facthouse/mcp@0.54.0" -- facthouse inspect
 ```
 <!-- x-release-please-end -->
 
@@ -410,12 +410,12 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
   "mcpServers": {
     "facthouse-personal": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.53.0"],
+      "args": ["-y", "@facthouse/mcp@0.54.0"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-personal" }
     },
     "facthouse-work": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.53.0"],
+      "args": ["-y", "@facthouse/mcp@0.54.0"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work" }
     }
   }
@@ -491,7 +491,7 @@ Example — placeholders only; do not put a real password in a committed file:
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.53.0"],
+      "args": ["-y", "@facthouse/mcp@0.54.0"],
       "env": {
         "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work",
         "FACTHOUSE_STORAGE": "postgres",
@@ -539,7 +539,7 @@ To skip the wizard (record only — no transcript copy), paste this. The server 
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.53.0"]
+      "args": ["-y", "@facthouse/mcp@0.54.0"]
     }
   }
 }
@@ -576,7 +576,7 @@ Without a global install, the command is pinned:
 
 <!-- x-release-please-start-version -->
 ```json
-"command": "npx -y -p @facthouse/mcp@0.53.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
+"command": "npx -y -p @facthouse/mcp@0.54.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
 ```
 <!-- x-release-please-end -->
 
@@ -635,7 +635,9 @@ The model string is whatever that host lists. `GET {base_url}/models` prints the
 
 Extract and summarise then use that host; reconcile and supersede stay on the CLI unless you list `intelligence.stages`. Each stage can set on-fail to cli, http, or none (see the JSON below). When HTTP extract stops for a run (the host is down, or the model cannot follow the extract format), the rest of that run goes to the CLI by default (counts against the CLI token budget). A prompt that does not fit the host's context window is split and read again on the same host, never sent to the CLI. Some hosts cut an over-long prompt and answer anyway: Facthouse checks each answer against the prompt size the host reports, and on Ollama against the window the host has loaded, and discards an answer whose prompt was cut. A window known to be under 8,192 tokens holds the lines and says so; raise the context length on the host. Contradiction defaults to none — no provider switch. none holds the extract watermark — it does not fall through to the heuristic. First-run More settings (Y, after the recommended path) can set the host, model, and extract on-fail. Later, `facthouse settings` merges those knobs into an existing file without resetting it. `facthouse inspect` Spend shows the same knobs and copies JSON; it does not save `config.json`.
 
-The live script `npm run test:http-intelligence` has passed on `qwen2.5vl:7b`.
+Facthouse learns the context window the host has loaded for the model (on Ollama from `/api/ps`; on other hosts from the error when a prompt does not fit) and fits each call to it: when the window is small, the earlier lines sent for context, the related facts, the summary, closed topics and referents are shortened (the store's domains and entity types never are), and a chunk too big for one call is split before it is sent. Give the model at least 8,192 tokens of context; a larger window means fewer calls. Each answer is capped at 1,500 tokens (one resend of a single long line may use up to 3,000), and each call has 120 seconds by default (`intelligence.http.timeout_ms`), which assumes a GPU; a CPU-only host may need longer. Local extract shares the GPU with anything else you run on it. On one machine (an 8 GB laptop GPU, a 7B model, an 8,192-token window), a 40-line synthetic conversation took between about 45 seconds and 4 minutes, depending on the conversation and on how often the model had to be asked again. Models that think before they answer have not been measured with HTTP extract.
+
+The live scripts `npm run test:http-intelligence` and `npm run test:http-extract` have passed on `qwen2.5vl:7b`.
 
 ```json
 "intelligence": {
@@ -659,7 +661,7 @@ Throwaway store, not the capture path for a real Claude Code or Cursor home. The
 <!-- x-release-please-start-version -->
 ```bash
 export FACTHOUSE_DATA=/tmp/facthouse-demo
-om() { npx -y -p "@facthouse/mcp@0.53.0" -- facthouse "$@"; }
+om() { npx -y -p "@facthouse/mcp@0.54.0" -- facthouse "$@"; }
 
 om init --yes
 
@@ -674,7 +676,7 @@ om stats
 
 ```powershell
 $env:FACTHOUSE_DATA = Join-Path $env:TEMP "facthouse-demo"
-function om { npx -y -p "@facthouse/mcp@0.53.0" -- facthouse @args }
+function om { npx -y -p "@facthouse/mcp@0.54.0" -- facthouse @args }
 om init --yes
 om record --role user --content "I prefer dark mode in every editor, and I never want telemetry enabled."
 om record --role user --content "I am allergic to shellfish, so avoid seafood restaurants when booking anything."
@@ -803,7 +805,8 @@ model:
   needs the `claude` CLI. Run `npm run test:coding-store`.
 - Local HTTP extract needs a chat model on an OpenAI-compatible host and
   `FACTHOUSE_HTTP_MODEL` (verified on `qwen2.5vl:7b`). Run
-  `npm run test:http-intelligence`.
+  `npm run test:http-intelligence`, and `npm run test:http-extract` for
+  whole synthetic conversations fitted to the host's window.
 - The recall benchmark asks a model questions about a synthetic store under
   three conditions (alone, with the server attached, and with the store's
   output handed over) and writes a local report under `.recall/`. It needs

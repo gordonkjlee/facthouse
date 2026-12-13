@@ -1,6 +1,6 @@
 {
   "name": "@facthouse/mcp",
-  "version": "0.53.0",
+  "version": "0.54.0",
   "mcpName": "io.github.gordonkjlee/facthouse",
   "description": "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.",
   "type": "module",
@@ -41,6 +41,7 @@
     "test:first-fact": "node scripts/require-eval.mjs first-fact",
     "test:coding-store": "node scripts/require-eval.mjs coding-store",
     "test:http-intelligence": "node scripts/require-eval.mjs http-intelligence",
+    "test:http-extract": "node scripts/require-eval.mjs http-extract",
     "test:recall": "node scripts/require-eval.mjs recall",
     "test:watch": "vitest",
     "lint": "eslint src/",

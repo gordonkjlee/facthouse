@@ -2771,7 +2771,7 @@ async function extractFactsFromEvents(
             break;
           }
           if (splitsOnFailure(outcome) && chunk.length > 1) {
-            if (outcome.sizeFailure) fit.splits += 1;
+            if (outcome.sizeFailure && !outcome.preflight) fit.splits += 1;
             const mid = Math.ceil(chunk.length / 2);
             work.unshift(chunk.slice(0, mid), chunk.slice(mid));
             continue;
@@ -3145,7 +3145,7 @@ async function extractFactsFromEvents(
         splitsOnFailure(outcome) &&
         chunk.length > 1
       ) {
-        if (outcome.sizeFailure) fit.splits += 1;
+        if (outcome.sizeFailure && !outcome.preflight) fit.splits += 1;
         const mid = Math.ceil(chunk.length / 2);
         work.unshift(chunk.slice(0, mid), chunk.slice(mid));
         continue;
