@@ -322,6 +322,13 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   lines.push(`  Entities        ${stats.entities}`);
   lines.push(`  Domains         ${stats.domains}`);
   lines.push(`  Consolidations  ${stats.consolidations}`);
+  if (stats.engine) {
+    const e = stats.engine;
+    lines.push(
+      `  Engine          ${e.version ?? "unknown"} · store format ${e.store_schema}` +
+        (e.min_write_schema !== undefined ? ` · changes need format ${e.min_write_schema}+` : ""),
+    );
+  }
   if (stats.briefing) {
     const b = stats.briefing;
     lines.push(

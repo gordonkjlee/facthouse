@@ -352,7 +352,7 @@ facthouse stats
 facthouse stats --json
 ```
 
-Facts are immutable — superseded facts, and facts the user said were never right, are kept — so the current count and the total legitimately differ once anything has been superseded or rejected. `--json` includes the answering binary's package version. Intelligence spend is calls, tokens, and elapsed time for extract / classify / entities / reconcile / supersede / summarise, with provider and model per stage. Embeddings are not that number.
+Facts are immutable — superseded facts, and facts the user said were never right, are kept — so the current count and the total legitimately differ once anything has been superseded or rejected. The Engine line shows this command line's version and the store's format number; `--json` includes the answering binary's package version. Intelligence spend is calls, tokens, and elapsed time for extract / classify / entities / reconcile / supersede / summarise, with provider and model per stage. Embeddings are not that number.
 
 #### `facthouse inspect`
 
@@ -367,6 +367,20 @@ facthouse inspect --entity Helios --limit 20 --output ~/inspect.html
 ```
 
 `--layer health|d|i|k|entities|graph|all` prints terminal tables (newest-first, capped). `--graph` (the default when no `--layer` / `--json`) writes `inspect.html`. `--limit` is 10 for tables and 50 for the canvas. `--all` draws every node — a hairball, explicit. Search and type filter in the page can still reach a node that was outside the cap.
+
+#### `facthouse doctor`
+
+Lists every tool on this machine that launches Facthouse, the version each one pins and the store each one uses, and says what is out of step. It reads only: it never upgrades or changes a store, writes no file, and makes no model calls. It exits 1 when it finds a problem.
+
+```bash
+facthouse doctor
+facthouse doctor --json
+facthouse doctor --online    # also asks npm for the latest version
+```
+
+It checks Claude Code (all-projects, local and approved project entries, and plugins turned on in the profile), Cursor (global and this folder), Claude Desktop, VS Code, Copilot and Windsurf, and names the clients it does not check. Entries it cannot tell are running (a project server not yet approved, a plugin whose on/off state it cannot read) are listed separately and not counted. Problems include two versions on one store (move every pin on that store together), a pin older than the store it uses, and an old package name. It also warns when a project or local entry silently replaces your all-projects one, when a server is unpinned or asks for a range instead of an exact version, and when two stores copy the same conversations. A server with no store of its own uses `FACTHOUSE_DATA` from the environment it starts in; doctor assumes yours. From the client config files it prints only the Facthouse entries; other servers and their settings are never shown.
+
+`facthouse --version` prints the command line's own version.
 
 ## Advanced
 
@@ -502,7 +516,7 @@ PreCompact `notify compaction` asks the running server to consolidate: copy the 
 
 Frequent incremental copying interleaves conversations on the global sequence: a long chat kept open is sliced between other chats. Extract progress is per conversation, so a timeout in one chat does not discard another. Shrinking `extraction.batch_size` means more extract calls (more chances of a timeout), not a store-wide hold-all. `facthouse stats` reports unextracted lines against that extract watermark. A chunk that fails in two runs in a row, while other calls in those runs succeed, is skipped so its conversation carries on; its lines are kept, `stats` and `consolidate` report it, and `facthouse consolidate --retry-quarantine` reads it again.
 
-If the MCP server does not start, or lists no tools, check the package version the client actually spawned. A global `facthouse` on PATH can be years behind the pin in this README. Diagnose with `facthouse stats --data <dir>` (the CLI prints whether the scheduler is listening) and by inspecting `serverInfo.version` from `initialize` plus `tools/list` over stdio. `0.2.x` answers `initialize` then throws on `tools/list`.
+If the MCP server does not start, or lists no tools, check the package version the client actually spawned. A global `facthouse` on PATH can be years behind the pin in this README. `facthouse doctor` lists the version every tool pins. Diagnose with `facthouse stats --data <dir>` (the CLI prints whether the scheduler is listening) and by inspecting `serverInfo.version` from `initialize` plus `tools/list` over stdio. `0.2.x` answers `initialize` then throws on `tools/list`.
 
 ### Embeddings, model, timeout, bitemporal
 

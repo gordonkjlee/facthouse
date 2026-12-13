@@ -82,6 +82,7 @@ describe.skipIf(!runnable)("cli entry — dispatch and usage", () => {
     "search",
     "stats",
     "inspect",
+    "doctor",
     "prune",
   ];
 
@@ -114,6 +115,56 @@ describe.skipIf(!runnable)("cli entry — dispatch and usage", () => {
     // Node may print an ExperimentalWarning first; the usage block follows.
     expect(r.stderr).toMatch(/^Usage: facthouse/m);
     expect(r.stdout).toBe("");
+  });
+});
+
+describe.skipIf(!runnable)("cli entry — version and doctor", () => {
+  it.each(["--version", "-v"])("%s prints the package version and exits 0", (flag) => {
+    const r = run([flag]);
+    expect(r.status).toBe(0);
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf-8"));
+    expect(r.stdout.trim()).toBe(pkg.version);
+  });
+
+  /**
+   * Doctor reads the user's own client config files, so the subprocess gets a
+   * synthetic home: every home-derived variable points into the temp root.
+   */
+  function fakeHomeEnv(home: string): Record<string, string> {
+    return {
+      HOME: home,
+      USERPROFILE: home,
+      APPDATA: path.join(home, "AppData", "Roaming"),
+      XDG_CONFIG_HOME: path.join(home, ".config"),
+      CLAUDE_CONFIG_DIR: "",
+      COPILOT_HOME: "",
+    };
+  }
+
+  it("reports mixed pins on one store and exits 1", () => {
+    const home = path.join(root, "home");
+    const store = path.join(home, ".facthouse");
+    mkdirSync(store, { recursive: true });
+    const init = run(["init", "--yes", "--data", store]);
+    expect(init.status).toBe(0);
+    mkdirSync(path.join(home, ".cursor"), { recursive: true });
+    const entry = (v: string) => ({ mcpServers: { facthouse: { command: "npx", args: ["-y", `@facthouse/mcp@${v}`] } } });
+    writeFileSync(path.join(home, ".claude.json"), JSON.stringify(entry("0.49.2")));
+    writeFileSync(path.join(home, ".cursor", "mcp.json"), JSON.stringify(entry("0.49.0")));
+    const r = run(["doctor", "--json", "--data", store], fakeHomeEnv(home), home);
+    expect(r.status).toBe(1);
+    const report = JSON.parse(r.stdout);
+    expect(report.registrations).toHaveLength(2);
+    expect(report.findings.some((f: { severity: string; text: string }) => f.severity === "problem" && /different versions/.test(f.text))).toBe(true);
+  });
+
+  it("exits 0 with nothing found in an empty home", () => {
+    const home = path.join(root, "empty-home");
+    mkdirSync(home, { recursive: true });
+    const r = run(["doctor", "--data", path.join(home, "no-store")], fakeHomeEnv(home), home);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("Facthouse doctor");
+    expect(r.stdout).toContain("No tool checked here launches Facthouse.");
   });
 });
 
@@ -541,7 +592,8 @@ describe.skipIf(!runnable)("cli entry — subprocess recursion guard", () => {
 describe.skipIf(!runnable)("cli entry — search and stats", () => {
   /** Seed synthetic facts into an initialised data dir. */
   async function seed(dir: string) {
-    run(["init", dir]);
+    const init = run(["init", dir]);
+    expect(init.status).toBe(0);
     const { openDatabase, closeDatabase } = await import(
       "../../src/db/connection.js"
     );
@@ -614,10 +666,16 @@ describe.skipIf(!runnable)("cli entry — search and stats", () => {
     mkdirSync(nested, { recursive: true });
     mkdirSync(fakeHome, { recursive: true });
     await seed(store);
+    // The walk-up below must stop at this store; without its config.json it
+    // would carry on towards a real home.
+    expect(existsSync(path.join(store, "config.json"))).toBe(true);
 
+    // The suite guard's FACTHOUSE_DATA is cleared so the walk-up is what
+    // resolves: it stops at the seeded store, two folders up, long before any
+    // real home.
     const r = run(
       ["inspect", "--graph"],
-      { HOME: fakeHome, USERPROFILE: fakeHome },
+      { HOME: fakeHome, USERPROFILE: fakeHome, FACTHOUSE_DATA: "" },
       nested,
     );
     expect(r.status).toBe(0);

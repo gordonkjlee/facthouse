@@ -5,8 +5,9 @@
  * Structured knowledge with server-side intelligence. Any AI tool can query it via MCP.
  */
 
+import { packageVersion } from "./package-version.js";
 import { parseArgs } from "node:util";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import {
   DEFAULT_MCP_SERVER_NAME,
   envValue,
@@ -64,7 +65,6 @@ try {
   process.exit(1);
 }
 
-const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8"));
 
 // ---------------------------------------------------------------------------
 // Lifecycle
@@ -123,7 +123,7 @@ async function main() {
   const server = new McpServer(
     {
       name: DEFAULT_MCP_SERVER_NAME,
-      version: pkg.version,
+      version: packageVersion() ?? "0.0.0",
     },
     {
       capabilities: { resources: { subscribe: true, listChanged: true } },

@@ -7,6 +7,7 @@
  * consolidate; moments) is defined once in src/intelligence/steps.ts.
  */
 
+import { doctorExitCode, formatDoctor, machineDoctorContext, runDoctor } from "./doctor.js";
 import { resolveBriefingTokens } from "../tools/briefing.js";
 import { parseArgs } from "node:util";
 import { createInterface } from "node:readline/promises";
@@ -64,7 +65,7 @@ import {
   formatConsolidate,
   getStats,
 } from "./query.js";
-import { packageVersion } from "./package-version.js";
+import { packageVersion } from "../package-version.js";
 import { runInspect } from "./inspect.js";
 import { prunableEvents, pruneEvents, vacuum } from "../db/prune.js";
 import { applySqliteDiskBudget, getBoundDiskBudget } from "../db/disk-budget.js";
@@ -185,6 +186,11 @@ async function main() {
     process.exit(0);
   }
 
+  if (subcommand === "--version" || subcommand === "-v" || subcommand === "version") {
+    console.log(packageVersion() ?? "unknown");
+    process.exit(0);
+  }
+
   if (subcommand === "init") {
     await runInit();
   } else if (subcommand === "settings") {
@@ -203,6 +209,8 @@ async function main() {
     await runStatsCmd();
   } else if (subcommand === "inspect") {
     await runInspectCmd();
+  } else if (subcommand === "doctor") {
+    await runDoctorCmd();
   } else if (subcommand === "prune") {
     await runPruneCmd();
   } else {
@@ -237,10 +245,13 @@ function usageText(): string {
     `  search <q>      Search integrated knowledge (--domain, --limit, --json)`,
     `  stats           Counts, extract backlog, spend, whether a server is up`,
     `  inspect         Sample D / I / K and write a local HTML graph`,
+    `  doctor          Tools that launch Facthouse, their versions and stores,`,
+    `                  and what is out of step (read-only; --json, --online)`,
     ``,
     `Housekeeping`,
     `  prune           Reclaim raw lines nothing can reach (dry run by default)`,
     ``,
+    `--version prints this command line's version.`,
     `--data defaults to ${CLI_STORE_DEFAULT_HELP}.`,
   ].join("\n");
 }
@@ -841,6 +852,30 @@ async function runStatsCmd() {
   const payload = { ...stats, package_version: packageVersion() };
 
   console.log(values.json ? JSON.stringify(payload, null, 2) : formatStats(stats, dataDir));
+}
+
+/**
+ * `doctor`: read-only. It opens stores with query_only and never migrates,
+ * so it must not go through withDb (which applies the schema).
+ */
+async function runDoctorCmd() {
+  const { values } = parseArgs({
+    args: process.argv.slice(3),
+    options: {
+      data: { type: "string", default: cliStoreDir() },
+      json: { type: "boolean", default: false },
+      online: { type: "boolean", default: false },
+    },
+    strict: true,
+  });
+  const ctx = machineDoctorContext({
+    cliStore: resolveUserPath(values.data as string),
+    cliVersion: packageVersion(),
+  });
+  const report = await runDoctor(ctx, { online: Boolean(values.online) });
+  console.log(values.json ? JSON.stringify(report, null, 2) : formatDoctor(report));
+  // exitCode, not exit(): let stdout drain (a large --json report piped to a file).
+  process.exitCode = doctorExitCode(report);
 }
 
 async function runInspectCmd() {

@@ -6,6 +6,8 @@
  */
 
 import { countCopySkips } from "./copy-skips.js";
+import { getSchemaVersion } from "./schema.js";
+import { packageVersion } from "../package-version.js";
 import { composeBriefing, DEFAULT_BRIEFING_TOKENS, estimateTokens } from "../tools/briefing.js";
 import { checkCounts } from "./fact-checks.js";
 import { openConflictCount } from "./open-conflicts.js";
@@ -111,6 +113,13 @@ export interface KnowledgeStats {
    * optional disk budget. Omitted fields mean unknown or unset.
    */
   store?: { bytes?: number; budget_bytes?: number };
+  /**
+   * The answering engine's version and the store's format number
+   * (`PRAGMA user_version`; Postgres: the newest applied migration).
+   * `min_write_schema` is present only when the store records the oldest
+   * format allowed to change it.
+   */
+  engine?: { version: string | null; store_schema: number; min_write_schema?: number };
   /**
    * How far D→I has read. `watermark` is the global through (MIN of
    * unexamined sequences). `unextracted_events` is the count of events not
@@ -263,6 +272,7 @@ export async function getStats(
     events: { ...eventVolume, reclaimable },
     ...(await copyField(db)),
     store,
+    engine: await engineField(db),
     extract: {
       watermark: await extractWatermark(db),
       unextracted_events: await unexaminedEventCount(db),
@@ -276,6 +286,24 @@ export async function getStats(
     ...(await tokenBudgetStats(db)),
     briefing: await briefingStats(db, briefingTokens),
   };
+}
+
+/** Engine version and store format. Reads only. */
+async function engineField(db: Db): Promise<NonNullable<KnowledgeStats["engine"]>> {
+  const engine: NonNullable<KnowledgeStats["engine"]> = {
+    version: packageVersion(),
+    store_schema: await getSchemaVersion(db),
+  };
+  try {
+    const row = (await db
+      .prepare(`SELECT value FROM store_meta WHERE key = 'min_write_schema'`)
+      .get()) as { value?: unknown } | undefined;
+    const n = Number(row?.value);
+    if (row && Number.isFinite(n)) engine.min_write_schema = n;
+  } catch {
+    // No store_meta table: the store records no write floor.
+  }
+  return engine;
 }
 
 /** The session-start briefing's size against its budget. */
