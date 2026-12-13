@@ -144,7 +144,8 @@ export type ExtractDegradedKind =
   | "context-too-small"
   | "unreachable"
   | "model-shape"
-  | "no-usage";
+  | "no-usage"
+  | "answer-limit";
 
 /** Learned during one run; see ExtractExtras.session. */
 export interface ExtractSession {
@@ -154,6 +155,8 @@ export interface ExtractSession {
   windowProbe: Promise<void> | null;
   /** Probes made this run (a probe that found nothing may be tried again). */
   windowProbes?: number;
+  /** The host refused frequency_penalty this run; never sent again. */
+  penaltyRejected?: boolean;
 }
 
 export function newExtractSession(): ExtractSession {
