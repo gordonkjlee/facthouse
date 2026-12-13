@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.54.0](https://github.com/gordonkjlee/facthouse/compare/v0.53.0...v0.54.0) (2026-12-13)
+
+
+### Features
+
+* **intelligence:** fit each HTTP extract call to the host's context window ([#413](https://github.com/gordonkjlee/facthouse/issues/413)) ([56c6868](https://github.com/gordonkjlee/facthouse/commit/56c6868cd8313509350834783b58361dcd741237))
+
 ## [0.53.0](https://github.com/gordonkjlee/facthouse/compare/v0.52.1...v0.53.0) (2026-12-13)
 
 
