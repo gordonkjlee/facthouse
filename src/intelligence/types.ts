@@ -150,8 +150,10 @@ export type ExtractDegradedKind =
 export interface ExtractSession {
   /** Tokens the host serves for this model; null while unknown. */
   window: number | null;
-  /** Single-flight probe for the window (one per run). */
+  /** The probe in flight, shared by concurrent calls. */
   windowProbe: Promise<void> | null;
+  /** Probes made this run (a probe that found nothing may be tried again). */
+  windowProbes?: number;
 }
 
 export function newExtractSession(): ExtractSession {

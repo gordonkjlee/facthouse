@@ -4,6 +4,7 @@
  * get_session_context (retrieves facts captured in the current session).
  */
 
+import type { ExtractDegradedKind } from "../intelligence/types.js";
 import {
   CHECK_ANSWERS,
   CONDITION_MAX_CHARS,
@@ -581,10 +582,19 @@ export function createFactManager(
             `that failed in two consecutive runs while the model was otherwise ` +
             `answering is skipped so its conversation carries on, and its lines ` +
             `are kept. newly_quarantined is skipped this run; retried and cleared ` +
-            `count a retry the user ran; chunks and lines are what is still held. ` +
+            `count chunks re-read this run (a retry the user ran, or the one ` +
+            `automatic re-read a local model gives each held chunk); chunks and ` +
+            `lines are what is still held. ` +
             `When chunks is above 0, tell the user those lines are not in memory ` +
             `yet and that re-reading them is their choice on the command line; ` +
-            `do not call consolidate again for them.`,
+            `do not call consolidate again for them.\n\n` +
+            `extract_stop is present when the model that extracts stopped for the ` +
+            `rest of this run (host down, its context window too small, it could ` +
+            `not follow the extract format, or it does not report token usage). ` +
+            `Tell the user its detail. switched_to "cli" means the rest was read ` +
+            `by the CLI fallback, which is billed; null means the remaining lines ` +
+            `wait, so do not call consolidate again until the user has fixed the ` +
+            `cause.`,
           {
             all: z
               .boolean()
@@ -681,7 +691,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     unmetered?: boolean;
   } | null;
   extract_stop: {
-    kind: string;
+    kind: ExtractDegradedKind;
     detail: string;
     switched_to: "cli" | null;
     fallback_blocked?: string;

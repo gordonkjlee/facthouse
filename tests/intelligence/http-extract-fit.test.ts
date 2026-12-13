@@ -279,6 +279,13 @@ describe("classifyHttpFailure and windowFromBody", () => {
     expect(windowFromBody(bodies[0]!)).toBeNull();
   });
 
+  it("treats an unlisted host's refusal about context and tokens as overflow, never a chunk failure", () => {
+    expect(classifyHttpFailure(400, '{"error":"prompt exceeds the model context of 8192 tokens"}')).toBe(
+      "overflow",
+    );
+    expect(classifyHttpFailure(413, "Request too long for context length")).toBe("overflow");
+  });
+
   it("names a wrong or missing model as unreachable, and an output cap as max-tokens", () => {
     expect(classifyHttpFailure(404, '{"error":"model \'x\' not found"}')).toBe("unreachable");
     expect(classifyHttpFailure(400, '{"error":"\\"nomic-embed-text\\" does not support chat"}')).toBe(
@@ -485,6 +492,39 @@ describe("HTTP extract outcomes", () => {
     expect(out.degradedDetail).not.toMatch(/Nothing usable/);
   });
 
+  it("probes the window again after a probe that found nothing, so the half-window check comes back", async () => {
+    let psCalls = 0;
+    const host = fakeOllama({ window: 8192 });
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (url.endsWith("/api/ps")) {
+        psCalls += 1;
+        if (psCalls === 1) return json(500, {});
+      }
+      return host.fetch(url, init);
+    };
+    const session = newExtractSession();
+    const p = provider(fetchImpl);
+    await p.extractFactsFromEvents([event("Alex prefers tea.")], [], null, [], { session });
+    expect(session.window).toBeNull();
+    await p.extractFactsFromEvents([event("Robin prefers coffee.")], [], null, [], { session });
+    expect(session.window).toBe(8192);
+    expect(psCalls).toBe(2);
+  });
+
+  it("never prints credentials from the host URL", async () => {
+    const p = createHttpProvider({
+      baseUrl: "http://alex:s3cret@gpu.example/v1",
+      model: MODEL,
+      sleep: noSleep,
+      fetch: async () => {
+        throw new Error("fetch failed (ECONNREFUSED)");
+      },
+    });
+    const out = await p.extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(out.degradedDetail).toMatch(/gpu\.example/);
+    expect(out.degradedDetail).not.toMatch(/s3cret|alex:/);
+  });
+
   it("re-probes once after a refused connection and carries on when the host is back", async () => {
     let posts = 0;
     const host = fakeOllama({ window: 8192 });
@@ -547,6 +587,10 @@ describe("consolidate with HTTP extract", () => {
       expect(result.extractionDegraded).toBe(true);
       expect(result.extractStop?.kind).toBe("context-too-small");
       expect(result.extractStop?.switchedTo).toBeNull();
+      const payload = mcpConsolidatePayload(result);
+      expect(payload.extract_stop?.kind).toBe("context-too-small");
+      expect(payload.extract_stop?.switched_to).toBeNull();
+      expect(payload.extract_stop?.detail).toMatch(/at least 8192/);
     }
     expect(cliCalls).toBe(0);
     expect(await quarantineRows()).toBe(0);

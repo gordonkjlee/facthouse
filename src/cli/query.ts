@@ -228,8 +228,8 @@ export function formatConsolidate(
   }
   if (r.extractStop) {
     lines.push(
-      `  Extraction         stopped (${r.extractStop.kind})` +
-        (r.extractStop.switchedTo ? ` — the rest went to the ${r.extractStop.switchedTo.toUpperCase()}` : "") +
+      `  Extraction         stopped: ${EXTRACT_STOP_WORDS[r.extractStop.kind] ?? "the model stopped"}` +
+        (r.extractStop.switchedTo ? `; the rest went to the ${r.extractStop.switchedTo.toUpperCase()}` : "") +
         " — see the message above",
     );
   } else if (r.extractionDegraded) {
@@ -498,6 +498,15 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   lines.push("");
   return lines.join("\n");
 }
+
+/** Why extract stopped, in words, for the consolidate summary row. */
+const EXTRACT_STOP_WORDS: Record<string, string> = {
+  unreachable: "the model's host did not answer",
+  "context-too-small": "the model's context window is too small",
+  "model-shape": "the model did not follow the extract format",
+  "no-usage": "the host does not report token usage",
+  timeout: "the model did not answer in time",
+};
 
 function formatSpendLine(
   s: Pick<IntelligenceSpendRollup, "calls" | "input_tokens" | "output_tokens" | "elapsed_ms">,

@@ -30,6 +30,7 @@ import {
   httpBaseUrlOf,
   httpIsOptedIn,
   httpModelOf,
+  printableUrl,
   resolveHttpChatTarget,
   type HttpFetcher,
 } from "./http.js";
@@ -356,7 +357,7 @@ export function createStageRouter(
             degraded: true,
             degradedKind: "unreachable",
             providerStop: true,
-            degradedDetail: `No chat model to use at ${baseUrl}. Set intelligence.http.model.`,
+            degradedDetail: `No chat model to use at ${printableUrl(baseUrl)}. Set intelligence.http.model.`,
           };
         }
         return httpFor(model).extractFactsFromEvents(...args);

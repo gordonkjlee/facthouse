@@ -151,7 +151,7 @@ export function wellKnownHttpUrlHint(): string {
 
 export function httpExtractFailHint(baseUrl: string): string {
   return (
-    `Nothing usable at ${baseUrl}. OpenAI-compat chat is POST /v1/chat/completions; ` +
+    `Nothing usable at ${printableUrl(baseUrl)}. OpenAI-compat chat is POST /v1/chat/completions; ` +
     `typical roots: ${wellKnownHttpUrlHint()}. A running host lists names at GET {base}/models ` +
     `(chat models, not nomic-embed-text). Set intelligence.http.base_url and ` +
     `intelligence.http.model in this store's config.json.`
@@ -272,6 +272,9 @@ export interface HttpProviderOpts {
   /** Pause before a retry. Injected by tests; real time otherwise. */
   sleep?: (ms: number) => Promise<void>;
 }
+
+/** Window probes per run before the run carries on without one. */
+export const WINDOW_PROBE_TRIES = 3;
 
 /** Pause before retrying a host that timed out, reset, or refused (ms). */
 export const HTTP_RETRY_PAUSE_MS = 2000;
@@ -461,6 +464,11 @@ export type HttpFailureClass =
 export function classifyHttpFailure(status: number, body: string): HttpFailureClass {
   const text = body.toLowerCase();
   if (OVERFLOW_PHRASES.some((p) => text.includes(p))) return "overflow";
+  // A host whose wording is not listed above: a refusal about the context and
+  // its tokens is still a size failure, never a reason to park the chunk.
+  if ((status === 400 || status === 413) && /context/.test(text) && /token|length/.test(text)) {
+    return "overflow";
+  }
   if (
     status === 404 ||
     (status >= 400 && status < 500 && /not found|does not support chat/.test(text))
@@ -525,6 +533,11 @@ export function checkPromptWhole(opts: {
     if (p >= half && p <= half + 64 && opts.chars > half) return "half-window";
   }
   return "whole";
+}
+
+/** A base URL fit to print: any user:password in it is removed. */
+export function printableUrl(baseUrl: string): string {
+  return baseUrl.replace(/^(\w+:\/\/)[^/@]*@/, "$1");
 }
 
 /** The host root for non-OpenAI routes: one trailing /v1 removed, any proxy prefix kept. */
@@ -604,13 +617,24 @@ export function createHttpProvider(
   const sleep = userOpts.sleep ?? realSleep;
   const usageAcc = new UsageAccumulator({ provider: "http", model });
 
-  /** Learn the window once per run, after a call has loaded the model. */
+  /**
+   * Learn the window after a call has loaded the model. A probe that finds
+   * nothing (a slow host, a proxy) is tried again on later calls, up to
+   * WINDOW_PROBE_TRIES per run: without the window the half-window check that
+   * catches dense cuts cannot run.
+   */
   function ensureWindow(session: ExtractSession): Promise<void> {
     if (session.window != null) return Promise.resolve();
-    session.windowProbe ??= (async () => {
+    if (session.windowProbe) return session.windowProbe;
+    if ((session.windowProbes ?? 0) >= WINDOW_PROBE_TRIES) return Promise.resolve();
+    session.windowProbes = (session.windowProbes ?? 0) + 1;
+    const probe = (async () => {
       const w = await probeOllamaWindow(baseUrl, model, fetchImpl);
       if (w != null && session.window == null) session.window = w;
     })();
+    session.windowProbe = probe.finally(() => {
+      session.windowProbe = null;
+    });
     return session.windowProbe;
   }
 
@@ -762,7 +786,7 @@ export function createHttpProvider(
         return fail("timeout", {
           providerStop: true,
           degradedDetail:
-            `${model} at ${baseUrl} did not answer within ${Math.round(timeoutMs / 1000)}s, twice. ` +
+            `${model} at ${printableUrl(baseUrl)} did not answer within ${Math.round(timeoutMs / 1000)}s, twice. ` +
             "A slow host can be given longer with intelligence.http.timeout_ms.",
         });
       }
@@ -797,7 +821,7 @@ export function createHttpProvider(
           log(`${out.status} ${bodySnippet(out.body)}`);
           return fail("unreachable", {
             providerStop: true,
-            degradedDetail: `${baseUrl} refused ${model}: ${bodySnippet(out.body, 160)}. Check intelligence.http.model.`,
+            degradedDetail: `${printableUrl(baseUrl)} refused ${model}: ${bodySnippet(out.body, 160)}. Check intelligence.http.model.`,
           });
         }
         if (cls === "transient" && !retriedTransient) {
@@ -833,7 +857,7 @@ export function createHttpProvider(
         return fail("no-usage", {
           providerStop: true,
           degradedDetail:
-            `${baseUrl} does not report token usage, so Facthouse cannot tell whether ${model} ` +
+            `${printableUrl(baseUrl)} does not report token usage, so Facthouse cannot tell whether ${model} ` +
             "read the whole prompt. Use a host that reports usage (Ollama, llama.cpp, vLLM, LM Studio).",
         });
       }

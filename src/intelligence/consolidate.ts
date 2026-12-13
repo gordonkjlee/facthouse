@@ -39,6 +39,7 @@ import {
   type ClassifiedFact,
   type ExtractedEntity,
   type ExtractedFact,
+  type ExtractDegradedKind,
   type ExtractionOutcome,
   type SupersessionBatchItem,
   type SupersessionCandidate,
@@ -2428,7 +2429,7 @@ type ExtractResult = {
 
 /** A provider that stopped mid-run, and what happened next. */
 export interface ExtractProviderStop {
-  kind: string;
+  kind: ExtractDegradedKind;
   /** One sentence for the person; never content. */
   detail: string;
   /** The rest of the run went to the CLI. */
