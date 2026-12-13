@@ -16,7 +16,7 @@ Needs Node 22.16 or 24+. Your AI client starts the server itself — init prints
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.54.0
+npm install -g @facthouse/mcp@0.55.0
 facthouse init
 ```
 <!-- x-release-please-end -->
@@ -217,17 +217,17 @@ These CLI commands work in bash, zsh, and PowerShell. Quote @facthouse/mcp in Po
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.54.0
+npm install -g @facthouse/mcp@0.55.0
 facthouse init --yes
 ```
 
 If npm install -g fails because a command named mcp already exists, remove that leftover command and retry.
 
 ```bash
-npx -y -p "@facthouse/mcp@0.54.0" -- facthouse init --yes
-npx -y -p "@facthouse/mcp@0.54.0" -- facthouse settings --json
-npx -y -p "@facthouse/mcp@0.54.0" -- facthouse stats
-npx -y -p "@facthouse/mcp@0.54.0" -- facthouse inspect
+npx -y -p "@facthouse/mcp@0.55.0" -- facthouse init --yes
+npx -y -p "@facthouse/mcp@0.55.0" -- facthouse settings --json
+npx -y -p "@facthouse/mcp@0.55.0" -- facthouse stats
+npx -y -p "@facthouse/mcp@0.55.0" -- facthouse inspect
 ```
 <!-- x-release-please-end -->
 
@@ -281,7 +281,7 @@ facthouse import --from ~/.claude-old --data ~/.facthouse
 facthouse import --from ~/.claude-old --since 30d --data ~/.facthouse
 ```
 
-The client is detected from the directory (`--kind claude-code|cursor|grok` when it holds more than one). Point `--from` at the client's own directory (the one holding `projects/` or `sessions/`); a Facthouse store given to `--from` is merged instead (see [Merging another store](#merging-another-store)). `--since 30d` keeps conversations whose file changed in the last 30 days (whole conversations, by file time, not by the time each line was said); a backup tool that resets file times makes every conversation look recent, so more is copied, not less. On a terminal with no `--since`, import asks. Import only your own conversations: the person typing in them is treated as you. Then run `facthouse consolidate --all` with the same `--data` to turn the lines into knowledge; until you do, Facthouse reads the imported lines up to 50 per run (on start, threshold and compaction), after lines already waiting and ahead of conversations copied later. Automated runs (`claude -p`, Agent SDK) are skipped as they are for a source, and counted.
+The client is detected from the directory (`--kind claude-code|cursor|grok` when it holds more than one). Point `--from` at the client's own directory (the one holding `projects/` or `sessions/`), not at a Facthouse store. `--since 30d` keeps conversations whose file changed in the last 30 days (whole conversations, by file time, not by the time each line was said); a backup tool that resets file times makes every conversation look recent, so more is copied, not less. On a terminal with no `--since`, import asks. Import only your own conversations: the person typing in them is treated as you. Then run `facthouse consolidate --all` with the same `--data` to turn the lines into knowledge; until you do, Facthouse reads the imported lines up to 50 per run (on start, threshold and compaction), after lines already waiting and ahead of conversations copied later. Automated runs (`claude -p`, Agent SDK) are skipped as they are for a source, and counted.
 
 #### `facthouse record`
 
@@ -410,12 +410,12 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
   "mcpServers": {
     "facthouse-personal": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.54.0"],
+      "args": ["-y", "@facthouse/mcp@0.55.0"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-personal" }
     },
     "facthouse-work": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.54.0"],
+      "args": ["-y", "@facthouse/mcp@0.55.0"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work" }
     }
   }
@@ -424,27 +424,6 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
 <!-- x-release-please-end -->
 
 Point each store's `sources.cwd` (or hook `--data`) at that store only. Two directories do not isolate anything if both copy the same home. The reverse is deliberate too: one store can copy from several client directories (`facthouse settings`, add another), and their conversations are then combined in that store.
-
-### Merging another store
-
-`facthouse import --from <store>` merges another Facthouse store into this one, so two stores become one without losing anything and without model calls:
-
-```bash
-facthouse import --from ~/old-store --data ~/.facthouse --dry-run
-facthouse import --from ~/old-store --data ~/.facthouse --domain-map facthouse-domain-map.txt
-```
-
-- **What travels:** every fact with its history (what replaced what, and when it was said), your checks and the decisions behind them, the people and things facts mention (matched to the ones already here, including you), every copied line, each conversation's running summary, how far extract had read, the spend history, and vectors from the same embedding model as this store.
-- **The other store's `memory.db` is never changed.** The merge reads an upgraded copy of it, so a tool still pinned to an older Facthouse can keep using it until you switch over. Reading it may leave an empty `-wal` or `-shm` file beside a closed store; that is harmless.
-- **Nothing is learnt twice.** Lines the other store already turned into knowledge are not extracted again, and its candidate facts are not integrated again. Lines it never extracted arrive as they were: run `facthouse consolidate --all` to process them (that spends model calls).
-- **Identical facts are kept once.** A fact worded the same as one already here, in the same domain, is folded into it. Where one store still holds a statement the other had replaced, the later replacement wins when the dates settle it. The rest (up to 25) become open questions for you to settle; above 25 they are listed and nothing is flagged.
-- **Run `--dry-run` first.** It works on a copy of this store, changes nothing, prints what the merge would do, and writes a suggested domain map (`facthouse-domain-map.txt` in the current folder) that folds domain names differing only in punctuation, such as garden-plans and garden_plans. Edit it and pass it with `--domain-map`.
-- **It refuses rather than guesses:** while an app is using this store (close it first), when both stores hold different lines of the same conversation, when there is not enough disk space or the result would pass `retention.disk_budget`, and for Postgres stores.
-- **It takes a backup first** (in this store's `backups` folder). A merge stopped part-way is finished by running the same command again.
-- **Close the apps that use either store first.** The other store is read through a copy made in your temporary folder (which needs room for it); a merge killed part-way can leave that copy behind (a `facthouse-merge-…` folder there), and it holds everything the other store knew, so delete it.
-- With `temporal.mode` set to `bitemporal`, a merged-in fact counts as believed from when the other store learnt it, so as-of answers for moments before the merge change.
-
-Afterwards, point the tools that used the other store at this one, add the other store's client directory as a copy source (`facthouse settings`), and keep the old store folder until you are sure nothing is missing.
 
 ### Updating
 
@@ -491,7 +470,7 @@ Example — placeholders only; do not put a real password in a committed file:
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.54.0"],
+      "args": ["-y", "@facthouse/mcp@0.55.0"],
       "env": {
         "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work",
         "FACTHOUSE_STORAGE": "postgres",
@@ -539,7 +518,7 @@ To skip the wizard (record only — no transcript copy), paste this. The server 
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.54.0"]
+      "args": ["-y", "@facthouse/mcp@0.55.0"]
     }
   }
 }
@@ -576,7 +555,7 @@ Without a global install, the command is pinned:
 
 <!-- x-release-please-start-version -->
 ```json
-"command": "npx -y -p @facthouse/mcp@0.54.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
+"command": "npx -y -p @facthouse/mcp@0.55.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
 ```
 <!-- x-release-please-end -->
 
@@ -661,7 +640,7 @@ Throwaway store, not the capture path for a real Claude Code or Cursor home. The
 <!-- x-release-please-start-version -->
 ```bash
 export FACTHOUSE_DATA=/tmp/facthouse-demo
-om() { npx -y -p "@facthouse/mcp@0.54.0" -- facthouse "$@"; }
+om() { npx -y -p "@facthouse/mcp@0.55.0" -- facthouse "$@"; }
 
 om init --yes
 
@@ -676,7 +655,7 @@ om stats
 
 ```powershell
 $env:FACTHOUSE_DATA = Join-Path $env:TEMP "facthouse-demo"
-function om { npx -y -p "@facthouse/mcp@0.54.0" -- facthouse @args }
+function om { npx -y -p "@facthouse/mcp@0.55.0" -- facthouse @args }
 om init --yes
 om record --role user --content "I prefer dark mode in every editor, and I never want telemetry enabled."
 om record --role user --content "I am allergic to shellfish, so avoid seafood restaurants when booking anything."

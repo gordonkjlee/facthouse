@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.55.0](https://github.com/gordonkjlee/facthouse/compare/v0.54.0...v0.55.0) (2026-12-13)
+
+
+### Features
+
+* **cli:** merge another store into this one with import --from &lt;store&gt; ([#415](https://github.com/gordonkjlee/facthouse/issues/415)) ([85eb826](https://github.com/gordonkjlee/facthouse/commit/85eb8260b012c41f2626b26dc238cb65c2a74991))
+
+
+### Bug Fixes
+
+* **intelligence:** read one line that does not fit without its context, and re-read parked chunks once more ([#416](https://github.com/gordonkjlee/facthouse/issues/416)) ([36a1ac9](https://github.com/gordonkjlee/facthouse/commit/36a1ac90c6b4aacc23c4213a41df09bb0e1bb8c5))
+
 ## [0.54.0](https://github.com/gordonkjlee/facthouse/compare/v0.53.0...v0.54.0) (2026-12-13)
 
 
