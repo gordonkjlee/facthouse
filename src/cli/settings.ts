@@ -47,6 +47,8 @@ export interface RunSettingsOpts {
   web?: boolean;
   io?: InitIo;
   probeHttp?: InitWizardDeps["probeHttp"];
+  /** Ollama model check for the local-model question; omit in tests that do not script it. */
+  ollama?: InitWizardDeps["ollama"];
   /** Tests: the init walk's deps for "add a directory" (project list, cwd, exists). */
   wizardDeps?: Partial<InitWizardDeps>;
   readDocument?: (dir: string) => Record<string, unknown>;
@@ -199,6 +201,7 @@ export async function runSettings(opts: RunSettingsOpts): Promise<number> {
     ...defaultInitWizardDeps,
     ...opts.wizardDeps,
     probeHttp: opts.probeHttp,
+    ollama: opts.ollama,
   };
   const overlay: InitOverlay = {};
   const current = currentSources(doc.sources, stderr);

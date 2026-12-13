@@ -15,7 +15,11 @@ import {
   CLI_DEFAULT_TIMEOUT_MS,
   CLI_HISTORIC_TIMEOUT_MS,
   HTTP_DEFAULT_BASE_URL,
+  HTTP_EXTRACT_MIN_WINDOW,
   HTTP_WELL_KNOWN_BASE_URLS,
+  RECOMMENDED_LOCAL_MODEL,
+  RECOMMENDED_LOCAL_MODEL_SIZE,
+  RECOMMENDED_LOCAL_WINDOW,
   type IntelligenceConfig,
   type IntelligenceStageName,
   type StageOnFail,
@@ -495,6 +499,33 @@ const STORE_DIR =
 
 const SETUP_LEAD = "Facthouse setup.";
 
+/**
+ * How to give a local Ollama host a bigger context, for this platform. Named
+ * to the person; Facthouse never changes the host (it reloads the model and
+ * spends their GPU memory).
+ */
+export function contextFixLine(platform: NodeJS.Platform): string {
+  const n = String(RECOMMENDED_LOCAL_WINDOW);
+  const shown = RECOMMENDED_LOCAL_WINDOW.toLocaleString("en-GB");
+  if (platform === "win32") {
+    return (
+      `Set it to ${shown}: Ollama app → Settings → Context length, or run ` +
+      `setx OLLAMA_CONTEXT_LENGTH ${n} and quit and reopen Ollama.`
+    );
+  }
+  if (platform === "darwin") {
+    return (
+      `Set it to ${shown}: Ollama app → Settings → Context length, or run ` +
+      `launchctl setenv OLLAMA_CONTEXT_LENGTH ${n} and quit and reopen Ollama.`
+    );
+  }
+  return (
+    `Set it to ${shown}:\n` +
+    `  sudo systemctl edit ollama, add Environment="OLLAMA_CONTEXT_LENGTH=${n}" under [Service],\n` +
+    `  then sudo systemctl restart ollama (or start it by hand: OLLAMA_CONTEXT_LENGTH=${n} ollama serve).`
+  );
+}
+
 export const INIT_PROMPTS = {
   storeDir: STORE_DIR,
   intro:
@@ -605,6 +636,57 @@ export const INIT_PROMPTS = {
     const fallback = shown || listed[0] || "blank if the host serves only one";
     return `Local chat model  [${fallback}]: `;
   },
+  /** Model check: the host does not answer GET /api/version like Ollama. */
+  modelCheckNoHost: "No model check: the host did not answer like Ollama (is it running?).",
+  /** Model check: capabilities absent (Ollama before 0.6.4). Names listed, never guessed. */
+  modelCheckUnknown: (version: string, names: string[]) =>
+    `Ollama ${version} does not report what these models are (0.6.4 or later does), ` +
+    `so they are not checked: ${names.join(", ")}.`,
+  /** Model check: the request about these models failed (not the same as an older Ollama). */
+  modelCheckUnread: (names: string[]) =>
+    `Could not ask the host about these models, so they are not checked: ${names.join(", ")}.`,
+  /** Backed by Facthouse's measurement on one laptop GPU (see the README's local-model section). */
+  modelCheckVision: (name: string) =>
+    `  ${name}: built for images; in Facthouse's measurement a text model read every ` +
+    "conversation in one call, where a vision model failed on some.",
+  modelCheckThinking: (name: string) =>
+    `  ${name}: a thinking model; not recommended (unmeasured with Facthouse).`,
+  modelCheckRecommend: (installed: boolean) =>
+    installed
+      ? `Recommended: ${RECOMMENDED_LOCAL_MODEL} (measured with Facthouse), installed.`
+      : `Recommended: ${RECOMMENDED_LOCAL_MODEL} (measured with Facthouse). ` +
+        `To install it: ollama pull ${RECOMMENDED_LOCAL_MODEL}  (${RECOMMENDED_LOCAL_MODEL_SIZE})`,
+  modelCheckNotInstalled: (name: string) =>
+    `${name} is not on this host yet; install it with: ollama pull ${name}`,
+  modelCheckLoad: (name: string) =>
+    `Load ${name} once to read the context it gets? It is unloaded straight after.  [y/N]: `,
+  modelCheckLoading: (name: string) => `Loading ${name} (up to 2 minutes; Ctrl+C stops)…`,
+  modelCheckLoadFailed: (name: string) =>
+    `Could not load ${name}. Check that Ollama is running and the model is installed.`,
+  /** A copy Facthouse did not load: what it has now, never a verdict on Facthouse's own calls. */
+  modelCheckLoadedElsewhere: (name: string, window: number | null) =>
+    window == null
+      ? `${name} is currently loaded (not by this check); the host did not report its context.`
+      : `${name} is currently loaded with a ${window.toLocaleString("en-GB")}-token context ` +
+        "(not by this check); Facthouse's own calls may get a different context.",
+  /** GET /api/ps failed: never read as "not loaded", so nothing is loaded or unloaded. */
+  modelCheckPsUnread: "Could not read what Ollama has loaded, so the context was not checked.",
+  modelCheckWindowUnreported: (name: string) =>
+    `${name} loaded, but the host did not report its context.`,
+  modelCheckWindowOk: (name: string, window: number) =>
+    `${name} gets a ${window.toLocaleString("en-GB")}-token context and runs fully on the GPU.`,
+  /** Window known, GPU share not reported: say only what is known. */
+  modelCheckWindowOnly: (name: string, window: number) =>
+    `${name} gets a ${window.toLocaleString("en-GB")}-token context.`,
+  modelCheckCpuOnly: (name: string) =>
+    `${name} runs on the CPU (nothing on a GPU), so extract will be slow.`,
+  modelCheckWindowSmall: (name: string, window: number, platform: NodeJS.Platform) =>
+    `${name} gets a ${window.toLocaleString("en-GB")}-token context; extract needs at least ` +
+    `${HTTP_EXTRACT_MIN_WINDOW.toLocaleString("en-GB")}. ${contextFixLine(platform)}`,
+  modelCheckSpilled: (name: string, onGpuPct: number) =>
+    `${name} does not fit on the GPU (${onGpuPct}% on the GPU, the rest on the CPU), so extract ` +
+    `will be slow. A smaller model fits better, or a smaller context (not below ` +
+    `${HTTP_EXTRACT_MIN_WINDOW.toLocaleString("en-GB")}).`,
   moreHttpOnFail: (shown: string) =>
     `If local extract cannot run?  [${shown}]\n` +
     "  cli   retry on the Claude CLI (counts against the CLI token budget)\n" +

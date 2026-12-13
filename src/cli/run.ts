@@ -96,6 +96,7 @@ import {
 import { createIntelligenceProvider, resolveProviderType } from "../intelligence/provider.js";
 import { createHeuristicProvider } from "../intelligence/heuristic.js";
 import { probeHttpModels } from "../intelligence/http.js";
+import { ollamaCheck } from "../intelligence/ollama-check.js";
 import { loadStoreVocabulary } from "../db/domains.js";
 import { createEmbeddingProvider, semanticIntentOf } from "../embedding/provider.js";
 import type { IntelligenceProvider } from "../intelligence/types.js";
@@ -464,6 +465,7 @@ async function runInit() {
       wizard = await collectInitAnswers(bindInitIo(rl), seed, {
         ...defaultInitWizardDeps,
         probeHttp: (baseUrl) => probeHttpModels(baseUrl),
+        ollama: ollamaCheck(),
       });
     }
     reportDir = wizard.dataDir;
@@ -731,6 +733,7 @@ async function runSettingsCmd() {
         web,
         stdinIsTTY: Boolean(process.stdin.isTTY),
         probeHttp: (baseUrl) => probeHttpModels(baseUrl),
+        ollama: ollamaCheck(),
       });
     } else {
       const rl = createInterface({
@@ -751,6 +754,7 @@ async function runSettingsCmd() {
           stdinIsTTY: true,
           io: bindInitIo(rl),
           probeHttp: (baseUrl) => probeHttpModels(baseUrl),
+          ollama: ollamaCheck(),
         });
       } finally {
         rl.removeListener("SIGINT", onSigint);

@@ -82,6 +82,21 @@ export const HTTP_DEFAULT_BASE_URL = HTTP_WELL_KNOWN_BASE_URLS[0].base_url;
 export const HTTP_EXTRACT_MIN_WINDOW = 8192;
 
 /**
+ * The local chat model init and settings recommend for HTTP extract: the one
+ * measured with Facthouse's live extract eval. One definition — update it
+ * (and its pull size) here when another model is measured.
+ */
+export const RECOMMENDED_LOCAL_MODEL = "qwen2.5:7b";
+/** Download size of `RECOMMENDED_LOCAL_MODEL`, as `ollama pull` reports it. */
+export const RECOMMENDED_LOCAL_MODEL_SIZE = "about 4.7 GB";
+/**
+ * The context length to name when a host serves less than
+ * `HTTP_EXTRACT_MIN_WINDOW`: twice the minimum, so long lines and their
+ * context still fit. Named to the user, never set by Facthouse.
+ */
+export const RECOMMENDED_LOCAL_WINDOW = 16384;
+
+/**
  * Answer cap (tokens) for one HTTP extract call, whatever the window. Clean
  * answers measured 95–1,874 tokens (one local host, synthetic data); a model
  * that loops on its input writes until the cap, so the cap bounds the time a
