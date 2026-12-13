@@ -49,7 +49,7 @@ describe("storeCommand", () => {
 describe("every printed store command names its store", () => {
   const messages: Record<string, string> = {
     extractInterrupted: INIT_PROMPTS.extractInterrupted(5, SPACED),
-    extractDegradedKept: INIT_PROMPTS.extractDegradedKept(9, SPACED),
+    extractPaused: INIT_PROMPTS.extractPaused({ conversations: 2, kept: 1, others: 3, atRisk: 1, parking: 0 }, "none", SPACED),
     extractDegradedHeld: INIT_PROMPTS.extractDegradedHeld(SPACED),
     integrated: INIT_PROMPTS.integrated(3, 7, SPACED),
     copyNext: INIT_PROMPTS.copyNext(SPACED),

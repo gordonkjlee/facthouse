@@ -233,7 +233,7 @@ describe("init knobs — one definition", () => {
         "historicExtract",
         "historicExtractConfirm",
         "extractDegradedHeld",
-        "extractDegradedKept",
+        "extractPaused",
         "extractInterrupted",
         "embedFailed",
         "semanticBackfill",

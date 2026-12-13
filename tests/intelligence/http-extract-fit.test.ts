@@ -520,6 +520,24 @@ describe("HTTP extract outcomes", () => {
     expect(out.degradedDetail).not.toMatch(/Nothing usable/);
   });
 
+  it("counts a half-window cut confirmed by the resend as a half-window cut", async () => {
+    // The host cuts to W/2 + 2 whatever is sent: the resend comes back at the same count.
+    const cutting = fakeOllama({
+      window: 8192,
+      reply: () => ({ content: '{"facts":[]}', promptTokens: 4098 }),
+    });
+    const session = newExtractSession();
+    await provider(cutting.fetch).extractFactsFromEvents(
+      [event("Alex wrote: " + "Alex keeps the Acme rota on paper and prefers green tea. ".repeat(100))],
+      [event("Robin moved the Acme rota to Tuesdays.", 9)],
+      null,
+      [],
+      { session },
+    );
+    expect(cutting.chats).toHaveLength(2);
+    expect(session.events?.cuts).toEqual({ prompt: 0, answer: 0, shift: 0, half: 1 });
+  });
+
   it("probes the window again after a probe that found nothing, so the half-window check comes back", async () => {
     let psCalls = 0;
     const host = fakeOllama({ window: 8192 });
@@ -927,6 +945,34 @@ describe("answer size (H2)", () => {
     expect(out.facts).toHaveLength(1);
     // Read under the penalty: kept, but its confidence stays modest.
     expect(out.facts[0]!.confidence_signal).toBeLessThanOrEqual(0.5);
+  });
+
+  it("counts a penalised re-read on the session and prints nothing per event without FACTHOUSE_DEBUG", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) => (n === 1 ? atCap(loopItems(20))(req) : undefined),
+    });
+    const session = newExtractSession();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const prior = process.env.FACTHOUSE_DEBUG;
+    delete process.env.FACTHOUSE_DEBUG;
+    try {
+      await provider(host.fetch).extractFactsFromEvents([event("Alex owns the Acme parser.")], [], null, [], { session });
+      expect(session.events?.penaltyRereads).toBe(1);
+      expect(errors.mock.calls.flat().join(" ")).not.toMatch(/repetition penalty/);
+      process.env.FACTHOUSE_DEBUG = "1";
+      const again = fakeOllama({
+        window: 8192,
+        reply: (req, n) => (n === 1 ? atCap(loopItems(20))(req) : undefined),
+      });
+      await provider(again.fetch).extractFactsFromEvents([event("Robin owns the Acme rota.")], [], null, [], { session });
+      expect(session.events?.penaltyRereads).toBe(2);
+      expect(errors.mock.calls.flat().join(" ")).toMatch(/repetition penalty/);
+    } finally {
+      if (prior === undefined) delete process.env.FACTHOUSE_DEBUG;
+      else process.env.FACTHOUSE_DEBUG = prior;
+      errors.mockRestore();
+    }
   });
 
   it("never penalises an honest long answer; one line gets the room the window has left", async () => {
