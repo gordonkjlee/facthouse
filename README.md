@@ -281,7 +281,7 @@ facthouse import --from ~/.claude-old --data ~/.facthouse
 facthouse import --from ~/.claude-old --since 30d --data ~/.facthouse
 ```
 
-The client is detected from the directory (`--kind claude-code|cursor|grok` when it holds more than one). Point `--from` at the client's own directory (the one holding `projects/` or `sessions/`), not at a Facthouse store. `--since 30d` keeps conversations whose file changed in the last 30 days (whole conversations, by file time, not by the time each line was said); a backup tool that resets file times makes every conversation look recent, so more is copied, not less. On a terminal with no `--since`, import asks. Import only your own conversations: the person typing in them is treated as you. Then run `facthouse consolidate --all` with the same `--data` to turn the lines into knowledge; until you do, Facthouse reads the imported lines up to 50 per run (on start, threshold and compaction), after lines already waiting and ahead of conversations copied later. Automated runs (`claude -p`, Agent SDK) are skipped as they are for a source, and counted.
+The client is detected from the directory (`--kind claude-code|cursor|grok` when it holds more than one). Point `--from` at the client's own directory (the one holding `projects/` or `sessions/`); a Facthouse store given to `--from` is merged instead (see [Merging another store](#merging-another-store)). `--since 30d` keeps conversations whose file changed in the last 30 days (whole conversations, by file time, not by the time each line was said); a backup tool that resets file times makes every conversation look recent, so more is copied, not less. On a terminal with no `--since`, import asks. Import only your own conversations: the person typing in them is treated as you. Then run `facthouse consolidate --all` with the same `--data` to turn the lines into knowledge; until you do, Facthouse reads the imported lines up to 50 per run (on start, threshold and compaction), after lines already waiting and ahead of conversations copied later. Automated runs (`claude -p`, Agent SDK) are skipped as they are for a source, and counted.
 
 #### `facthouse record`
 
@@ -424,6 +424,27 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
 <!-- x-release-please-end -->
 
 Point each store's `sources.cwd` (or hook `--data`) at that store only. Two directories do not isolate anything if both copy the same home. The reverse is deliberate too: one store can copy from several client directories (`facthouse settings`, add another), and their conversations are then combined in that store.
+
+### Merging another store
+
+`facthouse import --from <store>` merges another Facthouse store into this one, so two stores become one without losing anything and without model calls:
+
+```bash
+facthouse import --from ~/old-store --data ~/.facthouse --dry-run
+facthouse import --from ~/old-store --data ~/.facthouse --domain-map facthouse-domain-map.txt
+```
+
+- **What travels:** every fact with its history (what replaced what, and when it was said), your checks and the decisions behind them, the people and things facts mention (matched to the ones already here, including you), every copied line, each conversation's running summary, how far extract had read, the spend history, and vectors from the same embedding model as this store.
+- **The other store's `memory.db` is never changed.** The merge reads an upgraded copy of it, so a tool still pinned to an older Facthouse can keep using it until you switch over. Reading it may leave an empty `-wal` or `-shm` file beside a closed store; that is harmless.
+- **Nothing is learnt twice.** Lines the other store already turned into knowledge are not extracted again, and its candidate facts are not integrated again. Lines it never extracted arrive as they were: run `facthouse consolidate --all` to process them (that spends model calls).
+- **Identical facts are kept once.** A fact worded the same as one already here, in the same domain, is folded into it. Where one store still holds a statement the other had replaced, the later replacement wins when the dates settle it. The rest (up to 25) become open questions for you to settle; above 25 they are listed and nothing is flagged.
+- **Run `--dry-run` first.** It works on a copy of this store, changes nothing, prints what the merge would do, and writes a suggested domain map (`facthouse-domain-map.txt` in the current folder) that folds domain names differing only in punctuation, such as garden-plans and garden_plans. Edit it and pass it with `--domain-map`.
+- **It refuses rather than guesses:** while an app is using this store (close it first), when both stores hold different lines of the same conversation, when there is not enough disk space or the result would pass `retention.disk_budget`, and for Postgres stores.
+- **It takes a backup first** (in this store's `backups` folder). A merge stopped part-way is finished by running the same command again.
+- **Close the apps that use either store first.** The other store is read through a copy made in your temporary folder (which needs room for it); a merge killed part-way can leave that copy behind (a `facthouse-merge-…` folder there), and it holds everything the other store knew, so delete it.
+- With `temporal.mode` set to `bitemporal`, a merged-in fact counts as believed from when the other store learnt it, so as-of answers for moments before the merge change.
+
+Afterwards, point the tools that used the other store at this one, add the other store's client directory as a copy source (`facthouse settings`), and keep the old store folder until you are sure nothing is missing.
 
 ### Updating
 

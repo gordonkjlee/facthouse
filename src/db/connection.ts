@@ -162,6 +162,24 @@ function assertSupportedNode(): void {
   nodeChecked = true;
 }
 
+/**
+ * Write a consistent copy of a SQLite file without ever opening it for
+ * writing: a read-only connection runs `VACUUM INTO`. The source file (and
+ * its WAL) is left exactly as it was. Used to read another store for a merge.
+ */
+export function snapshotSqliteFile(sourcePath: string, destPath: string): void {
+  assertSupportedNode();
+  const raw = new DatabaseSync(sourcePath, { readOnly: true });
+  try {
+    raw.prepare("VACUUM INTO ?").run(destPath);
+  } finally {
+    raw.close();
+  }
+  // A read-only connection on a WAL store may leave -wal/-shm files beside it.
+  // They are never removed here: a process that opened the store meanwhile
+  // owns them, and deleting them under it corrupts the store (POSIX).
+}
+
 /** Close the database connection. Safe to call multiple times. */
 export async function closeDatabase(db: Db): Promise<void> {
   await db.close();

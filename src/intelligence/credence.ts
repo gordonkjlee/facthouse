@@ -416,15 +416,17 @@ export async function deniedWordings(db: Db, exceptId?: string): Promise<DeniedW
  * before the denial) are caught.
  */
 export async function recomputeDeniedRepeats(db: Db): Promise<void> {
+  await recomputeConfidence(db, await deniedRepeatIds(db));
+}
+
+/** Current facts worded like a denied one. One definition: the rescoring above and the store merge's chunked pass. */
+export async function deniedRepeatIds(db: Db): Promise<string[]> {
   const denied = await deniedWordings(db);
-  if (denied.size === 0) return;
+  if (denied.size === 0) return [];
   const rows = (await db
     .prepare(`SELECT id, content FROM facts WHERE status = 'active'`)
     .all()) as Array<{ id: string; content: string }>;
-  await recomputeConfidence(
-    db,
-    rows.filter((r) => denied.has(normaliseForDedup(r.content))).map((r) => r.id),
-  );
+  return rows.filter((r) => denied.has(normaliseForDedup(r.content))).map((r) => r.id);
 }
 
 /** Recompute and store the score for these facts. Idempotent. */
