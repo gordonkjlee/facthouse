@@ -589,12 +589,14 @@ export function createFactManager(
             `yet and that re-reading them is their choice on the command line; ` +
             `do not call consolidate again for them.\n\n` +
             `extract_stop is present when the model that extracts stopped for the ` +
-            `rest of this run (host down, its context window too small, it could ` +
-            `not follow the extract format, or it does not report token usage). ` +
-            `Tell the user its detail. switched_to "cli" means the rest was read ` +
-            `by the CLI fallback, which is billed; null means the remaining lines ` +
-            `wait, so do not call consolidate again until the user has fixed the ` +
-            `cause.`,
+            `rest of this run (host down or not answering in time, its context ` +
+            `window too small, it could not follow the extract format, or it does ` +
+            `not report token usage). Tell the user its detail. switched_to "cli" ` +
+            `means the rest went to the CLI fallback, which is billed and capped ` +
+            `(budget_stop says if the cap ended the run); null means the remaining ` +
+            `lines wait, and fallback_blocked, when present, says why the fallback ` +
+            `was not used. While switched_to is null, do not call consolidate ` +
+            `again until the user has fixed the cause.`,
           {
             all: z
               .boolean()
