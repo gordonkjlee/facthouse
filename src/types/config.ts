@@ -81,8 +81,22 @@ export const HTTP_DEFAULT_BASE_URL = HTTP_WELL_KNOWN_BASE_URLS[0].base_url;
  */
 export const HTTP_EXTRACT_MIN_WINDOW = 8192;
 
-/** Answer cap (tokens) when the host's window is not known yet. */
-export const HTTP_UNKNOWN_WINDOW_MAX_TOKENS = 4096;
+/**
+ * Answer cap (tokens) for one HTTP extract call, whatever the window. Clean
+ * answers measured 95–1,874 tokens (one local host, synthetic data); a model
+ * that loops on its input writes until the cap, so the cap bounds the time a
+ * loop can take (~30 s at 50 tokens/s) instead of a share of the window
+ * (6,554 tokens at 32k).
+ */
+export const HTTP_ANSWER_CAP_TOKENS = 1500;
+
+/**
+ * HTTP request deadline (ms) when `intelligence.http.timeout_ms` is unset. Its
+ * own number: the CLI's timeout is idle silence, while an HTTP host sends
+ * nothing until its first token, so this covers model load, prompt reading
+ * and an answer at the cap on a GPU host. CPU-only hosts may need more.
+ */
+export const HTTP_DEFAULT_TIMEOUT_MS = 120_000;
 
 /** Tokens kept free for the answer in a window of `window` tokens. */
 export function httpAnswerReserve(window: number): number {
@@ -123,7 +137,7 @@ export interface HttpProviderConfig {
    * model can be used for this run without pinning.
    */
   model?: string;
-  /** Request wall-clock (ms). Falls back to the number CLI_DEFAULT_TIMEOUT_MS — not CLI idle silence. */
+  /** Request wall-clock (ms). Default HTTP_DEFAULT_TIMEOUT_MS (an HTTP host is silent until its first token). */
   timeout_ms?: number;
 }
 

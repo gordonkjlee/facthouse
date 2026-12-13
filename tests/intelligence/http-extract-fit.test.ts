@@ -16,20 +16,24 @@ import type { IntelligenceConfig } from "../../src/types/config.js";
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
 const { insertEvent } = await import("../../src/db/sessions.js");
-const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { consolidate, PROVIDER_CHECK_LINE } = await import("../../src/intelligence/consolidate.js");
 const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
 const { createStageRouter, mergeUsage } = await import("../../src/intelligence/stage-router.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const {
+  answerLooped,
   checkPromptWhole,
   classifyHttpFailure,
+  completeFactItems,
+  normaliseFactItems,
   createHttpProvider,
   hostRoot,
   probeOllamaWindow,
   windowFromBody,
 } = await import("../../src/intelligence/http.js");
 const { newExtractSession } = await import("../../src/intelligence/types.js");
-const { HTTP_EXTRACT_MIN_WINDOW, httpAnswerReserve } = await import("../../src/types/config.js");
+const { HTTP_ANSWER_CAP_TOKENS, HTTP_DEFAULT_TIMEOUT_MS, HTTP_EXTRACT_MIN_WINDOW, httpAnswerReserve } =
+  await import("../../src/types/config.js");
 const { evaluateTokenBudget, parseIntelligenceTokenBudget } = await import(
   "../../src/intelligence/token-budget.js"
 );
@@ -57,6 +61,7 @@ interface ChatRequest {
   candidates: string[];
   reminders: number;
   maxTokens?: number;
+  frequencyPenalty?: number;
 }
 
 type Reply =
@@ -88,6 +93,7 @@ function parseRequest(body: string | undefined): ChatRequest {
     candidates: (input.candidate_events ?? []).map((e: { content: string }) => e.content),
     reminders: (input.reminder_events ?? []).length,
     maxTokens: parsed.max_tokens,
+    frequencyPenalty: parsed.frequency_penalty,
   };
 }
 
@@ -350,8 +356,9 @@ describe("HTTP extract outcomes", () => {
     const p = provider(host.fetch);
     await p.extractFactsFromEvents([event("Alex prefers green tea.")], [], null, [], { session });
     await p.extractFactsFromEvents([event("Robin prefers coffee.")], [], null, [], { session });
-    expect(host.chats[0]!.maxTokens).toBe(4096);
-    expect(host.chats[1]!.maxTokens).toBe(httpAnswerReserve(16384));
+    // The answer cap, whatever the window: a loop cannot outlast the deadline.
+    expect(host.chats[0]!.maxTokens).toBe(HTTP_ANSWER_CAP_TOKENS);
+    expect(host.chats[1]!.maxTokens).toBe(Math.min(httpAnswerReserve(16384), HTTP_ANSWER_CAP_TOKENS));
   });
 
   it("stops the provider when the host's window is under the minimum", async () => {
@@ -366,7 +373,7 @@ describe("HTTP extract outcomes", () => {
     expect(HTTP_EXTRACT_MIN_WINDOW).toBe(8192);
     expect(out.degradedKind).toBe("context-too-small");
     expect(out.providerStop).toBe(true);
-    expect(out.degradedDetail).toMatch(/4096-token window; extract needs at least 8192/);
+    expect(out.degradedDetail).toMatch(/4,096-token window; extract needs at least 8,192/);
     expect(out.facts).toEqual([]);
   });
 
@@ -407,18 +414,22 @@ describe("HTTP extract outcomes", () => {
       { session: newExtractSession() },
     );
     expect(cutting.chats).toHaveLength(2);
-    expect(bad.degradedKind).toBe("context-too-small");
+    // One line that does not fit at a window above the minimum: that chunk's
+    // failure, never a provider stop.
+    expect(bad.degradedKind).toBe("overflow");
+    expect(bad.providerStop).toBeUndefined();
     expect(bad.cut).toBe(true);
+    expect(bad.degradedDetail).toMatch(/One line is too long/);
   });
 
-  it("retries vLLM's completion overflow with the answer cap the window allows, before any split", async () => {
+  it("retries vLLM's completion overflow with the room its error names, before any split", async () => {
     const host = fakeOllama({
       window: 8192,
       reply: (req, n) =>
         n === 1
           ? {
               status: 400,
-              body: '{"object":"error","message":"This model\'s maximum context length is 8192 tokens. However, you requested 9000 tokens (4904 in the messages, 4096 in the completion)."}',
+              body: '{"object":"error","message":"This model\'s maximum context length is 8192 tokens. However, you requested 9200 tokens (7700 in the messages, 1500 in the completion)."}',
             }
           : undefined,
     });
@@ -430,7 +441,7 @@ describe("HTTP extract outcomes", () => {
       { session: newExtractSession() },
     );
     expect(host.chats).toHaveLength(2);
-    expect(host.chats[1]!.maxTokens).toBe(httpAnswerReserve(8192));
+    expect(host.chats[1]!.maxTokens).toBe(8192 - 7700 - 64);
     expect(out.degraded).toBe(false);
   });
 
@@ -441,7 +452,7 @@ describe("HTTP extract outcomes", () => {
         n === 1 ? { status: 400, body: '{"error":"max_tokens must be at most 2048"}' } : undefined,
     });
     const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers tea.")], []);
-    expect(host.chats[1]!.maxTokens).toBe(2048);
+    expect(host.chats[1]!.maxTokens).toBe(HTTP_ANSWER_CAP_TOKENS / 2);
     expect(out.degraded).toBe(false);
   });
 
@@ -590,7 +601,7 @@ describe("consolidate with HTTP extract", () => {
       const payload = mcpConsolidatePayload(result);
       expect(payload.extract_stop?.kind).toBe("context-too-small");
       expect(payload.extract_stop?.switched_to).toBeNull();
-      expect(payload.extract_stop?.detail).toMatch(/at least 8192/);
+      expect(payload.extract_stop?.detail).toMatch(/at least 8,192/);
     }
     expect(cliCalls).toBe(0);
     expect(await quarantineRows()).toBe(0);
@@ -783,5 +794,290 @@ describe("usage across a provider stop", () => {
     const merged = mergeUsage([part, part], () => "cli")!;
     expect(Object.keys(merged.stages)).toEqual(["extract"]);
     expect(merged.stages.extract?.input_tokens).toBe(10);
+  });
+});
+
+// ── PR 1.1: answer format and answer size ──────────────────────────────────
+
+/** An answer cut at the cap, its `facts` list unfinished. */
+function cutAnswer(items: string[]): string {
+  return `{"facts": [${items.map((c) => JSON.stringify({ content: c, domain: "preferences" })).join(", ")}, {"content": "The user`;
+}
+const loopItems = (n: number) =>
+  Array.from({ length: n }, (_, i) => (i % 2 ? "The user is aware of the BOM problem." : "Alex owns the Acme parser."));
+const distinctItems = (n: number) => Array.from({ length: n }, (_, i) => `Alex noted item ${i} about the Acme rota.`);
+
+describe("answer format (H1)", () => {
+  it("keeps facts that leave out domain, facts given as plain strings, and drops only unusable items", () => {
+    const { items, dropped } = normaliseFactItems([
+      { content: "Alex's sister Robin lives in Leeds." },
+      "Sam leads the Acme data platform team.",
+      { content: "Alex prefers tea.", domain: 7, subdomain: { x: 1 }, entities: "Alex" },
+      { subject_of: "Alex" },
+      "",
+    ]);
+    expect(items.map((i) => i.content)).toEqual([
+      "Alex's sister Robin lives in Leeds.",
+      "Sam leads the Acme data platform team.",
+      "Alex prefers tea.",
+    ]);
+    expect(items[2]!.domain).toBeUndefined();
+    expect(items[2]!.entities).toBeUndefined();
+    expect(dropped).toBe(2);
+  });
+
+  it("reads an answer whose facts have no domain (rejected as the wrong format before)", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) => ({
+        content: JSON.stringify({ facts: req.candidates.map((c) => ({ subject_of: "Alex", content: c })) }),
+      }),
+    });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("Alex's sister Robin lives in Leeds.")],
+      [],
+    );
+    expect(out.degraded).toBe(false);
+    expect(out.facts).toHaveLength(1);
+    expect(out.facts[0]!.domain_hint).toBeNull();
+  });
+
+  it("still calls an answer with no usable item the wrong format", async () => {
+    const host = fakeOllama({ window: 8192, reply: () => ({ content: '{"facts":[{"name":"Alex"}]}' }) });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("Alex prefers tea.")],
+      [],
+    );
+    expect(out.degradedKind).toBe("model-shape");
+  });
+});
+
+describe("telling a loop from an honest long answer", () => {
+  it("parses complete items from a cut answer, strings and objects", () => {
+    expect(completeFactItems(cutAnswer(["a one", "b two"]))).toHaveLength(2);
+    expect(completeFactItems('{"facts": ["x", "y", "z')).toEqual(["x", "y"]);
+    expect(completeFactItems('{"session_now": "s"}')).toEqual([]);
+  });
+
+  it("calls repeats, or fewer than two items, a loop, and keeps numbers apart", () => {
+    expect(answerLooped(loopItems(6))).toBe(true);
+    expect(answerLooped(["The user is aware of the BOM problem!", "the user is aware of the bom problem"])).toBe(true);
+    expect(answerLooped(["only one"])).toBe(true);
+    expect(answerLooped(distinctItems(30))).toBe(false);
+    expect(answerLooped(["Rate limit is 600 per minute.", "Rate limit is 900 per minute."])).toBe(false);
+  });
+});
+
+describe("answer size (H2)", () => {
+  const provider = (fetchImpl: HttpFetcher, timeoutMs?: number) =>
+    createHttpProvider({ model: MODEL, fetch: fetchImpl, sleep: noSleep, timeoutMs });
+  const atCap = (items: string[]) => (req: ChatRequest) => ({
+    content: cutAnswer(items),
+    finish: "length",
+    completionTokens: req.maxTokens,
+  });
+
+  it("gives HTTP its own 120 s deadline, not the CLI's 45 s idle timeout", () => {
+    expect(HTTP_DEFAULT_TIMEOUT_MS).toBe(120_000);
+  });
+
+  it("splits a multi-line chunk whose answer looped, without a penalty", async () => {
+    const host = fakeOllama({ window: 8192, reply: atCap(loopItems(20)) });
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      [event("Alex owns the Acme parser.", 1), event("The BOM bug again.", 2)],
+      [],
+    );
+    expect(out.degradedKind).toBe("answer-limit");
+    expect(out.sizeFailure).toBeUndefined();
+    expect(host.chats).toHaveLength(1);
+    expect(host.chats[0]!.frequencyPenalty).toBeUndefined();
+  });
+
+  it("retries one line that looped once, with the penalty, and reads the answer", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) => (n === 1 ? atCap(loopItems(20))(req) : undefined),
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex owns the Acme parser.")], []);
+    expect(host.chats).toHaveLength(2);
+    expect(host.chats[1]!.frequencyPenalty).toBe(0.6);
+    expect(out.degraded).toBe(false);
+    expect(out.facts).toHaveLength(1);
+    // Read under the penalty: kept, but its confidence stays modest.
+    expect(out.facts[0]!.confidence_signal).toBeLessThanOrEqual(0.5);
+  });
+
+  it("never penalises an honest long answer; one line gets the room the window has left", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) =>
+        n === 1
+          ? { ...atCap(distinctItems(24))(req), promptTokens: 2000 }
+          : { content: factsFor(req.candidates) },
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex listed the Acme rota.")], []);
+    expect(host.chats).toHaveLength(2);
+    expect(host.chats[1]!.frequencyPenalty).toBeUndefined();
+    expect(host.chats[1]!.maxTokens).toBe(Math.min(8192 - 2000 - 64, 2 * HTTP_ANSWER_CAP_TOKENS));
+    expect(out.degraded).toBe(false);
+  });
+
+  it("makes one line that keeps looping a chunk failure, never a provider stop", async () => {
+    const host = fakeOllama({ window: 8192, reply: atCap(loopItems(20)) });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex owns the Acme parser.")], []);
+    expect(host.chats).toHaveLength(2);
+    expect(out.degradedKind).toBe("answer-limit");
+    expect(out.providerStop).toBeUndefined();
+  });
+
+  it("treats a host that refuses the penalty as an unrescued loop, and never sends it again", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.frequencyPenalty != null
+          ? { status: 400, body: '{"error":"Unknown parameter: frequency_penalty"}' }
+          : atCap(loopItems(20))(req),
+    });
+    const session = newExtractSession();
+    const p = provider(host.fetch);
+    const first = await p.extractFactsFromEvents([event("Alex owns the Acme parser.")], [], null, [], { session });
+    expect(first.degradedKind).toBe("answer-limit");
+    expect(session.penaltyRejected).toBe(true);
+    const before = host.chats.length;
+    await p.extractFactsFromEvents([event("Robin owns the rota.")], [], null, [], { session });
+    expect(host.chats.slice(before).every((c) => c.frequencyPenalty === undefined)).toBe(true);
+  });
+
+  it("calls a prompt that filled the window while the answer ran on a cut, not a long answer", async () => {
+    // Measured: prompt 7,970 + completion 1,500 > 8,192, finish length.
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) => ({ ...atCap(distinctItems(30))(req), promptTokens: 7970 }),
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      [event(longLine(1900, 1), 1), event(longLine(1900, 2), 2)],
+      [],
+      null,
+      [],
+      { session: newExtractSession() },
+    );
+    expect(out.degradedKind).toBe("overflow");
+    expect(out.cut).toBe(true);
+  });
+
+  it("treats an answer at the cap as size when the window is not known", async () => {
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (init.method === "GET") return json(404, {});
+      const req = parseRequest(init.body);
+      return json(200, {
+        choices: [{ message: { content: cutAnswer(distinctItems(30)) }, finish_reason: "length" }],
+        usage: { prompt_tokens: tokensOf(req.prompt.length), completion_tokens: req.maxTokens },
+      });
+    };
+    const out = await provider(fetchImpl).extractFactsFromEvents(
+      [event("Alex owns the Acme parser.", 1), event("Robin owns the rota.", 2)],
+      [],
+    );
+    expect(out.degradedKind).toBe("overflow");
+    expect(out.sizeFailure).toBe(true);
+  });
+
+  it("makes a timeout on the retry of a capped answer that line's failure, not a provider stop", async () => {
+    let posts = 0;
+    const host = fakeOllama({ window: 8192, reply: atCap(loopItems(20)) });
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (init.method !== "GET") {
+        posts += 1;
+        if (posts === 2) {
+          const err = new Error("timed out");
+          err.name = "TimeoutError";
+          throw err;
+        }
+      }
+      return host.fetch(url, init);
+    };
+    const out = await provider(fetchImpl).extractFactsFromEvents([event("Alex owns the Acme parser.")], []);
+    expect(posts).toBe(2);
+    expect(out.degradedKind).toBe("answer-limit");
+    expect(out.providerStop).toBeUndefined();
+  });
+});
+
+describe("consolidate with answer-size failures", () => {
+  it("reads a chunk whose answer looped by splitting it, and parks nothing", async () => {
+    // Two lines loop together; each line alone answers cleanly.
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.length > 1
+          ? { content: cutAnswer(loopItems(20)), finish: "length", completionTokens: req.maxTokens }
+          : undefined,
+    });
+    await line("sess-aaa", "Alex owns the Acme parser.");
+    await line("sess-aaa", "Robin owns the rota.");
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(result.extractionDegraded).toBeFalsy();
+    expect(await sessionFactCount()).toBe(2);
+    expect(await quarantineRows()).toBe(0);
+    expect(host.chats.every((c) => c.frequencyPenalty === undefined)).toBe(true);
+  });
+
+  it("treats a reread whose answer ran to its cap as an unconfident reread: examined, nothing written, no split", async () => {
+    // Call 1 reads the chunk unconfidently; call 2 is its reread (a fresh
+    // conversation has no reminder lines, so the call order identifies it).
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) =>
+        n === 1
+          ? { content: JSON.stringify({ facts: [], confidence: 0.2 }) }
+          : { content: cutAnswer(loopItems(20)), finish: "length", completionTokens: req.maxTokens },
+    });
+    await line("sess-aaa", "it is the one we said, use that.");
+    const last = await line("sess-aaa", "yes that one.");
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    // The first read and its reread only: the capped reread is not split.
+    expect(host.chats).toHaveLength(2);
+    expect(result.extractionDegraded).toBeFalsy();
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(last);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("never counts a capped answer against a line when the run read nothing cleanly", async () => {
+    // Loops on every real line, but answers the tiny provider-check line
+    // cleanly, as a working model does: the check must not confirm a loop.
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.some((c) => c === PROVIDER_CHECK_LINE)
+          ? undefined
+          : { content: cutAnswer(loopItems(20)), finish: "length", completionTokens: req.maxTokens },
+    });
+    await line("sess-aaa", "Alex owns the Acme parser.");
+    for (let run = 0; run < 2; run += 1) {
+      const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+      expect(result.extractionDegraded).toBe(true);
+    }
+    // The provider check (a tiny clean line) must not confirm it either.
+    expect(await quarantineRows()).toBe(0);
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(0);
+  });
+
+  it("counts a one-line failure at a big enough window against that line, not the provider", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.some((c) => c.startsWith("HUGE"))
+          ? { status: 400, body: '{"error":"the prompt is longer than the context length currently available to the model"}' }
+          : undefined,
+    });
+    await line("sess-aaa", "Alex prefers green tea.");
+    await line("sess-bbb", "HUGE line that never fits.");
+    await line("sess-ccc", "Sam prefers cocoa.");
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(result.extractStop).toBeUndefined();
+    // The other conversations were read; the one line is counted, not the host.
+    expect(await sessionFactCount()).toBe(2);
+    const rows = (await db.prepare(`SELECT last_kind FROM extract_quarantine`).all()) as Array<{ last_kind: string }>;
+    expect(rows.map((r) => r.last_kind)).toEqual(["overflow"]);
   });
 });

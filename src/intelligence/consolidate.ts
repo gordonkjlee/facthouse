@@ -2284,13 +2284,26 @@ function needsReread(outcome: ExtractionOutcome): boolean {
 }
 
 /**
+ * A failed call to repair by reading fewer lines at once: the prompt did not
+ * fit (`overflow`), or the answer ran to its cap (`answer-limit`: less input,
+ * a shorter answer). Only when the chunk has more than one line.
+ */
+function splitsOnFailure(outcome: ExtractionOutcome): boolean {
+  return (
+    outcome.degraded &&
+    (outcome.degradedKind === "overflow" || outcome.degradedKind === "answer-limit")
+  );
+}
+
+/**
  * A reread whose prompt did not fit the host's window is an unconfident
  * reread: the first call read every candidate line (it passed the host's
  * own check), only the extra reminder lines did not fit. The chunk counts as
  * examined with no information written. Never split, never a provider stop.
  */
 function rereadThatFit(outcome: ExtractionOutcome): ExtractionOutcome {
-  if (outcome.degraded && outcome.sizeFailure) {
+  // A reread whose answer ran to its cap is the same: the first read passed.
+  if (outcome.degraded && (outcome.sizeFailure || outcome.degradedKind === "answer-limit")) {
     return { facts: [], degraded: false, confidence: 0, ...(outcome.cut ? { cut: true } : {}) };
   }
   return outcome;
@@ -2757,7 +2770,7 @@ async function extractFactsFromEvents(
             ok = false;
             break;
           }
-          if (outcome.degraded && outcome.degradedKind === "overflow" && chunk.length > 1) {
+          if (splitsOnFailure(outcome) && chunk.length > 1) {
             if (outcome.sizeFailure) fit.splits += 1;
             const mid = Math.ceil(chunk.length / 2);
             work.unshift(chunk.slice(0, mid), chunk.slice(mid));
@@ -3129,8 +3142,7 @@ async function extractFactsFromEvents(
         return degradedWalk(chunk, outcome.degradedKind, false);
       }
       if (
-        outcome.degraded &&
-        outcome.degradedKind === "overflow" &&
+        splitsOnFailure(outcome) &&
         chunk.length > 1
       ) {
         if (outcome.sizeFailure) fit.splits += 1;
@@ -3198,8 +3210,7 @@ async function extractFactsFromEvents(
           return degradedWalk(chunk, outcome.degradedKind, false);
         }
         if (
-          outcome.degraded &&
-          outcome.degradedKind === "overflow" &&
+          splitsOnFailure(outcome) &&
           chunk.length > 1
         ) {
           const mid = Math.ceil(chunk.length / 2);
@@ -3487,8 +3498,12 @@ async function extractFactsFromEvents(
     // A chunk the model answered in the wrong format counts only when the run
     // read some real chunk cleanly, before or after it: the tiny check line
     // proves nothing about a weak model on real chunks.
-    const shape = failures.filter((f) => f.kind === "model-shape");
-    const others = failures.filter((f) => f.kind !== "model-shape");
+    // A wrong-format answer or one that ran to its cap counts only when the
+    // run read some real chunk cleanly: the tiny check line proves nothing
+    // about a weak model on real chunks.
+    const modelBound = (kind: string): boolean => kind === "model-shape" || kind === "answer-limit";
+    const shape = failures.filter((f) => modelBound(f.kind));
+    const others = failures.filter((f) => !modelBound(f.kind));
     const confirmed = [
       ...(cleanCalls > 0 ? shape : []),
       ...others.filter((f) => f.at < lastCleanCall),

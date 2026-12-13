@@ -7,10 +7,10 @@
 
 import { LOG_PREFIX } from "../identity.js";
 import {
-  CLI_DEFAULT_TIMEOUT_MS,
   HTTP_DEFAULT_BASE_URL,
   HTTP_EXTRACT_MIN_WINDOW,
-  HTTP_UNKNOWN_WINDOW_MAX_TOKENS,
+  HTTP_ANSWER_CAP_TOKENS,
+  HTTP_DEFAULT_TIMEOUT_MS,
   HTTP_WELL_KNOWN_BASE_URLS,
   httpAnswerReserve,
   type DomainDef,
@@ -339,6 +339,8 @@ export async function httpChatCall(opts: {
   fetchImpl: HttpFetcher;
   abort?: AbortSignal;
   maxTokens?: number;
+  /** Sent only on the one retry of an answer that looped. */
+  frequencyPenalty?: number;
 }): Promise<HttpCallOutcome> {
   const started = Date.now();
   const url = `${opts.baseUrl}/chat/completions`;
@@ -357,6 +359,7 @@ export async function httpChatCall(opts: {
         temperature: 0,
         response_format: { type: "json_object" },
         ...(opts.maxTokens != null ? { max_tokens: opts.maxTokens } : {}),
+        ...(opts.frequencyPenalty != null ? { frequency_penalty: opts.frequencyPenalty } : {}),
         messages: [{ role: "user", content: opts.prompt }],
       }),
       signal,
@@ -505,11 +508,11 @@ export function windowFromBody(body: string): number | null {
  * 1.8 to 4.7 characters per token, so an estimate-based check discards good
  * prompts.
  *
- * - `length`: the answer was cut at max_tokens (or the host evicted the prompt
- *   while writing it and stopped there).
+ * - `length`: the prompt arrived whole but the answer stopped at max_tokens
+ *   (checked last, so a cut is never mistaken for a long answer).
  * - `no-usage`: the host did not say how many tokens it read; unverifiable.
  * - `cut`: far fewer tokens than any text produces (no text runs above six
- *   characters per token), or prompt plus answer overran a known window.
+ *   characters per token), or prompt plus answer reached a known window.
  * - `half-window`: a known window, and the count sits just above half of it
  *   with more than half the window's worth sent. Ollama cuts an over-long
  *   prompt to exactly half its window plus a few kept tokens and answers 200.
@@ -523,15 +526,17 @@ export function checkPromptWhole(opts: {
   window: number | null;
   finishReason?: string;
 }): PromptCheck {
-  if (opts.finishReason === "length") return "length";
+  // The cut checks come first: a host that cut the prompt can also let the
+  // confused model run to the answer cap, and that is a cut, not a long answer.
   const p = opts.promptTokens;
   if (p == null || p <= 0) return "no-usage";
   if (p < opts.chars / 6) return "cut";
   if (opts.window != null) {
-    if (p + (opts.completionTokens ?? 0) > opts.window) return "cut";
+    if (p + (opts.completionTokens ?? 0) >= opts.window) return "cut";
     const half = opts.window / 2;
     if (p >= half && p <= half + 64 && opts.chars > half) return "half-window";
   }
+  if (opts.finishReason === "length") return "length";
   return "whole";
 }
 
@@ -596,13 +601,177 @@ export function extractFittedLine(splits: number, cuts: number): string {
   );
 }
 
-/** The sentence for a window too small for one line. */
-export function contextTooSmallLine(model: string, window: number | null): string {
-  const how =
-    "Raise the context length on the host (Ollama: the app's Context length setting, or OLLAMA_CONTEXT_LENGTH for the server).";
-  return window != null
-    ? `${model} serves a ${window}-token window; extract needs at least ${HTTP_EXTRACT_MIN_WINDOW}. ${how}`
-    : `${model}'s context window is too small for one line of extract. ${how}`;
+const formatTokens = (n: number): string => n.toLocaleString("en-GB");
+
+/** The sentence for a window known to be below the minimum. */
+export function contextTooSmallLine(model: string, window: number): string {
+  return (
+    `${model} serves a ${formatTokens(window)}-token window; extract needs at least ` +
+    `${formatTokens(HTTP_EXTRACT_MIN_WINDOW)}. Raise the context length on the host ` +
+    "(Ollama: the app's Context length setting, or OLLAMA_CONTEXT_LENGTH for the server)."
+  );
+}
+
+/** The sentence for one line that does not fit with its context (a chunk failure). */
+export function oneLineTooLongLine(model: string): string {
+  return `One line is too long for ${model}'s context window with its surrounding context.`;
+}
+
+/**
+ * The penalty sent on the one retry of an answer that looped. On one local
+ * host with synthetic data, 0.6 rescued 4 of 6 replayed loops; 1.0 reworded
+ * the facts and 1.5 broke the format.
+ */
+export const ANSWER_LOOP_PENALTY = 0.6;
+
+/** The most confidence a fact read under the loop penalty carries (below the default). */
+export const PENALISED_CONFIDENCE = 0.5;
+
+/** One extract answer item, as the rest of the pipeline reads it. */
+interface FactItem {
+  content: string;
+  domain?: string;
+  subdomain?: string | null;
+  confidence?: number;
+  importance?: number;
+  capture_context?: string | null;
+  valid_from?: unknown;
+  valid_until?: unknown;
+  entities?: Array<{ name: string; type: string; relationship: string; existing_id?: string | null }>;
+}
+
+/**
+ * The usable items of an extract answer. A plain string is a fact's content;
+ * an object needs a string `content`. Optional fields of the wrong type are
+ * dropped rather than failing the item (the classify stage assigns a domain
+ * when the model gave none). Never throws.
+ */
+export function normaliseFactItems(facts: unknown[]): { items: FactItem[]; dropped: number } {
+  const items: FactItem[] = [];
+  let dropped = 0;
+  for (const raw of facts) {
+    if (typeof raw === "string") {
+      if (raw.trim()) items.push({ content: raw });
+      else dropped += 1;
+      continue;
+    }
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      typeof (raw as { content?: unknown }).content !== "string" ||
+      !((raw as { content: string }).content.trim())
+    ) {
+      dropped += 1;
+      continue;
+    }
+    const f = raw as Record<string, unknown>;
+    const item: FactItem = { content: f.content as string };
+    if (typeof f.domain === "string") item.domain = f.domain;
+    if (typeof f.subdomain === "string") item.subdomain = f.subdomain;
+    if (typeof f.confidence === "number") item.confidence = f.confidence;
+    if (typeof f.importance === "number") item.importance = f.importance;
+    if (typeof f.capture_context === "string") item.capture_context = f.capture_context;
+    if (f.valid_from != null) item.valid_from = f.valid_from;
+    if (f.valid_until != null) item.valid_until = f.valid_until;
+    if (Array.isArray(f.entities)) {
+      const all = f.entities as unknown[];
+      item.entities = all.filter(
+        (e): e is { name: string; type: string; relationship: string; existing_id?: string | null } =>
+          !!e &&
+          typeof e === "object" &&
+          typeof (e as { name?: unknown }).name === "string" &&
+          typeof (e as { type?: unknown }).type === "string" &&
+          typeof (e as { relationship?: unknown }).relationship === "string",
+      );
+      dropped += all.length - item.entities.length;
+    }
+    items.push(item);
+  }
+  return { items, dropped };
+}
+
+/**
+ * The complete top-level items of `facts` in an answer that may have been cut
+ * mid-list. Used only to tell a loop from an honest long answer; nothing it
+ * returns is stored.
+ */
+export function completeFactItems(content: string): unknown[] {
+  const key = content.indexOf('"facts"');
+  if (key < 0) return [];
+  const open = content.indexOf("[", key);
+  if (open < 0) return [];
+  const items: unknown[] = [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let start = -1;
+  for (let i = open + 1; i < content.length; i += 1) {
+    const ch = content[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') {
+        inString = false;
+        if (depth === 0 && start >= 0) {
+          try {
+            items.push(JSON.parse(content.slice(start, i + 1)));
+          } catch {
+            /* not a complete item */
+          }
+          start = -1;
+        }
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      if (depth === 0) start = i;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      if (depth === 0) start = i;
+      depth += 1;
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      if (depth === 0) break; // the end of the facts array
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        try {
+          items.push(JSON.parse(content.slice(start, i + 1)));
+        } catch {
+          /* not a complete item */
+        }
+        start = -1;
+      }
+    }
+  }
+  return items;
+}
+
+/**
+ * Did an answer that ran to its cap loop? A repeated item (normalised: lower
+ * case, every run of other characters to one space, digits kept because an
+ * honest list can differ only by a number) means it did. Fewer than two
+ * complete items cannot show an honest answer, so they count as a loop too.
+ * On ten replays at a 1,500-token cap (one local host, synthetic data) every
+ * runaway repeated items and no clean answer did.
+ */
+export function answerLooped(items: unknown[]): boolean {
+  if (items.length < 2) return true;
+  const seen = new Set<string>();
+  for (const item of items) {
+    const text =
+      typeof item === "string"
+        ? item
+        : item && typeof item === "object" && typeof (item as { content?: unknown }).content === "string"
+          ? (item as { content: string }).content
+          : JSON.stringify(item);
+    const key = text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
 }
 
 export function createHttpProvider(
@@ -612,7 +781,7 @@ export function createHttpProvider(
 ): IntelligenceProvider {
   const baseUrl = (userOpts.baseUrl ?? HTTP_DEFAULT_BASE_URL).replace(/\/+$/, "");
   const model = userOpts.model;
-  const timeoutMs = userOpts.timeoutMs ?? CLI_DEFAULT_TIMEOUT_MS;
+  const timeoutMs = userOpts.timeoutMs ?? HTTP_DEFAULT_TIMEOUT_MS;
   const fetchImpl = userOpts.fetch ?? fetch;
   const sleep = userOpts.sleep ?? realSleep;
   const usageAcc = new UsageAccumulator({ provider: "http", model });
@@ -697,14 +866,25 @@ export function createHttpProvider(
       kind: ExtractDegradedKind,
       more: Partial<ExtractionOutcome> = {},
     ): ExtractionOutcome => ({ facts: [], degraded: true, degradedKind: kind, ...more });
-    const tooSmall = (): ExtractionOutcome =>
+    // Only a window known to be below the minimum stops the provider: that
+    // evidence does not depend on any one chunk's content.
+    const tooSmall = (window: number): ExtractionOutcome =>
       fail("context-too-small", {
         providerStop: true,
         sizeFailure: true,
-        degradedDetail: contextTooSmallLine(model, session.window),
+        degradedDetail: contextTooSmallLine(model, window),
       });
+    // Did not fit. Several lines: split. One line: a failure of that chunk
+    // (bounded by quarantine, its lines kept), never a provider stop.
     const sizeFail = (cut: boolean): ExtractionOutcome =>
-      single ? { ...tooSmall(), cut } : fail("overflow", { sizeFailure: true, cut });
+      fail("overflow", {
+        sizeFailure: true,
+        cut,
+        ...(single ? { degradedDetail: oneLineTooLongLine(model) } : {}),
+      });
+    // A chunk failure for an answer that ran to its cap (see the 200 branch).
+    const answerLimit = (detail: string): ExtractionOutcome =>
+      fail("answer-limit", { degradedDetail: detail });
     const log = (what: string): void => {
       console.error(`${LOG_PREFIX} http stage-1-extract: ${what}`);
     };
@@ -736,8 +916,16 @@ export function createHttpProvider(
     };
 
     let prompt = extractPrompt(events, wm, summary, ltm, ex);
-    let maxTokens =
-      session.window != null ? httpAnswerReserve(session.window) : HTTP_UNKNOWN_WINDOW_MAX_TOKENS;
+    const answerCap = (): number =>
+      session.window != null
+        ? Math.min(httpAnswerReserve(session.window), HTTP_ANSWER_CAP_TOKENS)
+        : HTTP_ANSWER_CAP_TOKENS;
+    let maxTokens = answerCap();
+    // Set on the one retry of an answer that looped.
+    let penalty: number | undefined;
+    // A resend after an answer ran to its cap: a timeout there is that
+    // chunk's failure, never a reason to stop the provider.
+    let afterAnswerLimit = false;
     let retriedTransient = false;
     let retriedWindow = false;
     let retriedMaxTokens = false;
@@ -752,6 +940,7 @@ export function createHttpProvider(
         fetchImpl,
         abort: userOpts.abort,
         maxTokens,
+        ...(penalty != null ? { frequencyPenalty: penalty } : {}),
       });
       usageAcc.record("stage-1-extract", {
         provider: "http",
@@ -777,6 +966,10 @@ export function createHttpProvider(
         });
       }
       if (out.kind === "timeout") {
+        if (afterAnswerLimit) {
+          log("the retry of an answer that ran to its cap did not finish in time");
+          return answerLimit(`${model} did not finish its answer for this chunk.`);
+        }
         if (!retriedTransient) {
           retriedTransient = true;
           await sleep(HTTP_RETRY_PAUSE_MS);
@@ -795,18 +988,31 @@ export function createHttpProvider(
         return fail("other");
       }
       if (out.kind === "http-error") {
+        if (
+          penalty != null &&
+          (out.status === 400 || out.status === 422) &&
+          classifyHttpFailure(out.status, out.body) !== "overflow" &&
+          /frequency_penalty/i.test(out.body)
+        ) {
+          // The host refuses the penalty: never send it again this run. The
+          // same request without it would loop the same way (temperature 0).
+          session.penaltyRejected = true;
+          log("the host does not accept frequency_penalty");
+          return answerLimit(`${model} repeated its input instead of answering for this chunk.`);
+        }
         const cls = classifyHttpFailure(out.status, out.body);
         if (cls === "overflow") {
           const named = windowFromBody(out.body);
           if (named != null) {
             session.window = named;
-            if (named < HTTP_EXTRACT_MIN_WINDOW) return tooSmall();
-            const reserve = httpAnswerReserve(named);
-            // vLLM counts max_tokens against the window: a smaller answer cap
-            // may be all it needed.
-            if (!retriedWindow && maxTokens > reserve) {
+            if (named < HTTP_EXTRACT_MIN_WINDOW) return tooSmall(named);
+            // vLLM counts max_tokens against the window and says how many
+            // tokens the messages took: the answer may fit in what is left.
+            const messages = /(\d+) in the messages/i.exec(out.body);
+            const room = messages ? named - Number(messages[1]) - 64 : -1;
+            if (!retriedWindow && room >= 256 && room < maxTokens) {
               retriedWindow = true;
-              maxTokens = reserve;
+              maxTokens = room;
               continue;
             }
           }
@@ -835,7 +1041,9 @@ export function createHttpProvider(
 
       // 200. The answer is read only if the host provably read the whole prompt.
       await ensureWindow(session);
-      if (session.window != null && session.window < HTTP_EXTRACT_MIN_WINDOW) return tooSmall();
+      if (session.window != null && session.window < HTTP_EXTRACT_MIN_WINDOW) {
+        return tooSmall(session.window);
+      }
       let check = checkPromptWhole({
         chars: prompt.length,
         promptTokens: out.input_tokens,
@@ -861,7 +1069,49 @@ export function createHttpProvider(
             "read the whole prompt. Use a host that reports usage (Ollama, llama.cpp, vLLM, LM Studio).",
         });
       }
-      if (check !== "whole") return sizeFail(check !== "length");
+      if (check === "length") {
+        // The prompt arrived whole; the answer stopped at max_tokens. Only an
+        // answer that used every token it was allowed, with the window known,
+        // is judged by its own items; anything else is treated as size.
+        const atCap = out.output_tokens === maxTokens;
+        // Below the cap: the host stopped the answer (generation-time shift),
+        // a cut. At the cap with the window unknown: cannot be judged, size.
+        if (!atCap) return sizeFail(true);
+        if (session.window == null) return sizeFail(false);
+        const looped = answerLooped(completeFactItems(out.content ?? ""));
+        if (!single) {
+          // Less input, a shorter answer. Never penalised: a penalty on an
+          // honest long answer drops whole kinds of fact.
+          return fail("answer-limit", {});
+        }
+        if (afterAnswerLimit) {
+          return answerLimit(
+            looped
+              ? `${model} repeated its input instead of answering for this line.`
+              : `${model}'s answer for this line is longer than its window allows.`,
+          );
+        }
+        afterAnswerLimit = true;
+        if (looped) {
+          if (session.penaltyRejected) {
+            return answerLimit(`${model} repeated its input instead of answering for this line.`);
+          }
+          penalty = ANSWER_LOOP_PENALTY;
+          continue;
+        }
+        // An honest long answer for one line: once more with the room the
+        // window has left, bounded so a missed loop cannot outlast the deadline.
+        const room = Math.min(
+          session.window - (out.input_tokens ?? 0) - 64,
+          2 * HTTP_ANSWER_CAP_TOKENS,
+        );
+        if (room <= HTTP_ANSWER_CAP_TOKENS) {
+          return answerLimit(`${model}'s answer for this line is longer than its window allows.`);
+        }
+        maxTokens = room;
+        continue;
+      }
+      if (check !== "whole") return sizeFail(true);
 
       let json: unknown;
       try {
@@ -874,22 +1124,23 @@ export function createHttpProvider(
         return fail("other");
       }
       const facts = (json as { facts?: unknown }).facts;
-      const shaped =
-        Array.isArray(facts) &&
-        facts.every(
-          (f) =>
-            !!f &&
-            typeof f === "object" &&
-            typeof (f as { content?: unknown }).content === "string" &&
-            typeof (f as { domain?: unknown }).domain === "string",
-        );
-      if (!shaped) {
+      const usable = Array.isArray(facts) ? normaliseFactItems(facts) : null;
+      if (!usable || (usable.items.length === 0 && usable.dropped > 0)) {
         log("the answer did not have the extract format");
         return fail("model-shape", {
           degradedDetail: `${model} did not return the extract format.`,
         });
       }
-      return toOutcome(json as Record<string, unknown>, facts as unknown[]);
+      if (usable.dropped > 0) log(`${usable.dropped} malformed item(s) or entities were dropped`);
+      if (penalty != null) {
+        // Read under the loop penalty, which can drop kinds of fact from an
+        // answer: say so, and keep these facts' own confidence modest.
+        log("one line was read again with a repetition penalty after its answer looped");
+        for (const item of usable.items) {
+          item.confidence = Math.min(item.confidence ?? PENALISED_CONFIDENCE, PENALISED_CONFIDENCE);
+        }
+      }
+      return toOutcome(json as Record<string, unknown>, usable.items);
     }
   }
 
@@ -933,27 +1184,11 @@ export function createHttpProvider(
     }
   }
 
-  function toOutcome(json: Record<string, unknown>, facts: unknown[]): ExtractionOutcome {
-      const extracted: ExtractedFact[] = facts.map((raw) => {
-        const f = raw as {
-          content: string;
-          domain: string;
-          subdomain?: string | null;
-          confidence?: number;
-          importance?: number;
-          capture_context?: string | null;
-          valid_from?: string | null;
-          valid_until?: string | null;
-          entities?: Array<{
-            name: string;
-            type: string;
-            relationship: string;
-            existing_id?: string | null;
-          }>;
-        };
+  function toOutcome(json: Record<string, unknown>, facts: FactItem[]): ExtractionOutcome {
+      const extracted: ExtractedFact[] = facts.map((f) => {
         return {
           content: f.content,
-          domain_hint: f.domain,
+          domain_hint: f.domain ?? null,
           subdomain_hint: f.subdomain ?? null,
           confidence_signal: typeof f.confidence === "number" ? f.confidence : null,
           importance_signal: typeof f.importance === "number" ? f.importance : null,
