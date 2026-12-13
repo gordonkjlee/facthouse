@@ -21,7 +21,11 @@ import {
   redactUrl,
   runDoctor,
   stripJsonc,
+  resolveInstalled,
+  shellWords,
+  hookAsEntry,
   type DoctorContext,
+  type InstalledFacthouse,
   type StoreProbe,
 } from "../../src/cli/doctor.js";
 import { SCHEMA_VERSION } from "../../src/db/schema-version.js";
@@ -38,6 +42,7 @@ interface Fixture {
   cliVersion?: string | null;
   cliStore?: string;
   platform?: NodeJS.Platform;
+  installed?: InstalledFacthouse;
 }
 
 function ctxFor(f: Fixture, reads: string[] = []): DoctorContext {
@@ -75,6 +80,7 @@ function ctxFor(f: Fixture, reads: string[] = []): DoctorContext {
     },
     probeStore: (dir) => f.stores?.[dir] ?? { provider: "sqlite", missing: true },
     sleep: async () => {},
+    ...(f.installed ? { installed: f.installed } : {}),
   };
 }
 
@@ -132,7 +138,7 @@ describe("matching a server entry", () => {
     [{ command: "bunx", args: ["@facthouse/mcp@0.51.0"] }, "bunx", "pinned", "0.51.0"],
     [{ command: "npx", args: ["-y", "@facthouse/mcp"] }, "npx", "unpinned", null],
     [{ command: "npx", args: ["-y", "@facthouse/mcp@latest"] }, "npx", "unpinned", null],
-    [{ command: "mcp-server-facthouse" }, "global install", "global-install", null],
+    [{ command: "mcp-server-facthouse" }, "installed command", "global-install", null],
     [{ command: "node", args: ["C:/dev/facthouse/dist/index.js"] }, "node (local build)", "local-build", null],
   ])("%j", (entry, shape, pinKind, pin) => {
     const m = matchEntry(entry, HOME);
@@ -855,5 +861,462 @@ describe("probing a store on disk", () => {
     expect(probeStoreOnDisk(dir).missing).toBe(true);
     const { existsSync } = await import("node:fs");
     expect(existsSync(path.join(dir, "memory.db"))).toBe(false);
+  });
+});
+
+describe("doctor: Claude Code profiles a store copies", () => {
+  const WORK = `${HOME}/.claude-work`;
+  const app = "C:/dev/app";
+  const files = () => ({
+    // The shell's default profile lists the folder but never approved its server.
+    [`${HOME}/.claude.json`]: json({ projects: { [app]: {} } }),
+    // The profile the store copies approved it.
+    [`${WORK}/.claude.json`]: json({ projects: { [app]: { enabledMcpjsonServers: ["facthouse"] } } }),
+    [`${app}/.mcp.json`]: json({
+      mcpServers: { facthouse: { command: "npx", args: ["-y", "@facthouse/mcp@0.52.0"], env: { FACTHOUSE_DATA: STORE } } },
+    }),
+  });
+  const stores = { [STORE]: { provider: "sqlite" as const, schema: 36, sources: [{ kind: "claude-code", home: WORK }] } };
+
+  it("reads approval from the profile the store copies, not only this shell's", async () => {
+    const report = await runDoctor(ctxFor({ files: files(), dirs: [app], stores, cliVersion: "0.52.0" }));
+    expect(report.claude_profiles.map((p) => p.dir)).toEqual([`${HOME}/.claude`, WORK]);
+    const active = report.registrations.filter((r) => r.scope === "project");
+    expect(active).toHaveLength(1);
+    expect(active[0]!.profile).toBe(WORK);
+    // The default profile's view is still shown, and says which profile it speaks for.
+    expect(report.may_be_inactive.map((r) => r.mayBeInactive)).toEqual([
+      `Claude Code project server not yet approved for this folder in the profile at ${HOME}/.claude`,
+    ]);
+    expect(report.findings.some((f) => /is not used by any tool/.test(f.text))).toBe(false);
+    const out = formatDoctor(report);
+    expect(out).toContain("Claude Code profiles checked");
+    expect(out).toContain(`${WORK} (copied by ${STORE})`);
+    expect(out).toContain(`Claude Code (project ${app}, profile ${WORK})`);
+  });
+
+  it("without the store's sources it reads only this shell's profile (the false negative it fixes)", async () => {
+    const report = await runDoctor(
+      ctxFor({ files: files(), dirs: [app], stores: { [STORE]: { provider: "sqlite", schema: 36 } }, cliVersion: "0.52.0" }),
+    );
+    expect(report.claude_profiles.map((p) => p.dir)).toEqual([`${HOME}/.claude`]);
+    expect(report.registrations.filter((r) => r.scope === "project")).toHaveLength(0);
+    expect(report.findings.some((f) => /is not used by any tool/.test(f.text))).toBe(true);
+  });
+
+  it("names CLAUDE_CONFIG_DIR as the shell's profile and merges a store copying the same one", async () => {
+    const report = await runDoctor(
+      ctxFor({ files: files(), dirs: [app], stores, env: { CLAUDE_CONFIG_DIR: WORK }, cliVersion: "0.52.0" }),
+    );
+    expect(report.claude_profiles).toEqual([
+      { dir: WORK, stateFile: `${WORK}/.claude.json`, why: ["this shell's CLAUDE_CONFIG_DIR", `copied by ${STORE}`] },
+    ]);
+  });
+});
+
+describe("doctor: hooks that launch Facthouse", () => {
+  const app = "C:/dev/app";
+  const fixture = (extra: Record<string, string> = {}) => ({
+    files: {
+      [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.52.0") }, projects: { [app]: {} } }),
+      [`${HOME}/.claude/settings.json`]: json({
+        hooks: {
+          PreCompact: [
+            { hooks: [{ type: "command", command: 'npx -y -p "@facthouse/mcp@0.31.0" -- facthouse notify compaction' }] },
+          ],
+          Stop: [{ hooks: [{ type: "command", command: "curl -s https://example.test/ping?token=SECRET123" }] }],
+        },
+      }),
+      [`${app}/.claude/settings.json`]: json({
+        hooks: { PreCompact: [{ hooks: [{ type: "command", command: `facthouse notify compaction --data ${STORE}` }] }] },
+      }),
+      [`${HOME}/.cursor/hooks.json`]: json({
+        version: 1,
+        hooks: { preCompact: [{ command: `npx -y -p "@facthouse/mcp@0.52.0" -- facthouse notify compaction --data ~/.facthouse` }] },
+      }),
+      ...extra,
+    },
+    dirs: [app],
+    stores: { [STORE]: { provider: "sqlite" as const, schema: 36 } },
+    cliVersion: "0.52.0",
+    installed: { version: "0.52.0", binDir: `${HOME}/AppData/Roaming/npm`, mcpIsFacthouse: true },
+  });
+
+  it("finds Claude Code user and project hooks and Cursor's, with their versions", async () => {
+    const report = await runDoctor(ctxFor(fixture()));
+    const hooks = report.registrations.filter((r) => r.kind === "hook");
+    expect(hooks.map((r) => `${r.client}|${r.scope}|${r.name}|${r.pinKind}|${r.pin}`).sort()).toEqual([
+      "claude-code|project|PreCompact hook|global-install|0.52.0",
+      "claude-code|user|PreCompact hook|pinned|0.31.0",
+      "cursor|user|preCompact hook|pinned|0.52.0",
+    ]);
+    for (const h of hooks) expect(h.store).toMatchObject({ kind: "sqlite", dir: STORE });
+  });
+
+  it("counts a hook towards mixed versions and older-than-store", async () => {
+    const report = await runDoctor(ctxFor(fixture()));
+    const mixed = report.findings.find((f) => /used by different versions/.test(f.text));
+    expect(mixed?.severity).toBe("problem");
+    expect(mixed!.text).toContain(`Claude Code PreCompact hook (all projects, profile ${HOME}/.claude) 0.31.0`);
+    expect(doctorExitCode(report)).toBe(1);
+  });
+
+  it("prints nothing from a hook that does not launch Facthouse", async () => {
+    const out = formatDoctor(await runDoctor(ctxFor(fixture())));
+    expect(out).not.toContain("SECRET123");
+    expect(out).not.toContain("example.test");
+  });
+
+  it("never treats a hook as a server that replaces another entry", async () => {
+    const report = await runDoctor(ctxFor(fixture()));
+    expect(report.findings.some((f) => /Claude Code uses the/.test(f.text))).toBe(false);
+  });
+
+  it("flags an old command name in a hook", async () => {
+    const report = await runDoctor(
+      ctxFor(
+        fixture({
+          [`${HOME}/.cursor/hooks.json`]: json({ version: 1, hooks: { preCompact: [{ command: "factmem notify compaction" }] } }),
+        }),
+      ),
+    );
+    expect(report.findings.some((f) => f.severity === "problem" && /old factmem/.test(f.text))).toBe(true);
+  });
+});
+
+describe("doctor: tools that follow the install", () => {
+  const server = { command: "mcp-server-facthouse", args: [] as string[] };
+  const files = (pinned: string) => ({
+    [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: server } }),
+    [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: npx(pinned) } }),
+  });
+  const installed = { version: "0.52.0", binDir: `${HOME}/AppData/Roaming/npm`, mcpIsFacthouse: false };
+  const stores = { [STORE]: { provider: "sqlite" as const, schema: 36 } };
+
+  it("reports a follower at the installed version", async () => {
+    const report = await runDoctor(ctxFor({ files: files("0.52.0"), stores, installed, cliVersion: "0.52.0" }));
+    const r = report.registrations.find((x) => x.client === "claude-code")!;
+    expect(r.pinKind).toBe("global-install");
+    expect(r.pin).toBe("0.52.0");
+    const out = formatDoctor(report);
+    expect(out).toContain("follows the install (0.52.0)");
+    expect(out).toContain(`Installed       0.52.0 · ${HOME}/AppData/Roaming/npm`);
+  });
+
+  it("warns about a pin beside followers even at the same version, without calling it mixed", async () => {
+    const report = await runDoctor(ctxFor({ files: files("0.52.0"), stores, installed, cliVersion: "0.52.0" }));
+    const w = report.findings.find((f) => /pinned; the rest follow the installed 0\.52\.0/.test(f.text));
+    expect(w?.severity).toBe("warn");
+    expect(report.findings.some((f) => /used by different versions/.test(f.text))).toBe(false);
+  });
+
+  it("is mixed when the pin differs from the installed version", async () => {
+    const report = await runDoctor(ctxFor({ files: files("0.51.0"), stores, installed, cliVersion: "0.52.0" }));
+    expect(report.findings.find((f) => /used by different versions/.test(f.text))?.severity).toBe("problem");
+  });
+
+  it("says when the installed version cannot be found", async () => {
+    const report = await runDoctor(ctxFor({ files: files("0.52.0"), stores, cliVersion: "0.52.0" }));
+    expect(report.registrations.find((x) => x.client === "claude-code")!.pin).toBeNull();
+    const w = report.findings.find((f) => /no facthouse or mcp-server-facthouse command was found/.test(f.text));
+    expect(w?.severity).toBe("warn");
+    expect(formatDoctor(report)).toContain("follows the install (version unknown)");
+  });
+
+  it("matches the generic mcp command only when the installed shim is Facthouse's", () => {
+    expect(matchEntry({ command: "mcp" }, HOME)).toBeNull();
+    expect(matchEntry({ command: "mcp" }, HOME, {}, { mcpIsFacthouse: true })?.pinKind).toBe("global-install");
+    expect(matchEntry({ command: "cmd", args: ["/c", "mcp-server-facthouse"] }, HOME)?.pinKind).toBe("global-install");
+    expect(
+      matchEntry({ command: "C:/Users/alex/AppData/Roaming/npm/mcp-server-facthouse.cmd" }, HOME)?.pinKind,
+    ).toBe("global-install");
+    // A server entry named facthouse is not the CLI: only hooks run the CLI.
+    expect(matchEntry({ command: "facthouse" }, HOME)).toBeNull();
+    expect(matchEntry({ command: "facthouse", args: ["notify"] }, HOME, {}, { hook: true })?.pinKind).toBe("global-install");
+  });
+});
+
+describe("resolveInstalled", () => {
+  const ctx = (files: Record<string, string>, env: Record<string, string>, platform: NodeJS.Platform) => ({
+    env,
+    platform,
+    home: HOME,
+    readText: (p: string) => (Object.prototype.hasOwnProperty.call(files, p) ? files[p]! : null),
+  });
+
+  it("finds the first PATH folder with the command and reads its package version (Windows layout)", () => {
+    const npm = `${HOME}/AppData/Roaming/npm`;
+    const r = resolveInstalled(
+      ctx(
+        {
+          [`${npm}/facthouse.cmd`]: "@ECHO off",
+          [`${npm}/mcp.cmd`]: '"%dp0%\\node_modules\\@facthouse\\mcp\\dist\\index.js" %*',
+          [`${npm}/node_modules/@facthouse/mcp/package.json`]: json({ version: "0.52.0" }),
+        },
+        { PATH: `C:\\Windows;${npm.replace(/\//g, "\\")}` },
+        "win32",
+      ),
+    );
+    expect(r).toEqual({ version: "0.52.0", binDir: npm, mcpIsFacthouse: true });
+  });
+
+  it("reads the POSIX global layout (prefix/bin and prefix/lib/node_modules)", () => {
+    const r = resolveInstalled(
+      ctx(
+        {
+          "/usr/local/bin/mcp-server-facthouse": "#!/usr/bin/env node",
+          "/usr/local/lib/node_modules/@facthouse/mcp/package.json": json({ version: "0.51.0" }),
+        },
+        { PATH: "/usr/bin:/usr/local/bin" },
+        "linux",
+      ),
+    );
+    expect(r).toEqual({ version: "0.51.0", binDir: "/usr/local/bin", mcpIsFacthouse: false });
+  });
+
+  it("reports nothing found rather than guessing", () => {
+    expect(resolveInstalled(ctx({}, { PATH: "/usr/bin" }, "linux"))).toEqual({
+      version: null,
+      binDir: null,
+      mcpIsFacthouse: false,
+    });
+  });
+});
+
+describe("hook command parsing", () => {
+  it("splits words with quotes and keeps leading NAME=value as environment", () => {
+    expect(shellWords('npx -y -p "@facthouse/mcp@0.52.0" -- facthouse notify')).toEqual([
+      "npx", "-y", "-p", "@facthouse/mcp@0.52.0", "--", "facthouse", "notify",
+    ]);
+    expect(hookAsEntry("FACTHOUSE_DATA='C:/my store' facthouse notify compaction")).toEqual({
+      command: "facthouse",
+      args: ["notify", "compaction"],
+      env: { FACTHOUSE_DATA: "C:/my store" },
+    });
+    const m = matchEntry(hookAsEntry("FACTHOUSE_DATA='C:/my store' facthouse notify compaction"), HOME, {}, { hook: true });
+    expect(m?.store).toEqual({ kind: "sqlite", dir: "C:/my store", from: "entry" });
+  });
+});
+
+describe("doctor: review fixes (#408)", () => {
+  const installed = { version: "0.52.0", binDir: `${HOME}/AppData/Roaming/npm`, mcpIsFacthouse: false };
+  const server = { command: "mcp-server-facthouse", args: [] as string[] };
+  const stores36 = { [STORE]: { provider: "sqlite" as const, schema: 36 } };
+
+  it("gives a store with followers and a differing pin one problem with one fix, and no separate warning", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: server } }),
+          [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
+        },
+        stores: stores36,
+        installed,
+        cliVersion: "0.52.0",
+      }),
+    );
+    const onStore = report.findings.filter((f) => f.text.includes(STORE) && f.severity !== "info");
+    expect(onStore.filter((f) => /pinned; the rest follow/.test(f.text))).toHaveLength(0);
+    const mixed = onStore.find((f) => /used by different versions/.test(f.text))!;
+    expect(mixed.fix).toBe(
+      "Point the pinned one at the installed command (mcp-server-facthouse for a server, facthouse for a hook), then restart those tools.",
+    );
+    // Every problem on this store gives the same kind of fix.
+    for (const f of onStore.filter((x) => x.severity === "problem")) expect(f.fix).not.toMatch(/^Move /);
+  });
+
+  it("folds the write floor into the store's one problem", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: server } }),
+          [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: npx("0.51.0") } }),
+        },
+        stores: { [STORE]: { provider: "sqlite", schema: 36, minWriteSchema: 36 } },
+        installed,
+        cliVersion: "0.52.0",
+      }),
+    );
+    const problems = report.findings.filter((f) => f.severity === "problem");
+    expect(problems).toHaveLength(1);
+    expect(problems[0]!.text).toMatch(/different versions.*can read it but can no longer save to it\./);
+  });
+
+  it("tells you to update the install when the followers are the old ones", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: server } }),
+          [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: npx("0.52.0") } }),
+        },
+        stores: stores36,
+        installed: { ...installed, version: "0.51.0" },
+        cliVersion: "0.52.0",
+      }),
+    );
+    const mixed = report.findings.find((f) => /used by different versions/.test(f.text))!;
+    expect(mixed.fix).toBe(
+      "Update the install to 0.52.0 or later (npm install -g @facthouse/mcp@0.52.0) and point the pinned one at the installed command (mcp-server-facthouse for a server, facthouse for a hook), then restart those tools.",
+    );
+  });
+
+  it("does not say 'pinned; the rest follow' when the installed version is unknown", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: server } }),
+          [`${HOME}/.cursor/mcp.json`]: json({ mcpServers: { facthouse: npx("0.52.0") } }),
+        },
+        stores: stores36,
+        installed: { version: null, binDir: `${HOME}/AppData/Roaming/npm`, mcpIsFacthouse: false },
+        cliVersion: "0.52.0",
+      }),
+    );
+    expect(report.findings.some((f) => /pinned; the rest follow/.test(f.text))).toBe(false);
+    const w = report.findings.find((f) => /installed at .*version is not readable/.test(f.text));
+    expect(w?.text).toContain(`installed at ${HOME}/AppData/Roaming/npm`);
+    expect(report.findings.some((f) => /no facthouse or mcp-server-facthouse command was found/.test(f.text))).toBe(false);
+  });
+
+  it("reads approval from the profile's settings.json and the project's shared settings; disabled wins", async () => {
+    const app = "C:/dev/app";
+    const base = {
+      [`${HOME}/.claude.json`]: json({ projects: { [app]: {} } }),
+      [`${app}/.mcp.json`]: json({ mcpServers: { facthouse: npx("0.52.0"), other: npx("0.52.0") } }),
+    };
+    const fromProfile = await runDoctor(
+      ctxFor({
+        files: { ...base, [`${HOME}/.claude/settings.json`]: json({ enabledMcpjsonServers: ["facthouse"] }) },
+        dirs: [app],
+        stores: stores36,
+        cliVersion: "0.52.0",
+      }),
+    );
+    expect(fromProfile.registrations.filter((r) => r.scope === "project").map((r) => r.name)).toEqual(["facthouse"]);
+    const sharedAll = await runDoctor(
+      ctxFor({
+        files: {
+          ...base,
+          [`${app}/.claude/settings.json`]: json({ enableAllProjectMcpServers: true }),
+          [`${app}/.claude/settings.local.json`]: json({ disabledMcpjsonServers: ["other"] }),
+        },
+        dirs: [app],
+        stores: stores36,
+        cliVersion: "0.52.0",
+      }),
+    );
+    expect(sharedAll.registrations.filter((r) => r.scope === "project").map((r) => r.name)).toEqual(["facthouse"]);
+    expect(sharedAll.may_be_inactive.map((r) => r.name)).toEqual([]);
+  });
+
+  it("resolves a project hook with no store of its own to the nearest store above the project, like the CLI", async () => {
+    const app = "C:/dev/app";
+    const own = `${app}/.facthouse`;
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${app}/.claude/settings.json`]: json({
+            hooks: { PreCompact: [{ hooks: [{ type: "command", command: "facthouse notify compaction" }] }] },
+          }),
+          [`${own}/config.json`]: "{}",
+          [`${HOME}/.claude/settings.json`]: json({
+            hooks: { PreCompact: [{ hooks: [{ type: "command", command: "facthouse notify compaction" }] }] },
+          }),
+        },
+        dirs: [app],
+        stores: { ...stores36, [own]: { provider: "sqlite", schema: 36 } },
+        installed,
+        cliVersion: "0.52.0",
+        cwd: app,
+      }),
+    );
+    const hooks = report.registrations.filter((r) => r.kind === "hook");
+    const proj = hooks.find((r) => r.scope === "project")!;
+    expect(proj.store).toEqual({ kind: "sqlite", dir: own, from: "nearest" });
+    const user = hooks.find((r) => r.scope === "user")!;
+    expect(user.store).toMatchObject({ dir: STORE, from: "cli-default" });
+    const out = formatDoctor(report);
+    expect(out).toContain(`${own} (the nearest store above the project folder)`);
+    expect(out).toContain(`the nearest .facthouse to the project, else ${STORE}`);
+  });
+
+  it("keeps an old installed command out of version comparisons", async () => {
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.52.0"), old: { command: "mcp-server-factmem" } } }),
+        },
+        stores: stores36,
+        installed,
+        cliVersion: "0.52.0",
+      }),
+    );
+    const old = report.registrations.find((r) => r.name === "old")!;
+    expect(old.pin).toBeNull();
+    expect(report.findings.some((f) => /used by different versions/.test(f.text))).toBe(false);
+    expect(formatDoctor(report)).toContain("an old installed command (version unknown)");
+  });
+
+  it("uses <dir>/.claude.json for any CLAUDE_CONFIG_DIR, even ~/.claude, and ~/.claude.json only for the default", async () => {
+    const { claudeProfilesFor } = await import("../../src/cli/doctor.js");
+    const ctx = { home: HOME, platform: "win32" as const };
+    expect(claudeProfilesFor({ ...ctx, env: { CLAUDE_CONFIG_DIR: `${HOME}/.claude` } }, [])[0]!.stateFile).toBe(
+      `${HOME}/.claude/.claude.json`,
+    );
+    expect(claudeProfilesFor({ ...ctx, env: { CLAUDE_CONFIG_DIR: "" } }, [])[0]!.stateFile).toBe(`${HOME}/.claude.json`);
+    // A store copying ~/.claude reaches the default profile's state, a separate file from the set one.
+    const both = claudeProfilesFor({ ...ctx, env: { CLAUDE_CONFIG_DIR: `${HOME}/.claude` } }, [{ home: "~/.claude", store: STORE }]);
+    expect(both.map((p) => p.stateFile)).toEqual([`${HOME}/.claude/.claude.json`, `${HOME}/.claude.json`]);
+  });
+
+  it("reads every segment, shell payloads and full paths in a hook; names what it could not read", async () => {
+    const { hookEntries } = await import("../../src/cli/doctor.js");
+    const m = (line: string) =>
+      hookEntries(line)
+        .map((e) => matchEntry(e, HOME, {}, { hook: true }))
+        .find((x) => x !== null) ?? null;
+    expect(m("cd C:/dev/app && facthouse notify compaction")?.pinKind).toBe("global-install");
+    expect(m('bash -c "echo hi; npx -y -p @facthouse/mcp@0.52.0 -- facthouse notify compaction"')?.pin).toBe("0.52.0");
+    expect(m('cmd /c "facthouse notify compaction --data C:/x"')?.store).toMatchObject({ dir: "C:/x" });
+    expect(
+      m("node C:/Users/alex/AppData/Roaming/npm/node_modules/@facthouse/mcp/dist/cli/index.js notify compaction")?.pinKind,
+    ).toBe("global-install");
+    expect(m("node C:/src/facthouse/dist/cli/index.js notify compaction")?.pinKind).toBe("local-build");
+
+    const report = await runDoctor(
+      ctxFor({
+        files: {
+          [`${HOME}/.cursor/hooks.json`]: json({ version: 1, hooks: { preCompact: [{ command: "run-facthouse-thing --x" }] } }),
+          [`${HOME}/Desktop/.cursor/hooks.json`]: json({ version: 1, hooks: { preCompact: [{ command: "facthouse notify compaction" }] } }),
+        },
+        stores: stores36,
+        installed,
+        cliVersion: "0.52.0",
+      }),
+    );
+    expect(report.registrations.map((r) => `${r.client}|${r.scope}|${r.kind}`)).toEqual(["cursor|project|hook"]);
+    expect(report.hooks_not_understood).toBe(1);
+    const out = formatDoctor(report);
+    expect(out).toContain("1 hook command that mentions Facthouse but could not be read");
+    expect(out).not.toContain("run-facthouse-thing");
+  });
+
+  it("puts the profile in a user hook's label and drops the repeated hook name on its file line", async () => {
+    const out = formatDoctor(
+      await runDoctor(
+        ctxFor({
+          files: {
+            [`${HOME}/.claude/settings.json`]: json({
+              hooks: { PreCompact: [{ hooks: [{ type: "command", command: "facthouse notify compaction" }] }] },
+            }),
+          },
+          stores: stores36,
+          installed,
+          cliVersion: "0.52.0",
+        }),
+      ),
+    );
+    expect(out).toContain(`Claude Code PreCompact hook (all projects, profile ${HOME}/.claude): follows the install (0.52.0)`);
+    expect(out).toContain(`      ${HOME}/.claude/settings.json · installed command`);
   });
 });
