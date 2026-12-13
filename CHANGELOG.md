@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.56.0](https://github.com/gordonkjlee/facthouse/compare/v0.55.0...v0.56.0) (2026-12-13)
+
+
+### Features
+
+* **stats:** say when extract keeps failing, in stats, get_stats and the briefing ([#418](https://github.com/gordonkjlee/facthouse/issues/418)) ([22a2e67](https://github.com/gordonkjlee/facthouse/commit/22a2e6763639ec7ca7a4511f94efd42dbf3f9c71))
+
 ## [0.55.0](https://github.com/gordonkjlee/facthouse/compare/v0.54.0...v0.55.0) (2026-12-13)
 
 
