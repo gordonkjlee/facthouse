@@ -26,6 +26,7 @@ import {
   formatDomainMap,
   mergeStore,
   parseDomainMap,
+  readOnlyUri,
   sharedHistory,
   STALE_PAIR_CAP,
   suggestDomainMap,
@@ -103,6 +104,7 @@ export function formatMergeSummary(s: MergeSummary, opts: { backup: string | nul
   if (s.stale.superseded > 0) stale.push(`${n(s.stale.superseded, "replaced by the other store's later statement", "replaced by the other store's later statements")}`);
   if (s.stale.flagged > 0) stale.push(`${n(s.stale.flagged, "left for you to settle (open conflict)", "left for you to settle (open conflicts)")}`);
   if (s.stale.listed.length > STALE_PAIR_CAP) stale.push(`${s.stale.listed.length.toLocaleString("en-GB")} listed, not flagged`);
+  if (s.stale.rerouted > 0) stale.push(`${s.stale.rerouted.toLocaleString("en-GB")} re-checked against a later replacement`);
   if (s.stale.fromAbsorption > 0) stale.push(`${s.stale.fromAbsorption.toLocaleString("en-GB")} of them between two facts already here`);
   if (stale.length > 0) out.push(`  Out of date  ${stale.join("; ")}`);
   out.push(
@@ -333,7 +335,7 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
     {
       const probe = openDatabase(":memory:");
       try {
-        await probe.prepare(`ATTACH DATABASE ? AS tgt`).run(`file:${targetFile.replace(/\\/g, "/")}?mode=ro`);
+        await probe.prepare(`ATTACH DATABASE ? AS tgt`).run(readOnlyUri(targetFile));
         await attachSource(probe, sourceCopy);
         const shared = await sharedHistory(probe, "tgt");
         checkedEarly = true;

@@ -21,7 +21,7 @@ import type { Db, SqlParam } from "./connection.js";
 import { foldEntityToken } from "./entities.js";
 import { normaliseForDedup } from "../intelligence/heuristic.js";
 import { projectRelation } from "../sources/resolve.js";
-import { deniedWordings, sessionFactIdOf, recomputeConfidence } from "../intelligence/credence.js";
+import { deniedRepeatIds, sessionFactIdOf, recomputeConfidence } from "../intelligence/credence.js";
 import { refreshLock } from "./consolidation-lock.js";
 
 /** How long one write chunk may run before the merge commits and yields. */
@@ -60,7 +60,7 @@ export interface StalePair {
 
 export interface MergeSummary {
   facts: { added: number; present: number; advanced: number; conflicts: number; absorbed: number };
-  stale: { superseded: number; flagged: number; listed: StalePair[]; fromAbsorption: number };
+  stale: { superseded: number; flagged: number; listed: StalePair[]; fromAbsorption: number; rerouted: number };
   entities: { matched: number; created: number; respelled: number; conflicts: number };
   domains: { mapped: Array<{ from: string; to: string }> };
   lines: { added: number; present: number; unextracted: number };
@@ -133,10 +133,19 @@ function convIdSql(a: string): string {
                ELSE ${a}.id END`;
 }
 
+/**
+ * A read-only SQLite URI for a file path. `%`, `?`, `#` and spaces in the path
+ * are percent-encoded (SQLite decodes them), so a folder named `a#1` or `50%`
+ * is not cut short or misread as a query.
+ */
+export function readOnlyUri(filePath: string): string {
+  const p = filePath.replace(/\\/g, "/").replace(/[%?# ]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+  return `file:${p}?mode=ro`;
+}
+
 /** Attach the upgraded source copy read-only. */
 export async function attachSource(db: Db, copyPath: string): Promise<void> {
-  const uri = `file:${copyPath.replace(/\\/g, "/")}?mode=ro`;
-  await db.prepare(`ATTACH DATABASE ? AS ${SRC}`).run(uri);
+  await db.prepare(`ATTACH DATABASE ? AS ${SRC}`).run(readOnlyUri(copyPath));
 }
 
 export async function detachSource(db: Db): Promise<void> {
@@ -249,7 +258,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
   const importedAt = now().toISOString();
   const summary: MergeSummary = {
     facts: { added: 0, present: 0, advanced: 0, conflicts: 0, absorbed: 0 },
-    stale: { superseded: 0, flagged: 0, listed: [], fromAbsorption: 0 },
+    stale: { superseded: 0, flagged: 0, listed: [], fromAbsorption: 0, rerouted: 0 },
     entities: { matched: 0, created: 0, respelled: 0, conflicts: 0 },
     domains: { mapped: [] },
     lines: { added: 0, present: 0, unextracted: 0 },
@@ -664,16 +673,23 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
     projectOf.set(s.id, s.project);
 
   // Absorptions recorded by earlier runs (or by this one): source fact → incumbent.
+  // One marker per folded fact under `imported_from.absorbed_by` (a row cited by
+  // several folded facts holds one entry for each); every entry is read.
   const absorbed = new Map<string, string>();
   for (const r of (await db
     .prepare(
-      `SELECT json_extract(metadata, '$.imported_from.absorbed.fact_id') AS f,
-              json_extract(metadata, '$.imported_from.absorbed.into') AS i
+      `SELECT json_extract(metadata, '$.imported_from.absorbed_by') AS m
          FROM main.sources
-        WHERE json_extract(metadata, '$.imported_from.absorbed.fact_id') IS NOT NULL`,
+        WHERE json_extract(metadata, '$.imported_from.absorbed_by') IS NOT NULL`,
     )
-    .all()) as Array<{ f: string; i: string }>)
-    absorbed.set(r.f, r.i);
+    .all()) as Array<{ m: string }>) {
+    try {
+      const map = JSON.parse(r.m) as Record<string, unknown>;
+      for (const [factId, into] of Object.entries(map)) if (typeof into === "string") absorbed.set(factId, into);
+    } catch {
+      // A hand-edited row that does not parse records nothing.
+    }
+  }
   const remap = (id: string | null | undefined): string | null => (id == null ? null : (absorbed.get(id) ?? id));
 
   // Current target facts by (domain, normalised wording): twin candidates.
@@ -727,6 +743,32 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
       );
     return res.changes;
   };
+  /**
+   * Record that source fact `factId` was folded into `into`, on the sources row
+   * that cites it: inserted with the marker, or — when the row is here already
+   * (another fact cites it) — merged into its metadata. Never overwrites
+   * another fold's entry. Same transaction as the remap.
+   */
+  const recordFold = async (sourceRow: Row, factId: string, into: string): Promise<void> => {
+    const existing = (await db.prepare(`SELECT metadata FROM main.sources WHERE id = ?`).get(sourceRow.id as string)) as
+      | { metadata: string | null }
+      | undefined;
+    const base = existing ? metadataOf(existing as Row) : metadataOf(sourceRow);
+    const prior = (base.imported_from && typeof base.imported_from === "object" ? base.imported_from : {}) as Row;
+    const folds = (prior.absorbed_by && typeof prior.absorbed_by === "object" ? prior.absorbed_by : {}) as Row;
+    const metadata = {
+      ...base,
+      imported_from: { ...provenance(), ...prior, absorbed_by: { ...folds, [factId]: into } },
+    };
+    if (!existing) {
+      if ((await insertSourceRow(sourceRow, metadata)) === 0) throw new Error(`could not record the fold of ${factId}`);
+      return;
+    }
+    const res = await db
+      .prepare(`UPDATE main.sources SET metadata = ? WHERE id = ?`)
+      .run(JSON.stringify(metadata), sourceRow.id as string);
+    if (res.changes === 0) throw new Error(`could not record the fold of ${factId}`);
+  };
   const metadataOf = (src: Row | undefined): Row => {
     if (!src?.metadata) return {};
     try {
@@ -776,7 +818,6 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
           .prepare(`SELECT session_id FROM main.facts WHERE id = ? AND status = 'active' AND is_latest = 1`)
           .get(incumbent) as { session_id: string | null } | undefined;
         if (still) {
-          const marker = provenance({ absorbed: { fact_id: id, into: incumbent } });
           const sourceRow: Row = src ?? {
             id: `merge-src-${id}`,
             type: "import",
@@ -784,17 +825,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
             timestamp: f.created_at,
             raw_content: null,
           };
-          const added = await insertSourceRow(sourceRow, { ...metadataOf(src), imported_from: marker });
-          if (added === 0) {
-            // The row is here already (another fact cites it): add the marker to it.
-            const res = await db
-              .prepare(
-                `UPDATE main.sources SET metadata = json_set(COALESCE(metadata, '{}'), '$.imported_from', json(?))
-                  WHERE id = ?`,
-              )
-              .run(JSON.stringify(marker), sourceRow.id as string);
-            if (res.changes === 0) throw new Error(`could not record the fold of ${id}`);
-          }
+          await recordFold(sourceRow, id, incumbent);
           absorbed.set(id, incumbent);
           summary.facts.absorbed++;
           const sfId = sessionFactIdOf((src?.metadata as string | null) ?? null);
@@ -1012,14 +1043,8 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
   await inChunks(slices, async (slice) => {
     await recomputeConfidence(db, slice);
   });
-  const denied = await deniedWordings(db);
-  if (denied.size > 0) {
-    const repeats = ((await db.prepare(`SELECT id, content FROM main.facts WHERE status = 'active'`).all()) as Array<{
-      id: string;
-      content: string;
-    }>)
-      .filter((r) => denied.has(normaliseForDedup(r.content)))
-      .map((r) => r.id);
+  {
+    const repeats = await deniedRepeatIds(db);
     const repeatSlices: string[][] = [];
     for (let i = 0; i < repeats.length; i += 200) repeatSlices.push(repeats.slice(i, i + 200));
     await inChunks(repeatSlices, async (slice) => {
@@ -1088,12 +1113,12 @@ interface RelationRow {
  * A merge decision row. Deterministic id, so a re-run does not record the
  * same decision twice.
  */
-async function insertRelation(db: Db, r: RelationRow): Promise<void> {
+async function insertRelation(db: Db, r: RelationRow): Promise<number> {
   const id = `merge-${createHash("sha256")
     .update(`${r.kind}|${r.factId}|${r.relatedFactId ?? ""}|${r.sessionFactId}`)
     .digest("hex")
     .slice(0, 24)}`;
-  await db
+  const res = await db
     .prepare(
       `INSERT INTO main.fact_relations
          (id, consolidation_id, fact_id, related_fact_id, session_fact_id, kind, context_verdict,
@@ -1115,6 +1140,7 @@ async function insertRelation(db: Db, r: RelationRow): Promise<void> {
       MERGE_DECIDED_BY,
       r.createdAt,
     );
+  return res.changes;
 }
 
 interface FactLite {
@@ -1209,7 +1235,24 @@ async function settleStalePairs(
     }
   }
 
-  await ctx.inChunks(decided, async ({ current, head }) => {
+  // Deterministic, newest current side first: an older statement whose head is
+  // itself settled in this pass then follows straight to the final head.
+  decided.sort((x, y) => when(y.current) - when(x.current) || x.current.id.localeCompare(y.current.id));
+  const late: Array<{ current: FactLite; head: FactLite; viaAbsorption: boolean }> = [];
+  const currentHeadOf = async (id: string): Promise<string | null> => {
+    let cur: string | null = id;
+    for (let i = 0; i < 64 && cur; i++) {
+      const row = (await db.prepare(`SELECT status, is_latest, superseded_by FROM main.facts WHERE id = ?`).get(cur)) as
+        | { status: string; is_latest: number; superseded_by: string | null }
+        | undefined;
+      if (!row) return null;
+      if (row.status === "active" && row.is_latest === 1) return cur;
+      cur = row.superseded_by;
+    }
+    return null;
+  };
+  await ctx.inChunks(decided, async ({ current, head: firstHead }) => {
+    let head = firstHead;
     // Only onto a head that is still current: an earlier decision in this pass
     // may have retired it, and superseding onto it would close a cycle.
     const headCurrent = `EXISTS (SELECT 1 FROM main.facts h WHERE h.id = ? AND h.status = 'active' AND h.is_latest = 1)`;
@@ -1226,7 +1269,34 @@ async function settleStalePairs(
               WHERE id = ? AND status = 'active' AND ${headCurrent}`,
           )
           .run(head.id, ctx.now, current.id, head.id);
-    if (res.changes === 0) return;
+    let changes = res.changes;
+    if (changes === 0) {
+      const still = (await db.prepare(`SELECT 1 FROM main.facts WHERE id = ? AND status = 'active'`).get(current.id)) as unknown;
+      if (!still) return;
+      // The head was retired earlier in this pass: follow it to the current
+      // head and try once more; otherwise the pair is the owner's to settle.
+      const nowHead = await currentHeadOf(head.id);
+      const retried =
+        nowHead && nowHead !== current.id
+          ? await db
+              .prepare(
+                `UPDATE main.facts SET status = 'superseded', superseded_by = ?, is_latest = 0, valid_until = ?
+                  ${ctx.bitemporal ? ", system_retired_at = ?" : ""}
+                  WHERE id = ? AND status = 'active' AND ${headCurrent}`,
+              )
+              .run(...((ctx.bitemporal
+                ? [nowHead, ctx.now, ctx.now, current.id, nowHead]
+                : [nowHead, ctx.now, current.id, nowHead]) as SqlParam[]))
+          : { changes: 0 };
+      changes = retried.changes;
+      if (changes === 0) {
+        if (nowHead && nowHead !== current.id) late.push({ current, head: byId.get(nowHead) ?? head, viaAbsorption: false });
+        ctx.summary.stale.rerouted++;
+        return;
+      }
+      head = byId.get(nowHead!) ?? { ...head, id: nowHead! };
+      ctx.summary.stale.rerouted++;
+    }
     await insertRelation(db, {
       consolidationId: await ctx.ensureMergeRow(),
       factId: head.id,
@@ -1245,11 +1315,19 @@ async function settleStalePairs(
     ctx.touched.add(head.id);
   });
 
+  ambiguous.push(...late);
   ctx.summary.stale.listed = ambiguous.map((a) => ({ current: a.current.id, head: a.head.id }));
   ctx.summary.stale.fromAbsorption = ambiguous.filter((a) => a.viaAbsorption).length;
   if (ambiguous.length === 0 || ambiguous.length > STALE_PAIR_CAP) return;
   await ctx.inChunks(ambiguous, async ({ current, head }) => {
-    await insertRelation(db, {
+    // Both sides must still be current, or there is nothing to settle.
+    const both = (await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM main.facts WHERE id IN (?, ?) AND status = 'active' AND is_latest = 1`,
+      )
+      .get(current.id, head.id)) as { n: number };
+    if (both.n !== 2) return;
+    const written = await insertRelation(db, {
       consolidationId: await ctx.ensureMergeRow(),
       factId: current.id,
       relatedFactId: head.id,
@@ -1262,6 +1340,7 @@ async function settleStalePairs(
       reason: "one store still holds this; the other replaced it later (merged)",
       createdAt: ctx.now,
     });
+    if (written === 0) return;
     ctx.summary.stale.flagged++;
     ctx.touched.add(current.id);
     ctx.touched.add(head.id);

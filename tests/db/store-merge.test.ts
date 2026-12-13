@@ -448,19 +448,60 @@ describe("review fixes", () => {
     expect(await count(b.db, `SELECT COUNT(*) - COUNT(DISTINCT sequence) AS n FROM session_events`)).toBe(0);
   });
 
-  it("adds the fold marker to a sources row that is already here", async () => {
+  it("keeps one fold marker per fact on a sources row several folded facts cite", async () => {
     const a = await newStore("a");
-    await seedSource(a.db);
+    await session(a.db, "conv-a");
+    await candidate(a.db, "sf1", "conv-a", "Alex works at Acme", null, null);
+    await sourceRow(a.db, "s1", "sf1", "conv-a");
+    await fact(a.db, { id: "t1", content: "Alex works at Acme", sourceId: "s1", created: T(2) });
+    await fact(a.db, { id: "t2", content: "Robin likes tea", domain: "people", sourceId: "s1", created: T(3) });
     const b = await newStore("b");
     await sourceRow(b.db, "s1", "sf1", "conv-a");
-    await fact(b.db, { id: "g1", content: "Alex works at Acme", conv: null, sourceId: "s1", created: T(2) });
+    await fact(b.db, { id: "i1", content: "Alex works at Acme", sourceId: "s1", created: T(1) });
+    await fact(b.db, { id: "i2", content: "Robin likes tea", domain: "people", created: T(1) });
     const s = await merge(a.dir, b.db);
-    expect(s.facts.absorbed).toBe(1);
+    expect(s.facts.absorbed).toBe(2);
     const meta = JSON.parse(((await b.db.prepare(`SELECT metadata FROM sources WHERE id = 's1'`).get()) as { metadata: string }).metadata);
-    expect(meta.imported_from.absorbed).toEqual({ fact_id: "f1", into: "g1" });
-    await b.db.prepare(`UPDATE facts SET status = 'superseded', is_latest = 0 WHERE id = 'g1'`).run();
+    expect(meta.imported_from.absorbed_by).toEqual({ t1: "i1", t2: "i2" });
+    // Retire both; a re-merge must bring neither back.
+    await b.db.prepare(`UPDATE facts SET status = 'superseded', is_latest = 0 WHERE id IN ('i1', 'i2')`).run();
     await merge(a.dir, b.db);
-    expect(await count(b.db, `SELECT COUNT(*) AS n FROM facts WHERE id = 'f1'`)).toBe(0);
+    expect(await count(b.db, `SELECT COUNT(*) AS n FROM facts WHERE id IN ('t1', 't2')`)).toBe(0);
+  });
+
+  it("follows a head retired earlier in the pass to the current one", async () => {
+    const a = await newStore("a");
+    const b = await newStore("b");
+    const at = (d: number) => `2026-11-${String(d).padStart(2, "0")}T10:00:00.000Z`;
+    // Target first (row order decides which pair is settled first): p2 was replaced by p3.
+    await fact(b.db, { id: "Y", content: "Alex prefers p2", domain: "prefs", status: "superseded", supersededBy: "H2", created: at(2) });
+    await fact(b.db, { id: "H2", content: "Alex prefers p3", domain: "prefs", created: at(9) });
+    await fact(b.db, { id: "A", content: "Alex prefers p1", domain: "prefs", created: at(1) });
+    // Source: p1 was replaced by p2.
+    await fact(a.db, { id: "X", content: "Alex prefers p1", domain: "prefs", status: "superseded", supersededBy: "H1", created: at(1) });
+    await fact(a.db, { id: "H1", content: "Alex prefers p2", domain: "prefs", created: at(5) });
+    const s = await merge(a.dir, b.db);
+    const headOf = async (id: string) => ((await b.db.prepare(`SELECT superseded_by AS s, status FROM facts WHERE id = ?`).get(id)) as { s: string | null; status: string });
+    expect((await headOf("H1")).s).toBe("H2");
+    expect((await headOf("A")).status).toBe("superseded");
+    expect((await headOf("A")).s).toBe("H2");
+    expect(s.stale.rerouted).toBe(1);
+    expect(await count(b.db, `SELECT COUNT(*) AS n FROM facts WHERE domain = 'prefs' AND status = 'active' AND is_latest = 1`)).toBe(1);
+  });
+
+  it("reads stores whose folder names hold #, % and a space", async () => {
+    const a = await newStore("src #1 50%");
+    await seedSource(a.db);
+    const b = await newStore("dst #2 10%");
+    await closeDatabase(b.db);
+    open.splice(open.indexOf(b.db), 1);
+    const o = io();
+    const code = await runMerge({ from: a.dir, dataDir: b.dir, dryRun: false, json: false, io: o.io, config: config(), openTarget, isListening: async () => false, tmpRoot: path.join(root, "tmp #x"), cwd: root });
+    expect(o.err.join("")).toBe("");
+    expect(code).toBe(0);
+    const check = openDatabase(path.join(b.dir, "memory.db"));
+    open.push(check);
+    expect(await count(check, `SELECT COUNT(*) AS n FROM facts`)).toBe(3);
   });
 
   it("does not merge two entities that share an id but not a name", async () => {
