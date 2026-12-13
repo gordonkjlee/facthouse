@@ -635,15 +635,15 @@ The model string is whatever that host lists. `GET {base_url}/models` prints the
 
 Extract and summarise then use that host; reconcile and supersede stay on the CLI unless you list `intelligence.stages`. Each stage can set on-fail to cli, http, or none (see the JSON below). When HTTP extract stops for a run (the host is down, or the model cannot follow the extract format), the rest of that run goes to the CLI by default (counts against the CLI token budget). A prompt that does not fit the host's context window is split and read again on the same host, never sent to the CLI. Some hosts cut an over-long prompt and answer anyway: Facthouse checks each answer against the prompt size the host reports, and on Ollama against the window the host has loaded, and discards an answer whose prompt was cut. A window known to be under 8,192 tokens holds the lines and says so; raise the context length on the host. Contradiction defaults to none — no provider switch. none holds the extract watermark — it does not fall through to the heuristic. First-run More settings (Y, after the recommended path) can set the host, model, and extract on-fail. Later, `facthouse settings` merges those knobs into an existing file without resetting it. `facthouse inspect` Spend shows the same knobs and copies JSON; it does not save `config.json`.
 
-Facthouse learns the context window the host has loaded for the model (on Ollama from `/api/ps`; on other hosts from the error when a prompt does not fit) and fits each call to it: when the window is small, the earlier lines sent for context, the related facts, the summary, closed topics and referents are shortened (the store's domains and entity types never are), and a chunk too big for one call is split before it is sent. A single line that still does not fit is sent once more without the lines around it; facts from that read are kept with lower confidence. If the host has reported its window and still refuses or cuts that short prompt, its real window is smaller than it reports, and extract stops for the run and says so; otherwise that line is held. Give the model at least 8,192 tokens of context; a larger window means fewer calls. Each answer is capped at 1,500 tokens (one resend of a single long line may use up to 3,000), and each call has 120 seconds by default (`intelligence.http.timeout_ms`), which assumes a GPU; a CPU-only host may need longer. Local extract shares the GPU with anything else you run on it. On one machine (an 8 GB laptop GPU, a 7B model, an 8,192-token window), a 40-line synthetic conversation took between about 45 seconds and 4 minutes, depending on the conversation and on how often the model had to be asked again. Models that think before they answer have not been measured with HTTP extract.
+Facthouse learns the context window the host has loaded for the model (on Ollama from `/api/ps`; on other hosts from the error when a prompt does not fit) and fits each call to it: when the window is small, the earlier lines sent for context, the related facts, the summary, closed topics and referents are shortened (the store's domains and entity types never are), and a chunk too big for one call is split before it is sent. A single line that still does not fit is sent once more without the lines around it; facts from that read are kept with lower confidence. If the host has reported its window and still refuses or cuts that short prompt, its real window is smaller than it reports, and extract stops for the run and says so; otherwise that line is held. Give the model at least 8,192 tokens of context; a larger window means fewer calls. Each answer is capped at 1,500 tokens (one resend of a single long line may use up to 3,000), and each call has 120 seconds by default (`intelligence.http.timeout_ms`), which assumes a GPU; a CPU-only host may need longer. Local extract shares the GPU with anything else you run on it. Use a text model, not a vision model: on one machine (an 8 GB laptop GPU, an 8,192-token window), `qwen2.5:7b` read each of four 40-line synthetic conversations in one call, in 14 to 42 seconds, while the vision model `qwen2.5vl:7b` needed up to seven calls for one of them and could not read another at all. Models that think before they answer have not been measured with HTTP extract.
 
-The live scripts `npm run test:http-intelligence` and `npm run test:http-extract` have passed on `qwen2.5vl:7b`.
+The live scripts `npm run test:http-intelligence` and `npm run test:http-extract` have passed on `qwen2.5:7b`.
 
 ```json
 "intelligence": {
   "http": {
     "base_url": "http://localhost:11434/v1",
-    "model": "qwen2.5vl:7b"
+    "model": "qwen2.5:7b"
   },
   "stages": {
     "extract": { "provider": "http", "on_fail": "cli" },
@@ -804,7 +804,7 @@ model:
 - The live coding-store eval (warehouse-shaped Cursor transcripts) also
   needs the `claude` CLI. Run `npm run test:coding-store`.
 - Local HTTP extract needs a chat model on an OpenAI-compatible host and
-  `FACTHOUSE_HTTP_MODEL` (verified on `qwen2.5vl:7b`). Run
+  `FACTHOUSE_HTTP_MODEL` (verified on `qwen2.5:7b`). Run
   `npm run test:http-intelligence`, and `npm run test:http-extract` for
   whole synthetic conversations fitted to the host's window.
 - The recall benchmark asks a model questions about a synthetic store under
