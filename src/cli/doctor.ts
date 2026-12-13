@@ -331,7 +331,7 @@ export type PinKind = "pinned" | "range" | "unpinned" | "global-install" | "loca
  * on the environment the client starts the server with, which doctor can only
  * approximate with its own.
  */
-export type StoreFrom = "entry" | "inherited" | "default";
+export type StoreFrom = "entry" | "inherited" | "default" | "nearest" | "cli-default";
 
 export type StoreRef =
   | { kind: "sqlite"; dir: string; from: StoreFrom }
@@ -376,7 +376,9 @@ interface ServerEntry {
 
 const PACKAGE_RE = /^(@facthouse\/mcp|@factmem\/mcp|@openmem\/mcp)(?:@(.+))?$/i;
 const GLOBAL_BIN_RE = /(?:^|[\\/])(mcp-server-(?:facthouse|factmem|openmemory))(?:\.cmd|\.ps1|\.exe)?$/i;
-const LOCAL_BUILD_RE = /(?:facthouse|factmem|openmemory)[^\s]*[\\/]dist[\\/]index\.js$/i;
+const LOCAL_BUILD_RE = /(?:facthouse|factmem|openmemory)[^\s]*[\\/]dist[\\/](?:cli[\\/])?index\.js$/i;
+/** The globally installed package's entry points (not an npx cache copy). */
+const INSTALLED_ENTRY_RE = /node_modules[\\/]@facthouse[\\/]mcp[\\/]dist[\\/](?:cli[\\/])?index\.js$/i;
 
 function baseCommand(cmd: string): string {
   const b = cmd.replace(/\\/g, "/").split("/").pop() ?? cmd;
@@ -436,6 +438,10 @@ export function matchEntry(
     if (bin) {
       pinKind = "global-install";
       if (bin[1]!.toLowerCase() !== "mcp-server-facthouse") legacy = bin[1]!.toLowerCase();
+      break;
+    }
+    if (INSTALLED_ENTRY_RE.test(t) && !/[\\/]_npx[\\/]/i.test(t)) {
+      pinKind = "global-install";
       break;
     }
     if (LOCAL_BUILD_RE.test(t)) {
@@ -647,6 +653,8 @@ export interface Discovery {
   checkedFiles: number;
   /** The Claude Code profiles read, with why each was checked. */
   profiles: ClaudeProfile[];
+  /** Hook commands that mention Facthouse but could not be read as one launch. */
+  hooksNotUnderstood: number;
 }
 
 /** A Claude Code configuration folder and the state file that holds its user and local servers. */
@@ -668,22 +676,24 @@ export function claudeProfilesFor(
 ): ClaudeProfile[] {
   const home = normPath(ctx.home, ctx.home);
   const defaultDir = join(home, ".claude");
-  const make = (dir: string, why: string): ClaudeProfile => ({
-    dir,
-    stateFile: pathKey(dir, ctx) === pathKey(defaultDir, ctx) ? join(home, ".claude.json") : join(dir, ".claude.json"),
-    why: [why],
-  });
+  // Claude Code keeps the default profile's state in ~/.claude.json, and any
+  // profile named by a non-empty CLAUDE_CONFIG_DIR (even ~/.claude) in
+  // <dir>/.claude.json. A copied ~/.claude is the default profile.
+  const isDefaultDir = (dir: string) => pathKey(dir, ctx) === pathKey(defaultDir, ctx);
   const set = ctx.env.CLAUDE_CONFIG_DIR?.trim();
   const out: ClaudeProfile[] = [
-    set ? make(normPath(set, home), "this shell's CLAUDE_CONFIG_DIR") : make(defaultDir, "the default profile"),
+    set
+      ? { dir: normPath(set, home), stateFile: join(normPath(set, home), ".claude.json"), why: ["this shell's CLAUDE_CONFIG_DIR"] }
+      : { dir: defaultDir, stateFile: join(home, ".claude.json"), why: ["the default profile"] },
   ];
   for (const c of copied) {
     const dir = normPath(c.home, home);
+    const stateFile = isDefaultDir(dir) ? join(home, ".claude.json") : join(dir, ".claude.json");
     const why = `copied by ${normPath(c.store, home)}`;
-    const hit = out.find((p) => pathKey(p.dir, ctx) === pathKey(dir, ctx));
+    const hit = out.find((p) => pathKey(p.stateFile, ctx) === pathKey(stateFile, ctx));
     if (hit) {
       if (!hit.why.includes(why)) hit.why.push(why);
-    } else out.push(make(dir, why));
+    } else out.push({ dir, stateFile, why: [why] });
   }
   return out;
 }
@@ -742,14 +752,68 @@ export function shellWords(line: string): string[] {
 
 /** A hook command as an entry: leading `NAME=value` words become its environment. */
 export function hookAsEntry(command: string): ServerEntry {
-  const words = shellWords(command);
-  const env: Record<string, string> = {};
+  return wordsAsEntry(shellWords(command), {});
+}
+
+function wordsAsEntry(input: string[], inheritedEnv: Record<string, string>): ServerEntry {
+  const words = [...input];
+  const env: Record<string, string> = { ...inheritedEnv };
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) {
     const w = words.shift()!;
     const eq = w.indexOf("=");
     env[w.slice(0, eq)] = w.slice(eq + 1);
   }
   return { command: words[0] ?? "", args: words.slice(1), env };
+}
+
+/** Split at `&&`, `||`, `;` and `|` outside quotes. */
+function splitSegments(line: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]!;
+    if (quote) {
+      if (c === quote) quote = null;
+      cur += c;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+      cur += c;
+    } else if (c === ";" || c === "|" || (c === "&" && line[i + 1] === "&")) {
+      if (c !== ";" && line[i + 1] === c) i++;
+      out.push(cur);
+      cur = "";
+    } else cur += c;
+  }
+  out.push(cur);
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+
+/**
+ * Every command a hook line runs: each `&&` / `;` segment, and the payload of
+ * `bash -c`, `sh -c` or a one-string `cmd /c`, read to a small depth.
+ */
+export function hookEntries(command: string, depth = 0, env: Record<string, string> = {}): ServerEntry[] {
+  const out: ServerEntry[] = [];
+  for (const seg of splitSegments(command)) {
+    const entry = wordsAsEntry(shellWords(seg), env);
+    const words = [entry.command as string, ...((entry.args as string[]) ?? [])];
+    const base = baseCommand(words[0] ?? "");
+    const ownEnv = (entry.env ?? {}) as Record<string, string>;
+    if (depth < 3 && (base === "bash" || base === "sh" || base === "zsh")) {
+      const i = words.indexOf("-c");
+      if (i >= 0 && words[i + 1]) {
+        out.push(...hookEntries(words[i + 1]!, depth + 1, ownEnv));
+        continue;
+      }
+    }
+    if (depth < 3 && base === "cmd" && /^\/{1,2}c$/i.test(words[1] ?? "") && words.length === 3 && /\s/.test(words[2]!)) {
+      out.push(...hookEntries(words[2]!, depth + 1, ownEnv));
+      continue;
+    }
+    out.push(entry);
+  }
+  return out;
 }
 
 export async function discoverRegistrations(
@@ -759,6 +823,7 @@ export async function discoverRegistrations(
   const regs: Registration[] = [];
   const unreadable: string[] = [];
   let projectsSkipped = 0;
+  let hooksNotUnderstood = 0;
   let checkedFiles = 0;
   const home = normPath(ctx.home, ctx.home);
   const mcpIsFacthouse = ctx.installed?.mcpIsFacthouse ?? false;
@@ -806,14 +871,45 @@ export async function discoverRegistrations(
     }
   };
   // Hooks: only commands that launch Facthouse are kept; nothing else from the file is used.
+  // The store a hook's command line resolves to with no store of its own:
+  // the CLI's (shell FACTHOUSE_DATA, else the nearest .facthouse with a
+  // config.json above the folder it runs in, else the home store).
+  const nearestStore = (start: string): string | null => {
+    let d = normPath(start, home);
+    for (let i = 0; i < 64; i++) {
+      const candidate = join(d, DEFAULT_DATA_DIRNAME);
+      if (ctx.readText(join(candidate, CONFIG_FILENAME)) !== null) return candidate;
+      const parent = d.replace(/\/[^/]*$/, "");
+      if (!parent || parent === d || /^[A-Za-z]:$/.test(d)) break;
+      d = parent;
+    }
+    return null;
+  };
   const collectHooks = (doc: Record<string, unknown> | null, base: Base): void => {
     for (const { event, command } of hookCommands(doc)) {
-      const m = matchEntry(hookAsEntry(command), home, ctx.env, { hook: true, mcpIsFacthouse });
-      if (!m) continue;
+      let m: ReturnType<typeof matchEntry> = null;
+      for (const entry of hookEntries(command)) {
+        m = matchEntry(entry, home, ctx.env, { hook: true, mcpIsFacthouse });
+        if (m) break;
+      }
+      if (!m) {
+        // Mentions Facthouse but was not understood: counted, never printed.
+        if (/facthouse|factmem|openmemory/i.test(command)) hooksNotUnderstood++;
+        continue;
+      }
+      if (m.store.kind === "sqlite" && m.store.from === "default") {
+        if (base.project) {
+          const near = nearestStore(base.project);
+          if (near) m = { ...m, store: { kind: "sqlite", dir: near, from: "nearest" } };
+        } else {
+          m = { ...m, store: { ...m.store, from: "cli-default" } };
+        }
+      }
       push({ ...base, name: `${event} hook`, kind: "hook", ...m });
     }
   };
 
+  const profileSettings = new Map<string, Record<string, unknown> | null>();
   // Claude Code, per profile: user and local scopes live in its state file.
   const projectOwners = new Map<string, { path: string; owners: { profile: ClaudeProfile; ps: Record<string, unknown> }[] }>();
   const cwd = normPath(ctx.cwd, home);
@@ -836,6 +932,7 @@ export async function discoverRegistrations(
     // they are on. Marketplace copies and old cache versions are never read.
     const installed = await read(join(profile.dir, "plugins", "installed_plugins.json"));
     const settings = await read(join(profile.dir, "settings.json"));
+    profileSettings.set(pathKey(profile.dir, ctx), settings);
     collectHooks(settings, { client: "claude-code", scope: "user", file: join(profile.dir, "settings.json"), profile: profile.dir });
     const localSettingsFile = join(profile.dir, "settings.local.json");
     collectHooks(await read(localSettingsFile), { client: "claude-code", scope: "user", file: localSettingsFile, profile: profile.dir });
@@ -882,6 +979,8 @@ export async function discoverRegistrations(
     }
     checkedProjects++;
     const local = await read(join(proj, ".claude", "settings.local.json"));
+    const projSettings = join(proj, ".claude", "settings.json");
+    const shared = await read(projSettings);
     const f = join(proj, ".mcp.json");
     const doc = await read(f);
     // A project's servers run only once approved in the profile that opens it:
@@ -889,9 +988,13 @@ export async function discoverRegistrations(
     // the command runs in, unlisted anywhere, is judged against the first profile.
     const judges = owners.length > 0 ? owners : [{ profile: profiles[0]!, ps: {} as Record<string, unknown> }];
     for (const { profile, ps } of judges) {
-      const enabledList = [...stringList(ps.enabledMcpjsonServers), ...stringList(local?.enabledMcpjsonServers)];
-      const disabledList = [...stringList(ps.disabledMcpjsonServers), ...stringList(local?.disabledMcpjsonServers)];
-      const all = ps.enableAllProjectMcpServers === true || local?.enableAllProjectMcpServers === true;
+      // Approval can be written in the profile's state, the profile's
+      // settings.json, the project's shared or local settings. A disabled
+      // server is off wherever it is disabled.
+      const sources = [ps, profileSettings.get(pathKey(profile.dir, ctx)) ?? null, shared, local];
+      const enabledList = sources.flatMap((d) => stringList(d?.enabledMcpjsonServers));
+      const disabledList = sources.flatMap((d) => stringList(d?.disabledMcpjsonServers));
+      const all = sources.some((d) => d?.enableAllProjectMcpServers === true);
       collect(doc, { client: "claude-code", scope: "project", file: f, project: proj, profile: profile.dir }, {
         only: (name) =>
           disabledList.includes(name)
@@ -901,8 +1004,7 @@ export async function discoverRegistrations(
               : `Claude Code project server not yet approved for this folder in the profile at ${profile.dir}`,
       });
     }
-    const projSettings = join(proj, ".claude", "settings.json");
-    collectHooks(await read(projSettings), { client: "claude-code", scope: "project", file: projSettings, project: proj });
+    collectHooks(shared, { client: "claude-code", scope: "project", file: projSettings, project: proj });
     collectHooks(local, {
       client: "claude-code",
       scope: "local",
@@ -920,6 +1022,8 @@ export async function discoverRegistrations(
   collect(await read(cursorProject), { client: "cursor", scope: "project", file: cursorProject, project: cwd });
   const cursorHooks = join(cursorDir, "hooks.json");
   collectHooks(await read(cursorHooks), { client: "cursor", scope: "user", file: cursorHooks });
+  const cursorProjectHooks = join(cwd, ".cursor", "hooks.json");
+  collectHooks(await read(cursorProjectHooks), { client: "cursor", scope: "project", file: cursorProjectHooks, project: cwd });
   const localPlugins = join(cursorDir, "plugins", "local");
   if (ctx.isDir(localPlugins)) {
     for (const name of ctx.listDir(localPlugins)) {
@@ -953,7 +1057,7 @@ export async function discoverRegistrations(
   const windsurf = join(home, ".codeium", "windsurf", "mcp_config.json");
   collect(await read(windsurf), { client: "windsurf", scope: "user", file: windsurf });
 
-  return { registrations: regs, unreadable, projectsSkipped, checkedFiles, profiles };
+  return { registrations: regs, unreadable, projectsSkipped, checkedFiles, profiles, hooksNotUnderstood };
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,6 +1190,8 @@ export interface DoctorReport {
   may_be_inactive: Registration[];
   /** Claude Code profiles read, and why. "Not used" and "not approved" speak only for these. */
   claude_profiles: ClaudeProfile[];
+  /** Hook commands that mention Facthouse but were not understood (never printed). */
+  hooks_not_understood: number;
   /** The installed Facthouse that tools following the install run, when resolved. */
   installed?: InstalledFacthouse;
   findings: Finding[];
@@ -1095,10 +1201,15 @@ export interface DoctorReport {
 }
 
 function regLabel(r: Registration): string {
+  // Claude Code entries read through a profile say which one, except
+  // all-projects servers, whose state file names it on the next line.
+  const prof = r.client === "claude-code" && r.profile && !(r.kind !== "hook" && r.scope === "user")
+    ? `, profile ${r.profile}`
+    : "";
   if (r.kind === "hook") {
     const where =
       r.scope === "project" || r.scope === "local" ? `project ${r.project}` : "all projects";
-    return `${CLIENT_LABEL[r.client]} ${r.name} (${where})`;
+    return `${CLIENT_LABEL[r.client]} ${r.name} (${where}${prof})`;
   }
   const where =
     r.scope === "local"
@@ -1110,7 +1221,7 @@ function regLabel(r: Registration): string {
           : r.scope === "app"
             ? "app"
             : "all projects";
-  return `${CLIENT_LABEL[r.client]} (${where})`;
+  return `${CLIENT_LABEL[r.client]} (${where}${prof})`;
 }
 
 function pinLabel(r: Registration): string {
@@ -1122,7 +1233,11 @@ function pinLabel(r: Registration): string {
     case "unpinned":
       return "unpinned (whatever npx has cached)";
     case "global-install":
-      return r.pin ? `follows the install (${r.pin})` : "follows the install (no installed Facthouse found on PATH)";
+      return r.legacy
+        ? "an old installed command (version unknown)"
+        : r.pin
+          ? `follows the install (${r.pin})`
+          : "follows the install (version unknown)";
     case "local-build":
       return "a local build";
   }
@@ -1133,6 +1248,10 @@ function storeLabel(s: StoreRef): string {
     case "sqlite":
       return s.from === "default"
         ? `${s.dir} (unless FACTHOUSE_DATA is set for your account)`
+        : s.from === "nearest"
+          ? `${s.dir} (the nearest store above the project folder)`
+        : s.from === "cli-default"
+          ? `the nearest .facthouse to the project, else ${s.dir} (unless FACTHOUSE_DATA is set for your account)`
         : s.from === "inherited"
           ? `${s.dir} (from FACTHOUSE_DATA in your environment)`
           : s.dir;
@@ -1203,44 +1322,73 @@ function pinFindings(
   const olderSentence = (rs: Registration[], namesOnly: boolean) =>
     `${namesOnly && rs.length === pinned.length ? "All of them are" : `${list(rs, !namesOnly)} ${rs.length === 1 ? "is" : "are"}`} older than the store (format ${schema}) and may change it with older rules.`;
 
+  // One store, one kind of fix. When some tools follow the install, the fix is
+  // to point the pinned ones at it (and update the install if it is behind);
+  // otherwise it is to move the pins together.
+  const followers = users.filter((r) => r.pinKind === "global-install" && r.pin !== null);
+  const installedV = followers[0]?.pin ?? null;
+  const fixFor = (rs: Registration[], together: boolean): string => {
+    if (followers.length === 0) {
+      return together
+        ? `Move every pin on that store together, ${towards}, in one sitting, then restart those tools.`
+        : `Move ${rs.length === 1 ? "its pin" : "those pins"} ${towards}.`;
+    }
+    const clauses: string[] = [];
+    // The install needs updating only when it is behind the version the store needs.
+    const installBehind = !!target && !!installedV && compareVersions(installedV, target) < 0;
+    if (installBehind && target) clauses.push(`update the install to ${target} or later (npm install -g ${NPM_PACKAGE}@${target})`);
+    const pinnedHere = (together ? users : rs).filter((r) => r.pinKind === "pinned");
+    if (pinnedHere.length > 0) {
+      clauses.push(
+        `point ${pinnedHere.length === 1 ? "the pinned one" : "the pinned ones"} at the installed command (mcp-server-facthouse for a server, facthouse for a hook)`,
+      );
+    }
+    const joined = clauses.join(" and ");
+    return `${joined.charAt(0).toUpperCase()}${joined.slice(1)}, then restart those tools.`;
+  };
+
+  // Tools below the store's write floor can read it but not save to it. Said
+  // inside the store's one problem when there is one, so one fix covers all.
+  const blocked =
+    probe?.minWriteSchema === undefined
+      ? []
+      : pinned.filter((r) => {
+          const speaks = formatForVersion(r.pin!, ctx.cliVersion);
+          return speaks !== null && speaks < probe.minWriteSchema!;
+        });
+  const blockedSentence = (inside: boolean) =>
+    `${list(blocked, !inside)} can read ${inside ? "it" : label} but can no longer save to it.`;
   if (distinct.length > 1) {
     out.push({
       severity: "problem",
       text:
         `${label} is used by different versions: ${list(pinned)}.` +
-        (older.length > 0 ? ` ${olderSentence(older, true)}` : ""),
-      fix: `Move every pin on that store together, ${towards}, in one sitting, then restart those tools.`,
+        (older.length > 0 ? ` ${olderSentence(older, true)}` : "") +
+        (blocked.length > 0 ? ` ${blockedSentence(true)}` : ""),
+      fix: fixFor(pinned, true),
     });
   } else if (older.length > 0) {
     out.push({
       severity: "problem",
-      text: `${olderSentence(older, false).replace("the store", label)}`,
-      fix: `Move ${older.length === 1 ? "its pin" : "those pins"} ${towards}.`,
+      text:
+        `${olderSentence(older, false).replace("the store", label)}` +
+        (blocked.length > 0 ? ` ${blockedSentence(true)}` : ""),
+      fix: fixFor(older, false),
     });
+  } else if (blocked.length > 0) {
+    out.push({ severity: "problem", text: blockedSentence(false), fix: fixFor(blocked, false) });
   }
-  if (probe?.minWriteSchema !== undefined) {
-    const blocked = pinned.filter((r) => {
-      const speaks = formatForVersion(r.pin!, ctx.cliVersion);
-      return speaks !== null && speaks < probe.minWriteSchema!;
-    });
-    if (blocked.length > 0) {
-      out.push({
-        severity: "problem",
-        text: `${list(blocked)} can read ${label} but can no longer save to it.`,
-        fix: `Move ${blocked.length === 1 ? "its pin" : "those pins"} ${towards}.`,
-      });
-    }
-  }
-  // Pinned beside followers: the next `npm install -g` leaves the pinned ones behind.
-  const followers = users.filter((r) => r.pinKind === "global-install");
+  // Pinned beside followers at the same version: nothing is wrong yet, but the
+  // next `npm install -g` leaves the pinned ones behind. Said only when no
+  // problem above already gives this store its fix, and only when the installed
+  // version is known (the not-found warning covers the rest).
   const exact = users.filter((r) => r.pinKind === "pinned");
-  if (followers.length > 0 && exact.length > 0) {
-    const installedV = followers.find((r) => r.pin)?.pin ?? null;
+  if (followers.length > 0 && exact.length > 0 && !out.some((f) => f.severity === "problem")) {
     out.push({
       severity: "warn",
       text:
         `On ${label}, ${list(exact)} ${exact.length === 1 ? "is" : "are"} pinned; the rest follow the installed ` +
-        `${installedV ?? "Facthouse"}. The next update of the install leaves ${exact.length === 1 ? "it" : "them"} behind.`,
+        `${installedV}. The next update of the install leaves ${exact.length === 1 ? "it" : "them"} behind.`,
       fix: `Point ${exact.length === 1 ? "it" : "them"} at the installed command (mcp-server-facthouse for a server, facthouse for a hook) so every tool follows one install.`,
     });
   }
@@ -1304,7 +1452,8 @@ export async function runDoctor(
   // Tools that follow the install run the installed version.
   const installed = ctx.installed;
   for (const r of disc.registrations) {
-    if (r.pinKind === "global-install") r.pin = installed?.version ?? null;
+    // An old command name is a different install whose version doctor cannot read.
+    if (r.pinKind === "global-install") r.pin = r.legacy ? null : (installed?.version ?? null);
   }
   const regs = disc.registrations.filter((r) => !r.mayBeInactive);
   const maybe = disc.registrations.filter((r) => r.mayBeInactive);
@@ -1352,13 +1501,15 @@ export async function runDoctor(
   if (regs.length === 0) {
     findings.push({ severity: "info", text: "No tool checked here launches Facthouse." });
   }
-  if (regs.some((r) => r.pinKind === "global-install") && !installed?.version) {
+  if (regs.some((r) => r.pinKind === "global-install" && !r.legacy) && !installed?.version) {
     findings.push({
       severity: "warn",
       text: installed?.binDir
-        ? `Some tools run the installed Facthouse; its command is in ${installed.binDir}, but its version could not be read there.`
+        ? `Some tools run the installed Facthouse: it is installed at ${installed.binDir}, but its version is not readable there, so it is not compared with the others.`
         : "Some tools run the installed Facthouse, but no facthouse or mcp-server-facthouse command was found on this shell's PATH, so their version is unknown here. A desktop app can see a different PATH.",
-      fix: `Install it with npm install -g ${NPM_PACKAGE}@<version>, or check that npm's global folder is on PATH.`,
+      fix: installed?.binDir
+        ? `Reinstall it: npm install -g ${NPM_PACKAGE}@<version>.`
+        : `Install it with npm install -g ${NPM_PACKAGE}@<version>, or check that npm's global folder is on PATH.`,
     });
   }
 
@@ -1484,6 +1635,7 @@ export async function runDoctor(
     registrations: regs,
     may_be_inactive: maybe,
     claude_profiles: profiles,
+    hooks_not_understood: disc.hooksNotUnderstood,
     ...(installed ? { installed } : {}),
     findings,
     unreadable: disc.unreadable,
@@ -1541,9 +1693,9 @@ export function formatDoctor(report: DoctorReport): string {
   lines.push("");
   lines.push("  Tools that launch Facthouse");
   if (report.registrations.length === 0) lines.push("    none found");
+  // The second line: the file, the server's name (a hook's event is already in its label), how it starts.
   const where = (r: Registration) =>
-    `      ${r.file} · ${r.kind === "hook" ? r.name : `"${r.name}"`} · ${r.shape}` +
-    (r.profile && r.client === "claude-code" && r.scope !== "user" ? ` · profile ${r.profile}` : "");
+    `      ${r.file} · ${r.kind === "hook" ? "" : `"${r.name}" · `}${r.shape}`;
   for (const r of report.registrations) {
     lines.push(`    ${regLabel(r)}: ${pinLabel(r)} → ${storeLabel(r.store)}`);
     lines.push(where(r));
@@ -1559,7 +1711,13 @@ export function formatDoctor(report: DoctorReport): string {
   lines.push("");
   lines.push("  Claude Code profiles checked");
   for (const p of report.claude_profiles) lines.push(`    ${p.dir} (${p.why.join("; ")})`);
-  lines.push(`  Not checked: ${report.not_checked}.`);
+  lines.push(
+    `  Not checked: ${report.not_checked}` +
+      (report.hooks_not_understood > 0
+        ? `; ${report.hooks_not_understood} hook command${report.hooks_not_understood === 1 ? "" : "s"} that mention${report.hooks_not_understood === 1 ? "s" : ""} Facthouse but could not be read`
+        : "") +
+      ".",
+  );
   if (report.projects_skipped > 0) {
     lines.push(
       `  ${report.projects_skipped} project folder${report.projects_skipped === 1 ? "" : "s"} Claude Code lists ${report.projects_skipped === 1 ? "was" : "were"} not checked (missing, network paths, or over ${MAX_PROJECTS_CHECKED}).`,
