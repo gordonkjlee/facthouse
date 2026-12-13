@@ -617,8 +617,15 @@ export function oneLineTooLongLine(model: string): string {
   return `One line is too long for ${model}'s context window with its surrounding context.`;
 }
 
-/** The penalty sent on the one retry of an answer that looped (measured: 0.6 rescues, above 1.0 garbles). */
+/**
+ * The penalty sent on the one retry of an answer that looped. On one local
+ * host with synthetic data, 0.6 rescued 4 of 6 replayed loops; 1.0 reworded
+ * the facts and 1.5 broke the format.
+ */
 export const ANSWER_LOOP_PENALTY = 0.6;
+
+/** The most confidence a fact read under the loop penalty carries (below the default). */
+export const PENALISED_CONFIDENCE = 0.5;
 
 /** One extract answer item, as the rest of the pipeline reads it. */
 interface FactItem {
@@ -648,7 +655,12 @@ export function normaliseFactItems(facts: unknown[]): { items: FactItem[]; dropp
       else dropped += 1;
       continue;
     }
-    if (!raw || typeof raw !== "object" || typeof (raw as { content?: unknown }).content !== "string") {
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      typeof (raw as { content?: unknown }).content !== "string" ||
+      !((raw as { content: string }).content.trim())
+    ) {
       dropped += 1;
       continue;
     }
@@ -662,7 +674,8 @@ export function normaliseFactItems(facts: unknown[]): { items: FactItem[]; dropp
     if (f.valid_from != null) item.valid_from = f.valid_from;
     if (f.valid_until != null) item.valid_until = f.valid_until;
     if (Array.isArray(f.entities)) {
-      item.entities = (f.entities as unknown[]).filter(
+      const all = f.entities as unknown[];
+      item.entities = all.filter(
         (e): e is { name: string; type: string; relationship: string; existing_id?: string | null } =>
           !!e &&
           typeof e === "object" &&
@@ -670,6 +683,7 @@ export function normaliseFactItems(facts: unknown[]): { items: FactItem[]; dropp
           typeof (e as { type?: unknown }).type === "string" &&
           typeof (e as { relationship?: unknown }).relationship === "string",
       );
+      dropped += all.length - item.entities.length;
     }
     items.push(item);
   }
@@ -740,8 +754,8 @@ export function completeFactItems(content: string): unknown[] {
  * case, every run of other characters to one space, digits kept because an
  * honest list can differ only by a number) means it did. Fewer than two
  * complete items cannot show an honest answer, so they count as a loop too.
- * Measured on ten replays at a 1,500-token cap: every runaway repeated items,
- * no clean answer did.
+ * On ten replays at a 1,500-token cap (one local host, synthetic data) every
+ * runaway repeated items and no clean answer did.
  */
 export function answerLooped(items: unknown[]): boolean {
   if (items.length < 2) return true;
@@ -974,7 +988,12 @@ export function createHttpProvider(
         return fail("other");
       }
       if (out.kind === "http-error") {
-        if (penalty != null && /frequency_penalty/i.test(out.body)) {
+        if (
+          penalty != null &&
+          (out.status === 400 || out.status === 422) &&
+          classifyHttpFailure(out.status, out.body) !== "overflow" &&
+          /frequency_penalty/i.test(out.body)
+        ) {
           // The host refuses the penalty: never send it again this run. The
           // same request without it would loop the same way (temperature 0).
           session.penaltyRejected = true;
@@ -1055,7 +1074,10 @@ export function createHttpProvider(
         // answer that used every token it was allowed, with the window known,
         // is judged by its own items; anything else is treated as size.
         const atCap = out.output_tokens === maxTokens;
-        if (!atCap || session.window == null) return sizeFail(false);
+        // Below the cap: the host stopped the answer (generation-time shift),
+        // a cut. At the cap with the window unknown: cannot be judged, size.
+        if (!atCap) return sizeFail(true);
+        if (session.window == null) return sizeFail(false);
         const looped = answerLooped(completeFactItems(out.content ?? ""));
         if (!single) {
           // Less input, a shorter answer. Never penalised: a penalty on an
@@ -1109,7 +1131,15 @@ export function createHttpProvider(
           degradedDetail: `${model} did not return the extract format.`,
         });
       }
-      if (usable.dropped > 0) log(`${usable.dropped} item(s) without content were dropped`);
+      if (usable.dropped > 0) log(`${usable.dropped} malformed item(s) or entities were dropped`);
+      if (penalty != null) {
+        // Read under the loop penalty, which can drop kinds of fact from an
+        // answer: say so, and keep these facts' own confidence modest.
+        log("one line was read again with a repetition penalty after its answer looped");
+        for (const item of usable.items) {
+          item.confidence = Math.min(item.confidence ?? PENALISED_CONFIDENCE, PENALISED_CONFIDENCE);
+        }
+      }
       return toOutcome(json as Record<string, unknown>, usable.items);
     }
   }

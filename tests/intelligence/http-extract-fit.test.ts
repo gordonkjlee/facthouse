@@ -16,7 +16,7 @@ import type { IntelligenceConfig } from "../../src/types/config.js";
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
 const { insertEvent } = await import("../../src/db/sessions.js");
-const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { consolidate, PROVIDER_CHECK_LINE } = await import("../../src/intelligence/consolidate.js");
 const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
 const { createStageRouter, mergeUsage } = await import("../../src/intelligence/stage-router.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
@@ -903,6 +903,8 @@ describe("answer size (H2)", () => {
     expect(host.chats[1]!.frequencyPenalty).toBe(0.6);
     expect(out.degraded).toBe(false);
     expect(out.facts).toHaveLength(1);
+    // Read under the penalty: kept, but its confidence stays modest.
+    expect(out.facts[0]!.confidence_signal).toBeLessThanOrEqual(0.5);
   });
 
   it("never penalises an honest long answer; one line gets the room the window has left", async () => {
@@ -1018,6 +1020,46 @@ describe("consolidate with answer-size failures", () => {
     expect(await sessionFactCount()).toBe(2);
     expect(await quarantineRows()).toBe(0);
     expect(host.chats.every((c) => c.frequencyPenalty === undefined)).toBe(true);
+  });
+
+  it("treats a reread whose answer ran to its cap as an unconfident reread: examined, nothing written, no split", async () => {
+    // Call 1 reads the chunk unconfidently; call 2 is its reread (a fresh
+    // conversation has no reminder lines, so the call order identifies it).
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) =>
+        n === 1
+          ? { content: JSON.stringify({ facts: [], confidence: 0.2 }) }
+          : { content: cutAnswer(loopItems(20)), finish: "length", completionTokens: req.maxTokens },
+    });
+    await line("sess-aaa", "it is the one we said, use that.");
+    const last = await line("sess-aaa", "yes that one.");
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    // The first read and its reread only: the capped reread is not split.
+    expect(host.chats).toHaveLength(2);
+    expect(result.extractionDegraded).toBeFalsy();
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(last);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("never counts a capped answer against a line when the run read nothing cleanly", async () => {
+    // Loops on every real line, but answers the tiny provider-check line
+    // cleanly, as a working model does: the check must not confirm a loop.
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.some((c) => c === PROVIDER_CHECK_LINE)
+          ? undefined
+          : { content: cutAnswer(loopItems(20)), finish: "length", completionTokens: req.maxTokens },
+    });
+    await line("sess-aaa", "Alex owns the Acme parser.");
+    for (let run = 0; run < 2; run += 1) {
+      const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+      expect(result.extractionDegraded).toBe(true);
+    }
+    // The provider check (a tiny clean line) must not confirm it either.
+    expect(await quarantineRows()).toBe(0);
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(0);
   });
 
   it("counts a one-line failure at a big enough window against that line, not the provider", async () => {

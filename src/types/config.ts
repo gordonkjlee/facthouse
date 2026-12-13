@@ -83,9 +83,10 @@ export const HTTP_EXTRACT_MIN_WINDOW = 8192;
 
 /**
  * Answer cap (tokens) for one HTTP extract call, whatever the window. Clean
- * answers measured 95–1,874 tokens; a model that loops on its input writes
- * until the cap, so the cap bounds the time a loop can take (~30 s at 50
- * tokens/s) instead of a share of the window (6,554 tokens at 32k).
+ * answers measured 95–1,874 tokens (one local host, synthetic data); a model
+ * that loops on its input writes until the cap, so the cap bounds the time a
+ * loop can take (~30 s at 50 tokens/s) instead of a share of the window
+ * (6,554 tokens at 32k).
  */
 export const HTTP_ANSWER_CAP_TOKENS = 1500;
 
