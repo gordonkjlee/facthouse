@@ -28,7 +28,9 @@ import type {
 } from "../types/config.js";
 import {
   CLI_NAME,
+  NPM_PACKAGE,
   PRODUCT_NAME,
+  SERVER_BIN,
   cliDataArg,
   pathFreeCli,
   storeCommand,
@@ -769,6 +771,9 @@ export const INIT_PROMPTS = {
    * `claudeMcpAddLines` / `claudeMcpRemoveLines` (printed, never run); `home`
    * labels a block when there are several; `prefixed` when a command sets
    * `CLAUDE_CONFIG_DIR` itself. `shellProfile` is a set `CLAUDE_CONFIG_DIR`.
+   * `installed`: the commands run the installed `mcp-server-facthouse` with no
+   * version (`serverFollowsThisInstall`); the first and re-add lines say so
+   * instead of adding lines (the card is at its length limit).
    */
   mcpUserScope: (
     blocks: ReadonlyArray<{
@@ -778,19 +783,26 @@ export const INIT_PROMPTS = {
       remove: readonly string[];
     }>,
     shellProfile?: string,
+    installed = false,
   ) => {
     const many = blocks.length > 1;
     const pad = many ? "  " : "";
     const indent = (lines: readonly string[]) =>
       lines.map((l) => `${pad}  ${l}`).join("\n");
     const out = [
-      "Add this server now, once for all your projects. Copy and extract may still run.",
+      installed
+        ? `Add this server now, once for all your projects. It runs your installed ${PRODUCT_NAME}: npm install -g ${NPM_PACKAGE}@<version> and a restart update every tool. Copy and extract may still run.`
+        : "Add this server now, once for all your projects. Copy and extract may still run.",
       "Claude Code — run in a terminal:",
     ];
     for (const b of blocks) {
       if (many && b.home) out.push(`  For the Claude Code profile at ${b.home}:`);
       out.push(indent(b.add));
-      out.push(`${pad}Already added (for example after an update)? Run this first:`);
+      out.push(
+        installed
+          ? `${pad}Already added with a pinned version? Run this first:`
+          : `${pad}Already added (for example after an update)? Run this first:`,
+      );
       out.push(indent(b.remove));
     }
     out.push("A project or local entry with the same name replaces this one, version included.");
@@ -812,6 +824,13 @@ export const INIT_PROMPTS = {
     "  Claude Desktop  claude_desktop_config.json\n" +
     "  Claude Code, only this project: .mcp.json in the project directory (not the data directory)\n" +
     "Use a project file only for a store that belongs to that project.",
+  /**
+   * After an installed-form snippet (`mcpConfigSnippet(…, "installed")`): the
+   * pinned npx entry, one line, for a desktop app whose PATH lacks the npm
+   * global folder (macOS apps opened from the Dock, Node version managers).
+   */
+  mcpPasteInstalledFallback: (spec: string) =>
+    `If a desktop app cannot find ${SERVER_BIN}, use "command": "npx", "args": ["-y", "${spec}"] instead (that pins a version).`,
   /** Quick Start: MCP paste is not a shell install. */
   mcpPasteNoCli:
     `The MCP paste starts the server. It does not put ${CLI_NAME} on PATH. ` +

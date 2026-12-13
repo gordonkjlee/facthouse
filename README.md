@@ -12,7 +12,7 @@ Facthouse is a local memory engine for AI tools. Most “memory” products inde
 
 ## Quick Start
 
-Needs Node 22.16 or 24+. Your AI client starts the server itself with `npx -y @facthouse/mcp` — init prints that snippet. In a terminal, install the `facthouse` command and run init:
+Needs Node 22.16 or 24+. Your AI client starts the server itself — init prints what to add. After the global install below, every tool runs the Facthouse you installed, so one `npm install -g` updates them all (without a global install, a client starts it with `npx -y @facthouse/mcp`). In a terminal, install the `facthouse` command and run init:
 
 <!-- x-release-please-start-version -->
 ```bash
@@ -68,34 +68,14 @@ facthouse consolidate --all --data ~/.facthouse
 
 **3. Add the server to your client, once for all your projects.** As soon as the store is written, init prints what to add. Your knowledge is not about one repository, so register the server where every project sees it:
 
-- **Claude Code:** init prints a `claude mcp add --scope user …` command for your system. Run it in a terminal (init prints it; it does not run it). For the default store it looks like this.
+- **Claude Code:** init prints a `claude mcp add --scope user …` command. Run it in a terminal (init prints it; it does not run it). After the global install it runs the installed server, with no version; for the default store it is the same on macOS, Linux and Windows (Git Bash or PowerShell):
 
-  macOS / Linux:
-
-  <!-- x-release-please-start-version -->
   ```bash
-  claude mcp add --scope user facthouse -- npx -y "@facthouse/mcp@0.52.1"
+  claude mcp add --scope user facthouse -- mcp-server-facthouse
   ```
-  <!-- x-release-please-end -->
 
-  Windows, Git Bash:
-
-  <!-- x-release-please-start-version -->
-  ```bash
-  claude mcp add --scope user facthouse -- cmd //c npx -y "@facthouse/mcp@0.52.1"
-  ```
-  <!-- x-release-please-end -->
-
-  Windows, PowerShell:
-
-  <!-- x-release-please-start-version -->
-  ```powershell
-  claude mcp add --scope user facthouse -- cmd /c npx -y "@facthouse/mcp@0.52.1"
-  ```
-  <!-- x-release-please-end -->
-
-  Already added (for example after an update)? Run `claude mcp remove --scope user facthouse` first (another store's own server name in place of `facthouse`; init prints the exact line). A project `.mcp.json` or a local entry with the same name replaces this one, version included, so remove an old project entry when you move to the user-level one. The command registers in one Claude Code profile: the one `CLAUDE_CONFIG_DIR` names in that terminal, or the default `~/.claude` when the variable is empty or unset. When the store copies another profile, init's printed command sets `CLAUDE_CONFIG_DIR` for that one command, or empties it for that one command, which Claude Code reads as the default profile; register each profile separately.
-- **Cursor:** paste the snippet into `~/.cursor/mcp.json` (all projects), or `.cursor/mcp.json` in a project for that project only.
+  If you run init through `npx` without installing, it prints a version-pinned `npx` form instead (`cmd /c npx` on Windows). Already added with a pinned version, or moving from a project entry? Run `claude mcp remove --scope user facthouse` first (another store's own server name in place of `facthouse`; init prints the exact line). A project `.mcp.json` or a local entry with the same name replaces this one, version included, so remove an old project entry when you move to the user-level one. The command registers in one Claude Code profile: the one `CLAUDE_CONFIG_DIR` names in that terminal, or the default `~/.claude` when the variable is empty or unset. When the store copies another profile, init's printed command sets `CLAUDE_CONFIG_DIR` for that one command, or empties it for that one command, which Claude Code reads as the default profile; register each profile separately.
+- **Cursor:** paste the snippet into `~/.cursor/mcp.json` (all projects), or `.cursor/mcp.json` in a project for that project only. After the global install the snippet runs `mcp-server-facthouse`; if a desktop app cannot find it (its PATH lacks npm's global folder, as with macOS apps opened from the Dock or a Node version manager), use the pinned `npx` entry init prints under the snippet.
 - **Claude Desktop:** paste the snippet into `claude_desktop_config.json`.
 
 Keep any other servers already in a file you paste into. Use a project file only for a store that belongs to that project. Restart the client. Optional rules, tool permissions and the copy kinds per client: [Integration](#integration).
@@ -253,8 +233,8 @@ npx -y -p "@facthouse/mcp@0.52.1" -- facthouse inspect
 
 | Job | Use |
 |-----|-----|
-| MCP server (what the client starts) | The JSON snippet: `npx` with args `-y` and a **pinned** `@facthouse/mcp@…`. No global install. |
-| `facthouse` on PATH | `npm install -g @facthouse/mcp@…` (same pin). Update it when you bump the snippet. |
+| MCP server (what the client starts) | The JSON snippet. After `npm install -g`: `mcp-server-facthouse` with no version, which follows the install. Without one: `npx` with args `-y` and a **pinned** `@facthouse/mcp@…`. |
+| `facthouse` on PATH | `npm install -g @facthouse/mcp@…`. It also updates every tool that runs `mcp-server-facthouse`; an entry that pins `@facthouse/mcp@…` with npx keeps its own pin. |
 | Change extra knobs later | `facthouse settings` (or `settings --data <dir>`). Does not reset the file. |
 | One CLI command, no PATH | `npx -y -p "@facthouse/mcp@…" -- facthouse …` |
 
@@ -445,6 +425,16 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
 
 Point each store's `sources.cwd` (or hook `--data`) at that store only. Two directories do not isolate anything if both copy the same home. The reverse is deliberate too: one store can copy from several client directories (`facthouse settings`, add another), and their conversations are then combined in that store.
 
+### Updating
+
+If your tools run `mcp-server-facthouse` and your hooks run `facthouse` (what init prints after `npm install -g`), one command updates them all; then restart each client:
+
+```bash
+npm install -g @facthouse/mcp@<version>
+```
+
+An entry that pins `@facthouse/mcp@…` with `npx` keeps that version until you change its pin. `facthouse doctor` lists every tool that launches Facthouse and the version each one uses.
+
 ### Upgrades and older versions
 
 Each store records which Facthouse versions may change it, and the database itself enforces it. Several tools can share one store while pinned to different versions; that is safe, but only the newest of them can save.
@@ -539,12 +529,11 @@ To skip the wizard (record only — no transcript copy), paste this. The server 
 
 PreCompact `notify compaction` is the useful one: when the client is about to compact, a short-lived hook tells the **running** server, and the hook returns at once. The server copies new JSONL lines, then extracts and integrates — compaction does not delete the transcript, and the hook does not photocopy the live window. Init prints this JSON with `--data` filled in. Paste into Claude Code `.claude/settings.json` (user or project). We do not install it. Do not install a Stop hook. Do not install record hooks on this store — both write the same rows.
 
-`mcp.json` `env` is **not** visible to hooks. Pass the same `--data` (or set `FACTHOUSE_DATA` in the environment the client itself inherits). The command must invoke the CLI (`facthouse`), never the server binary. `npx -y @facthouse/mcp` with no `-p` / `facthouse` starts the MCP **server** and hangs a hook. Pin the package version, quote it if the hook runs PowerShell, and put `--` before `facthouse` so a globally installed older binary on PATH cannot win.
+`mcp.json` `env` is **not** visible to hooks. Pass the same `--data` (or set `FACTHOUSE_DATA` in the environment the client itself inherits). The command must invoke the CLI (`facthouse`), never the server binary. After the global install it is `facthouse notify compaction --data …`, which follows the install like everything else (init prints it). Without a global install, use `npx -y -p` with a pinned version, quoted if the hook runs PowerShell, and `--` before `facthouse` so an older global binary on PATH cannot win: `npx -y @facthouse/mcp` with no `-p` / `facthouse` starts the MCP **server** and hangs a hook.
 
 <details>
 <summary>PreCompact hook JSON</summary>
 
-<!-- x-release-please-start-version -->
 ```json
 {
   "hooks": {
@@ -553,13 +542,20 @@ PreCompact `notify compaction` is the useful one: when the client is about to co
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y -p @facthouse/mcp@0.52.1 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
+            "command": "facthouse notify compaction --data /absolute/path/to/the-same-store"
           }
         ]
       }
     ]
   }
 }
+```
+
+Without a global install, the command is pinned:
+
+<!-- x-release-please-start-version -->
+```json
+"command": "npx -y -p @facthouse/mcp@0.52.1 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
 ```
 <!-- x-release-please-end -->
 

@@ -27,7 +27,9 @@ import {
   providerStatusLines,
   embeddingStatusLines,
   appendCaptureRecipe,
+  type ServerLaunch,
 } from "./init.js";
+import { serverFollowsThisInstall } from "./install-kind.js";
 import {
   collectInitAnswers,
   isInteractiveInit,
@@ -433,28 +435,32 @@ async function runInit() {
 
   const version = packageVersion();
   const spec = npmPackageSpec(version);
+  // Global install whose server command is first on PATH: every config runs
+  // it with no version, so one `npm install -g` updates every tool.
+  const launch: ServerLaunch = serverFollowsThisInstall() ? "installed" : "npx";
 
   const snippetDir = mcpSnippetDataDir(result.dataDir);
   const serverName = mcpServerName(result.dataDir);
-  const snippet = mcpConfigSnippet(spec, snippetDir, 2, serverName);
+  const snippet = mcpConfigSnippet(spec, snippetDir, 2, serverName, launch);
   const shellProfile = process.env.CLAUDE_CONFIG_DIR?.trim() || undefined;
 
   const written = loadConfig(result.dataDir);
   const profileBlocks = claudeProfilesFor(written.sources).map((p) => ({
     home: p.home,
     prefixed: p.prefix !== undefined,
-    add: claudeMcpAddLines(spec, snippetDir, serverName, process.platform, p.prefix),
+    add: claudeMcpAddLines(spec, snippetDir, serverName, process.platform, p.prefix, launch),
     remove: claudeMcpRemoveLines(serverName, process.platform, p.prefix),
   }));
 
   console.log(
     [
       ``,
-      INIT_PROMPTS.mcpUserScope(profileBlocks, shellProfile),
+      INIT_PROMPTS.mcpUserScope(profileBlocks, shellProfile, launch === "installed"),
       ``,
       INIT_PROMPTS.mcpPaste,
       ``,
       snippet,
+      ...(launch === "installed" ? [INIT_PROMPTS.mcpPasteInstalledFallback(spec)] : []),
       ``,
       INIT_PROMPTS.mcpPasteNoCli,
       ``,
@@ -625,7 +631,7 @@ async function runInit() {
     ``,
     INIT_PROMPTS.compactionHookLead,
     ``,
-    precompactHookJson(spec, path.resolve(result.dataDir)),
+    precompactHookJson(spec, path.resolve(result.dataDir), 2, launch),
     ``,
     INIT_PROMPTS.storeDir,
     ``,

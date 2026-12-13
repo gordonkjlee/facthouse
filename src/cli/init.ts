@@ -41,7 +41,9 @@ import {
 import { resolveSources } from "../sources/resolve.js";
 import type { IntelligenceProviderType, EmbeddingConfig } from "../types/config.js";
 import {
+  CLI_NAME,
   DEFAULT_MCP_SERVER_NAME,
+  SERVER_BIN,
   cliDataArg,
   envName,
   pathFreeCli,
@@ -52,6 +54,14 @@ import {
   applyInitOverlay,
   type InitOverlay,
 } from "./init-knobs.js";
+
+/**
+ * How a client starts the server. `"npx"`: a pinned `npx -y @facthouse/mcp@x`
+ * (no install needed; every config names its version). `"installed"`: the
+ * `SERVER_BIN` that `npm install -g` put on PATH, with no version, so every
+ * tool follows the installed package (`serverFollowsThisInstall`).
+ */
+export type ServerLaunch = "npx" | "installed";
 
 /** Windows drive and UNC paths as JSON-friendly forward slashes. */
 export function mcpSnippetEnvPath(dataDir: string): string {
@@ -75,14 +85,20 @@ export function mcpSnippetEnvPath(dataDir: string): string {
  * @param indent   spaces to prefix each line with, for console output
  * @param name     MCP server key. A second store needs a second name —
  *                 two entries both called `facthouse` overwrite each other.
+ * @param launch   `"installed"` runs `SERVER_BIN` with no version (follows the
+ *                 global install); `spec` is then unused.
  */
 export function mcpConfigSnippet(
   spec: string,
   dataDir?: string,
   indent = 2,
   name = DEFAULT_MCP_SERVER_NAME,
+  launch: ServerLaunch = "npx",
 ): string {
-  const entry: Record<string, unknown> = { command: "npx", args: ["-y", spec] };
+  const entry: Record<string, unknown> =
+    launch === "installed"
+      ? { command: SERVER_BIN, args: [] }
+      : { command: "npx", args: ["-y", spec] };
   if (dataDir) entry.env = { [envName("DATA")]: mcpSnippetEnvPath(dataDir) };
   const pad = " ".repeat(indent);
   return JSON.stringify({ mcpServers: { [name]: entry } }, null, 2)
@@ -159,6 +175,10 @@ function withProfile(
  *   JSON snippet), with forward slashes, quoted per shell (`shellQuote`).
  * - `profile`: run against that Claude Code profile (`withProfile`,
  *   `claudeProfilesFor`).
+ * - `launch: "installed"`: `-- mcp-server-facthouse` with no version, the
+ *   same on every shell. No `cmd /c`: Claude Code 2.1.346 on Windows starts
+ *   the npm `.cmd` shim bare and with `cmd /c` alike (both "Connected" in
+ *   `claude mcp list`, scratch profile, 2026-12-13).
  */
 export function claudeMcpAddCommand(
   spec: string,
@@ -166,12 +186,16 @@ export function claudeMcpAddCommand(
   name: string,
   shell: McpAddShell,
   profile?: ClaudeProfileTarget,
+  launch: ServerLaunch = "npx",
 ): string {
-  const launcher =
-    shell === "gitbash" ? "cmd //c npx" : shell === "powershell" ? "cmd /c npx" : "npx";
   const env = dataDir
     ? ` --env ${shellQuote(`${envName("DATA")}=${mcpSnippetEnvPath(dataDir)}`, shell)}`
     : "";
+  if (launch === "installed") {
+    return withProfile(`claude mcp add --scope user ${name}${env} -- ${SERVER_BIN}`, profile, shell);
+  }
+  const launcher =
+    shell === "gitbash" ? "cmd //c npx" : shell === "powershell" ? "cmd /c npx" : "npx";
   return withProfile(
     `claude mcp add --scope user ${name}${env} -- ${launcher} -y "${spec}"`,
     profile,
@@ -211,8 +235,12 @@ export function claudeMcpAddLines(
   name: string,
   platform: NodeJS.Platform = process.platform,
   profile?: ClaudeProfileTarget,
+  launch: ServerLaunch = "npx",
 ): string[] {
-  return shellLines((sh) => claudeMcpAddCommand(spec, dataDir, name, sh, profile), platform);
+  return shellLines(
+    (sh) => claudeMcpAddCommand(spec, dataDir, name, sh, profile, launch),
+    platform,
+  );
 }
 
 export function claudeMcpRemoveLines(
@@ -264,16 +292,17 @@ export function claudeProfilesFor(
  * PreCompact command. Always `--data`: hooks do not see mcp.json env.
  * `pathFreeCli` quotes the package; `cliDataArg` uses forward slashes
  * and quotes spaces. JSON.stringify then escapes the command for the document.
+ * `launch: "installed"`: the `facthouse` on PATH, no version, so the hook
+ * follows the global install with everything else (and skips npx's ~1 s).
  */
 export function precompactHookJson(
   spec: string,
   dataDir: string,
   indent = 2,
+  launch: ServerLaunch = "npx",
 ): string {
-  const command = pathFreeCli(
-    `notify compaction --data ${cliDataArg(dataDir)}`,
-    spec,
-  );
+  const argv = `notify compaction --data ${cliDataArg(dataDir)}`;
+  const command = launch === "installed" ? `${CLI_NAME} ${argv}` : pathFreeCli(argv, spec);
   const pad = " ".repeat(indent);
   return JSON.stringify(
     {
