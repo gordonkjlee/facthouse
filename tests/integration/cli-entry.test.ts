@@ -419,19 +419,35 @@ describe.skipIf(!runnable)("cli entry — init output", () => {
     // way npm lays it out on this platform.
     const prefix = path.join(root, "global prefix");
     const pkgRoot = path.resolve(path.dirname(CLI), "..", "..");
-    mkdirSync(prefix, { recursive: true });
+    let binDir: string;
     if (process.platform === "win32") {
+      // <prefix>\<bin>.cmd shims beside <prefix>\node_modules\@facthouse\mcp.
+      binDir = prefix;
       mkdirSync(path.join(prefix, "node_modules", "@facthouse"), { recursive: true });
       symlinkSync(pkgRoot, path.join(prefix, "node_modules", "@facthouse", "mcp"), "junction");
       writeFileSync(path.join(prefix, `${SERVER_BIN}.cmd`), "@echo off\r\n");
+      writeFileSync(path.join(prefix, `${CLI_NAME}.cmd`), "@echo off\r\n");
     } else {
-      symlinkSync(path.join(pkgRoot, "dist", "index.js"), path.join(prefix, SERVER_BIN));
+      // <prefix>/bin/<bin> -> ../lib/node_modules/@facthouse/mcp/… (that folder linked to this checkout).
+      binDir = path.join(prefix, "bin");
+      const globalPkg = path.join(prefix, "lib", "node_modules", "@facthouse", "mcp");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(path.dirname(globalPkg), { recursive: true });
+      symlinkSync(pkgRoot, globalPkg, "dir");
+      symlinkSync(path.join(globalPkg, "dist", "index.js"), path.join(binDir, SERVER_BIN));
+      symlinkSync(path.join(globalPkg, "dist", "cli", "index.js"), path.join(binDir, CLI_NAME));
     }
-    const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+    // Environment keys keep their spelling (Windows reports PATH / NPM_COMMAND
+    // in upper case); override the key the child will actually read.
+    const keyOf = (name: string) =>
+      Object.keys(process.env).find((k) => k.toUpperCase() === name) ?? name;
+    const pathKey = keyOf("PATH");
     const dir = path.join(root, "installed store");
     const r = run(["init", dir, "--yes"], {
       CLAUDE_CONFIG_DIR: "",
-      [pathKey]: `${prefix}${path.delimiter}${process.env[pathKey] ?? ""}`,
+      // Not inside npx / npm run: vitest itself runs under one (exec / run-script).
+      [keyOf("NPM_COMMAND")]: "",
+      [pathKey]: `${binDir}${path.delimiter}${process.env[pathKey] ?? ""}`,
     });
     expect(r.status).toBe(0);
     const spec = npmPackageSpec(packageVersion());

@@ -196,9 +196,9 @@ describe("init knobs — one definition", () => {
     const remove = ["claude mcp remove --scope user facthouse"];
     const card = INIT_PROMPTS.mcpUserScope([{ add, remove }], undefined, true);
     expect(card.split("\n")[0]).toBe(
-      "Add this server now, once for all your projects. It runs the Facthouse you installed, so npm install -g @facthouse/mcp@<version> and a restart update every tool. Copy and extract may still run.",
+      "Add this server now, once for all your projects. It runs your installed Facthouse: npm install -g @facthouse/mcp@<version> and a restart update every tool. Copy and extract may still run.",
     );
-    expect(card).toContain("Already added (an older entry that pins a version, say)? Run this first:");
+    expect(card).toContain("Already added with a pinned version? Run this first:");
     expect(card).not.toMatch(/for example after an update/);
     // Same number of lines as the pinned card: replaced, not added.
     expect(card.split("\n").length).toBe(INIT_PROMPTS.mcpUserScope([{ add, remove }]).split("\n").length);

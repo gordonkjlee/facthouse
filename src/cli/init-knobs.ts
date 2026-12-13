@@ -791,7 +791,7 @@ export const INIT_PROMPTS = {
       lines.map((l) => `${pad}  ${l}`).join("\n");
     const out = [
       installed
-        ? `Add this server now, once for all your projects. It runs the ${PRODUCT_NAME} you installed, so npm install -g ${NPM_PACKAGE}@<version> and a restart update every tool. Copy and extract may still run.`
+        ? `Add this server now, once for all your projects. It runs your installed ${PRODUCT_NAME}: npm install -g ${NPM_PACKAGE}@<version> and a restart update every tool. Copy and extract may still run.`
         : "Add this server now, once for all your projects. Copy and extract may still run.",
       "Claude Code — run in a terminal:",
     ];
@@ -800,7 +800,7 @@ export const INIT_PROMPTS = {
       out.push(indent(b.add));
       out.push(
         installed
-          ? `${pad}Already added (an older entry that pins a version, say)? Run this first:`
+          ? `${pad}Already added with a pinned version? Run this first:`
           : `${pad}Already added (for example after an update)? Run this first:`,
       );
       out.push(indent(b.remove));
