@@ -2055,6 +2055,7 @@ describe("token budget gate", () => {
           throw new Error("ECONNREFUSED");
         },
         cli,
+        sleep: async () => {},
       },
     );
     const result = await consolidate(db, provider as never, {
@@ -2065,9 +2066,12 @@ describe("token budget gate", () => {
         http: { model: "qwen2.5:7b" },
       },
     });
+    // HTTP stopped once for the run; the rest (this chunk included) went to the CLI.
     expect(cliCalls).toBe(1);
     expect(result.extractionDegraded).toBeFalsy();
     expect(result.factsIn).toBeGreaterThan(0);
+    expect(result.extractStop?.kind).toBe("unreachable");
+    expect(result.extractStop?.switchedTo).toBe("cli");
   });
 
   it("does not steal CLI extract when HTTP is down and the CLI is at cap", async () => {

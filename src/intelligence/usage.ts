@@ -87,6 +87,51 @@ const STAGE_ALIASES: Record<string, string> = {
   "stage-entities": "entities",
 };
 
+/**
+ * Between a stage and its provider in a usage key, when two providers ran the
+ * same stage in one run (`extract@cli` beside `extract` on HTTP). The token
+ * cap reads every entry by its own `provider`; displays fold the key back.
+ */
+export const STAGE_PROVIDER_SEPARATOR = "@";
+
+/** `extract@cli` → `extract`; a plain key is unchanged. */
+export function usageStageName(key: string): string {
+  const at = key.indexOf(STAGE_PROVIDER_SEPARATOR);
+  return at < 0 ? key : key.slice(0, at);
+}
+
+/** Two entries of one stage summed; the first entry's provider is kept. */
+export function sumStageUsage(a: StageUsage, b: StageUsage): StageUsage {
+  const next: StageUsage = {
+    provider: a.provider,
+    calls: a.calls + b.calls,
+    elapsed_ms: a.elapsed_ms + b.elapsed_ms,
+  };
+  if (a.model && a.model === b.model) next.model = a.model;
+  if (a.effort && a.effort === b.effort) next.effort = a.effort;
+  const input = addOptional(a.input_tokens, b.input_tokens);
+  const output = addOptional(a.output_tokens, b.output_tokens);
+  if (input != null) next.input_tokens = input;
+  if (output != null) next.output_tokens = output;
+  return next;
+}
+
+/**
+ * A run's stages keyed by stage name only (`extract@cli` added into
+ * `extract`), for views that show one row per stage. Never for the token
+ * cap, which must see each provider.
+ */
+export function foldStageUsage(
+  stages: Record<string, StageUsage>,
+): Record<string, StageUsage> {
+  const out: Record<string, StageUsage> = {};
+  for (const [key, stage] of Object.entries(stages)) {
+    const name = usageStageName(key);
+    out[name] = out[name] ? sumStageUsage(out[name]!, stage) : { ...stage };
+  }
+  return out;
+}
+
 export function canonicalStage(stageName: string): string {
   if (STAGE_ALIASES[stageName]) return STAGE_ALIASES[stageName];
   return stageName.replace(/^stage-\d+-/, "").replace(/^stage-/, "");
@@ -248,7 +293,7 @@ function rollupOf(runs: StoredIntelligenceRun[]): IntelligenceSpendRollup {
     out.input_tokens = addOptional(out.input_tokens, run.usage.input_tokens);
     out.output_tokens = addOptional(out.output_tokens, run.usage.output_tokens);
     for (const [name, stage] of Object.entries(run.usage.stages)) {
-      addToBucket(out.by_stage, name, stage);
+      addToBucket(out.by_stage, usageStageName(name), stage);
       addToBucket(out.by_provider, stage.provider, stage);
     }
   }

@@ -33,15 +33,16 @@ import {
   DEFAULT_CONFIG,
   type ServerConfig,
 } from "../types/config.js";
-import type {
-  IntelligenceProvider,
-  ClassifiedFact,
-  ExtractedEntity,
-  ExtractedFact,
-  ExtractionOutcome,
-  SupersessionBatchItem,
-  SupersessionCandidate,
-  SupersessionContext,
+import {
+  newExtractSession,
+  type IntelligenceProvider,
+  type ClassifiedFact,
+  type ExtractedEntity,
+  type ExtractedFact,
+  type ExtractionOutcome,
+  type SupersessionBatchItem,
+  type SupersessionCandidate,
+  type SupersessionContext,
 } from "./types.js";
 import {
   NEGATION_WORDS,
@@ -61,6 +62,7 @@ import {
 import { lineTimeMs, saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
 import { LOG_PREFIX } from "../identity.js";
+import { extractFittedLine } from "./http.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
   latestConversationSituation,
@@ -86,7 +88,9 @@ import { type ConversationRef } from "../db/sessions.js";
 import {
   clearPassedStreaks,
   deleteQuarantineRow,
+  isAutoRetried,
   listQuarantined,
+  markAutoRetried,
   markQuarantined,
   quarantineCounts,
   recordExtractFailure,
@@ -160,8 +164,8 @@ import {
 } from "./usage.js";
 import {
   INTEGRATE_STAGE_NAMES,
+  resolveStageOnFail,
   resolveStageProviderType,
-  setHttpExtractCliFallback,
 } from "./stage-router.js";
 import type { DomainDef, IntelligenceConfig, IntelligenceStageName } from "../types/config.js";
 import {
@@ -320,6 +324,19 @@ export interface ConsolidationResult {
    * provider. Its lines are kept in D (not pruned) for `--retry-quarantine`.
    */
   quarantine?: ExtractQuarantineReport;
+  /**
+   * Extract's provider stopped for the rest of this run (host down, window too
+   * small, a model that cannot follow the extract format, no token usage to
+   * prove a prompt arrived whole), and what the run did next. The lines it did
+   * not read stay unread; this is the sentence that says why.
+   */
+  extractStop?: ExtractProviderStop;
+  /**
+   * Prompts that did not fit the HTTP host's window this run: chunks split
+   * smaller, and answers discarded because the host cut the prompt.
+   * Absent when nothing was split or cut.
+   */
+  extractFit?: { splits: number; cuts: number };
 }
 
 export interface ExtractQuarantineReport {
@@ -463,10 +480,16 @@ export async function consolidate(
 
   let phaseDCommitted = false;
   let quarantineRun: Omit<ExtractQuarantineReport, "chunks" | "lines"> | null = null;
+  let extractProviderStop: ExtractProviderStop | undefined;
+  let extractFit: { splits: number; cuts: number } | undefined;
   let recoveredClaims = 0;
   const finish = async (result: ConsolidationResult) => {
     // A skipped run integrated nothing; its recovered facts are simply pending.
     if (recoveredClaims > 0 && !result.skipped) result.recoveredClaims = recoveredClaims;
+    if (extractProviderStop) result.extractStop = extractProviderStop;
+    if (extractFit && (extractFit.splits > 0 || extractFit.cuts > 0)) {
+      result.extractFit = extractFit;
+    }
     if (quarantineRun) {
       const held = await quarantineCounts(db);
       if (
@@ -495,7 +518,14 @@ export async function consolidate(
   let skipExtract = false;
   let skipIntegrate = false;
   let budgetReason: string | undefined;
-  let allowHttpCliFallback = true;
+  // HTTP-primary extract may hand the rest of a run to the CLI after a
+  // provider stop. Decided here, once; never per chunk.
+  const extractFallback: ExtractFallback = {
+    allowed:
+      doExtract &&
+      resolveStageProviderType(intel, "extract") === "http" &&
+      resolveStageOnFail(intel, "extract") === "cli",
+  };
   const parsedBudget =
     getBoundTokenBudget(db) ?? parseIntelligenceTokenBudget(intel);
   // One clock for the whole run so a long extract does not slide the window.
@@ -517,8 +547,12 @@ export async function consolidate(
           budgetReason = verdict.reason;
         }
       }
-      if (extractType === "http") {
-        allowHttpCliFallback = !verdictForProvider(report, "cli").skip;
+      if (extractFallback.allowed) {
+        const cliVerdict = verdictForProvider(report, "cli");
+        if (cliVerdict.skip) {
+          extractFallback.allowed = false;
+          extractFallback.blockedReason = cliVerdict.reason;
+        }
       }
     }
     if (doIntegrate) {
@@ -564,7 +598,6 @@ export async function consolidate(
 
   const extractNow = doExtract && !skipExtract;
   let integrateNow = doIntegrate && !skipIntegrate;
-  setHttpExtractCliFallback(intelligence, allowHttpCliFallback);
 
   // Prior window usage plus tokens this run has billed so far. The in-flight
   // row is not written until the run finishes; peek leaves that envelope intact.
@@ -661,16 +694,36 @@ export async function consolidate(
         // integrate-only CLI cap beside HTTP extract) never breaches here.
         // Absent, extract may run conversations side by side; present, it
         // runs one at a time so calls in flight cannot overshoot the cap.
+        //
+        // A billed fallback (the CLI after an HTTP provider stop) is gated the
+        // same way, so the cap holds mid-run, not only at the run's start.
         extractCapped(parsedBudget, resolveStageProviderType(intel, "extract"))
           ? async () => {
               const extractType = resolveStageProviderType(intel, "extract");
               if (!isBilledProvider(extractType)) return null;
               return liveBreach(extractType);
             }
-          : undefined,
+          : extractFallback.allowed && extractCapped(parsedBudget, "cli")
+            ? async () => liveBreach("cli")
+            : undefined,
         () => refreshLock(db, consolidationId),
         caller.retryQuarantine ?? false,
+        {
+          fallback: extractFallback,
+          // Chunks parked by HTTP extract before overflow was classified get
+          // one automatic re-read (each chunk once; see AUTO_RETRIED_PREFIX).
+          autoRetryParked:
+            caller.retryQuarantine !== true &&
+            resolveStageProviderType(intel, "extract") === "http",
+        },
       );
+      extractProviderStop = extracted.providerStop;
+      extractFit = extracted.fit;
+      if (extractFit && (extractFit.splits > 0 || extractFit.cuts > 0)) {
+        console.error(
+          `${LOG_PREFIX} ${extractFittedLine(extractFit.splits, extractFit.cuts)}`,
+        );
+      }
       quarantineRun = {
         newlyQuarantined: extracted.newlyQuarantined,
         retried: extracted.retried,
@@ -2229,6 +2282,19 @@ function needsReread(outcome: ExtractionOutcome): boolean {
   return outcome.confidence < EXTRACT_REREAD_CONFIDENCE;
 }
 
+/**
+ * A reread whose prompt did not fit the host's window is an unconfident
+ * reread: the first call read every candidate line (it passed the host's
+ * own check), only the extra reminder lines did not fit. The chunk counts as
+ * examined with no information written. Never split, never a provider stop.
+ */
+function rereadThatFit(outcome: ExtractionOutcome): ExtractionOutcome {
+  if (outcome.degraded && outcome.sizeFailure) {
+    return { facts: [], degraded: false, confidence: 0, ...(outcome.cut ? { cut: true } : {}) };
+  }
+  return outcome;
+}
+
 function buildSituation(
   prev: ConversationSituation | null,
   outcome: ExtractionOutcome,
@@ -2354,7 +2420,29 @@ type ExtractResult = {
   retried: number;
   /** Of those, the ones read and cleared. */
   cleared: number;
+  /** Extract's provider stopped for the rest of the run, and why. */
+  providerStop?: ExtractProviderStop;
+  /** Chunks split because they did not fit, and answers discarded as cut. */
+  fit?: { splits: number; cuts: number };
 };
+
+/** A provider that stopped mid-run, and what happened next. */
+export interface ExtractProviderStop {
+  kind: string;
+  /** One sentence for the person; never content. */
+  detail: string;
+  /** The rest of the run went to the CLI. */
+  switchedTo: "cli" | null;
+  /** The CLI fallback was configured but its token cap refused it. */
+  fallbackBlocked?: string;
+}
+
+/** What the run does with extract's fallback when its provider stops. */
+export interface ExtractFallback {
+  allowed: boolean;
+  /** Why it is not allowed, when a cap refused it. */
+  blockedReason?: string;
+}
 
 function truncateForPrompt(
   events: SessionEvent[],
@@ -2510,7 +2598,51 @@ async function extractFactsFromEvents(
   onTokenBudget?: () => Promise<TokenBudgetBreach | null>,
   ownsLock?: () => Promise<boolean>,
   retryQuarantine = false,
+  opts: { fallback?: ExtractFallback; autoRetryParked?: boolean } = {},
 ): Promise<ExtractResult> {
+  const fallback: ExtractFallback = opts.fallback ?? { allowed: false };
+  // Learned during this run only (the HTTP host's window).
+  const session = newExtractSession();
+  // Which provider serves the next call. Switches once, after a provider stop.
+  let route: "primary" | "fallback" = "primary";
+  let providerStop: ExtractProviderStop | undefined;
+  // No more conversations this run: the provider stopped and nothing takes over.
+  let haltForProvider = false;
+  const fit = { splits: 0, cuts: 0 };
+  // Calls whose answer was a clean read of a real chunk.
+  let cleanCalls = 0;
+  let modelShapeStrikes = 0;
+  /**
+   * A provider-level failure: stop this provider for the rest of the run.
+   * Hand the rest of the run to the fallback when one is configured and
+   * allowed, except for a window too small for one line (the owner's rule:
+   * that is a setting to change, never a reason to spend the subscription).
+   */
+  const noteProviderStop = (outcome: ExtractionOutcome): void => {
+    if (providerStop) return;
+    const kind = outcome.degradedKind ?? "other";
+    const switchTo =
+      route === "primary" && fallback.allowed && kind !== "context-too-small";
+    providerStop = {
+      kind,
+      detail: outcome.degradedDetail ?? `Extract stopped (${kind}).`,
+      switchedTo: switchTo ? "cli" : null,
+      ...(fallback.blockedReason && kind !== "context-too-small"
+        ? { fallbackBlocked: fallback.blockedReason }
+        : {}),
+    };
+    console.error(`${LOG_PREFIX} ${providerStop.detail}`);
+    if (switchTo) {
+      route = "fallback";
+      console.error(`${LOG_PREFIX} The rest of this run's extract goes to the CLI.`);
+    } else {
+      haltForProvider = true;
+      if (providerStop.fallbackBlocked) {
+        console.error(`${LOG_PREFIX} CLI fallback is blocked: ${providerStop.fallbackBlocked}`);
+      }
+    }
+  };
+  const extractExtras = () => ({ session, route });
   const empty: ExtractResult = {
     degraded: false,
     pending: [],
@@ -2559,8 +2691,11 @@ async function extractFactsFromEvents(
     cleared,
   });
 
-  if (retryQuarantine) {
-    const rows = await listQuarantined(db);
+  if (retryQuarantine || opts.autoRetryParked) {
+    // Asked for: every held chunk. Automatic: each chunk at most once.
+    const rows = (await listQuarantined(db)).filter(
+      (row) => retryQuarantine || !isAutoRetried(row),
+    );
     if (rows.length > 0) {
       const retryVocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
       const retryTypes = await listEntityTypes(db);
@@ -2603,6 +2738,7 @@ async function extractFactsFromEvents(
             vocabulary: retryVocabulary,
             entityTypes: retryTypes,
             abort,
+            ...extractExtras(),
           };
           let outcome = await intelligence.extractFactsFromEvents(
             chunk,
@@ -2614,7 +2750,14 @@ async function extractFactsFromEvents(
           throwIfAborted(abort);
           if (outcome.aborted) throw new ConsolidateAbortError();
           calls += 1;
+          if (outcome.cut) fit.cuts += 1;
+          if (outcome.providerStop) {
+            noteProviderStop(outcome);
+            ok = false;
+            break;
+          }
           if (outcome.degraded && outcome.degradedKind === "overflow" && chunk.length > 1) {
+            if (outcome.sizeFailure) fit.splits += 1;
             const mid = Math.ceil(chunk.length / 2);
             work.unshift(chunk.slice(0, mid), chunk.slice(mid));
             continue;
@@ -2624,22 +2767,31 @@ async function extractFactsFromEvents(
               await loadSessionWindow(db, row.start_sequence - 1, ref, rereadLimit),
               maxContentLength,
             );
-            outcome = await intelligence.extractFactsFromEvents(
-              chunk,
-              evidence,
-              summary,
-              relatedFacts,
-              { ...extras, reminderEvents: reminder },
+            outcome = rereadThatFit(
+              await intelligence.extractFactsFromEvents(
+                chunk,
+                evidence,
+                summary,
+                relatedFacts,
+                { ...extras, reminderEvents: reminder },
+              ),
             );
             throwIfAborted(abort);
             if (outcome.aborted) throw new ConsolidateAbortError();
             calls += 1;
+            if (outcome.cut) fit.cuts += 1;
+            if (outcome.providerStop) {
+              noteProviderStop(outcome);
+              ok = false;
+              break;
+            }
           }
           if (outcome.degraded) {
             ok = false;
             break;
           }
           lastCleanCall = calls;
+          cleanCalls += 1;
           if (!needsReread(outcome)) noteRunDomains(retryVocabulary, outcome.facts, runDomains);
           mergeChunk(got, {
             group: { ref, events: [...chunk] },
@@ -2658,7 +2810,13 @@ async function extractFactsFromEvents(
           await deleteQuarantineRow(db, row);
           retried.push(...got);
           cleared += 1;
+        } else if (!retryQuarantine && !providerStop) {
+          // Its one automatic re-read failed on a working provider: it stays
+          // held and is never re-read automatically again.
+          if (await quarantineLeaseLost()) return partial();
+          await markAutoRetried(db, row);
         }
+        if (providerStop) break;
       }
     }
   }
@@ -2692,7 +2850,15 @@ async function extractFactsFromEvents(
 
   const conversations = await listUnexaminedConversations(db);
   if (conversations.length === 0) {
-    return { ...empty, pending: retried, newlyQuarantined, retried: retriedRows, cleared };
+    return {
+      ...empty,
+      pending: retried,
+      newlyQuarantined,
+      retried: retriedRows,
+      cleared,
+      providerStop,
+      fit,
+    };
   }
   const counted = await unexaminedEventCount(db);
   const total =
@@ -2719,6 +2885,8 @@ async function extractFactsFromEvents(
     degraded,
     pending,
     prefixCommitted: degraded && advanced,
+    providerStop,
+    fit,
     tokenBreach: extractStopped ? tokenBreach : null,
     extractStopped,
     lockLost: true,
@@ -2847,7 +3015,8 @@ async function extractFactsFromEvents(
     };
     // The chunk that ended this conversation's walk, for the quarantine count.
     // Recorded at the end of the run, once the run shows the provider works.
-    const noteFailure = (chunk: SessionEvent[], kind: string | undefined): void => {
+    const noteFailure = (chunk: SessionEvent[], kind: string | undefined, count = true): void => {
+      if (!count) return;
       const start = chunk[0]?.sequence;
       const end = lastSeq(chunk);
       if (start == null || end == null) return;
@@ -2861,11 +3030,16 @@ async function extractFactsFromEvents(
     };
     // A degraded call ends the walk. The batches before it are kept only when
     // they are an honest prefix of what was loaded.
-    const degradedWalk = (chunk: SessionEvent[], kind: string | undefined): ConversationWalk => {
+    // `count` false: a provider-level stop, never a mark against the chunk.
+    const degradedWalk = (
+      chunk: SessionEvent[],
+      kind: string | undefined,
+      count = true,
+    ): ConversationWalk => {
       const remaining = [...chunk, ...work.flat()];
       const examined = thisPending.flatMap((p) => p.group.events);
       const honest = prefixIsHonest(examined, remaining);
-      noteFailure(chunk, kind);
+      noteFailure(chunk, kind, count);
       if (kind === "timeout") onTimeout?.();
       onProgress?.(examinedLines, total);
       return {
@@ -2923,6 +3097,7 @@ async function extractFactsFromEvents(
         vocabulary: walkVocabulary,
         entityTypes,
         abort: walkAbort,
+        ...extractExtras(),
       };
 
       const started = Date.now();
@@ -2937,15 +3112,45 @@ async function extractFactsFromEvents(
       if (outcome.aborted) throw new ConsolidateAbortError();
       if (await leaseLost()) return lost;
       calls += 1;
-      if (!outcome.degraded) lastCleanCall = calls;
+      if (outcome.cut) fit.cuts += 1;
+      if (!outcome.degraded) {
+        lastCleanCall = calls;
+        cleanCalls += 1;
+      }
+      if (outcome.providerStop) {
+        noteProviderStop(outcome);
+        // Switched to the fallback: this chunk wrote nothing, so reading it
+        // again there keeps the conversation's prefix honest. Otherwise held.
+        if (route === "fallback" && extras.route === "primary") {
+          work.unshift(chunk);
+          continue;
+        }
+        return degradedWalk(chunk, outcome.degradedKind, false);
+      }
       if (
         outcome.degraded &&
         outcome.degradedKind === "overflow" &&
         chunk.length > 1
       ) {
+        if (outcome.sizeFailure) fit.splits += 1;
         const mid = Math.ceil(chunk.length / 2);
         work.unshift(chunk.slice(0, mid), chunk.slice(mid));
         continue;
+      }
+      if (outcome.degradedKind === "model-shape") {
+        // Twice with no clean read of a real chunk: the model, not the chunk.
+        modelShapeStrikes += 1;
+        if (modelShapeStrikes >= 2 && cleanCalls === 0) {
+          noteProviderStop({
+            ...outcome,
+            degradedDetail: `${outcome.degradedDetail ?? "The model did not return the extract format."} Choose another chat model.`,
+          });
+          if (route === "fallback" && extras.route === "primary") {
+            work.unshift(chunk);
+            continue;
+          }
+          return degradedWalk(chunk, "model-shape", false);
+        }
       }
       if (outcome.degraded) return degradedWalk(chunk, outcome.degradedKind);
       if (needsReread(outcome)) {
@@ -2959,24 +3164,38 @@ async function extractFactsFromEvents(
           ),
           maxContentLength,
         );
-        outcome = await intelligence.extractFactsFromEvents(
-          chunk,
-          evidence,
-          priorSummary,
-          relatedFacts,
-          {
-            ...extras,
-            reminderEvents: truncateForPrompt(
-              reminder.concat(earlierThisRun).slice(-rereadLimit),
-              maxContentLength,
-            ),
-          },
+        outcome = rereadThatFit(
+          await intelligence.extractFactsFromEvents(
+            chunk,
+            evidence,
+            priorSummary,
+            relatedFacts,
+            {
+              ...extras,
+              reminderEvents: truncateForPrompt(
+                reminder.concat(earlierThisRun).slice(-rereadLimit),
+                maxContentLength,
+              ),
+            },
+          ),
         );
         throwIfAborted(walkAbort);
         if (outcome.aborted) throw new ConsolidateAbortError();
         if (await leaseLost()) return lost;
         calls += 1;
-        if (!outcome.degraded) lastCleanCall = calls;
+        if (outcome.cut) fit.cuts += 1;
+        if (!outcome.degraded) {
+          lastCleanCall = calls;
+          cleanCalls += 1;
+        }
+        if (outcome.providerStop) {
+          noteProviderStop(outcome);
+          if (route === "fallback" && extras.route === "primary") {
+            work.unshift(chunk);
+            continue;
+          }
+          return degradedWalk(chunk, outcome.degradedKind, false);
+        }
         if (
           outcome.degraded &&
           outcome.degradedKind === "overflow" &&
@@ -3079,7 +3298,7 @@ async function extractFactsFromEvents(
 
   async function planNext(): Promise<{ index: number; plan: ConversationPlan } | null> {
     while (nextPlan < conversations.length) {
-      if (stopped) return null;
+      if (stopped || haltForProvider) return null;
       throwIfAborted(abort);
       if (await leaseLost()) {
         lockLost = true;
@@ -3262,16 +3481,41 @@ async function extractFactsFromEvents(
     // A failure followed by a clean call was the chunk, not an outage. For
     // failures after the last clean call (an outage may have begun), one
     // small fixed call decides; it is skipped when the budget already stopped
-    // the run. Its output is discarded.
-    const confirmed = failures.filter((f) => f.at < lastCleanCall);
-    const trailing = failures.filter((f) => f.at >= lastCleanCall);
-    if (trailing.length > 0 && !extractStopped && !(onTokenBudget && (await onTokenBudget()))) {
+    // the run or the provider already stopped itself. Its output is discarded.
+    //
+    // A chunk the model answered in the wrong format counts only when the run
+    // read some real chunk cleanly, before or after it: the tiny check line
+    // proves nothing about a weak model on real chunks.
+    const shape = failures.filter((f) => f.kind === "model-shape");
+    const others = failures.filter((f) => f.kind !== "model-shape");
+    const confirmed = [
+      ...(cleanCalls > 0 ? shape : []),
+      ...others.filter((f) => f.at < lastCleanCall),
+    ];
+    const trailing = others.filter((f) => f.at >= lastCleanCall);
+    if (
+      trailing.length > 0 &&
+      !extractStopped &&
+      !providerStop &&
+      !(onTokenBudget && (await onTokenBudget()))
+    ) {
       const probe = await intelligence.extractFactsFromEvents(
         [providerCheckEvent()],
         [],
         null,
         [],
-        { now: null, referents: [], segments: [], relatedFacts: [], vocabulary, entityTypes, abort },
+        {
+          now: null,
+          referents: [],
+          segments: [],
+          relatedFacts: [],
+          vocabulary,
+          entityTypes,
+          abort,
+          // The provider whose failures are being judged, never its fallback.
+          session,
+          route: "primary",
+        },
       );
       throwIfAborted(abort);
       if (probe.aborted) throw new ConsolidateAbortError();
@@ -3289,6 +3533,8 @@ async function extractFactsFromEvents(
     degraded,
     pending,
     prefixCommitted: degraded && advanced,
+    providerStop,
+    fit,
     tokenBreach: extractStopped ? tokenBreach : null,
     extractStopped,
     lockLost: false,

@@ -10,6 +10,7 @@ import { getStats, type KnowledgeStats } from "../db/stats.js";
 import { listIntelligenceRuns } from "../db/intelligence-runs.js";
 import {
   addOptional,
+  foldStageUsage,
   type IntelligenceRunSummary,
   type StageUsage,
 } from "../intelligence/usage.js";
@@ -276,7 +277,8 @@ export async function loadSpendDashboard(
         consolidation_id: r.consolidation_id,
         calls: r.usage.calls,
         elapsed_ms: r.usage.elapsed_ms,
-        stages: r.usage.stages,
+        // One row per stage: a CLI fallback's extract adds into extract.
+        stages: foldStageUsage(r.usage.stages),
         ...(r.usage.input_tokens != null ? { input_tokens: r.usage.input_tokens } : {}),
         ...(r.usage.output_tokens != null ? { output_tokens: r.usage.output_tokens } : {}),
         trigger: r.trigger ?? null,

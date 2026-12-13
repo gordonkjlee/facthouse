@@ -67,7 +67,24 @@ export interface ExtractionOutcome {
    * Why extract degraded. Only `"timeout"` fires `onExtractTimeout`.
    * Other kinds still hold the watermark; they are not skip-marked.
    */
-  degradedKind?: "timeout" | "overflow" | "other";
+  degradedKind?: ExtractDegradedKind;
+  /**
+   * The provider itself cannot do this run's extract (host down, window too
+   * small, model cannot follow the format, no token usage to verify a prompt
+   * arrived whole). Consolidate stops that provider for the rest of the run;
+   * the failure never counts toward a chunk's quarantine streak.
+   */
+  providerStop?: boolean;
+  /**
+   * The call failed because the prompt did not fit (rejected or cut by the
+   * host). Only the HTTP provider sets it. A reread that fails this way is
+   * treated like an unconfident reread, never split.
+   */
+  sizeFailure?: boolean;
+  /** One line for the person: what failed and what to do. No content. */
+  degradedDetail?: string;
+  /** The host cut a prompt and the answer was discarded (counted per run). */
+  cut?: boolean;
   /**
    * 0–1, optional. Absent + !degraded means confident — the heuristic empty
    * extract must not trigger a reread or the watermark would never move.
@@ -107,6 +124,38 @@ export interface ExtractExtras {
    */
   entityTypes?: string[];
   abort?: AbortSignal;
+  /**
+   * State learned during one consolidate run (the HTTP host's window). Owned by
+   * the run, never by the provider: the provider object lives for the server
+   * process, and the host's window can change between runs.
+   */
+  session?: ExtractSession;
+  /**
+   * Which provider serves this call when extract has a fallback. Consolidate
+   * decides once per run after a provider stop; the router only reads it.
+   */
+  route?: "primary" | "fallback";
+}
+
+export type ExtractDegradedKind =
+  | "timeout"
+  | "overflow"
+  | "other"
+  | "context-too-small"
+  | "unreachable"
+  | "model-shape"
+  | "no-usage";
+
+/** Learned during one run; see ExtractExtras.session. */
+export interface ExtractSession {
+  /** Tokens the host serves for this model; null while unknown. */
+  window: number | null;
+  /** Single-flight probe for the window (one per run). */
+  windowProbe: Promise<void> | null;
+}
+
+export function newExtractSession(): ExtractSession {
+  return { window: null, windowProbe: null };
 }
 
 /** Rich per-fact output from holistic D→I extraction. */

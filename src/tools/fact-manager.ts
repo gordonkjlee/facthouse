@@ -680,6 +680,13 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     events_unexamined: number;
     unmetered?: boolean;
   } | null;
+  extract_stop: {
+    kind: string;
+    detail: string;
+    switched_to: "cli" | null;
+    fallback_blocked?: string;
+  } | null;
+  extract_fit: { splits: number; cuts: number } | null;
 } {
   return {
     consolidation_id: result.consolidationId,
@@ -729,6 +736,17 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
           ...(result.budgetStop.unmetered ? { unmetered: true } : {}),
         }
       : null,
+    extract_stop: result.extractStop
+      ? {
+          kind: result.extractStop.kind,
+          detail: result.extractStop.detail,
+          switched_to: result.extractStop.switchedTo,
+          ...(result.extractStop.fallbackBlocked
+            ? { fallback_blocked: result.extractStop.fallbackBlocked }
+            : {}),
+        }
+      : null,
+    extract_fit: result.extractFit ?? null,
   };
 }
 

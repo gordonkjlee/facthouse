@@ -1,0 +1,743 @@
+/**
+ * HTTP extract never takes a cut prompt as read.
+ *
+ * The fake host behaves like Ollama with a text model, as measured on a real
+ * host: a prompt longer than the window is cut to half the window plus the
+ * kept tokens and answered with HTTP 200, so the answer (here `{"facts":[]}`)
+ * would look like a clean, empty extract. Synthetic content only.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import type { Db } from "../../src/db/connection.js";
+import type { SessionEvent } from "../../src/types/data.js";
+import type { HttpFetcher } from "../../src/intelligence/http.js";
+import type { IntelligenceConfig } from "../../src/types/config.js";
+
+const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+const { applySchema } = await import("../../src/db/schema.js");
+const { insertEvent } = await import("../../src/db/sessions.js");
+const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+const { createStageRouter, mergeUsage } = await import("../../src/intelligence/stage-router.js");
+const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+const {
+  checkPromptWhole,
+  classifyHttpFailure,
+  createHttpProvider,
+  hostRoot,
+  probeOllamaWindow,
+  windowFromBody,
+} = await import("../../src/intelligence/http.js");
+const { newExtractSession } = await import("../../src/intelligence/types.js");
+const { HTTP_EXTRACT_MIN_WINDOW, httpAnswerReserve } = await import("../../src/types/config.js");
+const { evaluateTokenBudget, parseIntelligenceTokenBudget } = await import(
+  "../../src/intelligence/token-budget.js"
+);
+const { foldStageUsage } = await import("../../src/intelligence/usage.js");
+const { insertIntelligenceRun } = await import("../../src/db/intelligence-runs.js");
+const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
+const { PERSONAL_VOCABULARY } = await import("../fixtures/vocabulary.js");
+
+const MODEL = "qwen2.5:7b";
+const noSleep = async () => {};
+
+let db: Db;
+beforeEach(async () => {
+  db = openDatabase(":memory:");
+  await applySchema(db);
+});
+afterEach(async () => {
+  await closeDatabase(db);
+});
+
+// ── the fake host ──────────────────────────────────────────────────────────
+
+interface ChatRequest {
+  prompt: string;
+  candidates: string[];
+  reminders: number;
+  maxTokens?: number;
+}
+
+type Reply =
+  | { status: number; body: string }
+  | {
+      content: string;
+      promptTokens?: number | null;
+      completionTokens?: number;
+      finish?: string;
+    };
+
+interface FakeHost {
+  fetch: HttpFetcher;
+  chats: ChatRequest[];
+  /** Answers sent after cutting the prompt. */
+  cuts: number;
+}
+
+/** Tokens the fake counts: about four characters each, plus the template. */
+const tokensOf = (chars: number) => Math.ceil(chars / 4) + 30;
+
+function parseRequest(body: string | undefined): ChatRequest {
+  const parsed = JSON.parse(body ?? "{}");
+  const prompt: string = parsed.messages?.[0]?.content ?? "";
+  const at = prompt.indexOf("INPUT:\n");
+  const input = at >= 0 ? JSON.parse(prompt.slice(at + 7)) : {};
+  return {
+    prompt,
+    candidates: (input.candidate_events ?? []).map((e: { content: string }) => e.content),
+    reminders: (input.reminder_events ?? []).length,
+    maxTokens: parsed.max_tokens,
+  };
+}
+
+function factsFor(candidates: string[]): string {
+  return JSON.stringify({
+    facts: candidates.map((c) => ({ content: c, domain: "preferences" })),
+  });
+}
+
+function fakeOllama(opts: {
+  window: number;
+  /** Override the reply; return undefined for the default behaviour. */
+  reply?: (req: ChatRequest, n: number) => Reply | undefined;
+  psName?: string;
+}): FakeHost {
+  const host: FakeHost = { fetch: null as never, chats: [], cuts: 0 };
+  host.fetch = async (url, init) => {
+    if (init.method === "GET") {
+      if (url.endsWith("/api/ps")) {
+        return json(200, {
+          models: [
+            { name: opts.psName ?? MODEL, model: opts.psName ?? MODEL, context_length: opts.window },
+          ],
+        });
+      }
+      if (url.endsWith("/models")) return json(200, { data: [{ id: MODEL }] });
+      return json(404, { error: "not found" });
+    }
+    const req = parseRequest(init.body);
+    host.chats.push(req);
+    const custom = opts.reply?.(req, host.chats.length);
+    if (custom && "status" in custom) {
+      return { ok: custom.status < 400, status: custom.status, text: async () => custom.body };
+    }
+    let reply: Exclude<Reply, { status: number }>;
+    if (custom) {
+      reply = custom;
+    } else if (tokensOf(req.prompt.length) > opts.window) {
+      // Ollama, text model: cut to half the window, answer 200 anyway.
+      host.cuts += 1;
+      reply = { content: '{"facts":[]}', promptTokens: opts.window / 2 + 2 };
+    } else {
+      reply = { content: factsFor(req.candidates) };
+    }
+    const promptTokens =
+      reply.promptTokens === null ? undefined : (reply.promptTokens ?? tokensOf(req.prompt.length));
+    return json(200, {
+      choices: [{ message: { content: reply.content }, finish_reason: reply.finish ?? "stop" }],
+      ...(promptTokens != null
+        ? { usage: { prompt_tokens: promptTokens, completion_tokens: reply.completionTokens ?? 20 } }
+        : {}),
+    });
+  };
+  return host;
+}
+
+function json(status: number, body: unknown) {
+  return { ok: status < 400, status, text: async () => JSON.stringify(body) };
+}
+
+function event(content: string, sequence = 1): SessionEvent {
+  return {
+    id: `e${sequence}`,
+    mcp_session_id: "s",
+    client_session_id: "s",
+    sequence,
+    event_type: "message",
+    role: "user",
+    content_type: "text",
+    content,
+    content_ref: null,
+    occurred_at: null,
+    speaker: null,
+    metadata: null,
+    created_at: "2026-12-01T12:00:00.000Z",
+  };
+}
+
+async function line(session: string, content: string): Promise<number> {
+  const e = await insertEvent(db, {
+    client_session_id: session,
+    event_type: "message",
+    role: "user",
+    content,
+  });
+  return e.sequence;
+}
+
+/** A line of `n` characters about a synthetic person. */
+const longLine = (n: number, i: number) =>
+  `Alex note ${i}: ` + "Alex keeps the Acme rota on paper and prefers green tea. ".repeat(60).slice(0, n);
+
+function httpConfig(onFail: "none" | "cli" = "none", extra: Partial<IntelligenceConfig> = {}) {
+  const intelligence: IntelligenceConfig = {
+    provider: "cli",
+    api_key: null,
+    http: { model: MODEL },
+    stages: { extract: { provider: "http", on_fail: onFail } },
+    ...extra,
+  };
+  return {
+    extraction: { enabled: true, batch_size: 50, max_content_length: 2000 },
+    intelligence,
+  } as never;
+}
+
+function router(host: FakeHost, cli?: unknown, onFail: "none" | "cli" = "none") {
+  return createStageRouter(
+    {
+      provider: "cli",
+      api_key: null,
+      http: { model: MODEL },
+      stages: { extract: { provider: "http", on_fail: onFail } },
+    },
+    { fetch: host.fetch, sleep: noSleep, ...(cli ? { cli: cli as never } : {}) },
+  );
+}
+
+const extractOnly = { copy: false, extract: true, integrate: false } as const;
+
+async function sessionFactCount(): Promise<number> {
+  const r = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts`).get()) as { n: number };
+  return Number(r.n);
+}
+
+async function quarantineRows(): Promise<number> {
+  const r = (await db.prepare(`SELECT COUNT(*) AS n FROM extract_quarantine`).get()) as { n: number };
+  return Number(r.n);
+}
+
+// ── pure parts ─────────────────────────────────────────────────────────────
+
+describe("checkPromptWhole", () => {
+  const W = 8192;
+  it("flags Ollama's half-window cut for prose, UUID-dense and CJK prompts just over the window", () => {
+    // Measured on a real host: every prompt over 8,192 tokens came back as 4,098.
+    for (const chars of [36_000, 17_755, 22_955]) {
+      expect(checkPromptWhole({ chars, promptTokens: 4098, completionTokens: 20, window: W })).not.toBe(
+        "whole",
+      );
+    }
+    // Dense content: only the half-window rule catches it.
+    for (const chars of [17_755, 22_955]) {
+      expect(checkPromptWhole({ chars, promptTokens: 4098, completionTokens: 20, window: W })).toBe(
+        "half-window",
+      );
+    }
+  });
+
+  it("misses a dense cut without the window — which is why the window is probed", () => {
+    // 17,755 UUID-heavy characters cut to 4,098: 4,098 is not below 17,755 / 6.
+    expect(checkPromptWhole({ chars: 17_755, promptTokens: 4098, window: null })).toBe("whole");
+    expect(checkPromptWhole({ chars: 104_618, promptTokens: 4098, window: null })).toBe("cut");
+  });
+
+  it("flags prompt plus answer past the window (the host shifted the prompt out while answering)", () => {
+    expect(
+      checkPromptWhole({ chars: 30_000, promptTokens: 7635, completionTokens: 600, window: W }),
+    ).toBe("cut");
+  });
+
+  it("flags an answer cut at max_tokens, and a host that reports no usage", () => {
+    expect(checkPromptWhole({ chars: 100, promptTokens: 40, window: W, finishReason: "length" })).toBe(
+      "length",
+    );
+    expect(checkPromptWhole({ chars: 100, window: W })).toBe("no-usage");
+    expect(checkPromptWhole({ chars: 100, promptTokens: 0, window: W })).toBe("no-usage");
+  });
+
+  it("accepts whole prompts of every density", () => {
+    expect(checkPromptWhole({ chars: 26_000, promptTokens: 5609, window: W })).toBe("whole");
+    expect(checkPromptWhole({ chars: 7_000, promptTokens: 3900, window: W })).toBe("whole");
+    expect(checkPromptWhole({ chars: 5_448, promptTokens: 1246, window: W })).toBe("whole");
+  });
+});
+
+describe("classifyHttpFailure and windowFromBody", () => {
+  it("reads each host's overflow error", () => {
+    const bodies = [
+      '{"error":{"message":"the prompt is longer than the context length currently available to the model; shorten the prompt"}}',
+      '{"error":{"code":400,"message":"request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":9000,"n_ctx":8192}}',
+      "This model's maximum context length is 8192 tokens. However, your prompt contains 9000 input tokens",
+      "Trying to keep the first 9000 tokens when context the overflows. However, the model is loaded with context length of only 8192 tokens",
+    ];
+    for (const b of bodies) expect(classifyHttpFailure(400, b)).toBe("overflow");
+    expect(classifyHttpFailure(500, '{"error":"input is too large to process"}')).toBe("overflow");
+    expect(windowFromBody(bodies[1]!)).toBe(8192);
+    expect(windowFromBody(bodies[2]!)).toBe(8192);
+    expect(windowFromBody(bodies[0]!)).toBeNull();
+  });
+
+  it("names a wrong or missing model as unreachable, and an output cap as max-tokens", () => {
+    expect(classifyHttpFailure(404, '{"error":"model \'x\' not found"}')).toBe("unreachable");
+    expect(classifyHttpFailure(400, '{"error":"\\"nomic-embed-text\\" does not support chat"}')).toBe(
+      "unreachable",
+    );
+    expect(classifyHttpFailure(400, '{"error":"max_tokens must be at most 2048"}')).toBe("max-tokens");
+    expect(classifyHttpFailure(503, "busy")).toBe("transient");
+    expect(classifyHttpFailure(400, "bad request")).toBe("other");
+  });
+});
+
+describe("probeOllamaWindow", () => {
+  it("matches the model with or without :latest, takes the smallest row, keeps a proxy prefix", async () => {
+    const seen: string[] = [];
+    const fetchImpl: HttpFetcher = async (url) => {
+      seen.push(url);
+      return json(200, {
+        models: [
+          { name: "nomic-embed-text:latest", model: "nomic-embed-text:latest", context_length: 2048 },
+          { name: "qwen2.5:latest", model: "qwen2.5:latest", context_length: 16384 },
+          { name: "qwen2.5:latest", model: "qwen2.5:latest", context_length: 8192 },
+        ],
+      });
+    };
+    expect(await probeOllamaWindow("https://proxy.example/ollama/v1", "qwen2.5", fetchImpl)).toBe(8192);
+    expect(seen[0]).toBe("https://proxy.example/ollama/api/ps");
+    expect(await probeOllamaWindow("http://h/v1", "llama3", fetchImpl)).toBeNull();
+    expect(hostRoot("http://localhost:11434/v1/")).toBe("http://localhost:11434");
+  });
+
+  it("is null when the host is not Ollama", async () => {
+    const fetchImpl: HttpFetcher = async () => json(404, { error: "not found" });
+    expect(await probeOllamaWindow("http://localhost:8080/v1", MODEL, fetchImpl)).toBeNull();
+  });
+});
+
+// ── the provider ───────────────────────────────────────────────────────────
+
+describe("HTTP extract outcomes", () => {
+  const provider = (fetchImpl: HttpFetcher, timeoutMs?: number) =>
+    createHttpProvider({ model: MODEL, fetch: fetchImpl, sleep: noSleep, timeoutMs });
+  const lines = (n: number, size: number) =>
+    Array.from({ length: n }, (_, i) => event(longLine(size, i), i + 1));
+
+  it("discards a 200 whose prompt the host cut, and asks for a split", async () => {
+    const host = fakeOllama({ window: 8192 });
+    const out = await provider(host.fetch).extractFactsFromEvents(lines(20, 1900), [], null, [], {
+      session: newExtractSession(),
+    });
+    // Precondition: the host answered 200 with an empty extract.
+    expect(host.cuts).toBe(1);
+    expect(out.degraded).toBe(true);
+    expect(out.degradedKind).toBe("overflow");
+    expect(out.sizeFailure).toBe(true);
+    expect(out.cut).toBe(true);
+    expect(out.facts).toEqual([]);
+  });
+
+  it("sends max_tokens from the window once it is known", async () => {
+    const host = fakeOllama({ window: 16384 });
+    const session = newExtractSession();
+    const p = provider(host.fetch);
+    await p.extractFactsFromEvents([event("Alex prefers green tea.")], [], null, [], { session });
+    await p.extractFactsFromEvents([event("Robin prefers coffee.")], [], null, [], { session });
+    expect(host.chats[0]!.maxTokens).toBe(4096);
+    expect(host.chats[1]!.maxTokens).toBe(httpAnswerReserve(16384));
+  });
+
+  it("stops the provider when the host's window is under the minimum", async () => {
+    const host = fakeOllama({ window: 4096 });
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      [event("Alex prefers green tea.")],
+      [],
+      null,
+      [],
+      { session: newExtractSession() },
+    );
+    expect(HTTP_EXTRACT_MIN_WINDOW).toBe(8192);
+    expect(out.degradedKind).toBe("context-too-small");
+    expect(out.providerStop).toBe(true);
+    expect(out.degradedDetail).toMatch(/4096-token window; extract needs at least 8192/);
+    expect(out.facts).toEqual([]);
+  });
+
+  it("confirms a one-line prompt that lands in the half-window band before stopping", async () => {
+    // Legitimately 4,100 tokens: the confirm resend (less context) changes the count.
+    const legit = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.length === 1
+          ? {
+              content: factsFor(req.candidates),
+              promptTokens: legitTokens(req),
+            }
+          : undefined,
+    });
+    const evidence = [event("Robin moved the Acme rota to Tuesdays.", 9)];
+    const ok = await provider(legit.fetch).extractFactsFromEvents(
+      [event("Alex prefers green tea.")],
+      evidence,
+      null,
+      [],
+      { session: newExtractSession() },
+    );
+    expect(legit.chats).toHaveLength(2);
+    expect(ok.degraded).toBe(false);
+    expect(ok.facts).toHaveLength(1);
+
+    // A host cut: the count stays at W/2 + 2 whatever is sent.
+    const cutting = fakeOllama({
+      window: 8192,
+      reply: () => ({ content: '{"facts":[]}', promptTokens: 4098 }),
+    });
+    const bad = await provider(cutting.fetch).extractFactsFromEvents(
+      [event("Alex prefers green tea.")],
+      evidence,
+      null,
+      [],
+      { session: newExtractSession() },
+    );
+    expect(cutting.chats).toHaveLength(2);
+    expect(bad.degradedKind).toBe("context-too-small");
+    expect(bad.cut).toBe(true);
+  });
+
+  it("retries vLLM's completion overflow with the answer cap the window allows, before any split", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) =>
+        n === 1
+          ? {
+              status: 400,
+              body: '{"object":"error","message":"This model\'s maximum context length is 8192 tokens. However, you requested 9000 tokens (4904 in the messages, 4096 in the completion)."}',
+            }
+          : undefined,
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      [event("Alex prefers green tea.")],
+      [],
+      null,
+      [],
+      { session: newExtractSession() },
+    );
+    expect(host.chats).toHaveLength(2);
+    expect(host.chats[1]!.maxTokens).toBe(httpAnswerReserve(8192));
+    expect(out.degraded).toBe(false);
+  });
+
+  it("halves max_tokens once when a host caps output", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (_req, n) =>
+        n === 1 ? { status: 400, body: '{"error":"max_tokens must be at most 2048"}' } : undefined,
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(host.chats[1]!.maxTokens).toBe(2048);
+    expect(out.degraded).toBe(false);
+  });
+
+  it("stops on a host that reports no token usage: it cannot prove a prompt arrived whole", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) => ({ content: factsFor(req.candidates), promptTokens: null }),
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(out.degradedKind).toBe("no-usage");
+    expect(out.providerStop).toBe(true);
+    expect(out.facts).toEqual([]);
+  });
+
+  it("reports an answer without the extract format as model-shape, chunk-scoped", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: () => ({ content: '{"name":"Alex","age":25}' }),
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(out.degradedKind).toBe("model-shape");
+    expect(out.providerStop).toBeUndefined();
+  });
+
+  it("stops after a timeout and its one retry", async () => {
+    let posts = 0;
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (init.method === "GET") return json(404, {});
+      posts += 1;
+      const err = new Error("timed out");
+      err.name = "TimeoutError";
+      throw err;
+    };
+    const out = await provider(fetchImpl).extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(posts).toBe(2);
+    expect(out.degradedKind).toBe("timeout");
+    expect(out.providerStop).toBe(true);
+  });
+
+  it("names an embedding-only model as unreachable, not a chunk failure", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: () => ({ status: 400, body: '{"error":"\\"nomic-embed-text\\" does not support chat"}' }),
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(out.degradedKind).toBe("unreachable");
+    expect(out.providerStop).toBe(true);
+    expect(out.degradedDetail).not.toMatch(/Nothing usable/);
+  });
+
+  it("re-probes once after a refused connection and carries on when the host is back", async () => {
+    let posts = 0;
+    const host = fakeOllama({ window: 8192 });
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (init.method !== "GET") {
+        posts += 1;
+        if (posts === 1) throw new Error("fetch failed (ECONNREFUSED)");
+      }
+      return host.fetch(url, init);
+    };
+    const out = await provider(fetchImpl).extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(posts).toBe(2);
+    expect(out.degraded).toBe(false);
+  });
+});
+
+/** A one-line prompt's real token count, set so the full prompt sits in the half-window band. */
+function legitTokens(req: ChatRequest): number {
+  // With evidence: inside the band (4,096–4,160). Without it: clearly smaller.
+  return req.prompt.includes("Robin moved the Acme rota") ? 4100 : 3000;
+}
+
+// ── consolidate ────────────────────────────────────────────────────────────
+
+describe("consolidate with HTTP extract", () => {
+  it("reads every line of a chunk the host would have cut, by splitting, and quarantines nothing", async () => {
+    const host = fakeOllama({ window: 8192 });
+    for (let i = 0; i < 20; i += 1) await line("sess-aaa", longLine(1900, i));
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    // Precondition: the first, full-size prompt was cut and answered 200.
+    expect(host.cuts).toBeGreaterThan(0);
+    expect(result.extractionDegraded).toBeFalsy();
+    expect(await sessionFactCount()).toBe(20);
+    expect(result.extractFit?.splits).toBeGreaterThan(0);
+    expect(result.extractFit?.cuts).toBeGreaterThan(0);
+    expect(await quarantineRows()).toBe(0);
+    expect(mcpConsolidatePayload(result).extract_fit?.splits).toBeGreaterThan(0);
+  });
+
+  it("holds a store whose window is too small and never sends it to the CLI, run after run", async () => {
+    const host = fakeOllama({ window: 4096 });
+    let cliCalls = 0;
+    const cli = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents() {
+        cliCalls += 1;
+        return { facts: [], degraded: false };
+      },
+    };
+    await line("sess-aaa", "Alex prefers green tea.");
+    await line("sess-bbb", "Robin prefers coffee.");
+    for (let run = 0; run < 3; run += 1) {
+      const result = await consolidate(
+        db,
+        router(host, cli, "cli") as never,
+        httpConfig("cli"),
+        null,
+        extractOnly,
+      );
+      expect(result.extractionDegraded).toBe(true);
+      expect(result.extractStop?.kind).toBe("context-too-small");
+      expect(result.extractStop?.switchedTo).toBeNull();
+    }
+    expect(cliCalls).toBe(0);
+    expect(await quarantineRows()).toBe(0);
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(0);
+    // One attempt per run: the second conversation is never tried once HTTP stopped.
+    expect(host.chats).toHaveLength(3);
+  });
+
+  it("counts a reread that does not fit as an unconfident reread: examined, nothing written", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.reminders > 0
+          ? { status: 400, body: '{"error":"the prompt is longer than the context length currently available to the model"}' }
+          : { content: JSON.stringify({ facts: [], confidence: 0.2 }) },
+    });
+    const seq = await line("sess-aaa", "it is the one we said, use that.");
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(host.chats).toHaveLength(2);
+    expect(result.extractionDegraded).toBeFalsy();
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(seq);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("stops a model that never returns the extract format, without parking any chunk", async () => {
+    const host = fakeOllama({ window: 8192, reply: () => ({ content: '{"name":"Alex"}' }) });
+    await line("sess-aaa", "Alex prefers green tea.");
+    await line("sess-bbb", "Robin prefers coffee.");
+    await line("sess-ccc", "Sam prefers cocoa.");
+    for (let run = 0; run < 3; run += 1) {
+      const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+      expect(result.extractStop?.kind).toBe("model-shape");
+    }
+    expect(await quarantineRows()).toBe(0);
+  });
+
+  it("counts a wrong-format chunk once the run read another chunk cleanly", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.some((c) => c.startsWith("ODD"))
+          ? { content: '{"name":"Alex"}' }
+          : undefined,
+    });
+    await line("sess-aaa", "Alex prefers green tea.");
+    await line("sess-bbb", "ODD line the model mangles.");
+    await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const r = (await db
+      .prepare(`SELECT last_kind FROM extract_quarantine`)
+      .all()) as Array<{ last_kind: string }>;
+    expect(r.map((x) => x.last_kind)).toEqual(["model-shape"]);
+  });
+
+  it("gates a billed fallback mid-run against the CLI cap", async () => {
+    let cliCalls = 0;
+    let billed = 0;
+    const usage = () =>
+      billed > 0
+        ? {
+            calls: cliCalls,
+            elapsed_ms: 1,
+            input_tokens: billed,
+            stages: {
+              extract: { provider: "cli", model: "haiku", calls: cliCalls, elapsed_ms: 1, input_tokens: billed },
+            },
+          }
+        : null;
+    const cli = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents(events: SessionEvent[]) {
+        cliCalls += 1;
+        billed += 80;
+        return {
+          facts: events.map((e) => ({ content: e.content as string, domain_hint: "preferences" })),
+          degraded: false,
+        };
+      },
+      peekUsage: usage,
+      takeUsage: usage,
+    };
+    const down: HttpFetcher = async () => {
+      throw new Error("fetch failed (ECONNREFUSED)");
+    };
+    await line("sess-aaa", "Alex prefers green tea.");
+    await line("sess-bbb", "Robin prefers coffee.");
+    await line("sess-ccc", "Sam prefers cocoa.");
+    const provider = createStageRouter(
+      {
+        provider: "cli",
+        api_key: null,
+        http: { model: MODEL },
+        stages: { extract: { provider: "http", on_fail: "cli" } },
+      },
+      { fetch: down, sleep: noSleep, cli: cli as never },
+    );
+    const result = await consolidate(
+      db,
+      provider as never,
+      httpConfig("cli", { token_budget: { cli: { week: "100" } } } as never),
+      null,
+      extractOnly,
+    );
+    expect(result.extractStop?.switchedTo).toBe("cli");
+    // 80 tokens after the first fallback conversation, 160 after the second:
+    // the cap (100) stops the run before the third.
+    expect(cliCalls).toBe(2);
+    expect(result.budgetStop?.provider).toBe("cli");
+  });
+
+  it("re-reads each parked chunk once automatically, and marks one that fails again", async () => {
+    const seqA = await line("sess-aaa", "Alex prefers green tea.");
+    const seqB = await line("sess-bbb", "BAD line the host always rejects.");
+    const park = async (id: string, seq: number) =>
+      db
+        .prepare(
+          `INSERT INTO extract_quarantine
+             (kind, conversation_id, start_sequence, end_sequence, consecutive_runs,
+              last_kind, first_failed_at, last_failed_at, quarantined_at)
+           VALUES ('client', ?, ?, ?, 2, 'other', '2026-12-01', '2026-12-02', '2026-12-03')`,
+        )
+        .run(id, seq, seq);
+    await park("sess-aaa", seqA);
+    await park("sess-bbb", seqB);
+    const { setConversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-aaa" }, seqA);
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-bbb" }, seqB);
+
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.some((c) => c.startsWith("BAD")) ? { status: 400, body: "bad request" } : undefined,
+    });
+    const first = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(first.quarantine?.retried).toBe(2);
+    expect(first.quarantine?.cleared).toBe(1);
+    const left = (await db.prepare(`SELECT last_kind FROM extract_quarantine`).all()) as Array<{
+      last_kind: string;
+    }>;
+    expect(left.map((r) => r.last_kind)).toEqual(["auto-retried:other"]);
+
+    const before = host.chats.length;
+    await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(host.chats.length).toBe(before);
+  });
+});
+
+// ── usage ──────────────────────────────────────────────────────────────────
+
+describe("usage across a provider stop", () => {
+  it("keeps HTTP and CLI extract apart, and the cap counts the CLI's tokens", async () => {
+    const merged = mergeUsage(
+      [
+        {
+          calls: 2,
+          elapsed_ms: 10,
+          input_tokens: 9000,
+          stages: { extract: { provider: "cli", model: "haiku", calls: 2, elapsed_ms: 10, input_tokens: 9000 } },
+        },
+        {
+          calls: 1,
+          elapsed_ms: 5,
+          stages: { extract: { provider: "http", model: MODEL, calls: 1, elapsed_ms: 5 } },
+        },
+      ],
+      () => "http",
+    )!;
+    expect(merged.stages.extract?.provider).toBe("http");
+    expect(merged.stages["extract@cli"]?.input_tokens).toBe(9000);
+    expect(foldStageUsage(merged.stages).extract?.calls).toBe(3);
+
+    await insertIntelligenceRun(db, { kind: "consolidate", usage: merged });
+    const budget = parseIntelligenceTokenBudget({
+      provider: "cli",
+      api_key: null,
+      token_budget: { cli: { week: "10000" } },
+    } as never)!;
+    const report = evaluateTokenBudget(
+      [{ id: "r", kind: "consolidate", consolidation_id: null, created_at: new Date().toISOString(), usage: merged }],
+      budget,
+    );
+    expect(report.providers.cli?.windows[0]?.used).toBe(9000);
+  });
+
+  it("sums two parts of the same provider and model under one key", () => {
+    const part = {
+      calls: 1,
+      elapsed_ms: 1,
+      stages: { extract: { provider: "cli", model: "haiku", calls: 1, elapsed_ms: 1, input_tokens: 5 } },
+    };
+    const merged = mergeUsage([part, part], () => "cli")!;
+    expect(Object.keys(merged.stages)).toEqual(["extract"]);
+    expect(merged.stages.extract?.input_tokens).toBe(10);
+  });
+});

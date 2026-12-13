@@ -18,9 +18,10 @@ import type { EmbeddingProvider } from "../embedding/types.js";
 import { getStats, type KnowledgeStats } from "../db/stats.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
 import { storeCommand } from "../identity.js";
-import type {
-  IntelligenceRunSummary,
-  IntelligenceSpendRollup,
+import {
+  usageStageName,
+  type IntelligenceRunSummary,
+  type IntelligenceSpendRollup,
 } from "../intelligence/usage.js";
 import {
   TOKEN_BUDGET_HOW_TO,
@@ -225,8 +226,20 @@ export function formatConsolidate(
   if (r.budgetStop?.stopped) {
     lines.push(`  ${formatBudgetStopLine(r.budgetStop)}`);
   }
-  if (r.extractionDegraded) {
+  if (r.extractStop) {
+    lines.push(
+      `  Extraction         stopped (${r.extractStop.kind})` +
+        (r.extractStop.switchedTo ? ` — the rest went to the ${r.extractStop.switchedTo.toUpperCase()}` : "") +
+        " — see the message above",
+    );
+  } else if (r.extractionDegraded) {
     lines.push(`  Extraction         degraded — see the message above`);
+  }
+  if (r.extractFit) {
+    lines.push(
+      `  Fitted             ${r.extractFit.splits} chunk(s) split to fit the model's window` +
+        (r.extractFit.cuts > 0 ? `; ${r.extractFit.cuts} cut prompt(s) discarded` : ""),
+    );
   }
   if (r.quarantine) {
     const q = r.quarantine;
@@ -502,7 +515,8 @@ function formatRecentRun(run: IntelligenceRunSummary): string {
     const who = stage.model ? `${stage.provider}/${stage.model}` : stage.provider;
     // Requested, not measured: a model may round or ignore it.
     const effort = stage.effort ? `, ${stage.effort} effort requested` : "";
-    return `${name}×${stage.calls} (${who}${effort})`;
+    // `extract@cli` prints as extract; the provider is already in the brackets.
+    return `${usageStageName(name)}×${stage.calls} (${who}${effort})`;
   });
   const tokens =
     run.input_tokens != null || run.output_tokens != null

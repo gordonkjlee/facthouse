@@ -47,14 +47,22 @@ function event(content: string): SessionEvent {
   };
 }
 
+/** Prompt tokens a real host would report: about four characters each. */
+function promptTokensOf(body: string | undefined): number {
+  const prompt = body ? (JSON.parse(body).messages?.[0]?.content ?? "") : "";
+  return Math.max(1, Math.ceil(String(prompt).length / 4));
+}
+
 function jsonFetcher(payload: unknown): HttpFetcher {
-  return async () => ({
+  return async (_url, init) => ({
     ok: true,
     status: 200,
     async text() {
       return JSON.stringify({
-        choices: [{ message: { content: JSON.stringify(payload) } }],
-        usage: { prompt_tokens: 10, completion_tokens: 4 },
+        choices: [
+          { message: { content: JSON.stringify(payload) }, finish_reason: "stop" },
+        ],
+        usage: { prompt_tokens: promptTokensOf(init.body), completion_tokens: 4 },
       });
     },
   });
@@ -215,7 +223,7 @@ describe("HTTP extract", () => {
     const usage = provider.takeUsage?.();
     expect(usage?.stages.extract.provider).toBe("http");
     expect(usage?.stages.extract.model).toBe("qwen2.5:7b");
-    expect(usage?.input_tokens).toBe(10);
+    expect(usage?.input_tokens).toBeGreaterThan(100);
     expect(usage?.output_tokens).toBe(4);
   });
 
@@ -355,7 +363,7 @@ describe("createIntelligenceProvider with HTTP", () => {
     expect(seen).toBe("qwen2.5vl:7b");
   });
 
-  it("retries extract on the CLI when HTTP is down", async () => {
+  it("stops HTTP extract when the host is down, and serves the fallback route from the CLI", async () => {
     let cliCalls = 0;
     const cli = {
       ...createHeuristicProvider(),
@@ -380,11 +388,27 @@ describe("createIntelligenceProvider with HTTP", () => {
           throw new Error("ECONNREFUSED");
         },
         cli,
+        sleep: async () => {},
       },
     );
+    // The chunk is not retried elsewhere by the router: a chunk sized for
+    // the HTTP host must not reach the CLI. Consolidate decides the switch.
+    const down = await provider.extractFactsFromEvents(
+      [event("Alex keeps a brass kaleidoscope on the desk at Acme.")],
+      [],
+    );
+    expect(cliCalls).toBe(0);
+    expect(down.degraded).toBe(true);
+    expect(down.degradedKind).toBe("unreachable");
+    expect(down.providerStop).toBe(true);
+    expect(down.degradedDetail).toMatch(/Nothing usable at/);
+
     const out = await provider.extractFactsFromEvents(
       [event("Alex keeps a brass kaleidoscope on the desk at Acme.")],
       [],
+      null,
+      [],
+      { route: "fallback" },
     );
     expect(cliCalls).toBe(1);
     expect(out.degraded).toBe(false);
@@ -676,7 +700,8 @@ describe("extract concurrency and HTTP fallbacks", () => {
       {
         fetch: async (url, init) => {
           if (init.method === "GET") {
-            listings += 1;
+            // The model listing only; the window probe (/api/ps) is separate.
+            if (url.endsWith("/models")) listings += 1;
             await new Promise((r) => setTimeout(r, 20));
             return {
               ok: true,
