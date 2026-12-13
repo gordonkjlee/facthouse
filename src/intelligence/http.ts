@@ -30,6 +30,7 @@ import {
 import type { Fact, SessionEvent } from "../types/data.js";
 import { parseExtractedIso } from "./extract-prompt.js";
 import {
+  EXTRACT_REREAD_CONFIDENCE,
   EXTRACT_START_CHARS_PER_TOKEN,
   SUBJECT_MARKING_CONTRACT,
   REFERENT_CAP,
@@ -629,7 +630,7 @@ export const CONTEXT_FREE_CONFIDENCE = 0.5;
 /** The host refused even a small, context-free prompt: its real window is smaller than it says. */
 export function effectiveWindowLine(model: string, window: number): string {
   return (
-    `${model} refused one line even without its surrounding context, though the host reports a ` +
+    `${model} refused or cut one line even without its surrounding context, though the host reports a ` +
     `${formatTokens(window)}-token window: the window it actually gives is smaller. Raise the ` +
     "context length on the host (Ollama: the app's Context length setting, or OLLAMA_CONTEXT_LENGTH for the server)."
   );
@@ -945,8 +946,15 @@ export function createHttpProvider(
     // the first prompt arrived whole. Never on a reread: a reread keeps the
     // context the first read had.
     let emptied = false;
+    const nothingAround = (): boolean =>
+      parts.evidence.length === 0 && parts.related.length === 0 && !parts.summary && parts.segments.length === 0;
+    // One line sent with nothing around it already: judged as an emptied line
+    // without a resend (which would be the same prompt).
+    const bareLine = (): boolean => single && !isReread && !emptied && nothingAround();
     const emptyContext = (): boolean => {
-      if (!single || isReread || emptied) return false;
+      // Nothing around the line to drop: a resend would be the same prompt,
+      // and its unchanged count would read as a cut that is not there.
+      if (!single || isReread || emptied || nothingAround()) return false;
       emptied = true;
       parts = { ...parts, evidence: [], related: [], summary: null, segments: [] };
       return true;
@@ -1093,7 +1101,7 @@ export function createHttpProvider(
             prompt = buildExtractPrompt(parts);
             continue;
           }
-          if (emptied) return emptiedStillTooBig(false);
+          if (emptied || bareLine()) return emptiedStillTooBig(false);
           return sizeFail(false);
         }
         if (cls === "max-tokens" && !retriedMaxTokens) {
@@ -1161,7 +1169,7 @@ export function createHttpProvider(
             prompt = buildExtractPrompt(parts);
             continue;
           }
-          if (emptied) return emptiedStillTooBig(true);
+          if (emptied || bareLine()) return emptiedStillTooBig(true);
           return sizeFail(true);
         }
         if (session.window == null) return sizeFail(false);
@@ -1205,7 +1213,9 @@ export function createHttpProvider(
           prompt = buildExtractPrompt(parts);
           continue;
         }
-        if (emptied) return emptiedStillTooBig(true);
+        // An unconfirmed half-window count on a bare line is ambiguous (no
+        // resend could tell): that line's failure, never a provider stop.
+        if (emptied || (check !== "half-window" && bareLine())) return emptiedStillTooBig(true);
         return sizeFail(true);
       }
       // A whole read under a confirmed window teaches the size estimate.
@@ -1249,6 +1259,12 @@ export function createHttpProvider(
         }
       }
       const outcome = toOutcome(json as Record<string, unknown>, usable.items);
+      if (emptied && typeof outcome.confidence === "number" && outcome.confidence < EXTRACT_REREAD_CONFIDENCE) {
+        // Read without context and the model still could not tell what was
+        // meant: the lines are examined and nothing is written, as when a
+        // reread cannot tell.
+        outcome.facts = [];
+      }
       if (emptied) {
         // Without context its view of the conversation is not to be trusted:
         // no new activity, board or topic shift, and no confidence that could

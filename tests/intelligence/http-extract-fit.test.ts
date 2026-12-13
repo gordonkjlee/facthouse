@@ -1449,6 +1449,34 @@ describe("one line that does not fit", () => {
     expect(out.countOnlyWithCleanCall).toBe(true);
   });
 
+  it("writes nothing when the model, read without context, still cannot tell", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.prompt.length > 9000
+          ? refuse
+          : { content: JSON.stringify({ facts: [{ content: "It is better.", domain: "preferences" }], confidence: 0.2 }) },
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("It is better.")], evidence, null, [], {
+      session: newExtractSession(),
+    });
+    expect(host.chats).toHaveLength(2);
+    expect(out.degraded).toBe(false);
+    expect(out.facts).toHaveLength(0);
+  });
+
+  it("does not resend a line with nothing around it, and an ambiguous count is that line's failure", async () => {
+    // Every prompt is reported at W/2 + 2: on a bare line no resend could tell
+    // a cut from a whole prompt, so it is never read as evidence about the host.
+    const host = fakeOllama({ window: 8192, reply: () => ({ content: '{"facts":[]}', promptTokens: 4098 }) });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers green tea.")], [], null, [], {
+      session: newExtractSession(),
+    });
+    expect(host.chats).toHaveLength(1);
+    expect(out.providerStop).toBeUndefined();
+    expect(out.degradedKind).toBe("overflow");
+  });
+
   it("never empties a reread's context", async () => {
     const host = fakeOllama({ window: 8192, reply: () => refuse });
     const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers green tea.")], evidence, null, [], {
@@ -1488,6 +1516,35 @@ describe("consolidate with one line that does not fit", () => {
     expect(result.extractStop).toBeUndefined();
     const rows = (await db.prepare(`SELECT consecutive_runs FROM extract_quarantine`).all()) as unknown[];
     expect(rows).toHaveLength(0);
+  });
+
+  it("keeps a parked chunk's last re-read when the run read nothing cleanly", async () => {
+    const refusing = {
+      status: 400,
+      body: '{"error":"the prompt is longer than the context length available"}',
+    };
+    const seqB = await line("sess-bbb", "Alex prefers green tea.");
+    await park("sess-bbb", seqB, "auto-retried:other");
+    const { setConversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-bbb" }, seqB);
+    // The window is never confirmed and every real line is refused: this
+    // could be the host, so the chunk keeps its one more automatic re-read.
+    const host = fakeOllama({ window: 8192, psName: "other-model:1b", reply: () => refusing });
+    await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(host.chats.length).toBeGreaterThan(0);
+    let rows = (await db.prepare(`SELECT last_kind FROM extract_quarantine`).all()) as Array<{ last_kind: string }>;
+    expect(rows.map((r) => r.last_kind)).toEqual(["auto-retried:other"]);
+
+    // The same failure in a run that read another chunk cleanly is the line's.
+    await line("sess-ccc", "Sam prefers cocoa.");
+    const mixed = fakeOllama({
+      window: 8192,
+      psName: "other-model:1b",
+      reply: (req) => (req.candidates.some((c) => c.startsWith("Alex")) ? refusing : undefined),
+    });
+    await consolidate(db, router(mixed) as never, httpConfig(), null, extractOnly);
+    rows = (await db.prepare(`SELECT last_kind FROM extract_quarantine`).all()) as Array<{ last_kind: string }>;
+    expect(rows.map((r) => r.last_kind)).toEqual(["fit-retried:overflow"]);
   });
 
   it("re-reads a chunk an earlier release had already re-read once more, then never again", async () => {

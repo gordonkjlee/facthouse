@@ -97,6 +97,7 @@ import {
   recordExtractFailure,
   streaksDue,
   type QuarantineRef,
+  type QuarantineRow,
 } from "../db/extract-quarantine.js";
 import {
   insertFact,
@@ -2626,6 +2627,10 @@ async function extractFactsFromEvents(
   const fit = { splits: 0, cuts: 0 };
   // Calls whose answer was a clean read of a real chunk.
   let cleanCalls = 0;
+  // Failed automatic re-reads that may say more about the host than the
+  // chunk: marked at the end of the run, and only if it read a real chunk
+  // cleanly (as with the counted failures below).
+  const deferredMarks: Array<{ row: QuarantineRow; kind: string }> = [];
   let modelShapeStrikes = 0;
   /**
    * A provider-level failure: stop this provider for the rest of the run.
@@ -2743,6 +2748,7 @@ async function extractFactsFromEvents(
         const got: ExtractPending[] = [];
         let ok = true;
         let failedKind = "other";
+        let failedCleanOnly = false;
         while (work.length > 0) {
           const chunk = work.shift()!;
           const relatedFacts = await relatedFactsForExtract(db, chunk);
@@ -2805,6 +2811,10 @@ async function extractFactsFromEvents(
           if (outcome.degraded) {
             ok = false;
             failedKind = outcome.degradedKind ?? "other";
+            failedCleanOnly =
+              outcome.countOnlyWithCleanCall === true ||
+              failedKind === "model-shape" ||
+              failedKind === "answer-limit";
             break;
           }
           lastCleanCall = calls;
@@ -2831,8 +2841,12 @@ async function extractFactsFromEvents(
           // Its automatic re-read failed on a working provider: it stays held,
           // marked with this re-read's own failure, and is never re-read
           // automatically again.
-          if (await quarantineLeaseLost()) return partial();
-          await markFitRetried(db, row, failedKind);
+          if (failedCleanOnly) {
+            deferredMarks.push({ row, kind: failedKind });
+          } else {
+            if (await quarantineLeaseLost()) return partial();
+            await markFitRetried(db, row, failedKind);
+          }
         }
         if (providerStop) break;
       }
@@ -3504,6 +3518,11 @@ async function extractFactsFromEvents(
       throw stop;
     }
     throw firstError;
+  }
+
+  if (deferredMarks.length > 0 && cleanCalls > 0) {
+    if (await leaseLost()) return lostExtract();
+    for (const m of deferredMarks) await markFitRetried(db, m.row, m.kind);
   }
 
   if (failures.length > 0) {
