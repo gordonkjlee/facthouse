@@ -2284,6 +2284,20 @@ function needsReread(outcome: ExtractionOutcome): boolean {
 }
 
 /**
+ * The domains a prompt fitted to a small window always keeps: the store's
+ * configured ones and those this run (or this conversation) has used.
+ */
+function vocabularyFloorOf(
+  vocabulary: DomainDef[],
+  configured: Set<string>,
+  ...used: Array<Iterable<string>>
+): DomainDef[] {
+  const keep = new Set(configured);
+  for (const names of used) for (const name of names) keep.add(name);
+  return vocabulary.filter((d) => keep.has(d.name));
+}
+
+/**
  * A failed call to repair by reading fewer lines at once: the prompt did not
  * fit (`overflow`), or the answer ran to its cap (`answer-limit`: less input,
  * a shorter answer). Only when the chunk has more than one line.
@@ -2697,6 +2711,8 @@ async function extractFactsFromEvents(
   let cleared = 0;
   // Domains named by this run's extract calls, so far.
   const runDomains = new Set<string>();
+  // Domains the store's config names: a fit never drops them from a prompt.
+  const configuredDomains = new Set((config?.domains ?? []).map((d) => d.name));
   const partial = (): ExtractResult => ({
     ...empty,
     pending: retried,
@@ -2750,6 +2766,7 @@ async function extractFactsFromEvents(
             segments: situation?.segments ?? [],
             relatedFacts,
             vocabulary: retryVocabulary,
+            vocabularyFloor: vocabularyFloorOf(retryVocabulary, configuredDomains, runDomains),
             entityTypes: retryTypes,
             abort,
             ...extractExtras(),
@@ -2771,7 +2788,7 @@ async function extractFactsFromEvents(
             break;
           }
           if (splitsOnFailure(outcome) && chunk.length > 1) {
-            if (outcome.sizeFailure) fit.splits += 1;
+            if (outcome.sizeFailure && !outcome.preflight) fit.splits += 1;
             const mid = Math.ceil(chunk.length / 2);
             work.unshift(chunk.slice(0, mid), chunk.slice(mid));
             continue;
@@ -3109,6 +3126,7 @@ async function extractFactsFromEvents(
         segments: prior?.segments ?? [],
         relatedFacts,
         vocabulary: walkVocabulary,
+        vocabularyFloor: vocabularyFloorOf(walkVocabulary, configuredDomains, walkSeen, ownDomains),
         entityTypes,
         abort: walkAbort,
         ...extractExtras(),
@@ -3145,7 +3163,7 @@ async function extractFactsFromEvents(
         splitsOnFailure(outcome) &&
         chunk.length > 1
       ) {
-        if (outcome.sizeFailure) fit.splits += 1;
+        if (outcome.sizeFailure && !outcome.preflight) fit.splits += 1;
         const mid = Math.ceil(chunk.length / 2);
         work.unshift(chunk.slice(0, mid), chunk.slice(mid));
         continue;

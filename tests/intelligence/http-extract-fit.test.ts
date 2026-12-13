@@ -38,6 +38,9 @@ const { evaluateTokenBudget, parseIntelligenceTokenBudget } = await import(
   "../../src/intelligence/token-budget.js"
 );
 const { foldStageUsage } = await import("../../src/intelligence/usage.js");
+const { buildExtractPrompt, fitExtractPrompt, EXTRACT_FIT_FLOORS } = await import(
+  "../../src/intelligence/extract-prompt.js"
+);
 const { insertIntelligenceRun } = await import("../../src/db/intelligence-runs.js");
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
 const { PERSONAL_VOCABULARY } = await import("../fixtures/vocabulary.js");
@@ -108,11 +111,15 @@ function fakeOllama(opts: {
   /** Override the reply; return undefined for the default behaviour. */
   reply?: (req: ChatRequest, n: number) => Reply | undefined;
   psName?: string;
+  /** The model is already loaded (by another client) before our first call. */
+  preloaded?: boolean;
 }): FakeHost {
   const host: FakeHost = { fetch: null as never, chats: [], cuts: 0 };
   host.fetch = async (url, init) => {
     if (init.method === "GET") {
       if (url.endsWith("/api/ps")) {
+        // Like Ollama: only a loaded model is listed, and our first call loads it.
+        if (!opts.preloaded && host.chats.length === 0) return json(200, { models: [] });
         return json(200, {
           models: [
             { name: opts.psName ?? MODEL, model: opts.psName ?? MODEL, context_length: opts.window },
@@ -509,17 +516,20 @@ describe("HTTP extract outcomes", () => {
     const fetchImpl: HttpFetcher = async (url, init) => {
       if (url.endsWith("/api/ps")) {
         psCalls += 1;
-        if (psCalls === 1) return json(500, {});
+        if (psCalls <= 2) return json(500, {});
       }
       return host.fetch(url, init);
     };
     const session = newExtractSession();
     const p = provider(fetchImpl);
+    // Before the first call and after it: both find nothing.
     await p.extractFactsFromEvents([event("Alex prefers tea.")], [], null, [], { session });
     expect(session.window).toBeNull();
+    expect(psCalls).toBe(2);
+    // The third probe (before the next call) finds it.
     await p.extractFactsFromEvents([event("Robin prefers coffee.")], [], null, [], { session });
     expect(session.window).toBe(8192);
-    expect(psCalls).toBe(2);
+    expect(psCalls).toBe(3);
   });
 
   it("never prints credentials from the host URL", async () => {
@@ -1079,5 +1089,235 @@ describe("consolidate with answer-size failures", () => {
     expect(await sessionFactCount()).toBe(2);
     const rows = (await db.prepare(`SELECT last_kind FROM extract_quarantine`).all()) as Array<{ last_kind: string }>;
     expect(rows.map((r) => r.last_kind)).toEqual(["overflow"]);
+  });
+});
+
+// ── PR 2a: fit each call to the window ─────────────────────────────────────
+
+const domain = (name: string) => ({ name, subdomains: [], description: `${name} facts` });
+function bigParts(n = 8) {
+  const ev = (i: number) => ({ role: "assistant", content: longLine(1900, i), occurred_at: null });
+  return {
+    candidates: [{ role: "user", content: "Alex prefers green tea.", occurred_at: null }],
+    evidence: Array.from({ length: n }, (_, i) => ev(i)),
+    related: Array.from({ length: n }, (_, i) => ({
+      id: `f${i}`,
+      content: `Alex noted fact ${i} about the Acme rota and its owners.`,
+      domain: "work",
+    })),
+    summary: "Alex and the assistant planned the Acme rota. ".repeat(40),
+    now: "Planning the Acme rota.",
+    referents: Array.from({ length: 8 }, (_, i) => ({ phrase: `the thing ${i}`, binding: `Acme item ${i}` })),
+    segments: Array.from({ length: 6 }, (_, i) => ({
+      gist: `Closed topic ${i}: ${"details of the Acme migration ".repeat(10)}`,
+      referents: [],
+      start_sequence: i,
+      end_sequence: i,
+    })),
+    vocabulary: ["work", "preferences", "people", "health", "projects", "places"].map(domain),
+    entityTypes: Array.from({ length: 30 }, (_, i) => `type${i}`),
+    reminder: [] as Array<{ role: string; content: string | null; occurred_at?: string | null }>,
+  };
+}
+
+describe("fitExtractPrompt", () => {
+  it("returns the parts unchanged when they fit (a large window behaves exactly as before)", () => {
+    const parts = bigParts();
+    const fitted = fitExtractPrompt(parts as never, 1_000_000, 3);
+    expect(fitted.shrunk).toBe(false);
+    expect(fitted.parts).toBe(parts);
+    expect(buildExtractPrompt(fitted.parts)).toBe(buildExtractPrompt(parts as never));
+  });
+
+  it("shrinks every context part toward its floor, never the candidates, and keeps the vocabulary floor", () => {
+    const parts = bigParts();
+    const floor = [domain("work")];
+    const full = Math.ceil(buildExtractPrompt(parts as never).length / 3);
+    const fitted = fitExtractPrompt(parts as never, Math.floor(full / 3), 3, floor);
+    expect(fitted.fits).toBe(true);
+    expect(fitted.shrunk).toBe(true);
+    expect(fitted.estimate).toBeLessThanOrEqual(Math.floor(full / 3));
+    expect(fitted.parts.candidates).toEqual(parts.candidates);
+    expect(fitted.parts.evidence.length).toBeLessThan(parts.evidence.length);
+    expect(fitted.parts.evidence.length).toBeGreaterThanOrEqual(EXTRACT_FIT_FLOORS.evidence);
+    // The newest evidence is kept: the line nearest the candidates.
+    expect(fitted.parts.evidence.at(-1)).toBe(parts.evidence.at(-1));
+    expect(fitted.parts.related[0]).toBe(parts.related[0]);
+    expect(fitted.parts.segments.at(-1)).toBe(parts.segments.at(-1));
+    expect(fitted.parts.vocabulary.map((d) => d.name)).toContain("work");
+  });
+
+  it("returns the floors with fits false when even they are too big", () => {
+    const parts = bigParts();
+    const fitted = fitExtractPrompt(parts as never, 500, 3, [domain("work")]);
+    expect(fitted.fits).toBe(false);
+    expect(fitted.parts.evidence).toHaveLength(EXTRACT_FIT_FLOORS.evidence);
+    expect(fitted.parts.related).toHaveLength(EXTRACT_FIT_FLOORS.related);
+    expect(fitted.parts.segments).toHaveLength(EXTRACT_FIT_FLOORS.segments);
+    expect(fitted.parts.referents).toHaveLength(EXTRACT_FIT_FLOORS.referents);
+    expect(fitted.parts.vocabulary.map((d) => d.name)).toEqual(["work"]);
+  });
+});
+
+describe("fitting calls to the window", () => {
+  const provider = (fetchImpl: HttpFetcher) =>
+    createHttpProvider({ model: MODEL, fetch: fetchImpl, sleep: noSleep });
+  const confirmed = (window: number) => ({ ...newExtractSession(), window, windowConfirmed: true });
+
+  it("splits a multi-line chunk that cannot fit before spending a call, and reports it as planning", async () => {
+    const host = fakeOllama({ window: 8192 });
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      Array.from({ length: 20 }, (_, i) => event(longLine(1900, i), i + 1)),
+      [],
+      null,
+      [],
+      { session: confirmed(8192) },
+    );
+    expect(host.chats).toHaveLength(0);
+    expect(out.degradedKind).toBe("overflow");
+    expect(out.preflight).toBe(true);
+  });
+
+  it("always sends one line, however pessimistic the estimate", async () => {
+    const host = fakeOllama({ window: 8192 });
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      [event(longLine(1900, 1))],
+      Array.from({ length: 8 }, (_, i) => event(longLine(1900, i), i + 10)),
+      null,
+      [],
+      { session: confirmed(8192) },
+    );
+    expect(host.chats).toHaveLength(1);
+    expect(out.degraded).toBe(false);
+  });
+
+  it("never splits a reread before the call", async () => {
+    const host = fakeOllama({ window: 8192 });
+    await provider(host.fetch).extractFactsFromEvents(
+      Array.from({ length: 20 }, (_, i) => event(longLine(1900, i), i + 1)),
+      [],
+      null,
+      [],
+      { session: confirmed(8192), reminderEvents: [] },
+    );
+    expect(host.chats.length).toBeGreaterThan(0);
+  });
+
+  it("checks the first answer against the window our own call loaded, not another client's", async () => {
+    // Another client loaded the model at 16k; our /v1 call reloads it at 8k
+    // and the host cuts our prompt to half of that.
+    let loadedAt = 16384;
+    const host = fakeOllama({
+      window: 8192,
+      reply: () => ({ content: '{"facts":[]}', promptTokens: 4098 }),
+    });
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (url.endsWith("/api/ps")) {
+        return json(200, { models: [{ name: MODEL, model: MODEL, context_length: loadedAt }] });
+      }
+      const res = await host.fetch(url, init);
+      loadedAt = 8192;
+      return res;
+    };
+    const session = newExtractSession();
+    const out = await provider(fetchImpl).extractFactsFromEvents(
+      [event(longLine(1900, 1), 1), event(longLine(1900, 2), 2), event(longLine(1900, 3), 3), event(longLine(1900, 4), 4), event(longLine(1900, 5), 5)],
+      [],
+      null,
+      [],
+      { session },
+    );
+    expect(session.window).toBe(8192);
+    expect(session.windowConfirmed).toBe(true);
+    expect(out.degraded).toBe(true);
+    expect(out.cut).toBe(true);
+  });
+
+  it("puts back referents the fit did not send, after the answer's own", async () => {
+    const parts = bigParts();
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) => ({
+        content: JSON.stringify({
+          facts: req.candidates.map((c) => ({ content: c })),
+          referents: [{ phrase: "the new thing", binding: "Robin's draft" }],
+        }),
+      }),
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      [event("Alex prefers green tea.")],
+      parts.evidence.map((e, i) => event(e.content!, i + 10)),
+      parts.summary,
+      parts.related.map((r) => ({ ...r }) as never),
+      {
+        session: confirmed(8192),
+        now: parts.now,
+        referents: parts.referents,
+        segments: parts.segments as never,
+        entityTypes: parts.entityTypes,
+      },
+    );
+    const sent = JSON.parse(host.chats[0]!.prompt.slice(host.chats[0]!.prompt.indexOf("INPUT:\n") + 7))
+      .referents as Array<{ phrase: string }>;
+    expect(sent.length).toBeLessThan(parts.referents.length);
+    const phrases = (out.referents ?? []).map((r) => r.phrase);
+    expect(phrases[0]).toBe("the new thing");
+    const unsent = parts.referents.filter((r) => !sent.some((x) => x.phrase === r.phrase));
+    for (const r of unsent.slice(0, 7)) expect(phrases).toContain(r.phrase);
+  });
+
+  it("learns the size estimate only from whole calls under a confirmed window", async () => {
+    const host = fakeOllama({ window: 8192 });
+    const p = provider(host.fetch);
+    const provisional = { ...newExtractSession(), window: 8192, windowConfirmed: false, calls: 0 };
+    // Confirmed by the probe after our call, then the estimate is learned.
+    await p.extractFactsFromEvents([event(longLine(1900, 1))], [], null, [], { session: provisional });
+    expect(provisional.windowConfirmed).toBe(true);
+    expect(provisional.ratioMin).toBeGreaterThan(3);
+  });
+
+  it("retries a reread the host refused once with half its reminder", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) =>
+        n === 1
+          ? { status: 400, body: '{"error":"the prompt is longer than the context length currently available to the model"}' }
+          : undefined,
+    });
+    const reminder = Array.from({ length: 8 }, (_, i) => event(`Earlier line ${i} about the Acme rota.`, i + 20));
+    const out = await provider(host.fetch).extractFactsFromEvents(
+      [event("it is the one we said.")],
+      [],
+      null,
+      [],
+      { session: newExtractSession(), reminderEvents: reminder },
+    );
+    expect(host.chats).toHaveLength(2);
+    expect(host.chats[0]!.reminders).toBe(8);
+    expect(host.chats[1]!.reminders).toBe(4);
+    expect(out.degraded).toBe(false);
+  });
+
+  it("reads LM Studio's window from its overflow error", () => {
+    expect(
+      windowFromBody(
+        "Trying to keep the first 9000 tokens when context the overflows. However, the model is loaded with context length of only 8192 tokens",
+      ),
+    ).toBe(8192);
+  });
+});
+
+describe("consolidate with a fitted window", () => {
+  it("reads a big chunk in planned parts without a host cut, and reports no window failure", async () => {
+    // The model is listed before our first call (another client's load at
+    // the same size): the first chunk is planned to fit, never cut.
+    const host = fakeOllama({ window: 8192, preloaded: true });
+    for (let i = 0; i < 20; i += 1) await line("sess-aaa", longLine(1900, i));
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(result.extractionDegraded).toBeFalsy();
+    expect(await sessionFactCount()).toBe(20);
+    expect(host.cuts).toBe(0);
+    expect(result.extractFit).toBeUndefined();
+    expect(await quarantineRows()).toBe(0);
   });
 });

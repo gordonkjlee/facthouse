@@ -30,12 +30,12 @@ import {
 import type { Fact, SessionEvent } from "../types/data.js";
 import { parseExtractedIso } from "./extract-prompt.js";
 import {
-  EXTRACT_CONTEXT_CONTRACT,
-  EXTRACT_DURABLE_JOB,
+  EXTRACT_START_CHARS_PER_TOKEN,
   SUBJECT_MARKING_CONTRACT,
-  entityTypeInstruction,
-  extractEventPayload,
-  extractTodayUtcDate,
+  REFERENT_CAP,
+  buildExtractPrompt,
+  fitExtractPrompt,
+  type ExtractPromptParts,
 } from "./extract-prompt.js";
 import { domainRoutingInstruction, normaliseDomainName } from "../schemas/domains.js";
 import { UsageAccumulator, addOptional, type IntelligenceUsage } from "./usage.js";
@@ -273,6 +273,16 @@ export interface HttpProviderOpts {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/**
+ * Characters per token for sizing a prompt: pessimistic at first, then 0.9 of
+ * the smallest ratio this run saw on whole calls under a confirmed window.
+ * Sizing only; never used to decide whether a prompt was cut.
+ */
+export function charsPerTokenOf(session: ExtractSession): number {
+  if (session.ratioMin == null) return EXTRACT_START_CHARS_PER_TOKEN;
+  return Math.min(6, Math.max(1.5, 0.9 * session.ratioMin));
+}
+
 /** Window probes per run before the run carries on without one. */
 export const WINDOW_PROBE_TRIES = 3;
 
@@ -491,6 +501,7 @@ export function windowFromBody(body: string): number | null {
     /"n_ctx"\s*:\s*(\d+)/,
     /available context size \((\d+) tokens\)/i,
     /maximum context length is (\d+) tokens/i,
+    /context length of only (\d+)/i,
   ];
   for (const re of patterns) {
     const m = re.exec(body);
@@ -787,65 +798,52 @@ export function createHttpProvider(
   const usageAcc = new UsageAccumulator({ provider: "http", model });
 
   /**
-   * Learn the window after a call has loaded the model. A probe that finds
-   * nothing (a slow host, a proxy) is tried again on later calls, up to
-   * WINDOW_PROBE_TRIES per run: without the window the half-window check that
-   * catches dense cuts cannot run.
+   * Learn the window the host serves this model.
+   *
+   * - `before`: before our first call, when nothing is known. Ollama may have
+   *   the model loaded for another client at that client's context length,
+   *   so what this finds is only provisional.
+   * - `after`: after one of our calls, before its answer is checked. Our own
+   *   call loaded the model as Facthouse will use it, so this confirms (or
+   *   overrides) the window; finding nothing turns a provisional window back
+   *   into unknown, never into the window.
+   * - `after-cut`: once more after a detected cut, in case the host reloaded.
+   *
+   * At most WINDOW_PROBE_TRIES probes per run; concurrent calls share one.
    */
-  function ensureWindow(session: ExtractSession): Promise<void> {
-    if (session.window != null) return Promise.resolve();
+  function probeWindow(session: ExtractSession, when: "before" | "after" | "after-cut"): Promise<void> {
+    if (when === "before" && (session.window != null || session.windowConfirmed)) {
+      return Promise.resolve();
+    }
+    if (when === "after" && session.windowConfirmed) return Promise.resolve();
     if (session.windowProbe) return session.windowProbe;
-    if ((session.windowProbes ?? 0) >= WINDOW_PROBE_TRIES) return Promise.resolve();
+    if ((session.windowProbes ?? 0) >= WINDOW_PROBE_TRIES) {
+      // Out of probes: a provisional window is never trusted as confirmed.
+      if (when === "after" && !session.windowConfirmed) session.window = null;
+      return Promise.resolve();
+    }
     session.windowProbes = (session.windowProbes ?? 0) + 1;
     const probe = (async () => {
       const w = await probeOllamaWindow(baseUrl, model, fetchImpl);
-      if (w != null && session.window == null) session.window = w;
+      if (when === "before") {
+        if (w != null && session.window == null && !session.windowConfirmed) {
+          session.window = w;
+          // After one of our calls the loaded model is ours: confirmed.
+          if ((session.calls ?? 0) > 0) session.windowConfirmed = true;
+        }
+        return;
+      }
+      if (w != null) {
+        session.window = w;
+        session.windowConfirmed = true;
+      } else if (!session.windowConfirmed) {
+        session.window = null;
+      }
     })();
     session.windowProbe = probe.finally(() => {
       session.windowProbe = null;
     });
     return session.windowProbe;
-  }
-
-  function extractPrompt(
-    events: SessionEvent[],
-    workingMemory: SessionEvent[],
-    sessionSummary: string | null | undefined,
-    longTermMemory: Fact[] | undefined,
-    extras: ExtractExtras | undefined,
-  ): string {
-    return (
-      EXTRACT_DURABLE_JOB +
-      " " +
-      `${domainRoutingInstruction(extras?.vocabulary ?? vocabulary)} ` +
-      "optional subdomain, confidence 0-1, importance 0-1, and any named " +
-      "things mentioned (people, organisations, places, projects, products, " +
-      "systems, concepts — whatever the fact concerns), each with a short lowercase type. " +
-      `${entityTypeInstruction(extras?.entityTypes ?? [])} ` +
-      SUBJECT_MARKING_CONTRACT +
-      " " +
-      EXTRACT_CONTEXT_CONTRACT +
-      " " +
-      "If an entity matches one of the entities referenced in long_term_memory (by name or " +
-      "clear reference), set existing_id to the matching id; otherwise omit existing_id " +
-      "(= new entity). " +
-      "Return strictly {facts: [...], session_now?, referents?, topic_shifted?, confidence?}." +
-      `\n\nINPUT:\n${JSON.stringify({
-        session_now: extras?.now ?? null,
-        referents: extras?.referents ?? [],
-        topic_segments: extras?.segments ?? [],
-        session_summary: sessionSummary ?? null,
-        long_term_memory: (longTermMemory ?? []).map((f) => ({
-          id: f.id,
-          content: f.content,
-          domain: f.domain,
-        })),
-        extract_today: extractTodayUtcDate(),
-        recent_events: workingMemory.map(extractEventPayload),
-        reminder_events: (extras?.reminderEvents ?? []).map(extractEventPayload),
-        candidate_events: events.map(extractEventPayload),
-      })}`
-    );
   }
 
   /**
@@ -889,38 +887,78 @@ export function createHttpProvider(
       console.error(`${LOG_PREFIX} http stage-1-extract: ${what}`);
     };
 
-    // Context the confirm resend may drop, most expendable first.
-    let wm = workingMemory;
-    let ltm = longTermMemory;
-    let summary = sessionSummary;
-    let ex = extras;
-    const reduce = (): boolean => {
-      if (wm.length > 0) {
-        wm = wm.slice(Math.ceil(wm.length / 2));
-        return true;
-      }
-      if ((ltm?.length ?? 0) > 0) {
-        ltm = ltm!.slice(Math.ceil(ltm!.length / 2));
-        ex = ex ? { ...ex, relatedFacts: ltm } : ex;
-        return true;
-      }
-      if (summary) {
-        summary = null;
-        return true;
-      }
-      if ((ex?.segments?.length ?? 0) > 0) {
-        ex = { ...ex, segments: [] };
-        return true;
-      }
-      return false;
+    // Everything this call would send, as given by consolidate.
+    const given: ExtractPromptParts = {
+      candidates: events,
+      evidence: workingMemory,
+      related: (longTermMemory ?? []).map((f) => ({ id: f.id, content: f.content, domain: f.domain })),
+      summary: sessionSummary ?? null,
+      now: extras?.now ?? null,
+      referents: extras?.referents ?? [],
+      segments: extras?.segments ?? [],
+      vocabulary: extras?.vocabulary ?? vocabulary,
+      entityTypes: extras?.entityTypes ?? [],
+      reminder: extras?.reminderEvents ?? [],
     };
-
-    let prompt = extractPrompt(events, wm, summary, ltm, ex);
+    // A reread carries a reminder (possibly empty): it never splits before a
+    // call, or our own estimate would discard what the first read found.
+    const isReread = extras?.reminderEvents !== undefined;
     const answerCap = (): number =>
       session.window != null
         ? Math.min(httpAnswerReserve(session.window), HTTP_ANSWER_CAP_TOKENS)
         : HTTP_ANSWER_CAP_TOKENS;
+
+    // Learn the window before the first call if nothing is known yet
+    // (provisional: confirmed only after a call of ours).
+    await probeWindow(session, "before");
     let maxTokens = answerCap();
+
+    // Fit the context to the window. W unknown: send what was given.
+    let parts = given;
+    if (session.window != null) {
+      const fitted = fitExtractPrompt(
+        given,
+        Math.floor(session.window * 0.9) - maxTokens,
+        charsPerTokenOf(session),
+        extras?.vocabularyFloor ?? given.vocabulary,
+      );
+      if (!fitted.fits && !single && !isReread) {
+        // Too big even with its context at the floors: split, no call spent.
+        return fail("overflow", { sizeFailure: true, preflight: true });
+      }
+      parts = fitted.parts;
+    }
+
+    // Context the confirm resend may drop, most expendable first.
+    const reduce = (): boolean => {
+      if (parts.evidence.length > 0) {
+        parts = { ...parts, evidence: parts.evidence.slice(Math.ceil(parts.evidence.length / 2)) };
+        return true;
+      }
+      if (parts.related.length > 0) {
+        parts = { ...parts, related: parts.related.slice(Math.ceil(parts.related.length / 2)) };
+        return true;
+      }
+      if (parts.summary) {
+        parts = { ...parts, summary: null };
+        return true;
+      }
+      if (parts.segments.length > 0) {
+        parts = { ...parts, segments: [] };
+        return true;
+      }
+      return false;
+    };
+    // A reread the host refused or cut gets one more try with half its reminder.
+    let halvedReminder = false;
+    const halveReminder = (): boolean => {
+      if (!isReread || halvedReminder || parts.reminder.length === 0) return false;
+      halvedReminder = true;
+      parts = { ...parts, reminder: parts.reminder.slice(Math.ceil(parts.reminder.length / 2)) };
+      return true;
+    };
+
+    let prompt = buildExtractPrompt(parts);
     // Set on the one retry of an answer that looped.
     let penalty: number | undefined;
     // A resend after an answer ran to its cap: a timeout there is that
@@ -932,6 +970,7 @@ export function createHttpProvider(
     let halfWindowTokens: number | null = null;
 
     for (;;) {
+      session.calls = (session.calls ?? 0) + 1;
       const out = await httpChatCall({
         baseUrl,
         model,
@@ -995,7 +1034,8 @@ export function createHttpProvider(
           /frequency_penalty/i.test(out.body)
         ) {
           // The host refuses the penalty: never send it again this run. The
-          // same request without it would loop the same way (temperature 0).
+          // line is not resent without it (one call saved); it becomes a
+          // counted chunk failure, bounded by quarantine.
           session.penaltyRejected = true;
           log("the host does not accept frequency_penalty");
           return answerLimit(`${model} repeated its input instead of answering for this chunk.`);
@@ -1005,6 +1045,7 @@ export function createHttpProvider(
           const named = windowFromBody(out.body);
           if (named != null) {
             session.window = named;
+            session.windowConfirmed = true;
             if (named < HTTP_EXTRACT_MIN_WINDOW) return tooSmall(named);
             // vLLM counts max_tokens against the window and says how many
             // tokens the messages took: the answer may fit in what is left.
@@ -1015,6 +1056,10 @@ export function createHttpProvider(
               maxTokens = room;
               continue;
             }
+          }
+          if (halveReminder()) {
+            prompt = buildExtractPrompt(parts);
+            continue;
           }
           return sizeFail(false);
         }
@@ -1039,8 +1084,9 @@ export function createHttpProvider(
         return fail("other");
       }
 
-      // 200. The answer is read only if the host provably read the whole prompt.
-      await ensureWindow(session);
+      // 200. The answer is read only if the host provably read the whole prompt,
+      // checked against the window our own call loaded (confirmed here).
+      await probeWindow(session, "after");
       if (session.window != null && session.window < HTTP_EXTRACT_MIN_WINDOW) {
         return tooSmall(session.window);
       }
@@ -1057,7 +1103,7 @@ export function createHttpProvider(
         check = out.input_tokens === halfWindowTokens ? "cut" : "whole";
       } else if (check === "half-window" && single && reduce()) {
         halfWindowTokens = out.input_tokens ?? null;
-        prompt = extractPrompt(events, wm, summary, ltm, ex);
+        prompt = buildExtractPrompt(parts);
         continue;
       }
       if (check === "no-usage") {
@@ -1076,7 +1122,14 @@ export function createHttpProvider(
         const atCap = out.output_tokens === maxTokens;
         // Below the cap: the host stopped the answer (generation-time shift),
         // a cut. At the cap with the window unknown: cannot be judged, size.
-        if (!atCap) return sizeFail(true);
+        if (!atCap) {
+          await probeWindow(session, "after-cut");
+          if (halveReminder()) {
+            prompt = buildExtractPrompt(parts);
+            continue;
+          }
+          return sizeFail(true);
+        }
         if (session.window == null) return sizeFail(false);
         const looped = answerLooped(completeFactItems(out.content ?? ""));
         if (!single) {
@@ -1111,7 +1164,20 @@ export function createHttpProvider(
         maxTokens = room;
         continue;
       }
-      if (check !== "whole") return sizeFail(true);
+      if (check !== "whole") {
+        // A detected cut: the host may have reloaded the model smaller.
+        await probeWindow(session, "after-cut");
+        if (halveReminder()) {
+          prompt = buildExtractPrompt(parts);
+          continue;
+        }
+        return sizeFail(true);
+      }
+      // A whole read under a confirmed window teaches the size estimate.
+      if (session.windowConfirmed && prompt.length >= 2000 && (out.input_tokens ?? 0) > 0) {
+        const observed = prompt.length / out.input_tokens!;
+        session.ratioMin = Math.min(session.ratioMin ?? observed, observed);
+      }
 
       let json: unknown;
       try {
@@ -1140,7 +1206,19 @@ export function createHttpProvider(
           item.confidence = Math.min(item.confidence ?? PENALISED_CONFIDENCE, PENALISED_CONFIDENCE);
         }
       }
-      return toOutcome(json as Record<string, unknown>, usable.items);
+      const outcome = toOutcome(json as Record<string, unknown>, usable.items);
+      // The fit sent fewer referents than the board holds: the ones never
+      // sent go back after the answer's own, so a fit cannot shrink the board
+      // (a referent the model saw and dropped stays dropped).
+      if (outcome.referents && parts.referents.length < given.referents.length) {
+        const unsent = given.referents.filter((r) => !parts.referents.includes(r));
+        const phrases = new Set(outcome.referents.map((r) => r.phrase));
+        outcome.referents = [
+          ...outcome.referents,
+          ...unsent.filter((r) => !phrases.has(r.phrase)),
+        ].slice(0, REFERENT_CAP);
+      }
+      return outcome;
     }
   }
 

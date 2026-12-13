@@ -8,7 +8,9 @@
  * interpolate them; they do not paraphrase what a fact is.
  */
 
-import type { Referent } from "../types/data.js";
+import type { Referent, TopicSegment } from "../types/data.js";
+import type { DomainDef } from "../types/config.js";
+import { domainRoutingInstruction } from "../schemas/domains.js";
 import { SUBJECT_OF } from "../db/entities.js";
 import { DEFAULT_CONFIG } from "../types/config.js";
 
@@ -202,4 +204,163 @@ export function parseExtractedIso(value: unknown): string | null {
   const parsed = new Date(trimmed);
   if (Number.isNaN(parsed.getTime())) return null;
   return parsed.toISOString();
+}
+
+/**
+ * Everything one extract call sends, as parts. The HTTP provider builds its
+ * prompt from these and nothing else, so the fit below measures exactly what
+ * is sent.
+ */
+export interface ExtractPromptParts {
+  candidates: Array<{ role: string; content: string | null; occurred_at?: string | null }>;
+  /** `recent_events`: the lines just before the candidates. */
+  evidence: Array<{ role: string; content: string | null; occurred_at?: string | null }>;
+  /** `long_term_memory`: related integrated facts, best first. */
+  related: Array<{ id: string; content: string; domain: string }>;
+  summary: string | null;
+  now: string | null;
+  referents: Referent[];
+  /** Closed topics, oldest first. */
+  segments: TopicSegment[];
+  vocabulary: DomainDef[];
+  /** Most-used first. */
+  entityTypes: string[];
+  /** `reminder_events`: present only on a reread. */
+  reminder: Array<{ role: string; content: string | null; occurred_at?: string | null }>;
+}
+
+/** The HTTP stage-1 extract prompt. One definition: the provider sends it, the fit measures it. */
+export function buildExtractPrompt(parts: ExtractPromptParts): string {
+  return (
+    EXTRACT_DURABLE_JOB +
+    " " +
+    `${domainRoutingInstruction(parts.vocabulary)} ` +
+    "optional subdomain, confidence 0-1, importance 0-1, and any named " +
+    "things mentioned (people, organisations, places, projects, products, " +
+    "systems, concepts — whatever the fact concerns), each with a short lowercase type. " +
+    `${entityTypeInstruction(parts.entityTypes)} ` +
+    SUBJECT_MARKING_CONTRACT +
+    " " +
+    EXTRACT_CONTEXT_CONTRACT +
+    " " +
+    "If an entity matches one of the entities referenced in long_term_memory (by name or " +
+    "clear reference), set existing_id to the matching id; otherwise omit existing_id " +
+    "(= new entity). " +
+    "Return strictly {facts: [...], session_now?, referents?, topic_shifted?, confidence?}." +
+    `\n\nINPUT:\n${JSON.stringify({
+      session_now: parts.now,
+      referents: parts.referents,
+      topic_segments: parts.segments,
+      session_summary: parts.summary,
+      long_term_memory: parts.related.map((f) => ({
+        id: f.id,
+        content: f.content,
+        domain: f.domain,
+      })),
+      extract_today: extractTodayUtcDate(),
+      recent_events: parts.evidence.map(extractEventPayload),
+      reminder_events: parts.reminder.map(extractEventPayload),
+      candidate_events: parts.candidates.map(extractEventPayload),
+    })}`
+  );
+}
+
+/** How far each context part may shrink when a call must fit a small window. */
+export const EXTRACT_FIT_FLOORS = {
+  evidence: 1,
+  related: 2,
+  summaryChars: 600,
+  segments: 1,
+  referents: 4,
+  entityTypes: 10,
+  reminder: 0,
+} as const;
+
+/** Characters per token assumed until a run learns better (pessimistic: dense text measured 1.8–3.0). */
+export const EXTRACT_START_CHARS_PER_TOKEN = 3.0;
+
+export interface ExtractFit {
+  parts: ExtractPromptParts;
+  /** Estimated prompt tokens of `parts`. */
+  estimate: number;
+  /** The fitted prompt is within the budget. */
+  fits: boolean;
+  /** Some context part was shrunk. */
+  shrunk: boolean;
+}
+
+/**
+ * Shrink the context parts so the prompt fits `budgetTokens`, never the
+ * candidates. Everything fits as given → returned unchanged. Otherwise one
+ * factor scales every part from what was given toward its floor (counts, then
+ * the summary's length), keeping the parts nearest the candidates: the newest
+ * evidence, segments and reminder lines, the best related facts, the
+ * most-used entity types, and every domain in `vocabularyFloor`. If even the
+ * floors do not fit, the floors are returned with `fits: false`; whether to
+ * split or send anyway is the caller's decision.
+ */
+export function fitExtractPrompt(
+  parts: ExtractPromptParts,
+  budgetTokens: number,
+  charsPerToken: number,
+  vocabularyFloor: DomainDef[] = parts.vocabulary,
+): ExtractFit {
+  const estimate = (p: ExtractPromptParts): number =>
+    Math.ceil(buildExtractPrompt(p).length / charsPerToken);
+  const full = estimate(parts);
+  if (full <= budgetTokens) return { parts, estimate: full, fits: true, shrunk: false };
+
+  const floorNames = new Set(vocabularyFloor.map((d) => d.name));
+  const scaled = (s: number): ExtractPromptParts => {
+    const keep = (len: number, floor: number): number =>
+      Math.min(len, floor + Math.round(s * Math.max(0, len - floor)));
+    const others = parts.vocabulary.filter((d) => !floorNames.has(d.name));
+    const keepOthers = Math.round(s * others.length);
+    const keptOthers = new Set(others.slice(0, keepOthers).map((d) => d.name));
+    const summary = parts.summary;
+    const summaryLen =
+      summary && summary.length > EXTRACT_FIT_FLOORS.summaryChars
+        ? EXTRACT_FIT_FLOORS.summaryChars +
+          Math.round(s * (summary.length - EXTRACT_FIT_FLOORS.summaryChars))
+        : summary?.length ?? 0;
+    const last = <T>(xs: T[], n: number): T[] => (n <= 0 ? [] : xs.slice(-n));
+    return {
+      ...parts,
+      evidence: last(parts.evidence, keep(parts.evidence.length, EXTRACT_FIT_FLOORS.evidence)),
+      related: parts.related.slice(0, keep(parts.related.length, EXTRACT_FIT_FLOORS.related)),
+      summary: summary ? summary.slice(0, summaryLen) : summary,
+      segments: last(parts.segments, keep(parts.segments.length, EXTRACT_FIT_FLOORS.segments)),
+      referents: parts.referents.slice(0, keep(parts.referents.length, EXTRACT_FIT_FLOORS.referents)),
+      entityTypes: parts.entityTypes.slice(
+        0,
+        keep(parts.entityTypes.length, EXTRACT_FIT_FLOORS.entityTypes),
+      ),
+      vocabulary: parts.vocabulary.filter((d) => floorNames.has(d.name) || keptOthers.has(d.name)),
+      reminder: last(parts.reminder, keep(parts.reminder.length, EXTRACT_FIT_FLOORS.reminder)),
+    };
+  };
+
+  const atFloor = scaled(0);
+  const floorEstimate = estimate(atFloor);
+  if (floorEstimate > budgetTokens) {
+    return { parts: atFloor, estimate: floorEstimate, fits: false, shrunk: true };
+  }
+  // The largest factor that still fits.
+  let lo = 0;
+  let hi = 1;
+  let best = atFloor;
+  let bestEstimate = floorEstimate;
+  for (let i = 0; i < 12; i += 1) {
+    const mid = (lo + hi) / 2;
+    const candidate = scaled(mid);
+    const e = estimate(candidate);
+    if (e <= budgetTokens) {
+      lo = mid;
+      best = candidate;
+      bestEstimate = e;
+    } else {
+      hi = mid;
+    }
+  }
+  return { parts: best, estimate: bestEstimate, fits: true, shrunk: true };
 }
