@@ -16,6 +16,9 @@ import path from "node:path";
 import { recordEvent, extractContentFromHookPayload } from "./record.js";
 import {
   assertExistingConfigReadable,
+  claudeMcpAddLines,
+  claudeMcpRemoveLines,
+  claudeProfilesFor,
   initDataDir,
   mcpConfigSnippet,
   mcpServerName,
@@ -425,17 +428,23 @@ async function runInit() {
   const version = packageVersion();
   const spec = npmPackageSpec(version);
 
-  const snippet = mcpConfigSnippet(
-    spec,
-    mcpSnippetDataDir(result.dataDir),
-    2,
-    mcpServerName(result.dataDir),
-  );
+  const snippetDir = mcpSnippetDataDir(result.dataDir);
+  const serverName = mcpServerName(result.dataDir);
+  const snippet = mcpConfigSnippet(spec, snippetDir, 2, serverName);
+  const shellProfile = process.env.CLAUDE_CONFIG_DIR?.trim() || undefined;
 
   const written = loadConfig(result.dataDir);
+  const profileBlocks = claudeProfilesFor(written.sources).map((p) => ({
+    home: p.home,
+    prefixed: p.prefix !== undefined,
+    add: claudeMcpAddLines(spec, snippetDir, serverName, process.platform, p.prefix),
+    remove: claudeMcpRemoveLines(serverName, process.platform, p.prefix),
+  }));
 
   console.log(
     [
+      ``,
+      INIT_PROMPTS.mcpUserScope(profileBlocks, shellProfile),
       ``,
       INIT_PROMPTS.mcpPaste,
       ``,

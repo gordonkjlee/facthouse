@@ -16,6 +16,7 @@
  */
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { closeDatabase, type Dialect } from "../db/connection.js";
 import { applySchema, getSchemaVersion } from "../db/schema.js";
@@ -87,6 +88,175 @@ export function mcpConfigSnippet(
     .split("\n")
     .map((l) => `${pad}${l}`)
     .join("\n");
+}
+
+/** Which shell a printed `claude mcp …` line is for. */
+export type McpAddShell = "posix" | "gitbash" | "powershell";
+
+/** Characters every shell reads literally, unquoted. */
+const SHELL_SAFE = /^[A-Za-z0-9_./:=@+,-]+$/;
+
+/**
+ * Quote one argument for the shell that will read it. Allowlisted text stays
+ * bare. Otherwise single quotes, which are literal in both families (no `$`,
+ * backtick, `!`, glob or brace expansion): bash writes an embedded `'` as
+ * `'\''`, PowerShell as `''`.
+ */
+export function shellQuote(value: string, shell: McpAddShell): string {
+  if (SHELL_SAFE.test(value)) return value;
+  if (shell === "powershell") return `'${value.replace(/'/g, "''")}'`;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Which Claude Code profile a printed command must reach when the shell's own
+ * profile is a different one: `{ dir }` sets `CLAUDE_CONFIG_DIR` to that
+ * folder; `"default"` empties `CLAUDE_CONFIG_DIR` for that one command, which
+ * Claude Code reads as the default profile (`~/.claude.json`). Setting it to
+ * `~/.claude` instead would be a different profile: Claude Code would read and
+ * write `~/.claude/.claude.json`, which the default profile never reads.
+ */
+export type ClaudeProfileTarget = { dir: string } | "default";
+
+/**
+ * Wrap one command so it runs against `profile`, for that command only.
+ * POSIX / Git Bash: an assignment before the command; `CLAUDE_CONFIG_DIR=`
+ * (empty) for the default profile. PowerShell has no per-command assignment:
+ * save the variable in `$facthouseCfg`, set it (or set it to `$null`, which
+ * removes it and is silent when it is already unset), run, and restore it.
+ * Values are always single-quoted: PowerShell reads an unquoted right-hand
+ * side as a command.
+ */
+function withProfile(
+  command: string,
+  profile: ClaudeProfileTarget | undefined,
+  shell: McpAddShell,
+): string {
+  if (!profile) return command;
+  if (shell === "powershell") {
+    const change =
+      profile === "default"
+        ? "$env:CLAUDE_CONFIG_DIR=$null"
+        : `$env:CLAUDE_CONFIG_DIR='${mcpSnippetEnvPath(profile.dir).replace(/'/g, "''")}'`;
+    return `$facthouseCfg=$env:CLAUDE_CONFIG_DIR; ${change}; ${command}; $env:CLAUDE_CONFIG_DIR=$facthouseCfg`;
+  }
+  if (profile === "default") return `CLAUDE_CONFIG_DIR= ${command}`;
+  return `CLAUDE_CONFIG_DIR='${mcpSnippetEnvPath(profile.dir).replace(/'/g, `'\\''`)}' ${command}`;
+}
+
+/**
+ * The client's own first-party writer for a user-level registration:
+ * `claude mcp add --scope user <name> [--env FACTHOUSE_DATA=…] -- npx -y "<spec>"`.
+ * Printed by init, never run (Facthouse does not edit another tool's config).
+ *
+ * - The name comes before `--env` (the client's own example order): `--env`
+ *   takes several values, so a name after it would be read as one.
+ * - The package is quoted: PowerShell reads a bare `@facthouse` as a splat.
+ * - Native Windows starts npx through `cmd /c`; Git Bash rewrites a bare `/c`
+ *   into a drive path, so its line is `cmd //c`.
+ * - `--env` only for a store other than the home default (same rule as the
+ *   JSON snippet), with forward slashes, quoted per shell (`shellQuote`).
+ * - `profile`: run against that Claude Code profile (`withProfile`,
+ *   `claudeProfilesFor`).
+ */
+export function claudeMcpAddCommand(
+  spec: string,
+  dataDir: string | undefined,
+  name: string,
+  shell: McpAddShell,
+  profile?: ClaudeProfileTarget,
+): string {
+  const launcher =
+    shell === "gitbash" ? "cmd //c npx" : shell === "powershell" ? "cmd /c npx" : "npx";
+  const env = dataDir
+    ? ` --env ${shellQuote(`${envName("DATA")}=${mcpSnippetEnvPath(dataDir)}`, shell)}`
+    : "";
+  return withProfile(
+    `claude mcp add --scope user ${name}${env} -- ${launcher} -y "${spec}"`,
+    profile,
+    shell,
+  );
+}
+
+/** Undo or re-pin: `claude mcp add` refuses a name that already exists. */
+export function claudeMcpRemoveCommand(
+  name: string,
+  shell: McpAddShell,
+  profile?: ClaudeProfileTarget,
+): string {
+  return withProfile(`claude mcp remove --scope user ${name}`, profile, shell);
+}
+
+/**
+ * Lines to print for one command per shell. Off Windows: the one line. On
+ * Windows: a label on its own line and the command indented under it (so a
+ * triple-click copies only the command), Git Bash then PowerShell; one
+ * unlabelled line when both shells would get the same text.
+ */
+function shellLines(
+  build: (shell: McpAddShell) => string,
+  platform: NodeJS.Platform,
+): string[] {
+  if (platform !== "win32") return [build("posix")];
+  const gitbash = build("gitbash");
+  const powershell = build("powershell");
+  if (gitbash === powershell) return [gitbash];
+  return ["Git Bash:", `  ${gitbash}`, "PowerShell:", `  ${powershell}`];
+}
+
+export function claudeMcpAddLines(
+  spec: string,
+  dataDir: string | undefined,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+  profile?: ClaudeProfileTarget,
+): string[] {
+  return shellLines((sh) => claudeMcpAddCommand(spec, dataDir, name, sh, profile), platform);
+}
+
+export function claudeMcpRemoveLines(
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+  profile?: ClaudeProfileTarget,
+): string[] {
+  return shellLines((sh) => claudeMcpRemoveCommand(name, sh, profile), platform);
+}
+
+function samePath(a: string, b: string): boolean {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+/**
+ * The Claude Code profiles the done card registers in: each distinct
+ * claude-code source home. `prefix` is set when the shell's own profile
+ * (`CLAUDE_CONFIG_DIR`, else `~/.claude`) is a different folder, so the
+ * printed command lands where the store copies from: `"default"` (empty the
+ * variable for that command) for `~/.claude`, else `{ dir: home }`. No claude-code source
+ * (record, Cursor, Grok): one entry with no prefix — the shell's profile.
+ */
+export function claudeProfilesFor(
+  sources: readonly { kind: string; home?: string }[],
+  env: NodeJS.ProcessEnv = process.env,
+  homedir: string = os.homedir(),
+): Array<{ home?: string; prefix?: ClaudeProfileTarget }> {
+  const expand = (p: string) =>
+    path.resolve(p === "~" ? homedir : /^~[\\/]/.test(p) ? path.join(homedir, p.slice(2)) : p);
+  const defaultProfile = path.join(homedir, ".claude");
+  const fromEnv = env.CLAUDE_CONFIG_DIR?.trim();
+  const shellProfile = fromEnv ? expand(fromEnv) : defaultProfile;
+  const homes: string[] = [];
+  for (const s of sources) {
+    if (s.kind !== "claude-code" || !s.home) continue;
+    const home = expand(s.home);
+    if (!homes.some((h) => samePath(h, home))) homes.push(home);
+  }
+  if (homes.length === 0) return [{}];
+  return homes.map((home) => {
+    if (samePath(home, shellProfile)) return { home };
+    return { home, prefix: samePath(home, defaultProfile) ? "default" : { dir: home } };
+  });
 }
 
 /**
