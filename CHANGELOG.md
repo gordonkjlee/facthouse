@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.52.0](https://github.com/gordonkjlee/facthouse/compare/v0.51.0...v0.52.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **store:** a store opened by this version can no longer be changed by Facthouse 0.51 or older; those versions can still read it. Move every tool that uses one store, including the global facthouse command used by hooks, to the same version together. Node 22.16 or later is now required on the 22 line (was 22.5): earlier 22 releases have no full-text search in their built-in SQLite.
+
+### Features
+
+* **cli:** add facthouse doctor and --version ([#403](https://github.com/gordonkjlee/facthouse/issues/403)) ([b1ec96b](https://github.com/gordonkjlee/facthouse/commit/b1ec96b1338dcbb6636140c4bd35a69b271aff27))
+* **init:** register the server once for all projects ([#405](https://github.com/gordonkjlee/facthouse/issues/405)) ([0890de3](https://github.com/gordonkjlee/facthouse/commit/0890de33e6b1ced3f41eb6bbd44121c1c0b476e8))
+* **store:** guard who may change a store; upgrade it safely ([8b88016](https://github.com/gordonkjlee/facthouse/commit/8b880162b5e307184f0ef3998bf75fb9116114c5))
+
+
+### Bug Fixes
+
+* **intelligence:** never take a cut prompt as read on HTTP extract ([#406](https://github.com/gordonkjlee/facthouse/issues/406)) ([5c2b005](https://github.com/gordonkjlee/facthouse/commit/5c2b005ba6999229e91379ee111eedfef0c63b99))
+
 ## [0.51.0](https://github.com/gordonkjlee/facthouse/compare/v0.50.0...v0.51.0) (2026-12-11)
 
 
