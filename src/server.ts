@@ -474,7 +474,13 @@ async function main() {
   await server.connect(transport);
   // A client that never sends `initialized` (and calls no tool) still gets
   // its store upgraded.
-  if (deferUpgrade) setTimeout(() => startUpgradeOnce(), UPGRADE_FALLBACK_START_MS);
+  // Only once a client has said who it is (`initialize` answered): a
+  // connection that never initialises is not a client to upgrade for.
+  if (deferUpgrade) {
+    setTimeout(() => {
+      if (server.server.getClientVersion() !== undefined) startUpgradeOnce();
+    }, UPGRADE_FALLBACK_START_MS);
+  }
 }
 
 // Graceful shutdown — same path for SIGINT and SIGTERM.

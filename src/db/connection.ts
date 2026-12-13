@@ -133,20 +133,31 @@ export function openDatabase(dbPath: string): Db {
   return new SqliteDb(raw);
 }
 
-/** The oldest Node on the 22 line that can register the store's write guard. */
-export const NODE_FLOOR_MESSAGE = "Facthouse needs Node 22.13 or 24+";
+/** The oldest Node on the 22 line whose bundled SQLite has what the store needs. */
+export const NODE_FLOOR_MESSAGE = "Facthouse needs Node 22.16 or 24+";
 
 let nodeChecked = false;
 
 /**
- * `DatabaseSync.function` (the store's write guard) arrived in Node 22.13.
- * On 22.5–22.12 say so plainly, once, instead of "raw.function is not a
- * function" from deep inside the first open.
+ * Node's bundled SQLite gained FTS5 (keyword search) in 22.16, and
+ * `DatabaseSync.function` (the store's write guard) in 22.13. On an older
+ * Node, or a build without FTS5, say so plainly, once, instead of "no such
+ * module: fts5" or "raw.function is not a function" from deep inside the
+ * first open. The FTS5 probe is one in-memory table, once per process.
  */
 function assertSupportedNode(): void {
   if (nodeChecked) return;
+  const fail = () => new Error(`${NODE_FLOOR_MESSAGE} (this is ${process.version}).`);
   if (typeof (DatabaseSync.prototype as { function?: unknown }).function !== "function") {
-    throw new Error(`${NODE_FLOOR_MESSAGE} (this is ${process.version}).`);
+    throw fail();
+  }
+  const probe = new DatabaseSync(":memory:");
+  try {
+    probe.exec("CREATE VIRTUAL TABLE fts_probe USING fts5(a)");
+  } catch {
+    throw fail();
+  } finally {
+    probe.close();
   }
   nodeChecked = true;
 }

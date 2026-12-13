@@ -110,7 +110,7 @@ describe.skipIf(!runnable)("facthouse upgrade", () => {
       `const { openDatabase } = await import(${JSON.stringify(connection)});` +
       `try { openDatabase(":memory:"); console.log("opened"); } catch (e) { console.log(e.message); }`;
     const out = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf-8" });
-    expect(out.stdout).toContain(`Facthouse needs Node 22.13 or 24+ (this is ${process.version}).`);
+    expect(out.stdout).toContain(`Facthouse needs Node 22.16 or 24+ (this is ${process.version}).`);
     expect(out.stdout).not.toContain("opened");
   });
 });

@@ -234,7 +234,7 @@ export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestR
       const transient =
         isStoreGuardError(err) ||
         err instanceof DiskBudgetError ||
-        /database is locked|SQLITE_BUSY/i.test(reason);
+        /database is locked|SQLITE_BUSY|SQLITE_FULL|database or disk is full/i.test(reason);
       if (!transient) setAside(file);
       return { inserted, failed: 1, waiting: names.length - i - (transient ? 0 : 1), reason };
     }

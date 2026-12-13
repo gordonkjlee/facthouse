@@ -13,9 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # 22.13.0 is the floor (the store's write guard needs
-        # DatabaseSync.function); its bundled SQLite differs from later 22s.
-        node-version: ["22.13.0", 22, 24]
+        # 22.16.0 is the floor: its bundled SQLite is the first on the 22
+        # line with FTS5 (keyword search), and DatabaseSync.function (the
+        # store's write guard) is there too.
+        node-version: ["22.16.0", 22, 24]
     env:
       # Disposable CI database only. Production reads FACTHOUSE_POSTGRES_URL;
       # this variable is the live-test opt-in so sqlite tests cannot pick it up.

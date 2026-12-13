@@ -12,7 +12,7 @@ Facthouse is a local memory engine for AI tools. Most “memory” products inde
 
 ## Quick Start
 
-Needs Node 22.13 or 24+. Your AI client starts the server itself with `npx -y @facthouse/mcp` — init prints that snippet. In a terminal, install the `facthouse` command and run init:
+Needs Node 22.16 or 24+. Your AI client starts the server itself with `npx -y @facthouse/mcp` — init prints that snippet. In a terminal, install the `facthouse` command and run init:
 
 <!-- x-release-please-start-version -->
 ```bash
@@ -37,7 +37,7 @@ Copy from Claude Code, Cursor or Grok Build logs, or record from any MCP client:
 
 The same two commands, with what to expect at each step. The examples use the default store, `~/.facthouse`; if you typed another data directory, use that path after `--data`.
 
-**1. Open a terminal.** Any terminal, in any folder. On Windows, Git Bash or PowerShell both work. Check Node first; it needs 22.13 or 24+:
+**1. Open a terminal.** Any terminal, in any folder. On Windows, Git Bash or PowerShell both work. Check Node first; it needs 22.16 or 24+:
 
 ```bash
 node --version
