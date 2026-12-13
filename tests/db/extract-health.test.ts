@@ -15,6 +15,7 @@ import {
   extractFailingBriefingLine,
   healthDate,
   noteExtractRun,
+  providerLabel,
   readExtractHealth,
 } from "../../src/db/extract-health.js";
 import { getStats } from "../../src/db/stats.js";
@@ -81,7 +82,9 @@ describe("noteExtractRun", () => {
 
   it("names the provider when every chunk failed, and never stores an empty reason", async () => {
     await noteExtractRun(db, { calls: 2, cleanCalls: 0, provider: "cli" }, day(1));
-    expect((await readExtractHealth(db))?.detail).toContain("the cli extract provider");
+    expect((await readExtractHealth(db))?.detail).toContain("the CLI extract provider");
+    expect(providerLabel("http")).toBe("HTTP");
+    expect(providerLabel("some-new-kind")).toBe("some-new-kind");
     await db
       .prepare(`UPDATE store_meta SET value = ? WHERE key = ?`)
       .run(JSON.stringify({ since: day(1).toISOString(), runs: 2, detail: "  " }), META_EXTRACT_HEALTH);
@@ -92,6 +95,16 @@ describe("noteExtractRun", () => {
     await noteExtractRun(db, { calls: 1, cleanCalls: 0 }, day(1));
     await noteExtractRun(db, { calls: 1, cleanCalls: 0, providerAnswered: true }, day(2));
     expect((await readExtractHealth(db))?.runs).toBe(1);
+  });
+
+  it("leaves the streak alone when a run only re-read parked chunks and they failed again", async () => {
+    await noteExtractRun(db, { calls: 1, cleanCalls: 0 }, day(1));
+    await noteExtractRun(db, { calls: 2, cleanCalls: 0, onlyReReads: true }, day(2));
+    await noteExtractRun(db, { calls: 2, cleanCalls: 0, onlyReReads: true }, day(3));
+    expect((await readExtractHealth(db))?.runs).toBe(1);
+    // A provider stop still counts, re-reads or not.
+    await noteExtractRun(db, { calls: 1, cleanCalls: 0, onlyReReads: true, providerStop: stop }, day(4));
+    expect((await readExtractHealth(db))?.runs).toBe(2);
   });
 
   it("counts a stop found before any call", async () => {

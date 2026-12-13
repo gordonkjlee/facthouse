@@ -791,6 +791,7 @@ export async function consolidate(
           calls: extracted.calls.made,
           cleanCalls: extracted.calls.clean,
           providerAnswered: extracted.calls.providerAnswered === true,
+          onlyReReads: extracted.calls.onlyReReads === true,
           provider: resolveStageProviderType(intel, "extract"),
           ...(extracted.providerStop ? { providerStop: extracted.providerStop } : {}),
         });
@@ -2502,7 +2503,7 @@ type ExtractResult = {
    * Extract calls this run made, and how many were clean reads of a real
    * chunk. Set only when the walk finished normally (the health streak).
    */
-  calls?: { made: number; clean: number; providerAnswered?: boolean };
+  calls?: { made: number; clean: number; providerAnswered?: boolean; onlyReReads?: boolean };
   /** Conversations paused at a failed chunk this run (see `ExtractPaused`). */
   paused?: ExtractPaused;
   /** Lines this run examined (read, or passed as ineligible). */
@@ -2992,8 +2993,10 @@ async function extractFactsFromEvents(
       cleared,
       providerStop,
       fit,
-      // Re-reads of parked chunks count toward extract health too.
-      calls: { made: calls, clean: cleanCalls },
+      // Re-reads of parked chunks count toward extract health too. Only
+      // parked chunks were tried (no provider check ran), so a run of failed
+      // re-reads says nothing about the provider unless it stopped.
+      calls: { made: calls, clean: cleanCalls, onlyReReads: true },
     };
   }
   const counted = await unexaminedEventCount(db);

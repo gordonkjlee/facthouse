@@ -1644,6 +1644,31 @@ describe("extract health across consolidate runs", () => {
     expect(await failingOf()).toBeUndefined();
   });
 
+  it("re-reading only parked chunks that fail again does not raise the warning", async () => {
+    const seq = await line("sess-bbb", "BAD line the host always rejects.");
+    await db
+      .prepare(
+        `INSERT INTO extract_quarantine
+           (kind, conversation_id, start_sequence, end_sequence, consecutive_runs,
+            last_kind, first_failed_at, last_failed_at, quarantined_at)
+         VALUES ('client', 'sess-bbb', ?, ?, 2, 'other', '2026-12-01', '2026-12-02', '2026-12-03')`,
+      )
+      .run(seq, seq);
+    const { setConversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-bbb" }, seq);
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req) =>
+        req.candidates.some((c) => c.startsWith("BAD")) ? { status: 400, body: "bad request" } : undefined,
+    });
+    // Nothing new waits; each run re-reads the parked chunk, which fails again.
+    for (let i = 0; i < 2; i++) {
+      await consolidate(db, router(host) as never, httpConfig(), null, extractOnly, { retryQuarantine: true });
+    }
+    expect(host.chats.length).toBeGreaterThanOrEqual(2);
+    expect(await failingOf()).toBeUndefined();
+  });
+
   it("a run with nothing to extract leaves the streak alone", async () => {
     await line("sess-aaa", "Alex prefers green tea.");
     const small = fakeOllama({ window: 4096 });

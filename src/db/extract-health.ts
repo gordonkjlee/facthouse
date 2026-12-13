@@ -49,14 +49,32 @@ export interface ExtractRunOutcome {
    * chunks' (quarantine handles them), so the run leaves the streak alone.
    */
   providerAnswered?: boolean;
+  /**
+   * The run only re-read parked chunks (nothing new waited). They are the
+   * chunks that failed before, so their failing again, without a provider
+   * stop, leaves the streak alone.
+   */
+  onlyReReads?: boolean;
   /** The extract provider this run used (`cli`, `http`, …), for the chunks case. */
   provider?: string;
 }
 
 /** The sentence when every chunk a run tried failed without a provider stop. */
 export function chunksFailedDetail(provider?: string): string {
-  const which = provider ? `the ${provider} extract provider` : "the extract provider";
+  const which = provider ? `the ${providerLabel(provider)} extract provider` : "the extract provider";
   return `Every chunk the run sent to ${which} failed, so nothing new was read; the server log says why.`;
+}
+
+/** How a provider id is written in copy (`cli` → CLI). Unknown ids pass through. */
+export function providerLabel(provider: string): string {
+  const labels: Record<string, string> = {
+    cli: "CLI",
+    http: "HTTP",
+    api: "API",
+    sampling: "sampling",
+    heuristic: "heuristic",
+  };
+  return labels[provider] ?? provider;
 }
 
 /** When the run handed its lines to the CLI fallback (one wording everywhere). */
@@ -115,7 +133,7 @@ export async function noteExtractRun(
   // No call and no stop: nothing was tried, so nothing is learnt. A run whose
   // provider answered the check failed on its chunks, not on the provider.
   if (run.calls === 0 && !stopped) return;
-  if (!stopped && run.cleanCalls === 0 && run.providerAnswered) return;
+  if (!stopped && run.cleanCalls === 0 && (run.providerAnswered || run.onlyReReads)) return;
   if (!stopped && run.cleanCalls > 0) {
     await db.prepare(`DELETE FROM store_meta WHERE key = ?`).run(META_EXTRACT_HEALTH);
     return;
