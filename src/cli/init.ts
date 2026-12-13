@@ -19,7 +19,8 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { closeDatabase, type Dialect } from "../db/connection.js";
-import { applySchema, getSchemaVersion } from "../db/schema.js";
+import { getSchemaVersion } from "../db/schema.js";
+import { prepareStore, upgradeStartLine } from "../db/store-open.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
 import { ensureDomain } from "../db/domains.js";
 import { ensureSelfEntity } from "../db/entities.js";
@@ -571,13 +572,22 @@ export async function initDataDir(args: InitArgs): Promise<InitResult> {
   // what it is about to write.
   const seedDomains = effective.domains ?? [];
 
-  // Create/migrate the database. applySchema is idempotent and versioned.
+  // Create or upgrade the database through the one store-open path: an
+  // existing older store is backed up and upgraded; one this Facthouse may not
+  // change is refused (init writes to it).
   // Postgres: tables live at FACTHOUSE_POSTGRES_URL; memory.db is not created.
   const dbPath = sqliteMemoryPath(dataDir);
   const db = await openStore(dataDir, effective, env);
   let schemaVersion: number;
   try {
-    await applySchema(db);
+    const state = await prepareStore(db, dataDir, {
+      purpose: "write",
+      audience: "cli",
+      onUpgradeStart: (info) => process.stderr.write(`${upgradeStartLine(info)}\n`),
+    });
+    if (state.mode !== "write") {
+      throw new Error(state.message ?? "This Facthouse cannot change this store.");
+    }
     schemaVersion = await getSchemaVersion(db);
     // Seed the domain vocabulary the config declares. The table previously
     // started empty and stayed empty until the first fact integrated, so the

@@ -149,7 +149,7 @@ describe("cursor directory listing — one definition", () => {
     expect(listing.homepage).toBe(pkg.homepage);
     expect(listing.repository).toBe(`https://github.com/${GITHUB_REPO}`);
     expect(listing.origin).toBe(CURSOR_DIRECTORY_ORIGIN);
-    expect(pkg.engines.node).toBe("^22.5.0 || >=24.0.0");
+    expect(pkg.engines.node).toBe("^22.16.0 || >=24.0.0");
     expect(pkg.version).toBe(version);
   });
 

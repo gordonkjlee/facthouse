@@ -9,6 +9,15 @@
 import { Client } from "pg";
 import { attachPostgres, type PostgresBackend } from "./postgres.js";
 import type { Db } from "./connection.js";
+import { SCHEMA_VERSION } from "./schema-version.js";
+import { POSTGRES_ENGINE_SETTING } from "./store-guard.js";
+
+/**
+ * Startup option naming this engine's schema, read by the store's write guard.
+ * `attachPostgres` also sets it on first use; this makes it true before any
+ * statement on a production connection.
+ */
+const ENGINE_OPTION = `-c ${POSTGRES_ENGINE_SETTING}=${SCHEMA_VERSION}`;
 
 /** Handshake wait so a down server dies instead of hanging the MCP process. */
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -27,6 +36,7 @@ class PgClientBackend implements PostgresBackend {
     const client = new Client({
       connectionString: this.url,
       connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+      options: ENGINE_OPTION,
     });
     try {
       await client.connect();
@@ -70,6 +80,7 @@ export async function connectPostgres(url: string): Promise<Db> {
   const client = new Client({
     connectionString: url,
     connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+    options: ENGINE_OPTION,
   });
   try {
     await client.connect();

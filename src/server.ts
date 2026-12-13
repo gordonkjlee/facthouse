@@ -19,8 +19,24 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { closeDatabase, type Db } from "./db/connection.js";
 import { openStore } from "./db/store.js";
-import { applySchema } from "./db/schema.js";
+import {
+  humanPath,
+  inspectStore,
+  isBusyError,
+  mcpStoreMessage,
+  prepareStore,
+  setReadOnly,
+} from "./db/store-open.js";
+import { isStoreGuardError, readStoreMeta, storeTooNewMessage } from "./db/store-guard.js";
+import { ingestHeldEvents } from "./db/held-events.js";
+
+/** When no `initialized` arrives, the upgrade starts this long after connect. */
+const UPGRADE_FALLBACK_START_MS = 3_000;
+
+/** How long a busy store is retried before the server says it is busy. */
+const UPGRADE_BUSY_RETRY_MS = 120_000;
 import { ensureSelfEntity } from "./db/entities.js";
+import { createStoreGate, gateServer, type StoreGate } from "./tools/store-gate.js";
 import { loadStoreVocabulary } from "./db/domains.js";
 import { createEmbeddingProvider, semanticIntentOf } from "./embedding/provider.js";
 import { createSessionManager, registerSessionReadTools } from "./tools/session-manager.js";
@@ -102,11 +118,32 @@ async function main() {
     return;
   }
   db = database;
-  await applySchema(database);
+
+  // How this server may use the store (see store-open.ts). A new store is
+  // created here; a store this engine may only read, or not open at all, is
+  // settled now. An existing older store is upgraded only after the handshake
+  // (below), so the client's start-up timeout never covers a backup or a
+  // rescore: until then every tool waits on the gate.
+  const first = await inspectStore(database);
+  const deferUpgrade = first.needsUpgrade && first.storeSchema > 0;
+  let gate: StoreGate;
+  if (deferUpgrade) {
+    gate = createStoreGate("upgrading");
+  } else {
+    try {
+      const state = await prepareStore(database, dataDir, { purpose: "write" });
+      gate = createStoreGate(state.mode, state.message);
+    } catch (err) {
+      // The terminal form (with its command) for stderr; the tool form names none.
+      console.error(`[facthouse] ${err instanceof Error ? err.message : String(err)}`);
+      gate = createStoreGate("refused", mcpStoreMessage(err));
+    }
+  }
+  if (gate.mode === "read" && gate.message) console.error(`[facthouse] ${gate.message}`);
   // Also here, not only in `facthouse init` — init is optional, and a store the
   // server created on first boot needs the anchor just as much as one that was
-  // set up ahead of time. Idempotent.
-  await ensureSelfEntity(database);
+  // set up ahead of time. Idempotent. Only on a store this engine may change.
+  if (gate.mode === "write") await ensureSelfEntity(database);
 
   // ---------------------------------------------------------------------------
   // MCP Server
@@ -133,6 +170,30 @@ async function main() {
     },
   );
 
+  // Every tool and resource registered from here on goes through the gate.
+  const readOnlyMessage = async () =>
+    storeTooNewMessage(await readStoreMeta(database), packageVersion() ?? null, "read");
+  // Started once: from `initialized` (the normal path), from the first tool
+  // call, or by a short timer after connect when a client never sends
+  // `initialized`. Defined below; declared here so the gate can reach it.
+  let startUpgradeOnce: () => void = () => undefined;
+  gateServer(server, gate, readOnlyMessage, undefined, () => startUpgradeOnce());
+  /** A write the store's guard refused: this server is read-only from now on. */
+  const onWriteError = (err: unknown): void => {
+    if (!isStoreGuardError(err)) return;
+    void readOnlyMessage().then(
+      (message) => gate.toRead(message),
+      () => gate.toRead("A newer Facthouse upgraded this store; this app can read it but not change it."),
+    );
+  };
+  gate.onReadOnly(() => {
+    // Another engine raised the store's stamp: stop writing for good, and give
+    // the notify pipe to a server that can still act on it.
+    void setReadOnly(database).catch(() => undefined);
+    if (ipcListener) void ipcListener.close().catch(() => undefined);
+    console.error(`[facthouse] ${gate.message ?? ""}`);
+  });
+
   const clientSessionId = envValue("CLIENT_SESSION") ?? null;
 
   const sessionManager = createSessionManager(database, clientSessionId);
@@ -140,7 +201,10 @@ async function main() {
 
   // A store that has just switched to bi-temporal mode gets `bitemporal_since`
   // stamped here — historical supersessions cannot be backfilled.
-  const config = ensureBitemporalSince(dataDir, loadedConfig);
+  const config =
+    gate.mode === "write" || gate.mode === "upgrading"
+      ? ensureBitemporalSince(dataDir, loadedConfig)
+      : loadedConfig;
   const triggerSet = new Set(config.consolidation.triggers);
   triggers = triggerSet;
 
@@ -148,9 +212,10 @@ async function main() {
   // the CLI provider: subprocess `claude -p` for real LLM consolidation
   // via the user's own subscription. The FACTHOUSE_PROVIDER env var overrides
   // the config.json choice (kill-switch, e.g. FACTHOUSE_PROVIDER=heuristic).
-  const storeVocabulary = await loadStoreVocabulary(
-    database,
-    config.domains ?? [],
+  // Read from the store as it is now. An upgrade does not change the domain
+  // rows, and a store this engine may not open contributes none.
+  const storeVocabulary = await loadStoreVocabulary(database, config.domains ?? []).catch(
+    () => config.domains ?? [],
   );
   const heuristic = createHeuristicProvider(storeVocabulary);
   const intelligence = createIntelligenceProvider(config.intelligence, {
@@ -180,9 +245,12 @@ async function main() {
     },
     onError: (err) => {
       console.error(`[facthouse] Source copy failed: ${err.message}`);
+      onWriteError(err);
     },
   });
   const beforeRead = async () => {
+    // Copying writes: only on a store this engine may change.
+    if (gate.mode !== "write") return;
     try {
       await heartbeat.copyIfGrown();
     } catch {
@@ -241,19 +309,81 @@ async function main() {
 
   const sched = startScheduler({
     db: database,
-    runConsolidate: (steps) =>
-      factManager.runConsolidate(steps, {
-        trigger: "scheduler",
-        project: envValue("PROJECT") ?? null,
-      }),
+    runConsolidate: async (steps) => {
+      // The scheduler treats a throw as "no run".
+      if (gate.mode !== "write") throw new Error(gate.message ?? "store not writable");
+      try {
+        return await factManager.runConsolidate(steps, {
+          trigger: "scheduler",
+          project: envValue("PROJECT") ?? null,
+        });
+      } catch (err) {
+        onWriteError(err);
+        throw err;
+      }
+    },
     threshold: config.consolidation.threshold,
   });
   scheduler = sched;
 
   const transport = new StdioServerTransport();
 
+  let upgradeStarted = false;
+  startUpgradeOnce = () => {
+    if (!deferUpgrade || upgradeStarted) return;
+    upgradeStarted = true;
+    setImmediate(() => void runDeferredUpgrade());
+  };
+  /**
+   * Back up and upgrade an older store, then open the gate. Another app may
+   * hold the store's write lock for a while: retry with a growing pause for up
+   * to {@link UPGRADE_BUSY_RETRY_MS} (each try re-reads the schema, so a peer
+   * that finished the upgrade meanwhile makes this a no-op), and only then say
+   * it is busy.
+   */
+  const runDeferredUpgrade = async (): Promise<void> => {
+    console.error("[facthouse] Upgrading this store; tools wait until it is done.");
+    const started = Date.now();
+    let pause = 250;
+    for (;;) {
+      try {
+        const state = await prepareStore(database, dataDir, { purpose: "write" });
+        if (state.mode === "write") await ensureSelfEntity(database);
+        gate.settle(state.mode, state.message);
+        if (state.upgraded?.backup) {
+          console.error(
+            `[facthouse] Store upgraded; a copy from before is at ${humanPath(state.upgraded.backup)}.`,
+          );
+        } else if (state.upgraded) {
+          console.error("[facthouse] Store upgraded.");
+        }
+        return;
+      } catch (err) {
+        if (isBusyError(err) && Date.now() - started < UPGRADE_BUSY_RETRY_MS) {
+          await new Promise((r) => setTimeout(r, pause));
+          pause = Math.min(pause * 2, 5_000);
+          continue;
+        }
+        console.error(`[facthouse] ${err instanceof Error ? err.message : String(err)}`);
+        gate.settle("refused", mcpStoreMessage(err));
+        return;
+      }
+    }
+  };
+
   // Start session when the MCP handshake completes.
   server.server.oninitialized = async () => {
+    // An older store is upgraded only now, after the client has its
+    // `initialize` answer: node:sqlite is synchronous, so a backup or a rescore
+    // started any earlier would hold that answer back until it finished. The
+    // macrotask yield lets the transport flush first.
+    startUpgradeOnce();
+    // Session, notify listener and session-start consolidation all write:
+    // wait for the store's mode, and do none of them on a store this engine
+    // may not change (a read-only server must not take the notify pipe from
+    // one that can act on it).
+    await gate.ready;
+    if (gate.mode !== "write") return;
     const clientInfo = server.server.getClientVersion();
     const clientName = clientInfo?.name ?? null;
     // A failed session write must not take the server down after the handshake.
@@ -267,6 +397,7 @@ async function main() {
         console.error(
           `[facthouse] Could not start the session: ${err instanceof Error ? err.message : String(err)}`,
         );
+        onWriteError(err);
       });
 
     // Listener for moments another process reports (threshold, compaction).
@@ -277,7 +408,15 @@ async function main() {
         // (a hook, `facthouse notify`); `triggers` decides whether this server
         // listens at all, not whether it honours what it was told.
         ipcListener = await startNotifyListener(dataDir, (moment) => {
-          void sched.run(moment);
+          // Lines a hook held while the store could not be changed go in
+          // first, so they keep their order ahead of what the moment extracts.
+          void (async () => {
+            if (gate.mode === "write") {
+              const held = await ingestHeldEvents(database, dataDir);
+              if (held.failed > 0) onWriteError(new Error(held.reason ?? ""));
+            }
+            await sched.run(moment);
+          })();
         });
         if (!ipcListener.bound) {
           console.error(
@@ -333,6 +472,15 @@ async function main() {
   };
 
   await server.connect(transport);
+  // A client that never sends `initialized` (and calls no tool) still gets
+  // its store upgraded.
+  // Only once a client has said who it is (`initialize` answered): a
+  // connection that never initialises is not a client to upgrade for.
+  if (deferUpgrade) {
+    setTimeout(() => {
+      if (server.server.getClientVersion() !== undefined) startUpgradeOnce();
+    }, UPGRADE_FALLBACK_START_MS);
+  }
 }
 
 // Graceful shutdown — same path for SIGINT and SIGTERM.

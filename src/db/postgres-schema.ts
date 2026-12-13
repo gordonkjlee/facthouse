@@ -14,6 +14,7 @@ import type { Db } from "./connection.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { placeWatermarks } from "./watermarks.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
+import { afterGuardedStep } from "./schema.js";
 
 export async function postgresSchemaVersion(db: Db): Promise<number> {
   const row = (await db
@@ -24,9 +25,28 @@ export async function postgresSchemaVersion(db: Db): Promise<number> {
   return Number(row?.user_version ?? 0);
 }
 
-export async function applyPostgresSchema(db: Db): Promise<void> {
-  const version = await postgresSchemaVersionSafe(db);
-  if (version >= SCHEMA_VERSION) return;
+/** Advisory lock key that serialises schema upgrades of one Postgres store. */
+export const STORE_MIGRATION_ADVISORY_KEY = 7_281_436_036;
+
+/**
+ * Bring a Postgres store to the current schema in one transaction, under an
+ * advisory lock so two engines cannot upgrade it at once. The version is
+ * re-read inside the lock. Stamps, history and guards come from the same
+ * list as SQLite (`afterGuardedStep`). No backup: the database is the
+ * operator's.
+ */
+export async function applyPostgresSchema(db: Db, engine: string | null = null): Promise<void> {
+  if ((await postgresSchemaVersionSafe(db)) >= SCHEMA_VERSION) return;
+  await db.transaction(async () => {
+    await db.exec(`SELECT pg_advisory_xact_lock(${STORE_MIGRATION_ADVISORY_KEY})`);
+    const version = await postgresSchemaVersionSafe(db);
+    if (version >= SCHEMA_VERSION) return;
+    await applyPostgresSteps(db, version);
+    await afterGuardedStep(db, SCHEMA_VERSION, version, engine);
+  });
+}
+
+async function applyPostgresSteps(db: Db, version: number): Promise<void> {
   await db.exec(POSTGRES_DDL);
   // CREATE IF NOT EXISTS does not replace a CHECK. Existing stores that
   // opened at v17 still have the three-value constraint.
@@ -168,12 +188,17 @@ async function applyPostgresV23(db: Db): Promise<void> {
   `);
 }
 
-async function postgresSchemaVersionSafe(db: Db): Promise<number> {
-  try {
-    return await postgresSchemaVersion(db);
-  } catch {
-    return 0;
-  }
+/**
+ * Schema of a store that may not have its migrations table yet. Checks for
+ * the table rather than catching the error: inside a transaction a failed
+ * statement aborts the rest of it.
+ */
+export async function postgresSchemaVersionSafe(db: Db): Promise<number> {
+  const present = (await db
+    .prepare(`SELECT to_regclass('schema_migrations') IS NOT NULL AS present`)
+    .get()) as { present: boolean } | undefined;
+  if (!present?.present) return 0;
+  return postgresSchemaVersion(db);
 }
 
 /**
@@ -185,6 +210,11 @@ const POSTGRES_DDL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
   applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS store_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (

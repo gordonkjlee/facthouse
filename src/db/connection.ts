@@ -19,6 +19,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue, StatementSync } from "node:sqlite";
+import { SCHEMA_VERSION } from "./schema-version.js";
+import { STORE_GUARD_FUNCTION } from "./store-guard.js";
 
 /**
  * A value bindable to a `?` placeholder. Re-exported so callers building
@@ -117,13 +119,47 @@ class SqliteDb implements Db {
  * PRAGMAs are local. Every statement after that is async.
  */
 export function openDatabase(dbPath: string): Db {
+  assertSupportedNode();
   const raw = new DatabaseSync(dbPath);
 
   raw.exec("PRAGMA journal_mode = WAL");
   raw.exec("PRAGMA foreign_keys = ON");
   raw.exec("PRAGMA busy_timeout = 5000");
+  // The store's write guard compares this with `store_meta.min_write_schema`
+  // inside every write (see store-guard.ts). Registered on every connection:
+  // a connection without it cannot write a guarded store at all.
+  raw.function(STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
 
   return new SqliteDb(raw);
+}
+
+/** The oldest Node on the 22 line whose bundled SQLite has what the store needs. */
+export const NODE_FLOOR_MESSAGE = "Facthouse needs Node 22.16 or 24+";
+
+let nodeChecked = false;
+
+/**
+ * Node's bundled SQLite gained FTS5 (keyword search) in 22.16, and
+ * `DatabaseSync.function` (the store's write guard) in 22.13. On an older
+ * Node, or a build without FTS5, say so plainly, once, instead of "no such
+ * module: fts5" or "raw.function is not a function" from deep inside the
+ * first open. The FTS5 probe is one in-memory table, once per process.
+ */
+function assertSupportedNode(): void {
+  if (nodeChecked) return;
+  const fail = () => new Error(`${NODE_FLOOR_MESSAGE} (this is ${process.version}).`);
+  if (typeof (DatabaseSync.prototype as { function?: unknown }).function !== "function") {
+    throw fail();
+  }
+  const probe = new DatabaseSync(":memory:");
+  try {
+    probe.exec("CREATE VIRTUAL TABLE fts_probe USING fts5(a)");
+  } catch {
+    throw fail();
+  } finally {
+    probe.close();
+  }
+  nodeChecked = true;
 }
 
 /** Close the database connection. Safe to call multiple times. */

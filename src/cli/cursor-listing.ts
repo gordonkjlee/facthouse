@@ -26,7 +26,7 @@ import { CURSOR_DIRECTORY_ORIGIN } from "./listings.js";
 import { packageVersion } from "../package-version.js";
 
 /** Same words as README Quick Start. `package.json` `engines.node` is the constraint. */
-export const NODE_REQUIREMENT_LINE = "Needs Node 22.5 or 24+.";
+export const NODE_REQUIREMENT_LINE = "Needs Node 22.16 or 24+.";
 
 /**
  * MCP-only listing store. No `FACTHOUSE_DATA` on the paste, so the server

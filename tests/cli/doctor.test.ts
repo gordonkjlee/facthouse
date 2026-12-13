@@ -105,13 +105,15 @@ describe("store format by release", () => {
   });
 
   it("knows its own version, and nothing newer than itself", () => {
-    expect(formatForVersion("0.52.0", "0.52.0", 36)).toBe(36);
-    expect(formatForVersion("0.53.0", "0.52.0", 36)).toBeNull();
-    // Between the last recorded release and itself, after an unrecorded change: unknown.
-    expect(formatForVersion("0.51.5", "0.52.0", 36)).toBeNull();
+    expect(formatForVersion("0.53.0", "0.53.0", 37)).toBe(37);
+    expect(formatForVersion("0.54.0", "0.53.0", 37)).toBeNull();
+    // Between the last recorded release (0.52.0, format 36) and itself, after an unrecorded change: unknown.
+    expect(formatForVersion("0.52.5", "0.53.0", 37)).toBeNull();
     // ... and known when nothing changed since the last recorded release.
-    expect(formatForVersion("0.51.5", "0.52.0", 35)).toBe(35);
-    expect(formatForVersion("not-a-version", "0.52.0", 36)).toBeNull();
+    expect(formatForVersion("0.52.5", "0.53.0", 36)).toBe(36);
+    // A recorded release is known even below this command line's own version.
+    expect(formatForVersion("0.51.5", "0.53.0", 37)).toBe(35);
+    expect(formatForVersion("not-a-version", "0.53.0", 37)).toBeNull();
   });
 });
 
@@ -599,9 +601,9 @@ describe("doctor", () => {
   it("does not warn about upgrading a store the command line already matches", async () => {
     const report = await runDoctor(
       ctxFor({
-        cliVersion: "0.51.0",
+        cliVersion: "0.52.0",
         files: { [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.49.2") } }) },
-        stores: { [STORE]: { provider: "sqlite", schema: 35 } },
+        stores: { [STORE]: { provider: "sqlite", schema: 36 } },
       }),
     );
     expect(report.findings.some((x) => /would upgrade it past/.test(x.text))).toBe(false);
@@ -645,6 +647,15 @@ describe("doctor", () => {
     );
     expect(report.findings.some((f) => f.severity === "problem" && /can no longer save to it/.test(f.text))).toBe(true);
     expect(formatDoctor(report)).toContain("changes need format 36+");
+  });
+
+  it("counts lines a hook held, and files set aside, on the store line", async () => {
+    const report = await runDoctor(
+      ctxFor({ stores: { [STORE]: { provider: "sqlite", schema: 36, held: 3, heldSetAside: 1 } } }),
+    );
+    const text = formatDoctor(report);
+    expect(text).toContain("3 held lines waiting");
+    expect(text).toContain("1 held file set aside");
   });
 });
 
@@ -784,8 +795,12 @@ describe("probing a store on disk", () => {
       path.join(dir, "config.json"),
       JSON.stringify({ sources: [{ kind: "claude-code", home: "C:/Users/alex/.claude" }] }),
     );
+    mkdirSync(path.join(dir, "held"));
+    writeFileSync(path.join(dir, "held", "2026-01-01T00-00-00-000Z-1-aa.json"), "{}");
+    writeFileSync(path.join(dir, "held", "2026-01-01T00-00-00-000Z-2-bb.json"), "{}");
+    writeFileSync(path.join(dir, "held", "2026-01-01T00-00-00-000Z-3-cc.json.bad"), "{}");
     const probe = probeStoreOnDisk(dir);
-    expect(probe).toMatchObject({ schema: 37, minWriteSchema: 36, backups: 1 });
+    expect(probe).toMatchObject({ schema: 37, minWriteSchema: 36, backups: 1, held: 2, heldSetAside: 1 });
     expect(probe.sources).toEqual([{ kind: "claude-code", home: "C:/Users/alex/.claude" }]);
     expect(probe.sizeBytes).toBeGreaterThan(0);
   });

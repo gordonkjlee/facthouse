@@ -5,15 +5,18 @@
 
 import { mkdirSync } from "node:fs";
 import { closeDatabase, type Db } from "../db/connection.js";
-import { applySchema } from "../db/schema.js";
+import { getLatestSession } from "../db/sessions.js";
+import { packageVersion } from "../package-version.js";
 import { openStore } from "../db/store.js";
-import { loadShippedStoreConfig } from "../config.js";
+import { humanPath, prepareStore } from "../db/store-open.js";
+import { isStoreGuardError, readStoreMeta, storeTooNewMessage } from "../db/store-guard.js";
 import {
-  insertEvent,
-  getLatestSession,
-  createSession,
-  ensureSession,
-} from "../db/sessions.js";
+  heldEventsPath,
+  holdEvent,
+  insertRecordedEvent,
+  type RecordedEvent,
+} from "../db/held-events.js";
+import { loadShippedStoreConfig } from "../config.js";
 import { envValue } from "../identity.js";
 import { CLAUDE_CODE_CLIENT, sessionProject } from "../sources/resolve.js";
 import { notifyServer } from "../ipc/scheduler-ipc.js";
@@ -54,90 +57,114 @@ export interface RecordEventArgs {
  * user session), the notification is dropped — session_start on the
  * next server launch will pick up the event.
  *
+ * A store older than this Facthouse, or one it may no longer change, is not
+ * written: the event is held on disk (see held-events.ts) and the outcome
+ * says so. A new, empty store is created as before.
+ *
  * Creates the data directory if it doesn't exist, mirroring what the server
  * does on boot. Hooks are the primary caller and can fire before the server
  * has ever run for a given data dir, in which case opening the database fails
  * and the event is lost — with the error going to a hook's stderr, where
  * nobody sees it.
  */
-export async function recordEvent(args: RecordEventArgs): Promise<SessionEvent> {
+export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome> {
   const env = args.env ?? process.env;
   const config = loadShippedStoreConfig(args.dataDir, env);
   mkdirSync(args.dataDir, { recursive: true });
-  const db = await openStore(args.dataDir, config, env);
 
-  let event: SessionEvent;
-  try {
-    await applySchema(db);
-
-    // A hook-supplied id is the client's own, opaque to us — it goes in
-    // client_session_id. Our fallback resolves a row in `sessions`, so it goes
-    // in mcp_session_id, which also keeps last_activity_at current and makes
-    // "most recent" mean something on the next call.
+  // Resolved now, from the hook's own environment, so an event held for later
+  // lands exactly as it would have.
+  const ev: RecordedEvent = {
+    role: args.role,
+    event_type: args.eventType,
+    content: args.content,
+    content_type: args.contentType ?? "text",
+    session_id: args.sessionId ?? null,
+    speaker: args.speaker ?? null,
+    // The hook fires at the turn. Claude Code's payload has no timestamp
+    // field; this instant is when it was said. Copy must not do the same —
+    // copying can be hours later, and a missing JSONL timestamp stays
+    // null rather than copying created_at.
+    occurred_at: new Date().toISOString(),
     // `record` runs from a Claude Code hook or a person's terminal, so the
     // project directory Claude Code sets is the context it was said in.
-    const project = sessionProject(env, CLAUDE_CODE_CLIENT);
+    project: sessionProject(env, CLAUDE_CODE_CLIENT),
     // With no session id the event joins the most recent session, which may
     // belong to another client; only an explicit label may fill its project.
-    const mcpSessionId = args.sessionId
-      ? null
-      : await resolveOwnSession(db, envValue("PROJECT", env) ?? null);
-    if (args.sessionId) {
-      await ensureSession(db, {
-        id: args.sessionId,
-        source_tool: "cli",
-        project,
-      });
-    }
+    label_project: envValue("PROJECT", env) ?? null,
+  };
 
-    event = await insertEvent(db, {
-      mcp_session_id: mcpSessionId,
-      client_session_id: args.sessionId ?? null,
-      event_type: args.eventType,
-      role: args.role,
-      content: args.content,
-      content_type: args.contentType ?? "text",
-      // The hook fires at the turn. Claude Code's payload has no timestamp
-      // field; this instant is when it was said. Copy must not do the same —
-      // copying can be hours later, and a missing JSONL timestamp stays
-      // null rather than copying created_at.
-      occurred_at: new Date().toISOString(),
-      speaker: args.speaker ?? null,
-    });
+  const db = await openStore(args.dataDir, config, env);
+  let outcome: RecordOutcome;
+  try {
+    // A hook never upgrades an existing store (a backup and a rescore do not
+    // fit in a hook) and cannot write one this Facthouse may not change. In
+    // both cases the event is held on disk for the next opener that can.
+    const state = await prepareStore(db, args.dataDir, { purpose: "record", audience: "cli" });
+    if (state.mode !== "write") {
+      await rememberSession(db, ev);
+      outcome = holdOrDrop(args.dataDir, ev, state.message ?? "");
+    } else if (state.heldWaiting > 0) {
+      // Earlier lines are still held (one could not be added just now): hold
+      // this one behind them, so the lines go in in the order they were said.
+      await rememberSession(db, ev);
+      outcome = holdOrDrop(
+        args.dataDir,
+        ev,
+        `${state.heldWaiting === 1 ? "An earlier line is" : `${state.heldWaiting} earlier lines are`} still waiting to be added.`,
+      );
+    } else {
+      try {
+        outcome = { kind: "inserted", event: await insertRecordedEvent(db, ev) };
+      } catch (err) {
+        // Another engine raised the store's stamp since this one opened it.
+        if (!isStoreGuardError(err)) throw err;
+        const meta = await readStoreMeta(db);
+        await rememberSession(db, ev);
+        outcome = holdOrDrop(args.dataDir, ev, storeTooNewMessage(meta, packageVersion(), "read", "cli"));
+      }
+    }
   } finally {
     await closeDatabase(db);
   }
 
-  // Tell the running MCP server events arrived. It extracts when the
-  // threshold is due. 500ms timeout internally; never throws.
-  await notifyServer(args.dataDir, "threshold");
-  return event;
+  // Tell the running MCP server lines arrived. It extracts when the
+  // threshold is due, and a server that can change the store adds held lines
+  // first. 500ms timeout internally; never throws.
+  if (outcome.kind !== "dropped") await notifyServer(args.dataDir, "threshold");
+  return outcome;
 }
 
 /**
- * The session an event belongs to when the caller named none: the most recent
- * one, or a fresh one on a store that has never had a session.
- *
- * `source_tool: "cli"` records how the session came about, so a store seeded
- * from the command line is distinguishable from one an MCP client produced.
- * `project` is an explicit FACTHOUSE_PROJECT only — provenance, not a tenant.
+ * A held line with no conversation id remembers the session it would join now,
+ * so it is not attached to whichever session is latest when it is added.
  */
-async function resolveOwnSession(
-  db: Db,
-  project: string | null,
-): Promise<string> {
-  const latest = await getLatestSession(db);
-  if (latest) {
-    if (latest.project == null && project != null) {
-      await ensureSession(db, {
-        id: latest.id,
-        source_tool: latest.source_tool,
-        project,
-      });
-    }
-    return latest.id;
+async function rememberSession(db: Db, ev: RecordedEvent): Promise<void> {
+  if (ev.session_id) return;
+  try {
+    ev.fallback_session_id = (await getLatestSession(db))?.id ?? null;
+  } catch {
+    // A store this version cannot read: the line joins the latest session later.
   }
-  return (await createSession(db, { source_tool: "cli", project })).id;
+}
+
+/** What `record` did with one event. */
+export type RecordOutcome =
+  | { kind: "inserted"; event: SessionEvent }
+  /** Held on disk; the next opener that can write the store inserts it. */
+  | { kind: "held"; id: string; reason: string }
+  /** The held-events folder is full; the event was not kept. */
+  | { kind: "dropped"; reason: string };
+
+function holdOrDrop(dataDir: string, ev: RecordedEvent, reason: string): RecordOutcome {
+  const held = holdEvent(dataDir, ev);
+  if (held.held) return { kind: "held", id: held.id, reason };
+  return {
+    kind: "dropped",
+    reason:
+      `${reason} The folder of lines waiting for it (${humanPath(heldEventsPath(dataDir))}) ` +
+      `is full, so this line was not kept.`,
+  };
 }
 
 // ---------------------------------------------------------------------------

@@ -70,19 +70,33 @@ describe("getStats", () => {
     const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
     const { packageVersion } = await import("../../src/package-version.js");
     const s = await getStats(db);
-    expect(s.engine).toEqual({ version: packageVersion(), store_schema: SCHEMA_VERSION });
+    expect(s.engine).toEqual({
+      version: packageVersion(),
+      store_schema: SCHEMA_VERSION,
+      // Every store from format 36 records its write floor (the store guard).
+      min_write_schema: 36,
+    });
     expect(s.engine!.version).toMatch(/^\d+\.\d+\.\d+/);
   });
 
-  it("reports a write floor only when the store records one", async () => {
-    await db.exec(
-      "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO store_meta VALUES ('min_write_schema', '36')",
-    );
+  it("reports the write floor the store records", async () => {
     expect((await getStats(db)).engine!.min_write_schema).toBe(36);
     const { formatStats } = await import("../../src/cli/query.js");
     expect(formatStats(await getStats(db), "C:/Users/alex/.facthouse")).toMatch(
-      /Engine {10}\d+\.\d+\.\d+.* · store format \d+ · changes need format 36\+/,
+      /Engine {10}\d+\.\d+\.\d+.* · store format \d+ · changes need format 36\+ \(older versions can only read\)/,
     );
+    // One line carries the floor: no second "Store guard" line.
+    expect(formatStats(await getStats(db), "C:/Users/alex/.facthouse")).not.toContain("Store guard");
+  });
+
+  it("omits the write floor when the store records none", async () => {
+    await db.prepare(`DELETE FROM store_meta WHERE key = 'min_write_schema'`).run();
+    const s = await getStats(db);
+    expect(s.engine).toBeDefined();
+    expect(s.engine!.min_write_schema).toBeUndefined();
+    expect("min_write_schema" in s).toBe(false);
+    const { formatStats } = await import("../../src/cli/query.js");
+    expect(formatStats(s, "C:/Users/alex/.facthouse")).not.toContain("changes need");
   });
 
   it("counts a captured fact as both current and total", async () => {

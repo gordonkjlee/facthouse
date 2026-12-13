@@ -33,6 +33,14 @@ export interface NewSessionEvent {
    */
   occurred_at?: string | null;
   speaker?: string | null;
+  /**
+   * An id minted before the store could be written (a `record` held while the
+   * store was being upgraded). With it, a second insert of the same event is
+   * ignored, so ingesting a held event twice is harmless.
+   */
+  id?: string;
+  /** When the event was first recorded, for a held event; else now. */
+  created_at?: string;
 }
 
 export interface GetEventsOpts {
@@ -204,8 +212,8 @@ export async function insertEvent(
 ): Promise<SessionEvent> {
   await ensureRoomForData(db);
 
-  const id = randomUUID();
-  const now = new Date().toISOString();
+  const id = event.id ?? randomUUID();
+  const now = event.created_at ?? new Date().toISOString();
   // Empty string is missing — same truthiness as conversationRef / prune NULLIF.
   // `??` would store "" and then working-memory SQL (`IS NULL`) would skip the row.
   const mcpSessionId = event.mcp_session_id || null;
@@ -225,12 +233,12 @@ export async function insertEvent(
 
     const sequence = seqRow.max_seq + 1;
 
-    await db.prepare(
+    const inserted = await db.prepare(
       `INSERT INTO session_events
          (id, mcp_session_id, client_session_id, sequence, event_type, role,
           content_type, content, content_ref, metadata, created_at, occurred_at,
           speaker)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${event.id ? " ON CONFLICT(id) DO NOTHING" : ""}`,
     ).run(
       id,
       mcpSessionId,
@@ -247,10 +255,12 @@ export async function insertEvent(
       speaker,
     );
 
-    if (mcpSessionId) {
+    // A held line added later keeps its own time, so it must not move a
+    // session's last activity backwards; a duplicate moves nothing.
+    if (mcpSessionId && inserted.changes > 0) {
       await db.prepare(
-        `UPDATE sessions SET last_activity_at = ? WHERE id = ?`,
-      ).run(now, mcpSessionId);
+        `UPDATE sessions SET last_activity_at = ? WHERE id = ? AND last_activity_at < ?`,
+      ).run(now, mcpSessionId, now);
     }
 
     return {
