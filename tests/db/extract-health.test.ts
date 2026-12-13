@@ -1,0 +1,128 @@
+/**
+ * Extract health: the failing streak in store_meta and what reads it.
+ * Synthetic data only.
+ */
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { openDatabase, closeDatabase, type Db } from "../../src/db/connection.js";
+import { applySchema } from "../../src/db/schema.js";
+import {
+  CHUNKS_FAILED_DETAIL,
+  EXTRACT_FAILING_RUNS,
+  META_EXTRACT_HEALTH,
+  extractFailing,
+  extractFailingBriefingLine,
+  healthDate,
+  noteExtractRun,
+  readExtractHealth,
+} from "../../src/db/extract-health.js";
+import { getStats } from "../../src/db/stats.js";
+import { formatStats } from "../../src/cli/query.js";
+import { buildBriefing } from "../../src/tools/resources.js";
+
+let db: Db;
+beforeEach(async () => {
+  db = openDatabase(":memory:");
+  await applySchema(db);
+});
+afterEach(async () => {
+  await closeDatabase(db);
+});
+
+const stop = {
+  kind: "context-too-small",
+  detail: "qwen-test:7b has a 4,096-token context window; extract needs at least 8,192.",
+  switchedTo: null,
+} as const;
+const day = (d: number) => new Date(Date.UTC(2026, 11, d, 9));
+
+describe("noteExtractRun", () => {
+  it("reports failing only from the second failed run in a row", async () => {
+    expect(EXTRACT_FAILING_RUNS).toBe(2);
+    await noteExtractRun(db, { calls: 3, cleanCalls: 0, providerStop: stop }, day(1));
+    expect((await readExtractHealth(db))?.runs).toBe(1);
+    expect(await extractFailing(db)).toBeNull();
+
+    await noteExtractRun(db, { calls: 1, cleanCalls: 0, providerStop: stop }, day(2));
+    const h = await extractFailing(db);
+    expect(h).not.toBeNull();
+    expect(h!.runs).toBe(2);
+    // The streak keeps its start; the latest run names the cause.
+    expect(healthDate(h!.since)).toBe("2026-12-01");
+    expect(h!.kind).toBe("context-too-small");
+    expect(h!.detail).toBe(stop.detail);
+  });
+
+  it("clears on one clean run, and a run that made no call leaves it alone", async () => {
+    await noteExtractRun(db, { calls: 2, cleanCalls: 0 }, day(1));
+    await noteExtractRun(db, { calls: 2, cleanCalls: 0 }, day(2));
+    // Nothing to extract: no call, no stop.
+    await noteExtractRun(db, { calls: 0, cleanCalls: 0 }, day(3));
+    expect((await extractFailing(db))?.runs).toBe(2);
+    expect((await extractFailing(db))?.kind).toBe("chunks");
+    expect((await extractFailing(db))?.detail).toBe(CHUNKS_FAILED_DETAIL);
+
+    await noteExtractRun(db, { calls: 4, cleanCalls: 1 }, day(4));
+    expect(await readExtractHealth(db)).toBeNull();
+    const row = await db.prepare(`SELECT value FROM store_meta WHERE key = ?`).get(META_EXTRACT_HEALTH);
+    expect(row).toBeUndefined();
+  });
+
+  it("counts a provider stop even when a fallback read the rest cleanly", async () => {
+    const fallback = { ...stop, kind: "unreachable", switchedTo: "cli" as const };
+    await noteExtractRun(db, { calls: 5, cleanCalls: 4, providerStop: fallback }, day(1));
+    await noteExtractRun(db, { calls: 5, cleanCalls: 4, providerStop: fallback }, day(2));
+    const h = await extractFailing(db);
+    expect(h?.switched_to).toBe("cli");
+    expect(extractFailingBriefingLine(h!)).toMatch(/went to the CLI instead/);
+  });
+
+  it("counts a stop found before any call", async () => {
+    await noteExtractRun(db, { calls: 0, cleanCalls: 0, providerStop: stop }, day(1));
+    expect((await readExtractHealth(db))?.runs).toBe(1);
+  });
+
+  it("reads a hand-edited or missing entry as no streak", async () => {
+    await db.prepare(`INSERT INTO store_meta (key, value) VALUES (?, ?)`).run(META_EXTRACT_HEALTH, "{not json");
+    expect(await readExtractHealth(db)).toBeNull();
+    await db.prepare(`UPDATE store_meta SET value = ? WHERE key = ?`).run('{"runs":"two"}', META_EXTRACT_HEALTH);
+    expect(await readExtractHealth(db)).toBeNull();
+    // A failed run after garbage starts a fresh streak rather than throwing.
+    await noteExtractRun(db, { calls: 1, cleanCalls: 0 }, day(5));
+    expect((await readExtractHealth(db))?.runs).toBe(1);
+  });
+});
+
+describe("where a failing streak shows", () => {
+  async function failTwice() {
+    await noteExtractRun(db, { calls: 1, cleanCalls: 0, providerStop: stop }, day(1));
+    await noteExtractRun(db, { calls: 1, cleanCalls: 0, providerStop: stop }, day(2));
+  }
+
+  it("stats and get_stats carry extract.failing only while failing", async () => {
+    expect((await getStats(db)).extract.failing).toBeUndefined();
+    await failTwice();
+    const f = (await getStats(db)).extract.failing;
+    expect(f).toMatchObject({ runs: 2, kind: "context-too-small", detail: stop.detail, switched_to: null });
+    await noteExtractRun(db, { calls: 1, cleanCalls: 1 }, day(3));
+    expect((await getStats(db)).extract.failing).toBeUndefined();
+  });
+
+  it("facthouse stats prints one Extract row with the reason", async () => {
+    expect(formatStats(await getStats(db), "/tmp/store")).not.toMatch(/failing/);
+    await failTwice();
+    const text = formatStats(await getStats(db), "/tmp/store");
+    expect(text).toMatch(/failing\s+since 2026-12-01, 2 runs in a row/);
+    expect(text).toContain(stop.detail);
+  });
+
+  it("the briefing leads with it, even on a tiny budget", async () => {
+    expect(await buildBriefing(db, 0)).not.toMatch(/Extract has failed/);
+    await failTwice();
+    for (const budget of [0, 50, 4000]) {
+      const text = await buildBriefing(db, budget);
+      expect(text.startsWith("Extract has failed in the last 2 consolidation runs (since 2026-12-01)")).toBe(true);
+      expect(text).toContain(stop.detail);
+      expect(text).toMatch(/Tell the user/);
+    }
+  });
+});

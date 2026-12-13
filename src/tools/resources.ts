@@ -18,6 +18,7 @@
  */
 
 import { readStoreMeta, storeTooNewMessage, transitionNotice } from "../db/store-guard.js";
+import { extractFailing, extractFailingBriefingLine } from "../db/extract-health.js";
 import { SCHEMA_VERSION } from "../db/schema-version.js";
 import { packageVersion } from "../package-version.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -153,7 +154,14 @@ export async function buildBriefing(
     SCHEMA_VERSION < meta.minWrite
       ? storeTooNewMessage(meta, packageVersion(), "read")
       : transitionNotice(meta);
-  return notice ? `${notice}\n\n${text}` : text;
+  // While extract keeps failing, say so first: new conversation is not being
+  // turned into knowledge, and only the user can fix the cause. Outside the
+  // budget, like the store notices, so it is never dropped for room.
+  const failing = await extractFailing(db);
+  const lead = [failing ? extractFailingBriefingLine(failing) : null, notice].filter(
+    (l): l is string => l !== null,
+  );
+  return lead.length > 0 ? `${lead.join("\n\n")}\n\n${text}` : text;
 }
 
 // ---------------------------------------------------------------------------

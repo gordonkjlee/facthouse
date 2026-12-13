@@ -43,6 +43,7 @@ const { buildExtractPrompt, fitExtractPrompt, EXTRACT_FIT_FLOORS } = await impor
   "../../src/intelligence/extract-prompt.js"
 );
 const { insertIntelligenceRun } = await import("../../src/db/intelligence-runs.js");
+const { getStats } = await import("../../src/db/stats.js");
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
 const { PERSONAL_VOCABULARY } = await import("../fixtures/vocabulary.js");
 
@@ -1569,5 +1570,47 @@ describe("consolidate with one line that does not fit", () => {
     const before = host.chats.length;
     await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
     expect(host.chats.length).toBe(before);
+  });
+});
+
+// ── extract health across runs ─────────────────────────────────────────────
+
+describe("extract health across consolidate runs", () => {
+  const failingOf = async () => (await getStats(db)).extract.failing;
+
+  it("reports a host that keeps failing after two runs, and clears on a clean run", async () => {
+    await line("sess-aaa", "Alex prefers green tea.");
+    // A 4,096-token window is under the minimum: a provider stop every run.
+    const small = fakeOllama({ window: 4096 });
+    await consolidate(db, router(small) as never, httpConfig(), null, extractOnly);
+    expect(await failingOf()).toBeUndefined();
+    await consolidate(db, router(small) as never, httpConfig(), null, extractOnly);
+    const f = await failingOf();
+    expect(f?.runs).toBe(2);
+    expect(f?.kind).toBe("context-too-small");
+    expect(f?.detail).toMatch(/8,192/);
+
+    // The host is fixed: one clean run clears it.
+    const fixed = fakeOllama({ window: 8192 });
+    await consolidate(db, router(fixed) as never, httpConfig(), null, extractOnly);
+    expect(fixed.chats.length).toBeGreaterThan(0);
+    expect(await sessionFactCount()).toBe(1);
+    expect(await failingOf()).toBeUndefined();
+  });
+
+  it("a run with nothing to extract leaves the streak alone", async () => {
+    await line("sess-aaa", "Alex prefers green tea.");
+    const small = fakeOllama({ window: 4096 });
+    await consolidate(db, router(small) as never, httpConfig(), null, extractOnly);
+    await consolidate(db, router(small) as never, httpConfig(), null, extractOnly);
+    expect((await failingOf())?.runs).toBe(2);
+    // Mark everything read without a model: the next run has nothing to try.
+    const { setConversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+    const max = (await db.prepare(`SELECT MAX(sequence) AS s FROM session_events`).get()) as { s: number };
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-aaa" }, max.s);
+    const idle = fakeOllama({ window: 8192 });
+    await consolidate(db, router(idle) as never, httpConfig(), null, extractOnly);
+    expect(idle.chats).toHaveLength(0);
+    expect((await failingOf())?.runs).toBe(2);
   });
 });

@@ -349,7 +349,10 @@ export function registerReadTools(
       `(chunks, lines) is present only when extract holds skipped chunks — the ` +
       `same chunks consolidate's quarantine reports. Mention it to the user: ` +
       `those lines are kept but not in memory yet, and re-reading them is ` +
-      `their choice on the command line.\n\n` +
+      `their choice on the command line. \`extract.failing\` is present only ` +
+      `when extract has failed in two or more consolidation runs in a row; ` +
+      `\`detail\` says why. Tell the user: new conversation is kept but not ` +
+      `turned into knowledge until they fix the cause.\n\n` +
       `\`checks\` counts the user's latest answer per fact through check_fact ` +
       `(confirmed, denied; a conditional or unconditional answer counts as confirmed), plus supersessions the provider recorded as ` +
       `corrections (its reading of a replacement, not the user's answer); ` +

@@ -86,6 +86,7 @@ import {
   UTTERED_BY,
 } from "../db/session-facts.js";
 import { type ConversationRef } from "../db/sessions.js";
+import { noteExtractRun } from "../db/extract-health.js";
 import {
   clearPassedStreaks,
   deleteQuarantineRow,
@@ -737,6 +738,15 @@ export async function consolidate(
       extractPending = extracted.pending;
       prefixCommitted = extracted.prefixCommitted;
       if (extracted.lockLost) return await skipLost();
+      if (extracted.calls) {
+        // Whether extract keeps failing run after run (stats, get_stats and
+        // the session briefing report a streak of two or more).
+        await noteExtractRun(db, {
+          calls: extracted.calls.made,
+          cleanCalls: extracted.calls.clean,
+          ...(extracted.providerStop ? { providerStop: extracted.providerStop } : {}),
+        });
+      }
       if (extracted.extractStopped && extracted.tokenBreach) {
         tokenBreach = extracted.tokenBreach;
         stoppedForBudget = true;
@@ -2440,6 +2450,11 @@ type ExtractResult = {
   providerStop?: ExtractProviderStop;
   /** Chunks split because they did not fit, and answers discarded as cut. */
   fit?: { splits: number; cuts: number };
+  /**
+   * Extract calls this run made, and how many were clean reads of a real
+   * chunk. Set only when the walk finished normally (the health streak).
+   */
+  calls?: { made: number; clean: number };
 };
 
 /** A provider that stopped mid-run, and what happened next. */
@@ -3592,6 +3607,7 @@ async function extractFactsFromEvents(
     newlyQuarantined,
     retried: retriedRows,
     cleared,
+    calls: { made: calls, clean: cleanCalls },
   };
 }
 

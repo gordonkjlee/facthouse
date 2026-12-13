@@ -16,6 +16,7 @@ import { prunableEvents } from "./prune.js";
 import { getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.js";
 import { extractWatermark, unexaminedEventCount } from "./extract-watermarks.js";
 import { quarantineCounts } from "./extract-quarantine.js";
+import { extractFailing } from "./extract-health.js";
 
 import { currencyClause } from "./facts.js";
 import { listIntelligenceRuns, listIntelligenceRunsSince } from "./intelligence-runs.js";
@@ -135,6 +136,18 @@ export interface KnowledgeStats {
      * conversation carried on. `lines` are kept in D, not pruned.
      */
     quarantined?: { chunks: number; lines: number };
+    /**
+     * Present only while extract has failed in `EXTRACT_FAILING_RUNS` or more
+     * runs in a row (a provider stop, or calls with no clean read). One clean
+     * run clears it. `kind` is the stop's kind, or `chunks`.
+     */
+    failing?: {
+      since: string;
+      runs: number;
+      kind: string;
+      detail: string;
+      switched_to: "cli" | null;
+    };
   };
   /** session_facts not yet claimed by a integrate (`consolidation_id` is null). */
   pending_facts: number;
@@ -194,6 +207,15 @@ async function quarantineField(
 ): Promise<{ quarantined?: { chunks: number; lines: number } }> {
   const held = await quarantineCounts(db);
   return held.chunks > 0 ? { quarantined: held } : {};
+}
+
+/** `extract.failing`, only while extract keeps failing. */
+async function failingField(db: Db): Promise<{ failing?: NonNullable<KnowledgeStats["extract"]["failing"]> }> {
+  const h = await extractFailing(db);
+  if (!h) return {};
+  return {
+    failing: { since: h.since, runs: h.runs, kind: h.kind, detail: h.detail, switched_to: h.switched_to },
+  };
 }
 
 async function copyField(db: Db): Promise<{ copy?: { automated_runs_skipped: number } }> {
@@ -283,6 +305,7 @@ export async function getStats(
       watermark: await extractWatermark(db),
       unextracted_events: await unexaminedEventCount(db),
       ...(await quarantineField(db)),
+      ...(await failingField(db)),
     },
     pending_facts: await count(
       db,

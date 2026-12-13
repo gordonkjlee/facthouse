@@ -1,0 +1,142 @@
+/**
+ * Extract health: whether extract has been failing run after run.
+ *
+ * One `store_meta` entry holds the current streak. A run that made extract
+ * calls and read nothing cleanly, or whose provider stopped, extends it; a
+ * run that read a real chunk cleanly with no provider stop clears it; a run
+ * that made no extract call leaves it alone. Only the streak is kept, not a
+ * history: this is a warning light, not a log. Older engines ignore the key,
+ * so recording it needs no store format change.
+ *
+ * Surfaces (stats, get_stats, the session briefing) report it only once
+ * `EXTRACT_FAILING_RUNS` runs in a row have failed: one bad run is noise.
+ */
+
+import type { Db } from "./connection.js";
+
+/** The `store_meta` key. */
+export const META_EXTRACT_HEALTH = "extract_health";
+
+/** Failed runs in a row before extract is reported as failing. */
+export const EXTRACT_FAILING_RUNS = 2;
+
+/** The streak as stored. Times are ISO instants. */
+export interface ExtractHealth {
+  /** When the first failed run of this streak ended. */
+  since: string;
+  /** Failed runs in a row. */
+  runs: number;
+  /** Why the latest failed run failed: a provider-stop kind, or `chunks`. */
+  kind: string;
+  /** One sentence for the person; never content. */
+  detail: string;
+  /** The latest failed run handed its lines to the CLI (billed). */
+  switched_to: "cli" | null;
+  /** When the latest failed run ended. */
+  updated_at: string;
+}
+
+/** What one run's extract did, as the health streak needs it. */
+export interface ExtractRunOutcome {
+  /** Extract calls made (zero: the run leaves the streak alone). */
+  calls: number;
+  /** Calls whose answer was a clean read of a real chunk. */
+  cleanCalls: number;
+  /** The provider stopped for the rest of the run. */
+  providerStop?: { kind: string; detail: string; switchedTo: "cli" | null };
+}
+
+/** The sentence when every chunk a run tried failed without a provider stop. */
+export const CHUNKS_FAILED_DETAIL =
+  "Every chunk the run tried failed, so nothing new was read; the lines are held.";
+
+/** Read the streak. A missing or unreadable entry is no streak. */
+export async function readExtractHealth(db: Db): Promise<ExtractHealth | null> {
+  let raw: string | undefined;
+  try {
+    const row = (await db
+      .prepare(`SELECT value FROM store_meta WHERE key = ?`)
+      .get(META_EXTRACT_HEALTH)) as { value?: string } | undefined;
+    raw = row?.value;
+  } catch {
+    // A store from before `store_meta` records no streak.
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const h = JSON.parse(raw) as Partial<ExtractHealth>;
+    if (typeof h.since !== "string" || typeof h.runs !== "number" || h.runs < 1) return null;
+    return {
+      since: h.since,
+      runs: h.runs,
+      kind: typeof h.kind === "string" ? h.kind : "other",
+      detail: typeof h.detail === "string" ? h.detail : "",
+      switched_to: h.switched_to === "cli" ? "cli" : null,
+      updated_at: typeof h.updated_at === "string" ? h.updated_at : h.since,
+    };
+  } catch {
+    // A hand-edited entry is not a reason to fail a read.
+    return null;
+  }
+}
+
+/** The streak, only when it is long enough to report. */
+export async function extractFailing(db: Db): Promise<ExtractHealth | null> {
+  const h = await readExtractHealth(db);
+  return h && h.runs >= EXTRACT_FAILING_RUNS ? h : null;
+}
+
+/**
+ * Record one run's extract outcome. Call inside the consolidation lease, once
+ * per run that walked extract.
+ */
+export async function noteExtractRun(
+  db: Db,
+  run: ExtractRunOutcome,
+  now: Date = new Date(),
+): Promise<void> {
+  const stopped = run.providerStop !== undefined;
+  // No call and no stop: nothing was tried, so nothing is learnt.
+  if (run.calls === 0 && !stopped) return;
+  if (!stopped && run.cleanCalls > 0) {
+    await db.prepare(`DELETE FROM store_meta WHERE key = ?`).run(META_EXTRACT_HEALTH);
+    return;
+  }
+  const at = now.toISOString();
+  const prior = await readExtractHealth(db);
+  const next: ExtractHealth = {
+    since: prior?.since ?? at,
+    runs: (prior?.runs ?? 0) + 1,
+    kind: run.providerStop?.kind ?? "chunks",
+    detail: run.providerStop?.detail ?? CHUNKS_FAILED_DETAIL,
+    switched_to: run.providerStop?.switchedTo ?? null,
+    updated_at: at,
+  };
+  await db
+    .prepare(`INSERT OR IGNORE INTO store_meta (key, value) VALUES (?, '')`)
+    .run(META_EXTRACT_HEALTH);
+  await db
+    .prepare(`UPDATE store_meta SET value = ? WHERE key = ?`)
+    .run(JSON.stringify(next), META_EXTRACT_HEALTH);
+}
+
+/** `2026-12-13` from an ISO instant (UTC date). */
+export function healthDate(iso: string): string {
+  return iso.slice(0, 10);
+}
+
+/**
+ * The briefing's line while extract is failing. Read by an assistant at the
+ * start of a session: it says what is wrong, that nothing is lost, and that
+ * the user should be told.
+ */
+export function extractFailingBriefingLine(h: ExtractHealth): string {
+  const billed =
+    h.switched_to === "cli"
+      ? " The lines went to the CLI instead, which counts against its token budget."
+      : " New conversation is kept and will be read once this is fixed.";
+  return (
+    `Extract has failed in the last ${h.runs} consolidation runs (since ${healthDate(h.since)}): ${h.detail}` +
+    `${billed} Tell the user, so they can fix it.`
+  );
+}

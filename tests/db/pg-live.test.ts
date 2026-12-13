@@ -87,6 +87,26 @@ describe("postgres live (pg)", () => {
       expect(existsSync(path.join(dir, SQLITE_MEMORY_FILENAME))).toBe(false);
     });
 
+    it("keeps the extract health streak in store_meta", async () => {
+      writeFileSync(
+        path.join(dir, "config.json"),
+        JSON.stringify({ storage: { provider: "postgres" } }),
+      );
+      db = await openStore(dir, loadConfig(dir), postgresEnv());
+      await applySchema(db);
+      const { noteExtractRun, extractFailing, readExtractHealth } = await import(
+        "../../src/db/extract-health.js"
+      );
+      // The live database is shared between runs: start from a clean run.
+      await noteExtractRun(db, { calls: 1, cleanCalls: 1 });
+      expect(await readExtractHealth(db)).toBeNull();
+      await noteExtractRun(db, { calls: 1, cleanCalls: 0 });
+      await noteExtractRun(db, { calls: 1, cleanCalls: 0 });
+      expect((await extractFailing(db))?.runs).toBe(2);
+      await noteExtractRun(db, { calls: 1, cleanCalls: 1 });
+      expect(await readExtractHealth(db)).toBeNull();
+    });
+
     it("init applies schema on the server and does not create memory.db", async () => {
       writeFileSync(
         path.join(dir, "config.json"),
