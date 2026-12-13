@@ -399,6 +399,111 @@ describe("twins and stale pairs across stores", () => {
   });
 });
 
+describe("review fixes", () => {
+  it("never closes a supersession cycle: one of two crossing statements stays current", async () => {
+    const a = await newStore("a");
+    const b = await newStore("b");
+    const at = (d: number) => `2026-11-${String(d).padStart(2, "0")}T10:00:00.000Z`;
+    // Source: P (1st) -> R1 (10th) -> Q (3rd, current). Target: Q (1st) -> R2 (6th) -> P (5th, current).
+    await fact(a.db, { id: "r1", content: "Alex prefers P", domain: "prefs", status: "superseded", supersededBy: "R1", created: at(1) });
+    await fact(a.db, { id: "R1", content: "Alex prefers R", domain: "prefs", status: "superseded", supersededBy: "c2", created: at(10) });
+    await fact(a.db, { id: "c2", content: "Alex prefers Q", domain: "prefs", created: at(3) });
+    await fact(b.db, { id: "r2", content: "Alex prefers Q", domain: "prefs", status: "superseded", supersededBy: "R2", created: at(1) });
+    await fact(b.db, { id: "R2", content: "Alex prefers S", domain: "prefs", status: "superseded", supersededBy: "c1", created: at(6) });
+    await fact(b.db, { id: "c1", content: "Alex prefers P", domain: "prefs", created: at(5) });
+    await merge(a.dir, b.db);
+    const active = (await b.db.prepare(`SELECT id FROM facts WHERE id IN ('c1','c2') AND status = 'active' AND is_latest = 1`).all()) as Array<{ id: string }>;
+    expect(active.length).toBeGreaterThanOrEqual(1);
+    const c1 = (await b.db.prepare(`SELECT superseded_by AS s FROM facts WHERE id = 'c1'`).get()) as { s: string | null };
+    const c2 = (await b.db.prepare(`SELECT superseded_by AS s FROM facts WHERE id = 'c2'`).get()) as { s: string | null };
+    expect(c1.s === "c2" && c2.s === "c1").toBe(false);
+  });
+
+  it("leaves a fact the owner confirmed after the other store's replacement for the owner", async () => {
+    const a = await newStore("a");
+    await fact(a.db, { id: "x0", content: "Alex lives in Leeds", domain: "home", status: "superseded", supersededBy: "x1", created: T(1) });
+    await fact(a.db, { id: "x1", content: "Alex lives in York", domain: "home", created: T(8) });
+    const b = await newStore("b");
+    await fact(b.db, { id: "y1", content: "Alex lives in Leeds", domain: "home", created: T(3) });
+    await b.db.prepare(`INSERT INTO fact_checks (id, fact_id, answer, created_at) VALUES ('cy', 'y1', 'confirmed', ?)`).run(T(12));
+    const s = await merge(a.dir, b.db);
+    expect(s.stale.superseded).toBe(0);
+    expect(s.stale.flagged).toBe(1);
+    expect(await b.db.prepare(`SELECT status FROM facts WHERE id = 'y1'`).get()).toMatchObject({ status: "active" });
+  });
+
+  it("never reuses a sequence when a line is written between chunks", async () => {
+    const a = await newStore("a");
+    await seedSource(a.db);
+    const b = await newStore("b");
+    await session(b.db, "conv-h");
+    let n = 0;
+    await merge(a.dir, b.db, {
+      chunkMs: 0,
+      afterChunk: async () => {
+        const next = ((await b.db.prepare(`SELECT COALESCE(MAX(sequence), 0) + 1 AS s FROM session_events`).get()) as { s: number }).s;
+        await lineRow(b.db, `hook-${++n}`, "conv-h", next);
+      },
+    });
+    expect(await count(b.db, `SELECT COUNT(*) - COUNT(DISTINCT sequence) AS n FROM session_events`)).toBe(0);
+  });
+
+  it("adds the fold marker to a sources row that is already here", async () => {
+    const a = await newStore("a");
+    await seedSource(a.db);
+    const b = await newStore("b");
+    await sourceRow(b.db, "s1", "sf1", "conv-a");
+    await fact(b.db, { id: "g1", content: "Alex works at Acme", conv: null, sourceId: "s1", created: T(2) });
+    const s = await merge(a.dir, b.db);
+    expect(s.facts.absorbed).toBe(1);
+    const meta = JSON.parse(((await b.db.prepare(`SELECT metadata FROM sources WHERE id = 's1'`).get()) as { metadata: string }).metadata);
+    expect(meta.imported_from.absorbed).toEqual({ fact_id: "f1", into: "g1" });
+    await b.db.prepare(`UPDATE facts SET status = 'superseded', is_latest = 0 WHERE id = 'g1'`).run();
+    await merge(a.dir, b.db);
+    expect(await count(b.db, `SELECT COUNT(*) AS n FROM facts WHERE id = 'f1'`)).toBe(0);
+  });
+
+  it("does not merge two entities that share an id but not a name", async () => {
+    const a = await newStore("a");
+    await seedSource(a.db);
+    const b = await newStore("b");
+    await entity(b.db, "ea-acme", "Initech", "organisation");
+    const s = await merge(a.dir, b.db);
+    expect(s.entities.conflicts).toBe(1);
+    expect(await count(b.db, `SELECT COUNT(*) AS n FROM fact_entities WHERE fact_id = 'f1' AND entity_id = 'ea-acme'`)).toBe(0);
+  });
+
+  it("refuses a source newer than this Facthouse and leaves the target untouched", async () => {
+    const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
+    const a = await newStore("a");
+    await seedSource(a.db);
+    await a.db.prepare(`UPDATE store_meta SET value = ? WHERE key = 'upgraded_by'`).run(JSON.stringify([{ engine: "9.9.9", from: SCHEMA_VERSION, to: SCHEMA_VERSION + 1, at: T(1) }]));
+    await pragmaWrite(a.db, `user_version = ${SCHEMA_VERSION + 1}`);
+    const b = await newStore("b");
+    await closeDatabase(b.db);
+    open.splice(open.indexOf(b.db), 1);
+    const before = fileHash(path.join(b.dir, "memory.db"));
+    const o = io();
+    const code = await runMerge({ from: a.dir, dataDir: b.dir, dryRun: false, json: false, io: o.io, config: config(), openTarget, isListening: async () => false, tmpRoot: path.join(root, "tmp"), cwd: root });
+    expect(code).toBe(1);
+    expect(o.err.join("")).toContain(`newer than this Facthouse (format ${SCHEMA_VERSION}); it was upgraded by Facthouse 9.9.9`);
+    expect(fileHash(path.join(b.dir, "memory.db"))).toBe(before);
+  });
+
+  it("says when there is nothing new to merge", async () => {
+    const a = await newStore("a");
+    await seedSource(a.db);
+    const b = await newStore("b");
+    await closeDatabase(b.db);
+    open.splice(open.indexOf(b.db), 1);
+    const base = { from: a.dir, dataDir: b.dir, dryRun: false, json: false, config: config(), openTarget, isListening: async () => false, tmpRoot: path.join(root, "tmp"), cwd: root };
+    expect(await runMerge({ ...base, io: io().io })).toBe(0);
+    const o = io();
+    expect(await runMerge({ ...base, io: o.io })).toBe(0);
+    expect(o.out.join("")).toContain(MERGE_PROMPTS.nothingNew(a.dir));
+  });
+});
+
 describe("entities and domains", () => {
   it("maps self onto self and an entity spelt differently onto the one already here", async () => {
     const a = await newStore("a");
@@ -517,6 +622,7 @@ describe("runMerge: refusals, dry run, the lease, an old source", () => {
     o = io();
     expect(await runMerge({ ...base, io: o.io, config: config({ retention: { ...(DEFAULT_CONFIG as ServerConfig).retention, disk_budget: "1MB" } } as Partial<ServerConfig>) })).toBe(1);
     expect(o.err.join("")).toContain("disk budget");
+    expect(o.err.join("")).toContain(`facthouse prune --data ${b.dir.replace(/\\/g, "/")}`);
 
     // The target holds a line of conv-a the source lacks: shared history.
     await session(b.db, "conv-a");
@@ -625,7 +731,6 @@ describe("runMerge: refusals, dry run, the lease, an old source", () => {
     expect(o.err.join("")).toBe("");
     expect(code).toBe(0);
     expect(fileHash(path.join(dir, "memory.db"))).toBe(before);
-    expect(existsSync(path.join(dir, "memory.db-wal"))).toBe(false);
     const check = openDatabase(path.join(b.dir, "memory.db"));
     open.push(check);
     expect(await count(check, `SELECT COUNT(*) AS n FROM facts WHERE id = 'of1' AND source_quality = 'explicit'`)).toBe(1);

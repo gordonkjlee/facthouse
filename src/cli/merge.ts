@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "../db/connection.js";
 import { closeDatabase, openDatabase, pragmaWrite, snapshotSqliteFile } from "../db/connection.js";
 import { applySchema, getSchemaVersion, SCHEMA_VERSION } from "../db/schema.js";
+import { readStoreMeta } from "../db/store-guard.js";
 import { sqliteMemoryPath } from "../db/store.js";
 import { BACKUPS_DIR, backupStore, humanPath } from "../db/store-open.js";
 import { acquireLock, releaseLock } from "../db/consolidation-lock.js";
@@ -54,8 +55,16 @@ export const MERGE_PROMPTS = {
     ". That cannot be merged line by line; nothing was changed.",
   noSpace: (needed: number, free: number) =>
     `Not enough disk space: the merge needs about ${mb(needed)} free (a copy, a backup and the result); ${mb(free)} is free.`,
-  budget: (after: number, budget: number) =>
-    `After the merge this store would be about ${mb(after)}, over its disk budget of ${mb(budget)}. Raise retention.disk_budget or prune first.`,
+  budget: (after: number, budget: number, data: string) =>
+    `After the merge this store would be about ${mb(after)}, over its disk budget of ${mb(budget)}. ` +
+    `Raise retention.disk_budget, or free space first: ${storeCommand("prune", data)}`,
+  tooNew: (from: string, format: number, engine: string | null) =>
+    `${humanPath(from)} is store format ${format}, newer than this Facthouse (format ${SCHEMA_VERSION})` +
+    (engine ? `; it was upgraded by Facthouse ${engine}` : "") +
+    ". Update this facthouse command, then merge. Nothing was changed.",
+  tempSpace: (needed: number, free: number, dir: string) =>
+    `Not enough disk space in ${humanPath(dir)} for the temporary copy of the other store: about ${mb(needed)} needed, ${mb(free)} free.`,
+  nothingNew: (from: string) => `Nothing new to merge: everything in ${humanPath(from)} is already here.`,
   locked:
     "Another process is consolidating this store. Wait for it to finish, then run the merge again.",
   badMap: (file: string, reason: string) => `Could not read the domain map ${humanPath(file)}: ${reason}`,
@@ -76,7 +85,8 @@ export const MERGE_PROMPTS = {
 } as const;
 
 function mb(bytes: number): string {
-  return `${Math.max(1, Math.round(bytes / (1024 * 1024))).toLocaleString("en-GB")} MB`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.ceil(bytes / 1024)).toLocaleString("en-GB")} KB`;
+  return `${Math.round(bytes / (1024 * 1024)).toLocaleString("en-GB")} MB`;
 }
 
 export function formatMergeSummary(s: MergeSummary, opts: { backup: string | null }): string[] {
@@ -98,7 +108,8 @@ export function formatMergeSummary(s: MergeSummary, opts: { backup: string | nul
   out.push(
     `  Entities     ${s.entities.matched.toLocaleString("en-GB")} matched` +
       (s.entities.respelled > 0 ? ` (${s.entities.respelled.toLocaleString("en-GB")} by a different spelling)` : "") +
-      `, ${s.entities.created.toLocaleString("en-GB")} new`,
+      `, ${s.entities.created.toLocaleString("en-GB")} new` +
+      (s.entities.conflicts > 0 ? `, ${n(s.entities.conflicts, "skipped: same id, a different entity", "skipped: same id, a different entity")}` : ""),
   );
   if (s.domains.mapped.length > 0) out.push(`  Domains      ${n(s.domains.mapped.length, "renamed by the map", "renamed by the map")}`);
   out.push(
@@ -176,13 +187,28 @@ function defaultFreeBytes(dir: string): number {
   }
 }
 
+/** The source was written by a newer Facthouse: this one cannot read it faithfully. */
+export class SourceTooNewError extends Error {
+  constructor(
+    readonly format: number,
+    readonly engine: string | null,
+  ) {
+    super(`source store format ${format} is newer than ${SCHEMA_VERSION}`);
+  }
+}
+
 /** Copy the source read-only and upgrade the copy. Returns its path. */
 export async function prepareSourceCopy(sourceDir: string, workDir: string): Promise<string> {
   const copy = path.join(workDir, "source.db");
   snapshotSqliteFile(sqliteMemoryPath(sourceDir), copy);
   const db = openDatabase(copy);
   try {
-    if ((await getSchemaVersion(db)) < SCHEMA_VERSION) await applySchema(db);
+    const format = await getSchemaVersion(db);
+    if (format > SCHEMA_VERSION) {
+      const meta = await readStoreMeta(db);
+      throw new SourceTooNewError(format, meta.upgradedBy.at(-1)?.engine ?? null);
+    }
+    if (format < SCHEMA_VERSION) await applySchema(db);
     // Attached read-only next: a rollback journal needs no -shm beside it.
     await pragmaWrite(db, "journal_mode = DELETE");
   } finally {
@@ -235,9 +261,19 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
   const intent = semanticIntentOf(o.config.embedding);
   const embedding = intent ? { model: intent.model, ...(intent.dimensions != null ? { dimensions: intent.dimensions } : {}) } : null;
   try {
-    if (!o.json) line(io.out, MERGE_PROMPTS.copying(o.from));
-    const sourceCopy = await prepareSourceCopy(o.from, work);
     const targetFile = sqliteMemoryPath(o.dataDir);
+    // The copy of the other store (and, for a dry run, of this one) lives in the temp folder.
+    const tmpNeeded = fileSize(sqliteMemoryPath(o.from)) * 2 + (o.dryRun ? fileSize(targetFile) : 0);
+    const tmpFree = (o.freeBytes ?? defaultFreeBytes)(tmpRoot);
+    if (tmpFree < tmpNeeded) return refuse(MERGE_PROMPTS.tempSpace(tmpNeeded, tmpFree, tmpRoot));
+    if (!o.json) line(io.out, MERGE_PROMPTS.copying(o.from));
+    let sourceCopy: string;
+    try {
+      sourceCopy = await prepareSourceCopy(o.from, work);
+    } catch (err) {
+      if (err instanceof SourceTooNewError) return refuse(MERGE_PROMPTS.tooNew(o.from, err.format, err.engine));
+      throw err;
+    }
     const free = (o.freeBytes ?? defaultFreeBytes)(o.dataDir);
     const needed = fileSize(targetFile) * 2 + fileSize(sourceCopy);
     const budget = parseDiskBudget(o.config.retention?.disk_budget);
@@ -257,7 +293,7 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
           notes.push(MERGE_PROMPTS.shared(shared.conversations.length, shared.paths.length));
         }
         if (free < needed) notes.push(MERGE_PROMPTS.noSpace(needed, free));
-        if (budget && after > budget) notes.push(MERGE_PROMPTS.budget(after, budget));
+        if (budget && after > budget) notes.push(MERGE_PROMPTS.budget(after, budget, o.dataDir));
         let suggested: Array<{ from: string; to: string; facts: number }> = [];
         if (mapFileToWrite) {
           suggested = await suggestDomainMap(db);
@@ -289,21 +325,46 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
     }
 
     if (free < needed) return refuse(MERGE_PROMPTS.noSpace(needed, free));
-    if (budget && after > budget) return refuse(MERGE_PROMPTS.budget(after, budget));
+    if (budget && after > budget) return refuse(MERGE_PROMPTS.budget(after, budget, o.dataDir));
+
+    // Shared history is checked on the target read-only, before it is opened
+    // for writing (which may upgrade it): a refusal never follows a change.
+    let checkedEarly = false;
+    {
+      const probe = openDatabase(":memory:");
+      try {
+        await probe.prepare(`ATTACH DATABASE ? AS tgt`).run(`file:${targetFile.replace(/\\/g, "/")}?mode=ro`);
+        await attachSource(probe, sourceCopy);
+        const shared = await sharedHistory(probe, "tgt");
+        checkedEarly = true;
+        if (shared.conversations.length > 0 || shared.paths.length > 0) {
+          return refuse(MERGE_PROMPTS.shared(shared.conversations.length, shared.paths.length));
+        }
+      } catch {
+        // A target too old for this query: checked again once it is upgraded.
+      } finally {
+        await closeDatabase(probe);
+      }
+    }
 
     const db = await o.openTarget(o.dataDir);
     const holder = `merge-${process.pid}-${randomUUID()}`;
     let locked = false;
     try {
-      await attachSource(db, sourceCopy);
-      const shared = await sharedHistory(db);
-      if (shared.conversations.length > 0 || shared.paths.length > 0) {
-        return refuse(MERGE_PROMPTS.shared(shared.conversations.length, shared.paths.length));
+      if (!checkedEarly) {
+        await attachSource(db, sourceCopy);
+        const shared = await sharedHistory(db);
+        await detachSource(db);
+        if (shared.conversations.length > 0 || shared.paths.length > 0) {
+          return refuse(MERGE_PROMPTS.shared(shared.conversations.length, shared.paths.length));
+        }
       }
-      await detachSource(db);
-      const backup = await backupStore(db, path.join(o.dataDir, BACKUPS_DIR), await getSchemaVersion(db));
       locked = await acquireLock(db, holder);
       if (!locked) return refuse(MERGE_PROMPTS.locked);
+      // A server that started after the first check would now be blocked from
+      // consolidating by the lease, but would still write lines: refuse.
+      if (await o.isListening(o.dataDir)) return refuse(MERGE_PROMPTS.listening(o.dataDir));
+      const backup = await backupStore(db, path.join(o.dataDir, BACKUPS_DIR), await getSchemaVersion(db));
       await attachSource(db, sourceCopy);
       const summary = await mergeStore(db, {
         sourcePath: o.from,
@@ -320,6 +381,7 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
         line(io.out, JSON.stringify({ dry_run: false, summary, backup }, null, 2));
       } else {
         line(io.out, MERGE_PROMPTS.doneHead(o.from, o.dataDir));
+        if (nothingAdded(summary)) line(io.out, MERGE_PROMPTS.nothingNew(o.from));
         for (const l of formatMergeSummary(summary, { backup })) line(io.out, l);
         listPairs(io, summary);
         if (summary.lines.unextracted > 0) line(io.out, MERGE_PROMPTS.next(summary.lines.unextracted, o.dataDir));
@@ -333,6 +395,15 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+function nothingAdded(s: MergeSummary): boolean {
+  return (
+    s.facts.added + s.facts.absorbed + s.facts.advanced + s.lines.added + s.consolidations + s.spendRows +
+      s.candidates + s.checks + s.relations + s.entities.created + s.stale.superseded + s.stale.flagged +
+      s.embeddings.copied ===
+    0
+  );
 }
 
 function listPairs(io: MergeIo, s: MergeSummary): void {

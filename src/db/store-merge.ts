@@ -21,7 +21,7 @@ import type { Db, SqlParam } from "./connection.js";
 import { foldEntityToken } from "./entities.js";
 import { normaliseForDedup } from "../intelligence/heuristic.js";
 import { projectRelation } from "../sources/resolve.js";
-import { sessionFactIdOf, recomputeConfidence, recomputeDeniedRepeats } from "../intelligence/credence.js";
+import { deniedWordings, sessionFactIdOf, recomputeConfidence } from "../intelligence/credence.js";
 import { refreshLock } from "./consolidation-lock.js";
 
 /** How long one write chunk may run before the merge commits and yields. */
@@ -61,7 +61,7 @@ export interface StalePair {
 export interface MergeSummary {
   facts: { added: number; present: number; advanced: number; conflicts: number; absorbed: number };
   stale: { superseded: number; flagged: number; listed: StalePair[]; fromAbsorption: number };
-  entities: { matched: number; created: number; respelled: number };
+  entities: { matched: number; created: number; respelled: number; conflicts: number };
   domains: { mapped: Array<{ from: string; to: string }> };
   lines: { added: number; present: number; unextracted: number };
   consolidations: number;
@@ -150,11 +150,12 @@ export async function detachSource(db: Db): Promise<void> {
 /** Conversations both stores hold lines for, where the target has lines the source lacks. */
 export async function sharedHistory(
   db: Db,
+  target = "main",
 ): Promise<{ conversations: string[]; paths: string[] }> {
   const conv = (await db
     .prepare(
       `SELECT DISTINCT ${convIdSql("t")} AS id
-         FROM main.session_events t
+         FROM ${target}.session_events t
         WHERE ${convKindSql("t")} <> 'unkeyed'
           AND ${convIdSql("t")} IN (SELECT ${convIdSql("s")} FROM ${SRC}.session_events s
                                      WHERE ${convKindSql("s")} <> 'unkeyed')
@@ -165,7 +166,7 @@ export async function sharedHistory(
   const paths = (await db
     .prepare(
       `SELECT t.path AS path
-         FROM main.source_watermarks t
+         FROM ${target}.source_watermarks t
          JOIN ${SRC}.source_watermarks s ON lower(s.path) = lower(t.path)
         WHERE s.byte_offset <> t.byte_offset OR s.fingerprint <> t.fingerprint
         ORDER BY t.path`,
@@ -249,7 +250,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
   const summary: MergeSummary = {
     facts: { added: 0, present: 0, advanced: 0, conflicts: 0, absorbed: 0 },
     stale: { superseded: 0, flagged: 0, listed: [], fromAbsorption: 0 },
-    entities: { matched: 0, created: 0, respelled: 0 },
+    entities: { matched: 0, created: 0, respelled: 0, conflicts: 0 },
     domains: { mapped: [] },
     lines: { added: 0, present: 0, unextracted: 0 },
     consolidations: 0,
@@ -321,10 +322,10 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
     .all()) as Array<{ id: string; canonical_name: string; type: string; is_self: number }>;
   const byExact = new Map<string, string>();
   const byFold = new Map<string, string>();
-  const tgtIds = new Set<string>();
+  const tgtIds = new Map<string, string>();
   let tgtSelf: string | null = null;
   const indexEntity = (e: { id: string; canonical_name: string; type: string }) => {
-    tgtIds.add(e.id);
+    tgtIds.set(e.id, `${e.canonical_name}\u0000${e.type}`);
     const exact = `${e.canonical_name}\u0000${e.type}`;
     if (!byExact.has(exact)) byExact.set(exact, e.id);
     const fold = `${foldEntityToken(e.canonical_name)}\u0000${foldEntityToken(e.type)}`;
@@ -341,9 +342,15 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
     )
     .all()) as Array<Row & { id: string; canonical_name: string; type: string; is_self: number }>;
   await inChunks(srcEntities, async (e) => {
-    if (tgtIds.has(e.id)) {
-      entityMap.set(e.id, e.id);
-      return;
+    const sameId = tgtIds.get(e.id);
+    if (sameId !== undefined) {
+      if (sameId === `${e.canonical_name}\u0000${e.type}`) {
+        entityMap.set(e.id, e.id);
+        return;
+      }
+      // Same id, a different entity: never merge them by id. Match by name below,
+      // or leave its links out.
+      summary.entities.conflicts++;
     }
     if (e.is_self && tgtSelf) {
       entityMap.set(e.id, tgtSelf);
@@ -363,6 +370,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
       summary.entities.respelled++;
       return;
     }
+    if (sameId !== undefined) return;
     const isSelf = e.is_self && !tgtSelf ? 1 : 0;
     await db
       .prepare(
@@ -456,9 +464,6 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
     .all()) as Array<{ kind: string; conversation_id: string; last_event_sequence: number }>) {
     srcThrough.set(`${w.kind}\u0000${w.conversation_id}`, w.last_event_sequence);
   }
-  let nextSeq =
-    (((await db.prepare(`SELECT MAX(sequence) AS m FROM main.session_events`).get()) as { m: number | null }).m ??
-      0) + 1;
   const insertLine = db.prepare(
     `INSERT INTO main.session_events
        (id, mcp_session_id, client_session_id, sequence, event_type, role, content_type,
@@ -489,6 +494,10 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
       await db.transaction(async () => {
         const started = Date.now();
         const touched = new Set<string>();
+        // Read inside the transaction: a hook may have added a line between chunks.
+        let nextSeq =
+          (((await db.prepare(`SELECT MAX(sequence) AS m FROM main.session_events`).get()) as { m: number | null })
+            .m ?? 0) + 1;
         do {
           const l = missingLines[i]!;
           const seq = nextSeq++;
@@ -606,9 +615,15 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
 
   // ---- Copy state ----------------------------------------------------------
   await db.transaction(async () => {
-    await db.exec(`INSERT OR IGNORE INTO main.source_watermarks SELECT * FROM ${SRC}.source_watermarks`);
-    await db.exec(`INSERT OR IGNORE INTO main.source_line_ids SELECT * FROM ${SRC}.source_line_ids`);
-    await db.exec(`INSERT OR IGNORE INTO main.copy_skips SELECT * FROM ${SRC}.copy_skips`);
+    await db.exec(
+      `INSERT OR IGNORE INTO main.source_watermarks (path, byte_offset, line_number, fingerprint, updated_at, source_kind, conversation_key)
+       SELECT path, byte_offset, line_number, fingerprint, updated_at, source_kind, conversation_key FROM ${SRC}.source_watermarks`,
+    );
+    await db.exec(`INSERT OR IGNORE INTO main.source_line_ids (id) SELECT id FROM ${SRC}.source_line_ids`);
+    await db.exec(
+      `INSERT OR IGNORE INTO main.copy_skips (source_kind, conversation_key, path, reason, marker, checked_at)
+       SELECT source_kind, conversation_key, path, reason, marker, checked_at FROM ${SRC}.copy_skips`,
+    );
   });
   await betweenChunks();
 
@@ -633,7 +648,10 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
     summary.candidates += res.changes;
   });
   await db.transaction(async () => {
-    await db.exec(`INSERT OR IGNORE INTO main.session_fact_sources SELECT * FROM ${SRC}.session_fact_sources`);
+    await db.exec(
+      `INSERT OR IGNORE INTO main.session_fact_sources (session_fact_id, event_id, relevance, extraction_type)
+       SELECT session_fact_id, event_id, relevance, extraction_type FROM ${SRC}.session_fact_sources`,
+    );
   });
   await betweenChunks();
 
@@ -693,8 +711,8 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
     return id;
   };
 
-  const insertSourceRow = async (src: Row, metadata: Row) => {
-    await db
+  const insertSourceRow = async (src: Row, metadata: Row): Promise<number> => {
+    const res = await db
       .prepare(
         `INSERT INTO main.sources (id, type, tool_id, timestamp, raw_content, metadata)
          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
@@ -707,6 +725,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
         (src.raw_content as string | null) ?? null,
         JSON.stringify(metadata),
       );
+    return res.changes;
   };
   const metadataOf = (src: Row | undefined): Row => {
     if (!src?.metadata) return {};
@@ -765,7 +784,17 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
             timestamp: f.created_at,
             raw_content: null,
           };
-          await insertSourceRow(sourceRow, { ...metadataOf(src), imported_from: marker });
+          const added = await insertSourceRow(sourceRow, { ...metadataOf(src), imported_from: marker });
+          if (added === 0) {
+            // The row is here already (another fact cites it): add the marker to it.
+            const res = await db
+              .prepare(
+                `UPDATE main.sources SET metadata = json_set(COALESCE(metadata, '{}'), '$.imported_from', json(?))
+                  WHERE id = ?`,
+              )
+              .run(JSON.stringify(marker), sourceRow.id as string);
+            if (res.changes === 0) throw new Error(`could not record the fold of ${id}`);
+          }
           absorbed.set(id, incumbent);
           summary.facts.absorbed++;
           const sfId = sessionFactIdOf((src?.metadata as string | null) ?? null);
@@ -983,8 +1012,20 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
   await inChunks(slices, async (slice) => {
     await recomputeConfidence(db, slice);
   });
-  await db.transaction(() => recomputeDeniedRepeats(db));
-  await betweenChunks();
+  const denied = await deniedWordings(db);
+  if (denied.size > 0) {
+    const repeats = ((await db.prepare(`SELECT id, content FROM main.facts WHERE status = 'active'`).all()) as Array<{
+      id: string;
+      content: string;
+    }>)
+      .filter((r) => denied.has(normaliseForDedup(r.content)))
+      .map((r) => r.id);
+    const repeatSlices: string[][] = [];
+    for (let i = 0; i < repeats.length; i += 200) repeatSlices.push(repeats.slice(i, i + 200));
+    await inChunks(repeatSlices, async (slice) => {
+      await recomputeConfidence(db, slice);
+    });
+  }
 
   summary.lines.unextracted = (
     (await db
@@ -1126,6 +1167,12 @@ async function settleStalePairs(
     groups.set(k, g);
   }
   const when = (f: FactLite) => Date.parse(f.said_at ?? f.created_at);
+  // Latest confirmation per fact: the owner's word outranks a date.
+  const confirmedAt = new Map<string, number>();
+  for (const r of (await db
+    .prepare(`SELECT fact_id, MAX(created_at) AS t FROM main.fact_checks WHERE answer = 'confirmed' GROUP BY fact_id`)
+    .all()) as Array<{ fact_id: string; t: string }>)
+    confirmedAt.set(r.fact_id, Date.parse(r.t));
   const headOf = (f: FactLite): FactLite | null => {
     let cur: FactLite | undefined = f;
     for (let i = 0; i < 64 && cur; i++) {
@@ -1153,27 +1200,32 @@ async function settleStalePairs(
         const key = `${c.id}|${head.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const replacement = r.superseded_by ? byId.get(r.superseded_by) : undefined;
-        if (replacement && when(c) < when(replacement)) decided.push({ current: c, head });
+        // Time decides only when the current side was said before the head
+        // that replaced its twin, and the owner has not confirmed it since.
+        const confirmedAfter = (confirmedAt.get(c.id) ?? -Infinity) > when(head);
+        if (when(c) < when(head) && !confirmedAfter) decided.push({ current: c, head });
         else ambiguous.push({ current: c, head, viaAbsorption });
       }
     }
   }
 
   await ctx.inChunks(decided, async ({ current, head }) => {
+    // Only onto a head that is still current: an earlier decision in this pass
+    // may have retired it, and superseding onto it would close a cycle.
+    const headCurrent = `EXISTS (SELECT 1 FROM main.facts h WHERE h.id = ? AND h.status = 'active' AND h.is_latest = 1)`;
     const res = ctx.bitemporal
       ? await db
           .prepare(
             `UPDATE main.facts SET status = 'superseded', superseded_by = ?, is_latest = 0, valid_until = ?,
-                    system_retired_at = ? WHERE id = ? AND status = 'active'`,
+                    system_retired_at = ? WHERE id = ? AND status = 'active' AND ${headCurrent}`,
           )
-          .run(head.id, ctx.now, ctx.now, current.id)
+          .run(head.id, ctx.now, ctx.now, current.id, head.id)
       : await db
           .prepare(
             `UPDATE main.facts SET status = 'superseded', superseded_by = ?, is_latest = 0, valid_until = ?
-              WHERE id = ? AND status = 'active'`,
+              WHERE id = ? AND status = 'active' AND ${headCurrent}`,
           )
-          .run(head.id, ctx.now, current.id);
+          .run(head.id, ctx.now, current.id, head.id);
     if (res.changes === 0) return;
     await insertRelation(db, {
       consolidationId: await ctx.ensureMergeRow(),

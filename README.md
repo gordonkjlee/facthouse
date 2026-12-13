@@ -441,6 +441,8 @@ facthouse import --from ~/old-store --data ~/.facthouse --domain-map facthouse-d
 - **Run `--dry-run` first.** It works on a copy of this store, changes nothing, prints what the merge would do, and writes a suggested domain map (`facthouse-domain-map.txt` in the current folder) that folds domain names differing only in punctuation, such as garden-plans and garden_plans. Edit it and pass it with `--domain-map`.
 - **It refuses rather than guesses:** while an app is using this store (close it first), when both stores hold different lines of the same conversation, when there is not enough disk space or the result would pass `retention.disk_budget`, and for Postgres stores.
 - **It takes a backup first** (in this store's `backups` folder). A merge stopped part-way is finished by running the same command again.
+- **Close the apps that use either store first.** The other store is read through a copy made in your temporary folder (which needs room for it); a merge killed part-way can leave that copy behind (a `facthouse-merge-…` folder there), and it holds everything the other store knew, so delete it.
+- With `temporal.mode` set to `bitemporal`, a merged-in fact counts as believed from when the other store learnt it, so as-of answers for moments before the merge change.
 
 Afterwards, point the tools that used the other store at this one, add the other store's client directory as a copy source (`facthouse settings`), and keep the old store folder until you are sure nothing is missing.
 
