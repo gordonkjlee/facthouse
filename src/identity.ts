@@ -12,6 +12,12 @@ export const PRODUCT_NAME = "Facthouse";
 export const PRODUCT_SLUG = "facthouse";
 export const CLI_NAME = "facthouse";
 export const NPM_PACKAGE = "@facthouse/mcp";
+/**
+ * The server command `npm install -g` puts on PATH (`package.json` `bin`). A
+ * client config that runs it with no version follows the installed package:
+ * one `npm install -g` updates every tool.
+ */
+export const SERVER_BIN = "mcp-server-facthouse";
 export const DEFAULT_MCP_SERVER_NAME = "facthouse";
 export const GITHUB_REPO = "gordonkjlee/facthouse";
 export const HOMEPAGE = "https://facthouse.dev";

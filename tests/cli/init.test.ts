@@ -691,3 +691,54 @@ describe("embeddingStatusLines", () => {
     expect(lines.join("\n")).toContain(configPath);
   });
 });
+
+describe("installed launch (follows the global install)", () => {
+  const spec = "@facthouse/mcp@1.2.3";
+
+  it("snippet runs the installed server with no version", () => {
+    const json = JSON.parse(mcpConfigSnippet(spec, "C:\\Users\\alex\\work", 0, "facthouse-work", "installed"));
+    expect(json.mcpServers["facthouse-work"]).toEqual({
+      command: "mcp-server-facthouse",
+      args: [],
+      env: { FACTHOUSE_DATA: "C:/Users/alex/work" },
+    });
+    const home = JSON.parse(mcpConfigSnippet(spec, undefined, 0, "facthouse", "installed"));
+    expect(home.mcpServers.facthouse).toEqual({ command: "mcp-server-facthouse", args: [] });
+    expect(mcpConfigSnippet(spec, undefined, 0, "facthouse", "installed")).not.toContain("1.2.3");
+  });
+
+  it("claude mcp add runs the installed server, the same line on every shell", () => {
+    for (const shell of ["posix", "gitbash", "powershell"] as const) {
+      expect(claudeMcpAddCommand(spec, undefined, "facthouse", shell, undefined, "installed")).toBe(
+        "claude mcp add --scope user facthouse -- mcp-server-facthouse",
+      );
+    }
+    expect(claudeMcpAddLines(spec, undefined, "facthouse", "win32", undefined, "installed")).toEqual([
+      "claude mcp add --scope user facthouse -- mcp-server-facthouse",
+    ]);
+  });
+
+  it("keeps the store, quoting and profile rules", () => {
+    expect(
+      claudeMcpAddCommand(spec, "C:/Users/alex/my store", "facthouse-my-store", "powershell", "default", "installed"),
+    ).toBe(
+      "$facthouseCfg=$env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR=$null; claude mcp add --scope user facthouse-my-store --env 'FACTHOUSE_DATA=C:/Users/alex/my store' -- mcp-server-facthouse; $env:CLAUDE_CONFIG_DIR=$facthouseCfg",
+    );
+    expect(
+      claudeMcpAddCommand(spec, undefined, "facthouse", "gitbash", { dir: "C:/Users/alex/.claude-work" }, "installed"),
+    ).toBe(
+      "CLAUDE_CONFIG_DIR='C:/Users/alex/.claude-work' claude mcp add --scope user facthouse -- mcp-server-facthouse",
+    );
+  });
+
+  it("the PreCompact hook runs the installed facthouse with --data", () => {
+    const hook = JSON.parse(precompactHookJson(spec, "C:\\Users\\alex\\.facthouse", 0, "installed"));
+    expect(hook.hooks.PreCompact[0].hooks[0].command).toBe(
+      "facthouse notify compaction --data C:/Users/alex/.facthouse",
+    );
+    const pinned = JSON.parse(precompactHookJson(spec, "C:\\Users\\alex\\.facthouse", 0));
+    expect(pinned.hooks.PreCompact[0].hooks[0].command).toBe(
+      'npx -y -p "@facthouse/mcp@1.2.3" -- facthouse notify compaction --data C:/Users/alex/.facthouse',
+    );
+  });
+});

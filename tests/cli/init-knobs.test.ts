@@ -191,6 +191,23 @@ describe("init knobs — one definition", () => {
     expect(two).toContain("\n  Already added (for example after an update)? Run this first:\n    claude mcp remove");
   });
 
+  it("done card for the installed server says one install updates every tool", () => {
+    const add = ["claude mcp add --scope user facthouse -- mcp-server-facthouse"];
+    const remove = ["claude mcp remove --scope user facthouse"];
+    const card = INIT_PROMPTS.mcpUserScope([{ add, remove }], undefined, true);
+    expect(card.split("\n")[0]).toBe(
+      "Add this server now, once for all your projects. It runs the Facthouse you installed, so npm install -g @facthouse/mcp@<version> and a restart update every tool. Copy and extract may still run.",
+    );
+    expect(card).toContain("Already added (an older entry that pins a version, say)? Run this first:");
+    expect(card).not.toMatch(/for example after an update/);
+    // Same number of lines as the pinned card: replaced, not added.
+    expect(card.split("\n").length).toBe(INIT_PROMPTS.mcpUserScope([{ add, remove }]).split("\n").length);
+    const fallback = INIT_PROMPTS.mcpPasteInstalledFallback("@facthouse/mcp@1.2.3");
+    expect(fallback).toBe(
+      'If a desktop app cannot find mcp-server-facthouse, use "command": "npx", "args": ["-y", "@facthouse/mcp@1.2.3"] instead (that pins a version).',
+    );
+  });
+
   it("kind prompt names every shipped kind and no later adapter", () => {
     for (const kind of CAPTURE_SOURCE_KINDS) {
       expect(INIT_PROMPTS.kind).toContain(kind);
@@ -258,6 +275,7 @@ describe("init knobs — one definition", () => {
         "mcpEnvNotCli",
         "mcpInstallClash",
         "mcpPaste",
+        "mcpPasteInstalledFallback",
         "mcpPasteNoCli",
         "mcpRestart",
         "mcpUserScope",

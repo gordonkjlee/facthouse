@@ -13,14 +13,19 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
-import { claudeMcpAddLines, claudeMcpRemoveLines, mcpServerName } from "../../src/cli/init.js";
+import {
+  claudeMcpAddLines,
+  claudeMcpRemoveLines,
+  mcpConfigSnippet,
+  mcpServerName,
+} from "../../src/cli/init.js";
 import { packageVersion } from "../../src/package-version.js";
-import { npmPackageSpec } from "../../src/identity.js";
+import { CLI_NAME, SERVER_BIN, npmPackageSpec } from "../../src/identity.js";
 import { PRODUCT_NAME } from "../../src/identity.js";
 import { CLI_STORE_DEFAULT_HELP } from "../../src/paths.js";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
@@ -407,6 +412,37 @@ describe.skipIf(!runnable)("cli entry — init output", () => {
     expect(r.stdout).toContain(
       `Claude Code profile at ${profile} (CLAUDE_CONFIG_DIR); register each profile separately.`,
     );
+  });
+
+  it("prints the installed form when the server command first on PATH is this package", () => {
+    // A global prefix whose server command resolves into this checkout, the
+    // way npm lays it out on this platform.
+    const prefix = path.join(root, "global prefix");
+    const pkgRoot = path.resolve(path.dirname(CLI), "..", "..");
+    mkdirSync(prefix, { recursive: true });
+    if (process.platform === "win32") {
+      mkdirSync(path.join(prefix, "node_modules", "@facthouse"), { recursive: true });
+      symlinkSync(pkgRoot, path.join(prefix, "node_modules", "@facthouse", "mcp"), "junction");
+      writeFileSync(path.join(prefix, `${SERVER_BIN}.cmd`), "@echo off\r\n");
+    } else {
+      symlinkSync(path.join(pkgRoot, "dist", "index.js"), path.join(prefix, SERVER_BIN));
+    }
+    const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+    const dir = path.join(root, "installed store");
+    const r = run(["init", dir, "--yes"], {
+      CLAUDE_CONFIG_DIR: "",
+      [pathKey]: `${prefix}${path.delimiter}${process.env[pathKey] ?? ""}`,
+    });
+    expect(r.status).toBe(0);
+    const spec = npmPackageSpec(packageVersion());
+    const name = mcpServerName(path.resolve(dir));
+    for (const line of claudeMcpAddLines(spec, path.resolve(dir), name, process.platform, undefined, "installed")) {
+      expect(r.stdout).toContain(`  ${line}`);
+    }
+    expect(r.stdout).toContain(mcpConfigSnippet(spec, path.resolve(dir), 2, name, "installed"));
+    expect(r.stdout).toContain(INIT_PROMPTS.mcpPasteInstalledFallback(spec));
+    expect(r.stdout).toContain(`"command": "${CLI_NAME} notify compaction --data `);
+    expect(r.stdout).not.toMatch(/cmd \/c npx|cmd \/\/c npx|npx -y -p/);
   });
 
   it("prefixes the command with the profile the store copies when the shell names another", () => {

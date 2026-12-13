@@ -4,6 +4,12 @@
  * `--version` and doctor all read it here.
  */
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+/** The installed package folder (the one holding package.json). */
+export function packageRoot(): string {
+  return fileURLToPath(new URL("..", import.meta.url));
+}
 
 export function packageVersion(): string | null {
   try {
