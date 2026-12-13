@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.53.0](https://github.com/gordonkjlee/facthouse/compare/v0.52.1...v0.53.0) (2026-12-13)
+
+
+### Features
+
+* **cli:** doctor reads the profiles a store copies, hooks, and the installed Facthouse ([#408](https://github.com/gordonkjlee/facthouse/issues/408)) ([f5d6378](https://github.com/gordonkjlee/facthouse/commit/f5d6378c0b2661166c9eb2e9678eccafb35b560f))
+* **init:** offer configs that follow the installed Facthouse ([#409](https://github.com/gordonkjlee/facthouse/issues/409)) ([509558e](https://github.com/gordonkjlee/facthouse/commit/509558ec4b9c26226b6fbeb4c36f2b937d08f875))
+
 ## [0.52.1](https://github.com/gordonkjlee/facthouse/compare/v0.52.0...v0.52.1) (2026-12-13)
 
 
