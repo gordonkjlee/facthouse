@@ -241,7 +241,7 @@ export function formatConsolidate(
   if (r.extractFit) {
     lines.push(
       `  Fitted             ${r.extractFit.splits} chunk(s) split to fit the model's window` +
-        (r.extractFit.cuts > 0 ? `; ${r.extractFit.cuts} cut prompt(s) discarded` : ""),
+        (r.extractFit.cuts > 0 ? `; ${r.extractFit.cuts} cut prompt(s) read again in smaller parts` : ""),
     );
   }
   if (r.quarantine) {

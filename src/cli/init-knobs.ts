@@ -36,6 +36,7 @@ import {
   storeCommand,
 } from "../identity.js";
 import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
+import { QUARANTINE_AFTER_RUNS } from "../db/extract-quarantine.js";
 import { formatDiskBudget } from "../db/disk-budget.js";
 import { formatEta } from "./eta.js";
 import { formatDuration } from "./progress-screen.js";
@@ -732,8 +733,35 @@ export const INIT_PROMPTS = {
     `No output from the model for ${idleSeconds}s. That chunk was not examined and stays eligible.`,
   extractSkippedHeuristic:
     "Skipped extract — the heuristic does not read transcripts.",
-  extractDegradedKept: (through: number, dataDir: string) =>
-    `Extraction stopped after a failed call. Facts from earlier examined lines were kept and the watermark advanced to ${through}. Remaining lines are still eligible. Re-run ${storeCommand("consolidate", dataDir)} to continue.`,
+  /**
+   * After a run that held conversations at a failed chunk. Generated from
+   * what was held: one conversation stopping is not the run stopping.
+   * `stopped`: the provider stopped, so no more conversations were read.
+   * `counting`: held failures that count toward quarantine (only those).
+   */
+  extractHeld: (
+    held: { conversations: number; counting: number },
+    kept: boolean,
+    stopped: boolean,
+    dataDir: string,
+  ) => {
+    const n = held.conversations;
+    const which = n === 1 ? "1 conversation was" : `${n} conversations were`;
+    const after = stopped
+      ? "the model then stopped, so no more conversations were read this run"
+      : "the other conversations were read as usual";
+    const keptSentence = kept ? " Facts from the lines before each failed chunk were kept." : "";
+    const parked =
+      held.counting > 0
+        ? ` A chunk that fails in ${QUARANTINE_AFTER_RUNS} runs in a row is set aside (quarantined); ${
+            held.counting === 1 ? "1 of these counts" : `${held.counting} of these count`
+          }.`
+        : "";
+    return (
+      `${which} held at a chunk that failed; ${after}.${keptSentence}` +
+      ` The held lines are read again next run.${parked} Continue: ${storeCommand("consolidate", dataDir)}`
+    );
+  },
   extractDegradedHeld: (dataDir: string) =>
     `Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${storeCommand("consolidate", dataDir)} once the cause above is fixed.`,
   /** After the init offer ran extract + integrate. Same channel as the prompts. */

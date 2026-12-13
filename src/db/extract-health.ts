@@ -155,3 +155,73 @@ export function extractFailingBriefingLine(h: ExtractHealth): string {
     `${after} Tell the user, so they can fix it.`
   );
 }
+
+/** The `store_meta` key for the last extract run's facts. */
+export const META_EXTRACT_LAST_RUN = "extract_last_run";
+
+/**
+ * What the last run that made extract calls did, as facts: for display,
+ * estimates and doctor only. Never an input to the fit: the window is the
+ * host's own report or learnt from a failure in the run itself (a stored
+ * window would be a default, and the host's setting may have changed since).
+ */
+export interface ExtractLastRun {
+  /** `provider/model`, as stats prints it (`http/qwen2.5:7b`). */
+  model: string;
+  /** Tokens the host served; null when the host did not say. */
+  window: number | null;
+  /** Where `window` came from; null when unknown. */
+  window_source: string | null;
+  /** Lines the run examined. */
+  lines: number;
+  /** Wall time the extract step took. */
+  ms: number;
+  calls: number;
+  clean: number;
+  cuts_by_rule: { prompt: number; answer: number; shift: number; half: number };
+  /** Lines read again after their answer looped. */
+  loops: number;
+  /** When the run ended (ISO). */
+  at: string;
+}
+
+/** Record the last extract run. Call inside the consolidation lease. */
+export async function writeExtractLastRun(db: Db, run: ExtractLastRun): Promise<void> {
+  await db
+    .prepare(`INSERT OR IGNORE INTO store_meta (key, value) VALUES (?, '')`)
+    .run(META_EXTRACT_LAST_RUN);
+  await db
+    .prepare(`UPDATE store_meta SET value = ? WHERE key = ?`)
+    .run(JSON.stringify(run), META_EXTRACT_LAST_RUN);
+}
+
+/** Read the last extract run. Missing or unreadable: null. Display only. */
+export async function readExtractLastRun(db: Db): Promise<ExtractLastRun | null> {
+  try {
+    const row = (await db
+      .prepare(`SELECT value FROM store_meta WHERE key = ?`)
+      .get(META_EXTRACT_LAST_RUN)) as { value?: string } | undefined;
+    if (!row?.value) return null;
+    const r = JSON.parse(row.value) as Partial<ExtractLastRun>;
+    if (typeof r.model !== "string" || typeof r.lines !== "number" || typeof r.ms !== "number") return null;
+    return {
+      model: r.model,
+      window: typeof r.window === "number" ? r.window : null,
+      window_source: typeof r.window_source === "string" ? r.window_source : null,
+      lines: r.lines,
+      ms: r.ms,
+      calls: typeof r.calls === "number" ? r.calls : 0,
+      clean: typeof r.clean === "number" ? r.clean : 0,
+      cuts_by_rule: {
+        prompt: r.cuts_by_rule?.prompt ?? 0,
+        answer: r.cuts_by_rule?.answer ?? 0,
+        shift: r.cuts_by_rule?.shift ?? 0,
+        half: r.cuts_by_rule?.half ?? 0,
+      },
+      loops: typeof r.loops === "number" ? r.loops : 0,
+      at: typeof r.at === "string" ? r.at : "",
+    };
+  } catch {
+    return null;
+  }
+}

@@ -17,10 +17,14 @@ import {
   type HttpProviderConfig,
 } from "../types/config.js";
 import {
+  newExtractEventCounts,
   newExtractSession,
+  type ExtractCutCounts,
   type ExtractDegradedKind,
+  type ExtractEventCounts,
   type ExtractExtras,
   type ExtractSession,
+  type ExtractWindowSource,
   type ExtractedEntity,
   type ExtractedFact,
   type ExtractionOutcome,
@@ -603,14 +607,95 @@ export async function probeOllamaWindow(
   }
 }
 
-/** Once per run: prompts that did not fit the HTTP host's window. */
-export function extractFittedLine(splits: number, cuts: number): string {
-  return (
-    `Some prompts did not fit the model's context window: ${splits} chunk(s) were read in smaller parts` +
-    (cuts > 0
-      ? `, and ${cuts} answer(s) were discarded because the host cut the prompt instead of refusing it.`
-      : ".")
+/** Per-event extract lines on stderr (otherwise one summary per run). */
+export function extractDebugEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = (env.FACTHOUSE_DEBUG ?? "").trim().toLowerCase();
+  return v !== "" && v !== "0" && v !== "false" && v !== "no";
+}
+
+/** How a cut prompt was detected (see `checkPromptWhole`). */
+export function cutRule(chars: number, promptTokens: number | undefined): "prompt" | "answer" {
+  // R1: far fewer tokens read than the prompt holds. Otherwise prompt plus
+  // answer reached the window: the answer ran into it.
+  return promptTokens != null && promptTokens > 0 && promptTokens < chars / 6 ? "prompt" : "answer";
+}
+
+export function countCut(cuts: ExtractCutCounts, rule: keyof ExtractCutCounts): void {
+  cuts[rule] += 1;
+}
+
+export function totalCuts(cuts: ExtractCutCounts): number {
+  return cuts.prompt + cuts.answer + cuts.shift + cuts.half;
+}
+
+const WINDOW_SOURCE_WORDS: Record<ExtractWindowSource, string> = {
+  "host-provisional": "listed by the host before Facthouse's first call",
+  "host-confirmed": "reported by the host after a call",
+  refusal: "named by the host when it refused a long prompt",
+};
+
+const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * Once per HTTP run: what the model's window was and where that came from,
+ * what had to be fitted to it, and every provider event, counted. Null when
+ * the run made no HTTP extract call.
+ */
+export function extractRunLine(r: {
+  model: string;
+  calls: number;
+  window: number | null;
+  windowSource?: ExtractWindowSource;
+  probes: number;
+  splits: number;
+  events: ExtractEventCounts;
+}): string | null {
+  if (r.calls === 0) return null;
+  const parts: string[] = [];
+  const probed = r.probes > 1 ? `, checked ${r.probes} times` : "";
+  parts.push(
+    r.window != null && r.windowSource
+      ? `${r.model}: window ${formatTokens(r.window)} tokens (${WINDOW_SOURCE_WORDS[r.windowSource]}${probed}).`
+      : `${r.model}: window unknown (the host did not say${probed}).`,
   );
+  const e = r.events;
+  const cuts = totalCuts(e.cuts);
+  if (r.splits > 0) {
+    parts.push(`${plural(r.splits, "chunk was", "chunks were")} read in smaller parts because the prompt was too long.`);
+  }
+  if (cuts > 0) {
+    const why = [
+      e.cuts.answer > 0 ? `${e.cuts.answer} the answer ran into the window` : "",
+      e.cuts.prompt > 0 ? `${e.cuts.prompt} the host cut the prompt` : "",
+      e.cuts.half > 0 ? `${e.cuts.half} the host read only half the window` : "",
+      e.cuts.shift > 0 ? `${e.cuts.shift} the host stopped the answer early` : "",
+    ].filter(Boolean);
+    parts.push(
+      `${plural(cuts, "answer was", "answers were")} not used because the host did not read the whole prompt, ` +
+        `and that chunk was read again in smaller parts (${why.join("; ")}).`,
+    );
+  }
+  const reread = [
+    e.penaltyRereads > 0
+      ? `${plural(e.penaltyRereads, "line", "lines")} with a repetition penalty after the answer looped`
+      : "",
+    e.contextFreeRereads > 0
+      ? `${plural(e.contextFreeRereads, "line", "lines")} without the surrounding conversation`
+      : "",
+  ].filter(Boolean);
+  if (reread.length > 0) parts.push(`Read again: ${reread.join("; ")}.`);
+  const problems = [
+    e.malformedDropped > 0 ? `${plural(e.malformedDropped, "malformed item", "malformed items")} dropped` : "",
+    e.notJson > 0 ? `${plural(e.notJson, "answer", "answers")} not JSON` : "",
+    e.wrongFormat > 0 ? `${plural(e.wrongFormat, "answer", "answers")} not in the extract format` : "",
+    e.timeouts > 0 ? `${plural(e.timeouts, "call", "calls")} with no answer in time` : "",
+    e.hostErrors > 0 ? `${plural(e.hostErrors, "host error", "host errors")}` : "",
+  ].filter(Boolean);
+  if (problems.length > 0) parts.push(`Also: ${problems.join("; ")}.`);
+  if (extractDebugEnabled() === false && (cuts > 0 || reread.length > 0 || problems.length > 0)) {
+    parts.push("FACTHOUSE_DEBUG=1 prints each one as it happens.");
+  }
+  return parts.join(" ");
 }
 
 const formatTokens = (n: number): string => n.toLocaleString("en-GB");
@@ -834,21 +919,29 @@ export function createHttpProvider(
     if (session.windowProbe) return session.windowProbe;
     if ((session.windowProbes ?? 0) >= WINDOW_PROBE_TRIES) {
       // Out of probes: a provisional window is never trusted as confirmed.
-      if (when === "after" && !session.windowConfirmed) session.window = null;
+      if (when === "after" && !session.windowConfirmed) {
+        session.window = null;
+        delete session.windowSource;
+      }
       return Promise.resolve();
     }
     session.windowProbes = (session.windowProbes ?? 0) + 1;
     const probe = (async () => {
       const w = await probeOllamaWindow(baseUrl, model, fetchImpl);
       if (when === "before") {
-        if (w != null && session.window == null && !session.windowConfirmed) session.window = w;
+        if (w != null && session.window == null && !session.windowConfirmed) {
+          session.window = w;
+          session.windowSource = "host-provisional";
+        }
         return;
       }
       if (w != null) {
         session.window = w;
         session.windowConfirmed = true;
+        session.windowSource = "host-confirmed";
       } else if (!session.windowConfirmed) {
         session.window = null;
+        delete session.windowSource;
       }
     })();
     session.windowProbe = probe.finally(() => {
@@ -894,8 +987,15 @@ export function createHttpProvider(
     // A chunk failure for an answer that ran to its cap (see the 200 branch).
     const answerLimit = (detail: string): ExtractionOutcome =>
       fail("answer-limit", { degradedDetail: detail });
+    const counts = (session.events ??= newExtractEventCounts());
+    // A provider stop: rare, ends HTTP for the run, always said.
     const log = (what: string): void => {
       console.error(`${LOG_PREFIX} http stage-1-extract: ${what}`);
+    };
+    // Per-event detail: counted on the session and summarised once per run
+    // (extractRunLine); one line each only with FACTHOUSE_DEBUG set.
+    const debugLog = (what: string): void => {
+      if (extractDebugEnabled()) log(what);
     };
 
     // Everything this call would send, as given by consolidate.
@@ -1042,7 +1142,8 @@ export function createHttpProvider(
       }
       if (out.kind === "timeout") {
         if (afterAnswerLimit) {
-          log("the retry of an answer that ran to its cap did not finish in time");
+          counts.timeouts += 1;
+          debugLog("the retry of an answer that ran to its cap did not finish in time");
           return answerLimit(`${model} did not finish its answer for this chunk.`);
         }
         if (!retriedTransient) {
@@ -1050,6 +1151,7 @@ export function createHttpProvider(
           await sleep(HTTP_RETRY_PAUSE_MS);
           continue;
         }
+        counts.timeouts += 1;
         log(`no answer within ${Math.round(timeoutMs / 1000)}s, twice`);
         return fail("timeout", {
           providerStop: true,
@@ -1059,7 +1161,8 @@ export function createHttpProvider(
         });
       }
       if (out.kind === "bad-envelope") {
-        log("the host's answer was not JSON");
+        counts.notJson += 1;
+        debugLog("the host's answer was not JSON");
         return fail("other");
       }
       if (out.kind === "http-error") {
@@ -1082,6 +1185,7 @@ export function createHttpProvider(
           if (named != null) {
             session.window = named;
             session.windowConfirmed = true;
+            session.windowSource = "refusal";
             if (named < HTTP_EXTRACT_MIN_WINDOW) return tooSmall(named);
             // vLLM counts max_tokens against the window and says how many
             // tokens the messages took: the answer may fit in what is left.
@@ -1123,7 +1227,8 @@ export function createHttpProvider(
           await sleep(HTTP_RETRY_PAUSE_MS);
           continue;
         }
-        log(`${out.status} ${bodySnippet(out.body)}`);
+        counts.hostErrors += 1;
+        debugLog(`${out.status} ${bodySnippet(out.body)}`);
         return fail("other");
       }
 
@@ -1166,6 +1271,7 @@ export function createHttpProvider(
         // Below the cap: the host stopped the answer (generation-time shift),
         // a cut. At the cap with the window unknown: cannot be judged, size.
         if (!atCap) {
+          counts.cuts.shift += 1;
           await probeWindow(session, "after-cut");
           if (emptyContext() || halveReminder()) {
             prompt = buildExtractPrompt(parts);
@@ -1210,6 +1316,7 @@ export function createHttpProvider(
       }
       if (check !== "whole") {
         // A detected cut: the host may have reloaded the model smaller.
+        countCut(counts.cuts, check === "half-window" ? "half" : cutRule(prompt.length, out.input_tokens));
         await probeWindow(session, "after-cut");
         if (emptyContext() || halveReminder()) {
           prompt = buildExtractPrompt(parts);
@@ -1233,29 +1340,36 @@ export function createHttpProvider(
         json = null;
       }
       if (!json || typeof json !== "object") {
-        log("the answer was not JSON");
+        counts.notJson += 1;
+        debugLog("the answer was not JSON");
         return fail("other");
       }
       const facts = (json as { facts?: unknown }).facts;
       const usable = Array.isArray(facts) ? normaliseFactItems(facts) : null;
       if (!usable || (usable.items.length === 0 && usable.dropped > 0)) {
-        log("the answer did not have the extract format");
+        counts.wrongFormat += 1;
+        debugLog("the answer did not have the extract format");
         return fail("model-shape", {
           degradedDetail: `${model} did not return the extract format.`,
         });
       }
-      if (usable.dropped > 0) log(`${usable.dropped} malformed item(s) or entities were dropped`);
+      if (usable.dropped > 0) {
+        counts.malformedDropped += usable.dropped;
+        debugLog(`${usable.dropped} malformed item(s) or entities were dropped`);
+      }
       if (penalty != null) {
         // Read under the loop penalty, which can drop kinds of fact from an
         // answer: say so, and keep these facts' own confidence modest.
-        log("one line was read again with a repetition penalty after its answer looped");
+        counts.penaltyRereads += 1;
+        debugLog("one line was read again with a repetition penalty after its answer looped");
         for (const item of usable.items) {
           item.confidence = Math.min(item.confidence ?? PENALISED_CONFIDENCE, PENALISED_CONFIDENCE);
         }
       }
       if (emptied) {
         // Read with no surrounding context: keep the facts, modestly.
-        log("one line was read again without its surrounding context");
+        counts.contextFreeRereads += 1;
+        debugLog("one line was read again without its surrounding context");
         for (const item of usable.items) {
           item.confidence = Math.min(item.confidence ?? CONTEXT_FREE_CONFIDENCE, CONTEXT_FREE_CONFIDENCE);
         }

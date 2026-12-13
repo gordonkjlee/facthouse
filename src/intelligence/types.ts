@@ -177,10 +177,69 @@ export interface ExtractSession {
   ratioMin?: number;
   /** Calls this run has made to the host (the window is probed before the first only). */
   calls?: number;
+  /**
+   * Where `window` came from. Display only (the run's summary line and
+   * the last-run record); the fit reads `window` and `windowConfirmed`, never this.
+   */
+  windowSource?: ExtractWindowSource;
+  /** Provider events this run, summarised once at the end instead of one line each. */
+  events?: ExtractEventCounts;
+}
+
+/**
+ * - `host-provisional`: listed by the host before any call of ours (may be
+ *   another client's load).
+ * - `host-confirmed`: listed by the host after one of our calls.
+ * - `refusal`: named in the host's refusal of an over-long prompt.
+ */
+export type ExtractWindowSource = "host-provisional" | "host-confirmed" | "refusal";
+
+/** A prompt the host cut, by how the cut was detected. */
+export interface ExtractCutCounts {
+  /** The host read far fewer tokens than the prompt holds: the prompt was cut. */
+  prompt: number;
+  /** Prompt plus answer reached the window: the answer ran into it. */
+  answer: number;
+  /** The answer stopped below its cap: the host shifted the context while answering. */
+  shift: number;
+  /** The host read exactly half its window, confirmed by a resend. */
+  half: number;
+}
+
+/** What the provider did this run, counted (one summary line, not one line each). */
+export interface ExtractEventCounts {
+  /** One line read again with a repetition penalty after its answer looped. */
+  penaltyRereads: number;
+  /** One line read again without its surrounding context. */
+  contextFreeRereads: number;
+  /** Malformed fact items or entities dropped from otherwise usable answers. */
+  malformedDropped: number;
+  /** Answers (or envelopes) that were not JSON. */
+  notJson: number;
+  /** Answers that were JSON but not the extract format. */
+  wrongFormat: number;
+  /** Calls with no answer in time (each after one quiet retry). */
+  timeouts: number;
+  /** Other host errors returned for a chunk (not a provider stop). */
+  hostErrors: number;
+  cuts: ExtractCutCounts;
+}
+
+export function newExtractEventCounts(): ExtractEventCounts {
+  return {
+    penaltyRereads: 0,
+    contextFreeRereads: 0,
+    malformedDropped: 0,
+    notJson: 0,
+    wrongFormat: 0,
+    timeouts: 0,
+    hostErrors: 0,
+    cuts: { prompt: 0, answer: 0, shift: 0, half: 0 },
+  };
 }
 
 export function newExtractSession(): ExtractSession {
-  return { window: null, windowProbe: null };
+  return { window: null, windowProbe: null, events: newExtractEventCounts() };
 }
 
 /** Rich per-fact output from holistic D→I extraction. */

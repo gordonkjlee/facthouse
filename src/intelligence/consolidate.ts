@@ -34,7 +34,9 @@ import {
   type ServerConfig,
 } from "../types/config.js";
 import {
+  newExtractEventCounts,
   newExtractSession,
+  type ExtractSession,
   type IntelligenceProvider,
   type ClassifiedFact,
   type ExtractedEntity,
@@ -63,7 +65,7 @@ import {
 import { lineTimeMs, saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
 import { LOG_PREFIX } from "../identity.js";
-import { extractFittedLine } from "./http.js";
+import { extractRunLine } from "./http.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
   latestConversationSituation,
@@ -86,7 +88,7 @@ import {
   UTTERED_BY,
 } from "../db/session-facts.js";
 import { type ConversationRef } from "../db/sessions.js";
-import { noteExtractRun } from "../db/extract-health.js";
+import { noteExtractRun, writeExtractLastRun } from "../db/extract-health.js";
 import {
   clearPassedStreaks,
   deleteQuarantineRow,
@@ -169,6 +171,7 @@ import {
   INTEGRATE_STAGE_NAMES,
   resolveStageOnFail,
   resolveStageProviderType,
+  stageModelLabel,
 } from "./stage-router.js";
 import type { DomainDef, IntelligenceConfig, IntelligenceStageName } from "../types/config.js";
 import {
@@ -336,10 +339,15 @@ export interface ConsolidationResult {
   extractStop?: ExtractProviderStop;
   /**
    * Prompts that did not fit the HTTP host's window this run: chunks split
-   * smaller, and answers discarded because the host cut the prompt.
+   * smaller, and cut prompts read again in smaller parts.
    * Absent when nothing was split or cut.
    */
   extractFit?: { splits: number; cuts: number };
+  /**
+   * Conversations held at a failed chunk this run, by kind, and how many of
+   * those failures count toward quarantine. Absent when none were held.
+   */
+  extractHeld?: ExtractHeld;
 }
 
 export interface ExtractQuarantineReport {
@@ -485,11 +493,13 @@ export async function consolidate(
   let quarantineRun: Omit<ExtractQuarantineReport, "chunks" | "lines"> | null = null;
   let extractProviderStop: ExtractProviderStop | undefined;
   let extractFit: { splits: number; cuts: number } | undefined;
+  let extractHeld: ExtractHeld | undefined;
   let recoveredClaims = 0;
   const finish = async (result: ConsolidationResult) => {
     // A skipped run integrated nothing; its recovered facts are simply pending.
     if (recoveredClaims > 0 && !result.skipped) result.recoveredClaims = recoveredClaims;
     if (extractProviderStop) result.extractStop = extractProviderStop;
+    if (extractHeld && extractHeld.conversations > 0) result.extractHeld = extractHeld;
     if (extractFit && (extractFit.splits > 0 || extractFit.cuts > 0)) {
       result.extractFit = extractFit;
     }
@@ -681,6 +691,7 @@ export async function consolidate(
     let tokenBreach: TokenBudgetBreach | null = null;
     let stoppedForBudget = false;
     if (extractNow && extractionEnabled) {
+      const extractStartedAt = Date.now();
       const extracted = await extractFactsFromEvents(
         db,
         intelligence,
@@ -723,10 +734,21 @@ export async function consolidate(
       );
       extractProviderStop = extracted.providerStop;
       extractFit = extracted.fit;
-      if (extractFit && (extractFit.splits > 0 || extractFit.cuts > 0)) {
-        console.error(
-          `${LOG_PREFIX} ${extractFittedLine(extractFit.splits, extractFit.cuts)}`,
-        );
+      extractHeld = extracted.held;
+      const runSession = extracted.session;
+      if (runSession && resolveStageProviderType(intel, "extract") === "http") {
+        // One line per run: the window and where it came from, what had to be
+        // fitted to it, and every provider event, counted.
+        const line = extractRunLine({
+          model: stageModelLabel(intel, "extract"),
+          calls: runSession.calls ?? 0,
+          window: runSession.window,
+          ...(runSession.windowSource ? { windowSource: runSession.windowSource } : {}),
+          probes: runSession.windowProbes ?? 0,
+          splits: extractFit?.splits ?? 0,
+          events: runSession.events ?? newExtractEventCounts(),
+        });
+        if (line) console.error(`${LOG_PREFIX} ${line}`);
       }
       quarantineRun = {
         newlyQuarantined: extracted.newlyQuarantined,
@@ -738,6 +760,23 @@ export async function consolidate(
       extractPending = extracted.pending;
       prefixCommitted = extracted.prefixCommitted;
       if (extracted.lockLost) return await skipLost();
+      if (extracted.calls && extracted.calls.made > 0 && !extracted.lockLost) {
+        // The last run's facts: display, estimates and doctor only — never
+        // read by the fit (the window is the host's, each run).
+        const ev = runSession?.events ?? newExtractEventCounts();
+        await writeExtractLastRun(db, {
+          model: stageModelLabel(intel, "extract"),
+          window: runSession?.window ?? null,
+          window_source: runSession?.windowSource ?? null,
+          lines: extracted.examined ?? 0,
+          ms: Date.now() - extractStartedAt,
+          calls: extracted.calls.made,
+          clean: extracted.calls.clean,
+          cuts_by_rule: { ...ev.cuts },
+          loops: ev.penaltyRereads,
+          at: new Date().toISOString(),
+        });
+      }
       if (extracted.calls) {
         // Whether extract keeps failing run after run (stats, get_stats and
         // the session briefing report a streak of two or more).
@@ -2457,7 +2496,27 @@ type ExtractResult = {
    * chunk. Set only when the walk finished normally (the health streak).
    */
   calls?: { made: number; clean: number; providerAnswered?: boolean };
+  /** Conversations held at a failed chunk this run (see `ExtractHeld`). */
+  held?: ExtractHeld;
+  /** Lines this run examined (read, or passed as ineligible). */
+  examined?: number;
+  /** The run's provider session: window, its source and counted events (display only). */
+  session?: ExtractSession;
 };
+
+/**
+ * Conversations a run held at a failed chunk. Each keeps its mark; its lines
+ * are read again next run. `counting` is how many of these failures count
+ * toward quarantine (a chunk that fails in `QUARANTINE_AFTER_RUNS` runs in a
+ * row is set aside); provider-level stops and failures the run could not
+ * attribute to the chunk do not.
+ */
+export interface ExtractHeld {
+  conversations: number;
+  counting: number;
+  /** Failure kind → conversations held for it. */
+  kinds: Record<string, number>;
+}
 
 /** A provider that stopped mid-run, and what happened next. */
 export interface ExtractProviderStop {
@@ -2900,6 +2959,9 @@ async function extractFactsFromEvents(
     /** Which call of the run failed. */
     at: number;
   }> = [];
+  // Every conversation held at a failed chunk this run, with its counted
+  // failure when it has one (provider-level stops have none).
+  const heldConversations: Array<{ kind: string; failure: (typeof failures)[number] | null }> = [];
 
   const conversations = await listUnexaminedConversations(db);
   if (conversations.length === 0) {
@@ -2993,6 +3055,8 @@ async function extractFactsFromEvents(
     degraded: boolean;
     /** Lines chosen but not eligible, counted at commit (clean finish only). */
     remainder: number;
+    /** Planned lines never sent (after a failed chunk): returned to the budget at commit. */
+    refund?: number;
     /** The token budget cut this conversation short: the run stops after it. */
     budgetCut: boolean;
     lockLost: boolean;
@@ -3075,19 +3139,21 @@ async function extractFactsFromEvents(
       kind: string | undefined,
       count = true,
       cleanOnly = false,
-    ): void => {
-      if (!count) return;
+    ): (typeof failures)[number] | null => {
+      if (!count) return null;
       const start = chunk[0]?.sequence;
       const end = lastSeq(chunk);
-      if (start == null || end == null) return;
-      failures.push({
+      if (start == null || end == null) return null;
+      const failure = {
         ref: { kind: ref.kind as QuarantineRef["kind"], id: ref.id },
         start,
         end,
         kind: kind ?? "other",
         cleanOnly,
         at: calls,
-      });
+      };
+      failures.push(failure);
+      return failure;
     };
     // A degraded call ends the walk. The batches before it are kept only when
     // they are an honest prefix of what was loaded.
@@ -3101,9 +3167,17 @@ async function extractFactsFromEvents(
       const remaining = [...chunk, ...work.flat()];
       const examined = thisPending.flatMap((p) => p.group.events);
       const honest = prefixIsHonest(examined, remaining);
-      noteFailure(chunk, kind, count, cleanOnly);
+      const failure = noteFailure(chunk, kind, count, cleanOnly);
+      heldConversations.push({ kind: kind ?? "other", failure });
       if (kind === "timeout") onTimeout?.();
       onProgress?.(examinedLines, total);
+      // The lines planned after the failed chunk were charged to the run's
+      // line budget but never sent: they go back to it at commit, so
+      // `--limit N` still reads N lines from the other conversations. The
+      // failed chunk stays charged (it cost a call).
+      const failedThrough = lastSeq(chunk) ?? Number.POSITIVE_INFINITY;
+      const charged = sinceMs === undefined ? loaded : inWindow;
+      const refund = charged.filter((e) => e.sequence > failedThrough).length;
       return {
         thisPending,
         keep: honest,
@@ -3111,6 +3185,7 @@ async function extractFactsFromEvents(
         clean: false,
         degraded: true,
         remainder: 0,
+        refund,
         budgetCut: false,
         lockLost: false,
         domains: ownDomains,
@@ -3431,6 +3506,8 @@ async function extractFactsFromEvents(
     if (!walk) return;
     committedDomains.set(index, walk.keep ? walk.domains : []);
     if (walk.degraded) degraded = true;
+    // Serial and in order: lands before the next plan at any concurrency.
+    if ((walk.refund ?? 0) > 0) budget += walk.refund!;
     if (walk.keep) {
       await persistPending(db, walk.thisPending);
       if (walk.mark != null) {
@@ -3546,6 +3623,8 @@ async function extractFactsFromEvents(
     for (const m of deferredMarks) await markFitRetried(db, m.row, m.kind);
   }
 
+  // Failures recorded toward quarantine this run.
+  const recorded = new Set<(typeof failures)[number]>();
   if (failures.length > 0) {
     // A failure followed by a clean call was the chunk, not an outage. For
     // failures after the last clean call (an outage may have begun), one
@@ -3602,8 +3681,15 @@ async function extractFactsFromEvents(
       if (await leaseLost()) return lostExtract();
       for (const f of confirmed) {
         await recordExtractFailure(db, f.ref, f.start, f.end, f.kind);
+        recorded.add(f);
       }
     }
+  }
+
+  const held: ExtractHeld = { conversations: heldConversations.length, counting: 0, kinds: {} };
+  for (const h of heldConversations) {
+    held.kinds[h.kind] = (held.kinds[h.kind] ?? 0) + 1;
+    if (h.failure && recorded.has(h.failure)) held.counting += 1;
   }
 
   return {
@@ -3619,6 +3705,9 @@ async function extractFactsFromEvents(
     retried: retriedRows,
     cleared,
     calls: { made: calls, clean: cleanCalls, providerAnswered },
+    held,
+    examined: examinedLines,
+    session,
   };
 }
 

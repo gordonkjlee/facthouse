@@ -929,6 +929,34 @@ describe("answer size (H2)", () => {
     expect(out.facts[0]!.confidence_signal).toBeLessThanOrEqual(0.5);
   });
 
+  it("counts a penalised re-read on the session and prints nothing per event without FACTHOUSE_DEBUG", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) => (n === 1 ? atCap(loopItems(20))(req) : undefined),
+    });
+    const session = newExtractSession();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const prior = process.env.FACTHOUSE_DEBUG;
+    delete process.env.FACTHOUSE_DEBUG;
+    try {
+      await provider(host.fetch).extractFactsFromEvents([event("Alex owns the Acme parser.")], [], null, [], { session });
+      expect(session.events?.penaltyRereads).toBe(1);
+      expect(errors.mock.calls.flat().join(" ")).not.toMatch(/repetition penalty/);
+      process.env.FACTHOUSE_DEBUG = "1";
+      const again = fakeOllama({
+        window: 8192,
+        reply: (req, n) => (n === 1 ? atCap(loopItems(20))(req) : undefined),
+      });
+      await provider(again.fetch).extractFactsFromEvents([event("Robin owns the Acme rota.")], [], null, [], { session });
+      expect(session.events?.penaltyRereads).toBe(2);
+      expect(errors.mock.calls.flat().join(" ")).toMatch(/repetition penalty/);
+    } finally {
+      if (prior === undefined) delete process.env.FACTHOUSE_DEBUG;
+      else process.env.FACTHOUSE_DEBUG = prior;
+      errors.mockRestore();
+    }
+  });
+
   it("never penalises an honest long answer; one line gets the room the window has left", async () => {
     const host = fakeOllama({
       window: 8192,

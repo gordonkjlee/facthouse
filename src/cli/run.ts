@@ -623,6 +623,8 @@ async function runInit() {
                 extractionDegraded: r.extractionDegraded,
                 prefixCommitted: r.prefixCommitted,
                 examinedThrough: r.examinedThrough,
+                ...(r.extractHeld ? { extractHeld: r.extractHeld } : {}),
+                ...(r.extractStop ? { extractStop: { switchedTo: r.extractStop.switchedTo } } : {}),
                 aborted: r.aborted,
                 embedding: r.embedding,
               }
@@ -1367,8 +1369,13 @@ export async function consolidateInProcess(
     if (opts.print !== false && result.extractionDegraded) {
       console.error(
         `[facthouse] ${
-          result.prefixCommitted
-            ? INIT_PROMPTS.extractDegradedKept(result.examinedThrough, dataDir)
+          result.extractHeld
+            ? INIT_PROMPTS.extractHeld(
+                result.extractHeld,
+                result.prefixCommitted === true,
+                result.extractStop !== undefined && result.extractStop.switchedTo === null,
+                dataDir,
+              )
             : INIT_PROMPTS.extractDegradedHeld(dataDir)
         }`,
       );
