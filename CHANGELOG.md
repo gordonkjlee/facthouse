@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.57.0](https://github.com/gordonkjlee/facthouse/compare/v0.56.0...v0.57.0) (2026-12-13)
+
+
+### Features
+
+* **init:** check the local model before using it ([#421](https://github.com/gordonkjlee/facthouse/issues/421)) ([af0f29b](https://github.com/gordonkjlee/facthouse/commit/af0f29bada5c903751e8b0e68981245e3dcf6d59))
+
+
+### Bug Fixes
+
+* **intelligence:** honest extract runs — give a paused conversation's unread lines back to --limit, say what was paused, one event summary per run ([fcde9cf](https://github.com/gordonkjlee/facthouse/commit/fcde9cf7d035b5677ecd9fe37d694dd29abf0df1))
+
 ## [0.56.0](https://github.com/gordonkjlee/facthouse/compare/v0.55.0...v0.56.0) (2026-12-13)
 
 
