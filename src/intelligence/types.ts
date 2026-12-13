@@ -86,6 +86,11 @@ export interface ExtractionOutcome {
   /** The host cut a prompt and the answer was discarded (counted per run). */
   cut?: boolean;
   /**
+   * Split before any call: the chunk could not fit the window even with its
+   * context at the floors. Planning, not a failure; never reported as one.
+   */
+  preflight?: boolean;
+  /**
    * 0–1, optional. Absent + !degraded means confident — the heuristic empty
    * extract must not trigger a reread or the watermark would never move.
    * Below EXTRACT_REREAD_CONFIDENCE the caller may show a short reminder.
@@ -157,6 +162,16 @@ export interface ExtractSession {
   windowProbes?: number;
   /** The host refused frequency_penalty this run; never sent again. */
   penaltyRejected?: boolean;
+  /**
+   * The window was seen after one of our own calls (or named in a host
+   * error). A window probed before any of our calls may be another client's
+   * load and is only provisional.
+   */
+  windowConfirmed?: boolean;
+  /** Smallest characters-per-token seen on whole calls under a confirmed window. */
+  ratioMin?: number;
+  /** Calls this run has made to the host (the window is probed before the first only). */
+  calls?: number;
 }
 
 export function newExtractSession(): ExtractSession {

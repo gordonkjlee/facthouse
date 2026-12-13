@@ -41,6 +41,7 @@
     "test:first-fact": "node scripts/require-eval.mjs first-fact",
     "test:coding-store": "node scripts/require-eval.mjs coding-store",
     "test:http-intelligence": "node scripts/require-eval.mjs http-intelligence",
+    "test:http-extract": "node scripts/require-eval.mjs http-extract",
     "test:recall": "node scripts/require-eval.mjs recall",
     "test:watch": "vitest",
     "lint": "eslint src/",

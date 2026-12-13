@@ -128,6 +128,11 @@ export function importanceDefaults(
  * Extract and classify must call this (via `loadStoreVocabulary`) rather than
  * reading `config.domains` alone. Config defaults to `[]`, so a used store
  * would otherwise be told it has no domains and would coin synonyms.
+ *
+ * For the same reason nothing that shrinks a prompt to fit a model's context
+ * window may drop names from this list (or from the entity types): they cost
+ * a few characters and are what keeps naming consistent. Shrink the long parts
+ * (earlier lines, related facts, the summary) instead.
  */
 export function mergeVocabulary(
   fromStore: DomainDef[],
