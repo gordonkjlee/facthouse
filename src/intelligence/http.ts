@@ -1113,7 +1113,9 @@ export function createHttpProvider(
           log(`${out.status} ${bodySnippet(out.body)}`);
           return fail("unreachable", {
             providerStop: true,
-            degradedDetail: `${printableUrl(baseUrl)} refused ${model}: ${bodySnippet(out.body, 160)}. Check intelligence.http.model.`,
+            // The host's own text goes to the log only: this sentence is kept
+            // and shown in later briefings, so it carries no response body.
+            degradedDetail: `${printableUrl(baseUrl)} refused ${model} (HTTP ${out.status}). Check intelligence.http.model; the server log has the host's reply.`,
           });
         }
         if (cls === "transient" && !retriedTransient) {

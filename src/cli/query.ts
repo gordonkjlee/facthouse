@@ -18,7 +18,7 @@ import { searchWithProvider } from "../search/index.js";
 import type { VectorSearchOpts } from "../search/vector.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
 import { getStats, type KnowledgeStats } from "../db/stats.js";
-import { healthDate } from "../db/extract-health.js";
+import { CLI_FALLBACK_SENTENCE, healthDate, LINES_KEPT_SENTENCE } from "../db/extract-health.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
 import { storeCommand } from "../identity.js";
 import {
@@ -443,9 +443,9 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   lines.push("", "  Extract");
   if (stats.extract.failing) {
     const f = stats.extract.failing;
-    lines.push(`    failing             since ${healthDate(f.since)}, ${f.runs} runs in a row`);
-    lines.push(`      ${f.detail}`);
-    if (f.switched_to === "cli") lines.push("      The lines went to the CLI instead (counts against its token budget).");
+    lines.push(`    failing             since ${healthDate(f.since)}, ${f.runs} runs in a row that tried to extract`);
+    if (f.detail) lines.push(`      ${f.detail}`);
+    lines.push(`      ${f.switched_to === "cli" ? CLI_FALLBACK_SENTENCE : LINES_KEPT_SENTENCE}`);
   }
   lines.push(`    watermark           ${stats.extract.watermark}`);
   lines.push(`    unextracted lines   ${stats.extract.unextracted_events}`);

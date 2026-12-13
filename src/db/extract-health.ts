@@ -44,11 +44,27 @@ export interface ExtractRunOutcome {
   cleanCalls: number;
   /** The provider stopped for the rest of the run. */
   providerStop?: { kind: string; detail: string; switchedTo: "cli" | null };
+  /**
+   * The provider answered the check after this run's failures: they were the
+   * chunks' (quarantine handles them), so the run leaves the streak alone.
+   */
+  providerAnswered?: boolean;
+  /** The extract provider this run used (`cli`, `http`, …), for the chunks case. */
+  provider?: string;
 }
 
 /** The sentence when every chunk a run tried failed without a provider stop. */
-export const CHUNKS_FAILED_DETAIL =
-  "Every chunk the run tried failed, so nothing new was read; the lines are held.";
+export function chunksFailedDetail(provider?: string): string {
+  const which = provider ? `the ${provider} extract provider` : "the extract provider";
+  return `Every chunk the run sent to ${which} failed, so nothing new was read; the server log says why.`;
+}
+
+/** When the run handed its lines to the CLI fallback (one wording everywhere). */
+export const CLI_FALLBACK_SENTENCE =
+  "The CLI fallback read the lines instead: its model calls are billed and count against the CLI token budget.";
+
+/** When nothing took over: the lines wait (one wording everywhere). */
+export const LINES_KEPT_SENTENCE = "New conversation is kept and will be read once this is fixed.";
 
 /** Read the streak. A missing or unreadable entry is no streak. */
 export async function readExtractHealth(db: Db): Promise<ExtractHealth | null> {
@@ -70,7 +86,7 @@ export async function readExtractHealth(db: Db): Promise<ExtractHealth | null> {
       since: h.since,
       runs: h.runs,
       kind: typeof h.kind === "string" ? h.kind : "other",
-      detail: typeof h.detail === "string" ? h.detail : "",
+      detail: typeof h.detail === "string" && h.detail.trim() !== "" ? h.detail : chunksFailedDetail(),
       switched_to: h.switched_to === "cli" ? "cli" : null,
       updated_at: typeof h.updated_at === "string" ? h.updated_at : h.since,
     };
@@ -96,8 +112,10 @@ export async function noteExtractRun(
   now: Date = new Date(),
 ): Promise<void> {
   const stopped = run.providerStop !== undefined;
-  // No call and no stop: nothing was tried, so nothing is learnt.
+  // No call and no stop: nothing was tried, so nothing is learnt. A run whose
+  // provider answered the check failed on its chunks, not on the provider.
   if (run.calls === 0 && !stopped) return;
+  if (!stopped && run.cleanCalls === 0 && run.providerAnswered) return;
   if (!stopped && run.cleanCalls > 0) {
     await db.prepare(`DELETE FROM store_meta WHERE key = ?`).run(META_EXTRACT_HEALTH);
     return;
@@ -108,7 +126,7 @@ export async function noteExtractRun(
     since: prior?.since ?? at,
     runs: (prior?.runs ?? 0) + 1,
     kind: run.providerStop?.kind ?? "chunks",
-    detail: run.providerStop?.detail ?? CHUNKS_FAILED_DETAIL,
+    detail: run.providerStop?.detail ?? chunksFailedDetail(run.provider),
     switched_to: run.providerStop?.switchedTo ?? null,
     updated_at: at,
   };
@@ -131,12 +149,9 @@ export function healthDate(iso: string): string {
  * the user should be told.
  */
 export function extractFailingBriefingLine(h: ExtractHealth): string {
-  const billed =
-    h.switched_to === "cli"
-      ? " The lines went to the CLI instead, which counts against its token budget."
-      : " New conversation is kept and will be read once this is fixed.";
+  const after = h.switched_to === "cli" ? CLI_FALLBACK_SENTENCE : LINES_KEPT_SENTENCE;
   return (
-    `Extract has failed in the last ${h.runs} consolidation runs (since ${healthDate(h.since)}): ${h.detail}` +
-    `${billed} Tell the user, so they can fix it.`
+    `Extract has failed in ${h.runs} runs in a row that tried to extract (since ${healthDate(h.since)}): ${h.detail} ` +
+    `${after} Tell the user, so they can fix it.`
   );
 }
