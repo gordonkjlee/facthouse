@@ -8,7 +8,7 @@
 import { LOG_PREFIX } from "../identity.js";
 import {
   CLI_DEFAULT_MODEL,
-  CLI_DEFAULT_TIMEOUT_MS,
+  HTTP_DEFAULT_TIMEOUT_MS,
   isStageOnFail,
   type IntelligenceConfig,
   type IntelligenceProviderType,
@@ -258,7 +258,7 @@ export function createStageRouter(
   // One discovery per router. Concurrent callers share it, so a second caller
   // waits for the answer rather than reading "already tried" as "no model".
   let discovery: Promise<string | null> | null = null;
-  const timeoutMs = config.http?.timeout_ms ?? CLI_DEFAULT_TIMEOUT_MS;
+  const timeoutMs = config.http?.timeout_ms ?? HTTP_DEFAULT_TIMEOUT_MS;
   const fetchImpl = ctx.fetch;
 
   function ensureHttpModel(): Promise<string | null> {
