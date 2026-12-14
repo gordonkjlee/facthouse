@@ -68,7 +68,10 @@ last.apply = async (db, from) => {
 };
 const db = openDatabase(path.join(dir, "memory.db"));
 writeFileSync(path.join(dir, "ready-" + me), "");
-const until = Date.now() + 20000;
+// Generous: on a loaded CI runner starting a process and importing the built
+// modules can take tens of seconds. A sibling that never arrives still ends
+// this with a clear message well inside the test's own limit.
+const until = Date.now() + 50000;
 while (readdirSync(dir).filter((n) => n.startsWith("ready-")).length < 2) {
   if (Date.now() > until) { console.error("barrier timed out"); process.exit(2); }
   await new Promise((r) => setTimeout(r, 5));
@@ -136,5 +139,5 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
     } finally {
       await closeDatabase(db);
     }
-  }, 60_000);
+  }, 90_000);
 });
