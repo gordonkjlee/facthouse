@@ -755,7 +755,7 @@ async function seedUncountedCliRun(createdAt: string): Promise<void> {
 }
 
 function datesNear(at: number, now: number): string[] {
-  return [at - 60_000, at + 60_000].map((t) => formatResetAt(new Date(t).toISOString(), new Date(now)));
+  return [at - 60_000, at, at + 60_000].map((t) => formatResetAt(new Date(t).toISOString(), new Date(now)));
 }
 
 describe("v6.1 the refusal names the governing window", () => {
@@ -879,4 +879,194 @@ describe.skipIf(!runnable)("v6.1 CLI stats for an unmetered provider", () => {
       `${out}\nexpected "refused until ${dates.join(" or ")}"`,
     ).toBe(true);
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// Design v6.2: the governing window when the provider is also unmetered, the
+// stats-html paused date, and an abort that settles before the child closes
+// ---------------------------------------------------------------------------
+
+const { renderSpendBoard } = await import("../../src/cli/stats-html.js");
+
+/** The Cost hero card of the stats HTML up to its how-to (lead, cap meters, paused text). */
+function costCard(html: string): string {
+  const start = html.indexOf("<h2>Cost</h2>");
+  expect(start, "no Cost card").toBeGreaterThan(-1);
+  const end = html.indexOf('<p class="do">', start);
+  return html.slice(start, end > start ? end : undefined);
+}
+
+describe("v6.2 G-1 unmetered and over one window, with room in a longer one", () => {
+  it("day 4M + week 100M: the refusal names the day's figures (5M of 4M, the day), not the week's 100M", async () => {
+    const now = Date.now();
+    await seedUncountedCliRun(new Date(now - 60 * 60 * 1000).toISOString());
+    await seedCliRun({ tokens: 5_000_000, createdAt: new Date(now - 2 * 60 * 60 * 1000).toISOString() });
+    await seedLine();
+    const result = await extractRunWithCaps({ day: "4M", week: "100M" });
+    // Precondition: the budget refused the run.
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    const text = formatConsolidate(result, STORE);
+    // The day is the window over its cap: its figures and its label govern.
+    expect(text, text).toMatch(/\b5M of 4M\b/);
+    expect(text, text).toMatch(/last 24 hours|daily/i);
+    expect(text, text).not.toMatch(/of 100M/);
+  });
+});
+
+describe("v6.2 G-2 stats-html reads the same breach as the stop line", () => {
+  it("day 4M + week 10M, both over: the paused date is the week's (the breach), not the day's", async () => {
+    const now = Date.now();
+    const oldAt = now - 5 * DAY;
+    const recentAt = now - 2 * 60 * 60 * 1000;
+    await seedCliRun({ tokens: 30_000_000, createdAt: new Date(oldAt).toISOString() });
+    await seedCliRun({ tokens: 5_000_000, createdAt: new Date(recentAt).toISOString() });
+    bindTokenBudget(db, { cli: { day: 4_000_000, week: 10_000_000 } });
+    const stats = await getStats(db);
+    // Precondition: get_stats puts the week's clear date at oldAt + 7 days (the stop line's date).
+    const week = stats.token_budget!.providers.cli!.windows.find((w) => w.scale === "week")!;
+    expect(Math.abs(Date.parse(week.resets_at!) - (oldAt + WEEK)), JSON.stringify(week)).toBeLessThan(60_000);
+    const card = costCard(renderSpendBoard(stats));
+    const weekDates = datesNear(oldAt + WEEK, now);
+    expect(weekDates.some((d) => card.includes(d)), `${card}\nexpected the week's date ${weekDates.join(" or ")}`).toBe(true);
+    for (const d of datesNear(recentAt + DAY, now)) {
+      expect(card, `${card}\nmust not give the day's date ${d}`).not.toContain(d);
+    }
+  });
+
+  it("an unmetered-only CLI: the paused text gives the date it is refused until", async () => {
+    const now = Date.now();
+    const recordedAt = now - DAY;
+    await seedUncountedCliRun(new Date(recordedAt).toISOString());
+    bindTokenBudget(db, { cli: { week: 10_000_000 } });
+    const stats = await getStats(db);
+    // Precondition: the CLI is unmetered.
+    expect(stats.token_budget!.providers.cli!.unmetered).toBe(true);
+    const card = costCard(renderSpendBoard(stats));
+    const dates = datesNear(recordedAt + WEEK, now);
+    expect(dates.some((d) => card.includes(d)), `${card}\nexpected the date ${dates.join(" or ")}`).toBe(true);
+  });
+});
+
+describe("v6.2 G-3 an abort settles only after the child closes", () => {
+  it("a result line written before the abort, unread while the loop is busy, keeps its usage (507)", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const initSeen = path.join(scratch, "g3-init");
+    const go = path.join(scratch, "g3-go");
+    const resultWritten = path.join(scratch, "g3-result");
+    const envelope = {
+      type: "result",
+      is_error: false,
+      result: "",
+      usage: { input_tokens: 500, output_tokens: 7 },
+      structured_output: {
+        facts: [{ content: "The user prefers oat milk at Acme", domain: "preferences", confidence: 0.9, entities: [] }],
+        confidence: 0.9,
+      },
+    };
+    // Writes the init line, waits for `go`, writes the result line, touches `resultWritten`, then hangs.
+    const child = fakeClaude(
+      "g3",
+      `const fs = require("fs");\n` +
+        `process.stdout.write(${JSON.stringify(SYSTEM_INIT)} + "\\n", () => {\n` +
+        `  fs.writeFileSync(${JSON.stringify(initSeen)}, "1");\n` +
+        `  const t = setInterval(() => {\n` +
+        `    if (!fs.existsSync(${JSON.stringify(go)})) return;\n` +
+        `    clearInterval(t);\n` +
+        `    process.stdout.write(${JSON.stringify(JSON.stringify(envelope))} + "\\n", () => {\n` +
+        `      fs.writeFileSync(${JSON.stringify(resultWritten)}, "1");\n` +
+        `      setInterval(() => {}, 1000);\n` +
+        `    });\n` +
+        `  }, 10);\n` +
+        `});\n`,
+    );
+    const stop = new AbortController();
+    const provider = createCliProvider({ command: child, timeoutMs: 60_000 });
+    const call = provider.extractFactsFromEvents([EVENT], [], null, [], { abort: stop.signal } as never);
+    // The loop runs while we wait, so the parent reads the init line: a session has started.
+    await waitFor(initSeen);
+    await new Promise((r) => setTimeout(r, 200));
+    // From here the loop is blocked: the result line reaches the pipe but the parent cannot read it
+    // before the abort fires (abort listeners run synchronously).
+    writeFileSync(go, "1");
+    const deadline = Date.now() + 20_000;
+    while (!existsSync(resultWritten) && Date.now() < deadline) {
+      /* busy-wait: no event-loop turn */
+    }
+    expect(existsSync(resultWritten), "the child never wrote its result line").toBe(true);
+    stop.abort();
+    await expect(call).rejects.toBeInstanceOf(ConsolidateAbortError);
+    const usage = provider.takeUsage?.();
+    const view = budgetView(usage);
+    expect(view.used, JSON.stringify(usage)).toBe(507);
+    expect(view.unmetered, JSON.stringify(usage)).toBe(false);
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// Design v6.3: the reset walk counts rows that also carry an uncounted stage;
+// the refusing window governs the date over unmetered_until
+// ---------------------------------------------------------------------------
+
+const { breachForProvider } = await import("../../src/intelligence/token-budget.js");
+
+describe("v6.3 H-1 a row with tokens and an uncounted stage", () => {
+  it("week 10M, R1 (8M + uncounted, -6 d) and R2 (3M, -1 d): the refusal date is R1 + 7 d, and the gate is open a minute later", async () => {
+    const now = Date.now();
+    const r1At = now - 6 * DAY;
+    const r2At = now - DAY;
+    const r1: IntelligenceUsage = {
+      calls: 2,
+      elapsed_ms: 20,
+      input_tokens: 8_000_000,
+      output_tokens: 0,
+      stages: {
+        extract: { provider: "cli", model: "haiku", calls: 1, elapsed_ms: 10, input_tokens: 8_000_000, output_tokens: 0 },
+        reconcile: { provider: "cli", model: "haiku", calls: 1, elapsed_ms: 10, uncounted: 1 },
+      },
+    } as unknown as IntelligenceUsage;
+    await insertIntelligenceRun(db, { kind: "consolidate", usage: r1, createdAt: new Date(r1At).toISOString() });
+    await seedCliRun({ tokens: 3_000_000, createdAt: new Date(r2At).toISOString() });
+    await seedLine();
+    const result = await extractRunWithCaps({ week: "10M" });
+    // Precondition: the budget refused the run.
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    const text = formatConsolidate(result, STORE);
+    // Both the week's walk (drop R1 → 3M < 10M) and unmetered_until land at R1 + 7 d.
+    const dates = datesNear(r1At + WEEK, now);
+    expect(dates.some((d) => text.includes(d)), `${text}\nexpected the date ${dates.join(" or ")}`).toBe(true);
+    // And runs really go through a minute after that date.
+    const stored = (at: number, usage: IntelligenceUsage, id: string) =>
+      ({ id, kind: "consolidate", consolidation_id: null, created_at: new Date(at).toISOString(), usage, trigger: "cli" }) as StoredIntelligenceRun;
+    const r2 = {
+      calls: 1,
+      elapsed_ms: 10,
+      input_tokens: 3_000_000,
+      output_tokens: 0,
+      stages: { extract: { provider: "cli", model: "haiku", calls: 1, elapsed_ms: 10, input_tokens: 3_000_000, output_tokens: 0 } },
+    } as IntelligenceUsage;
+    const later = evaluateTokenBudget([stored(r1At, r1, "r1"), stored(r2At, r2, "r2")], { cli: { week: 10_000_000 } }, new Date(r1At + WEEK + 60_000));
+    expect(breachForProvider(later, "cli"), JSON.stringify(later)).toBeNull();
+  });
+});
+
+describe("v6.3 H-2 a refusing day window outlasts unmetered_until", () => {
+  it("day 4M at exactly 4M (-1 h), week 100M, uncounted -6.5 d: names the day (4M of 4M) and the day's reset (+23 h), not +12 h", async () => {
+    const now = Date.now();
+    const dayAt = now - 60 * 60 * 1000;
+    const uncountedAt = now - 6.5 * DAY;
+    await seedUncountedCliRun(new Date(uncountedAt).toISOString());
+    await seedCliRun({ tokens: 4_000_000, createdAt: new Date(dayAt).toISOString() });
+    await seedLine();
+    const result = await extractRunWithCaps({ day: "4M", week: "100M" });
+    // Precondition: the budget refused the run.
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    const text = formatConsolidate(result, STORE);
+    expect(text, text).toMatch(/\b4M of 4M\b/);
+    expect(text, text).toMatch(/last 24 hours|daily/i);
+    const dayDates = datesNear(dayAt + DAY, now);
+    expect(dayDates.some((d) => text.includes(d)), `${text}\nexpected the day's reset ${dayDates.join(" or ")}`).toBe(true);
+    for (const d of datesNear(uncountedAt + WEEK, now)) {
+      expect(text, `${text}\nmust not give unmetered_until ${d}`).not.toContain(d);
+    }
+  });
 });
