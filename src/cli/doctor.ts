@@ -24,6 +24,7 @@ import {
 import { homedir } from "node:os";
 import path from "node:path";
 import { SCHEMA_VERSION } from "../db/schema-version.js";
+import { SQLITE_BUSY_TIMEOUT_MS } from "../db/connection.js";
 import { heldEventCounts } from "../db/held-events.js";
 import {
   DEFAULT_DATA_DIRNAME,
@@ -1324,7 +1325,12 @@ export function probeStoreOnDisk(
     // is. Older Node (before 22.12) ignores `readOnly`; there `query_only`
     // still refuses writes, but closing the last connection may fold a
     // leftover log into the store file (same data, different bytes).
-    db = READ_ONLY_OPEN ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    // The timeout is set before any statement: a store another process is
+    // opening or recovering would otherwise read as unreadable.
+    db = new DatabaseSync(dbPath, {
+      ...(READ_ONLY_OPEN ? { readOnly: true } : {}),
+      timeout: SQLITE_BUSY_TIMEOUT_MS,
+    });
     db.exec("PRAGMA query_only = ON");
     const schema = Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     let minWriteSchema: number | undefined;
