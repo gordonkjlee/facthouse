@@ -66,13 +66,22 @@ last.apply = async (db, from) => {
   await new Promise((r) => setTimeout(r, 400));
   return apply(db, from);
 };
-const db = openDatabase(path.join(dir, "memory.db"));
+let db;
+try {
+  db = openDatabase(path.join(dir, "memory.db"));
+} catch (err) {
+  // Say so at once, so the sibling stops waiting and the test reports this
+  // error rather than the barrier's.
+  writeFileSync(path.join(dir, "failed-" + me), "");
+  console.error(err);
+  process.exit(1);
+}
 writeFileSync(path.join(dir, "ready-" + me), "");
-// Generous: on a loaded CI runner starting a process and importing the built
-// modules can take tens of seconds. A sibling that never arrives still ends
-// this with a clear message well inside the test's own limit.
-const until = Date.now() + 50000;
-while (readdirSync(dir).filter((n) => n.startsWith("ready-")).length < 2) {
+const until = Date.now() + 20000;
+for (;;) {
+  const names = readdirSync(dir);
+  if (names.filter((n) => n.startsWith("ready-")).length >= 2) break;
+  if (names.some((n) => n.startsWith("failed-"))) { console.error("sibling failed to open"); process.exit(3); }
   if (Date.now() > until) { console.error("barrier timed out"); process.exit(2); }
   await new Promise((r) => setTimeout(r, 5));
 }
@@ -106,9 +115,10 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
       runChild(script, [dir, distDb, "a"]),
       runChild(script, [dir, distDb, "b"]),
     ]);
+    // Exit codes first, with each child's own stderr: a child that could not
+    // open says why here, before its sibling's barrier message.
+    expect([a.code, b.code], `a: ${a.err}\nb: ${b.err}`).toEqual([0, 0]);
     expect(a.err + b.err).not.toMatch(/barrier timed out/);
-    expect(a.code, a.err).toBe(0);
-    expect(b.code, b.err).toBe(0);
     expect(JSON.parse(a.out).mode).toBe("write");
     expect(JSON.parse(b.out).mode).toBe("write");
 
@@ -139,5 +149,5 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
     } finally {
       await closeDatabase(db);
     }
-  }, 90_000);
+  }, 60_000);
 });
