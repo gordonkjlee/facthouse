@@ -7,13 +7,15 @@
  * stripped, no model calls.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { closeDatabase, openDatabase, pragmaWrite, type Db } from "../../src/db/connection.js";
 import { applySchema, MIGRATIONS, SCHEMA_VERSION } from "../../src/db/schema.js";
 import { BACKUPS_DIR, BACKUPS_KEPT, prepareStore } from "../../src/db/store-open.js";
 import { runMerge, MERGE_PROMPTS } from "../../src/cli/merge.js";
+import { storeDigest } from "../../src/db/store-merge.js";
 import { DEFAULT_CONFIG } from "../../src/types/config.js";
 import type { ServerConfig } from "../../src/types/config.js";
 
@@ -266,5 +268,156 @@ describe("import --from <store>: a re-run with one new row is not 'nothing new'"
     expect(await onStore(dataDir, (db) => n(db, landed))).toBe(1);
     // ... so the run did not find "nothing new".
     expect(again.out.join("")).not.toContain(MERGE_PROMPTS.nothingNew(from));
+  });
+});
+
+const fileHash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+const TWO_53 = 2n ** 53n;
+/** Signed 64-bit line ids, as copy writes them: a JS number cannot hold these. */
+const LINE_IDS = [2n ** 63n - 1n, -(2n ** 63n), TWO_53 + 1n, -(TWO_53 + 1n), 42n];
+
+/** The rich source plus copied-line state: 64-bit line ids, a copy watermark and a copy skip. */
+async function copiedSource(dir: string): Promise<void> {
+  await richSource(dir);
+  await onStore(dir, async (db) => {
+    for (const id of LINE_IDS) await db.exec(`INSERT INTO source_line_ids (id) VALUES (${id})`);
+    await db.exec(
+      `INSERT INTO source_watermarks (path, byte_offset, line_number, fingerprint, updated_at, source_kind, conversation_key) VALUES ('C:/Users/alex/.claude/projects/C--dev-app/conv-s.jsonl', 10, 3, 'fp', '${T(3)}', 'claude-code', 'conv-s')`,
+    );
+    await db.exec(
+      `INSERT INTO copy_skips (source_kind, conversation_key, path, reason, checked_at) VALUES ('claude-code', 'conv-auto', 'C:/Users/alex/.claude/projects/C--dev-app/conv-auto.jsonl', 'entrypoint', '${T(3)}')`,
+    );
+  });
+}
+
+describe("storeDigest", () => {
+  it("changes with any row of any base table, and not with an equal-value write", async () => {
+    const dir = path.join(root, "digest");
+    await copiedSource(dir);
+    const file = path.join(dir, "memory.db");
+    // A table the merge has never heard of: the digest must still see it.
+    await onStore(dir, (db) => db.exec(`CREATE TABLE zz_future (k TEXT PRIMARY KEY, v)`).then(() => undefined));
+    const start = storeDigest(file);
+    expect(start).toMatch(/^[0-9a-f]{64}$/);
+    expect(storeDigest(file)).toBe(start);
+
+    // Equal-value UPDATEs report a change to SQLite but change no row.
+    await onStore(dir, async (db) => {
+      await db.exec(`UPDATE domains SET subdomains = subdomains`);
+      await db.exec(`UPDATE extract_watermarks SET last_event_sequence = MAX(last_event_sequence, 1)`);
+    });
+    expect(storeDigest(file)).toBe(start);
+
+    await onStore(dir, (db) => db.exec(`INSERT INTO zz_future (k, v) VALUES ('a', 1)`).then(() => undefined));
+    const withRow = storeDigest(file);
+    expect(withRow).not.toBe(start);
+    // Same value, different storage type: a change.
+    await onStore(dir, (db) => db.exec(`UPDATE zz_future SET v = 1.0`).then(() => undefined));
+    expect(storeDigest(file)).not.toBe(withRow);
+  });
+
+  it("reads 64-bit line ids exactly, beyond 2^53 and negative", async () => {
+    const dir = path.join(root, "digest64");
+    await currentTarget(dir);
+    const file = path.join(dir, "memory.db");
+    await onStore(dir, (db) => db.exec(`INSERT INTO source_line_ids (id) VALUES (${TWO_53 + 1n}), (${-(2n ** 63n)})`).then(() => undefined));
+    const a = storeDigest(file);
+    // 2^53 + 1 and 2^53 + 2 are the same JS number; the digest must tell them apart.
+    await onStore(dir, (db) => db.exec(`UPDATE source_line_ids SET id = ${TWO_53 + 2n} WHERE id = ${TWO_53 + 1n}`).then(() => undefined));
+    expect(storeDigest(file)).not.toBe(a);
+  });
+});
+
+describe("import --from <store>: the no-op path end to end", () => {
+  const base = (from: string, dataDir: string) => ({
+    from,
+    dataDir,
+    dryRun: false,
+    json: false,
+    config: config(),
+    openTarget,
+    isListening: async () => false,
+    tmpRoot: path.join(root, "tmp"),
+    cwd: root,
+  });
+
+  it("a re-run with copied lines says nothing new, leaves the file and backups alone, and is never silent", async () => {
+    const from = path.join(root, "source");
+    const dataDir = path.join(root, "target");
+    await copiedSource(from);
+    await currentTarget(dataDir);
+    const first = io();
+    expect(await runMerge({ ...base(from, dataDir), io: first.io })).toBe(0);
+    expect(first.out.join("")).not.toContain(MERGE_PROMPTS.nothingNew(from));
+    expect(await onStore(dataDir, (db) => n(db, `SELECT COUNT(*) AS n FROM source_line_ids`))).toBe(LINE_IDS.length);
+    const file = path.join(dataDir, "memory.db");
+    const hash = fileHash(file);
+    const kept = backups(dataDir);
+
+    for (let i = 0; i < 2; i++) {
+      const again = io();
+      expect(await runMerge({ ...base(from, dataDir), io: again.io })).toBe(0);
+      expect(again.err.join("")).toBe("");
+      expect(again.out.join("")).toContain(MERGE_PROMPTS.checking);
+      expect(again.out.join("")).toContain(MERGE_PROMPTS.nothingNew(from));
+      expect(again.out.join("")).not.toContain("Backup ");
+      expect(fileHash(file)).toBe(hash);
+      expect(backups(dataDir)).toEqual(kept);
+    }
+
+    // A target with no backups folder gets none from a no-op; --json says backup null.
+    rmSync(path.join(dataDir, BACKUPS_DIR), { recursive: true, force: true });
+    const json = io();
+    expect(await runMerge({ ...base(from, dataDir), json: true, io: json.io })).toBe(0);
+    const out = JSON.parse(json.out.join("")) as { dry_run: boolean; changes: boolean; backup: unknown };
+    expect(out).toMatchObject({ dry_run: false, changes: false, backup: null });
+    expect(existsSync(path.join(dataDir, BACKUPS_DIR))).toBe(false);
+    expect(fileHash(file)).toBe(hash);
+
+    // The dry run says the same, and still says nothing was changed.
+    const dry = io();
+    expect(await runMerge({ ...base(from, dataDir), dryRun: true, io: dry.io })).toBe(0);
+    expect(dry.out.join("")).toContain("nothing was changed");
+    expect(dry.out.join("")).toContain(MERGE_PROMPTS.nothingNew(from));
+    expect(fileHash(file)).toBe(hash);
+  });
+
+  it("a no-op merge into an older target does not upgrade it", async () => {
+    const dataDir = await olderTarget();
+    // An empty source: the merge has nothing to add.
+    const from = path.join(root, "empty");
+    await currentTarget(from);
+    const file = path.join(dataDir, "memory.db");
+    const hash = fileHash(file);
+    const o = io();
+    expect(await runMerge({ ...base(from, dataDir), io: o.io })).toBe(0);
+    expect(o.err.join("")).toBe("");
+    expect(o.out.join("")).toContain(MERGE_PROMPTS.nothingNew(from));
+    expect(fileHash(file)).toBe(hash);
+    expect(await onStore(dataDir, async (db) => ((await db.prepare(`PRAGMA user_version`).get()) as { user_version: number }).user_version)).toBe(SCHEMA_VERSION - 1);
+    expect(existsSync(path.join(dataDir, BACKUPS_DIR))).toBe(false);
+  });
+
+  it("a run with work backs up before its first chunk is written", async () => {
+    const from = path.join(root, "source");
+    const dataDir = path.join(root, "target");
+    await copiedSource(from);
+    await currentTarget(dataDir);
+    expect(existsSync(path.join(dataDir, BACKUPS_DIR))).toBe(false);
+    const seen: string[][] = [];
+    await expect(
+      runMerge({
+        ...base(from, dataDir),
+        io: io().io,
+        chunkMs: 0,
+        afterChunk: (c) => {
+          if (c !== 1) return;
+          seen.push(existsSync(path.join(dataDir, BACKUPS_DIR)) ? backups(dataDir) : []);
+          throw new Error("crash after chunk 1");
+        },
+      }),
+    ).rejects.toThrow("crash after chunk 1");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.filter((f) => f.startsWith(`memory.v${SCHEMA_VERSION}.`))).toHaveLength(1);
   });
 });
