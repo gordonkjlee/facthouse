@@ -581,34 +581,74 @@ export interface OllamaLoadedRow {
   sizeVram: number | null;
 }
 
-/**
- * The rows of a GET /api/ps body for one model, or null when the body is not
- * an /api/ps answer. One definition: the extract window probe and the init
- * model check both read /api/ps through this.
- */
-export function parseOllamaPs(text: string, model: string): OllamaLoadedRow[] | null {
+/** One row of GET /api/ps with the name the host gave it. */
+export interface OllamaRunningRow extends OllamaLoadedRow {
+  name: string;
+}
+
+/** The rows of an /api/ps body with every name each row carries; null when not an /api/ps answer. */
+function psRows(text: string): Array<OllamaLoadedRow & { names: string[] }> | null {
   let body: { models?: unknown };
   try {
     body = JSON.parse(text) as { models?: unknown };
   } catch {
     return null;
   }
-  if (!Array.isArray(body.models)) return null;
-  const want = ollamaModelKey(model);
+  if (body == null || typeof body !== "object" || !Array.isArray(body.models)) return null;
   const positive = (v: unknown): number | null =>
     typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
-  const out: OllamaLoadedRow[] = [];
+  const out: Array<OllamaLoadedRow & { names: string[] }> = [];
   for (const row of body.models as Array<Record<string, unknown>>) {
-    const names = [row.name, row.model].filter((v): v is string => typeof v === "string");
-    if (!names.some((n) => ollamaModelKey(n) === want)) continue;
+    if (row == null || typeof row !== "object") continue;
+    const names = [row.name, row.model].filter(
+      (v): v is string => typeof v === "string" && v.trim() !== "",
+    );
     const vram = row.size_vram;
     out.push({
+      names,
       window: positive(row.context_length),
       size: positive(row.size),
       sizeVram: typeof vram === "number" && Number.isFinite(vram) && vram >= 0 ? vram : null,
     });
   }
   return out;
+}
+
+/**
+ * The rows of a GET /api/ps body for one model, or null when the body is not
+ * an /api/ps answer. One definition: the extract window probe, the init model
+ * check and doctor all read /api/ps through this or `parseOllamaPsAll`.
+ */
+export function parseOllamaPs(text: string, model: string): OllamaLoadedRow[] | null {
+  const rows = psRows(text);
+  if (rows == null) return null;
+  const want = ollamaModelKey(model);
+  return rows
+    .filter((r) => r.names.some((n) => ollamaModelKey(n) === want))
+    .map(({ window, size, sizeVram }) => ({ window, size, sizeVram }));
+}
+
+/** Every loaded model in a GET /api/ps body (doctor), or null when not an /api/ps answer. */
+export function parseOllamaPsAll(text: string): OllamaRunningRow[] | null {
+  const rows = psRows(text);
+  if (rows == null) return null;
+  return rows
+    .filter((r) => r.names.length > 0)
+    .map(({ names, window, size, sizeVram }) => ({ name: names[0]!, window, size, sizeVram }));
+}
+
+/**
+ * What `ollama ps` prints in its PROCESSOR column for one loaded model:
+ * `100% GPU`, `100% CPU`, or `48%/52% CPU/GPU`. Null when the host did not
+ * report the sizes (or they do not add up).
+ */
+export function ollamaProcessor(row: Pick<OllamaLoadedRow, "size" | "sizeVram">): string | null {
+  if (row.size == null || row.sizeVram == null) return null;
+  if (row.sizeVram === 0) return "100% CPU";
+  if (row.sizeVram === row.size) return "100% GPU";
+  if (row.sizeVram > row.size) return null;
+  const cpu = Math.round(((row.size - row.sizeVram) / row.size) * 100);
+  return `${cpu}%/${100 - cpu}% CPU/GPU`;
 }
 
 /**
@@ -660,7 +700,7 @@ export function totalCuts(cuts: ExtractCutCounts): number {
   return cuts.prompt + cuts.answer + cuts.shift + cuts.half;
 }
 
-const WINDOW_SOURCE_WORDS: Record<ExtractWindowSource, string> = {
+export const WINDOW_SOURCE_WORDS: Record<ExtractWindowSource, string> = {
   "host-provisional": "listed by the host before the first call",
   "host-confirmed": "reported by the host after a call",
   refusal: "named by the host when it refused a prompt",

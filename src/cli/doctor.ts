@@ -1,10 +1,15 @@
 /**
  * `facthouse doctor`: which tools on this machine use Facthouse, which
- * version each pins, which store each uses, and what is out of step.
+ * version each pins, which store each uses, and what is out of step; and how
+ * each store's extract is doing (model health): the last run, a failing
+ * streak, quarantined chunks and lines waiting, and with `--online` whether
+ * the local model host answers, has the configured models and what it has
+ * loaded where (GPU or CPU).
  *
  * Read-only by construction. It never runs a migration, never writes a file
  * or a store, never spends a model call, and touches the network only with
- * `--online`. Client config files hold other servers' settings and secrets:
+ * `--online` (and then only reads: it never loads, unloads or runs a model,
+ * and never changes the host). Client config files hold other servers' settings and secrets:
  * from those files doctor prints only the matched Facthouse entry's client,
  * scope, pin and resolved store, and never a parser error (which can quote
  * neighbouring text).
@@ -26,7 +31,44 @@ import {
   envName,
   storeCommand,
 } from "../identity.js";
-import { CONFIG_FILENAME } from "../config.js";
+import { CONFIG_FILENAME, defaultServerConfig, mergeConfig } from "../config.js";
+import {
+  CLI_FALLBACK_SENTENCE,
+  EXTRACT_FAILING_RUNS,
+  LINES_KEPT_SENTENCE,
+  META_EXTRACT_HEALTH,
+  META_EXTRACT_LAST_RUN,
+  healthDate,
+  parseExtractHealth,
+  parseExtractLastRun,
+  type ExtractLastRun,
+} from "../db/extract-health.js";
+import { EXTRACT_WATERMARK_JOIN, UNEXAMINED_EVENT_PREDICATE } from "../db/extract-watermarks.js";
+import { QUARANTINED_EVENT_SQL } from "../db/extract-quarantine.js";
+import {
+  hostRoot,
+  httpBaseUrlOf,
+  httpModelOf,
+  ollamaModelKey,
+  ollamaProcessor,
+  printableUrl,
+  totalCuts,
+  WINDOW_SOURCE_WORDS,
+  type OllamaRunningRow,
+} from "../intelligence/http.js";
+import { ollamaHostRead, type OllamaHostRead } from "../intelligence/ollama-check.js";
+import { resolveStageProviderType, stageModelLabel } from "../intelligence/stage-router.js";
+import { semanticIntentOf } from "../embedding/provider.js";
+import { ollamaHost } from "../embedding/ollama.js";
+import {
+  HTTP_EXTRACT_MIN_WINDOW,
+  HTTP_WELL_KNOWN_BASE_URLS,
+  type IntelligenceStageName,
+  type ServerConfig,
+} from "../types/config.js";
+import type { ExtractWindowSource } from "../intelligence/types.js";
+import { contextFixLine } from "./init-knobs.js";
+import { quarantineValue, retryQuarantineCommand } from "./query.js";
 
 // ---------------------------------------------------------------------------
 // Store format by release
@@ -182,6 +224,36 @@ export interface StoreProbe {
   logMayFold?: boolean;
   /** Copy sources from config.json, as written. */
   sources?: { kind: string; home: string; cwd?: string }[];
+  /** The models this store's config.json names (read from the file; no network). */
+  models?: StoreModels;
+  /** How extract is doing, read from the store (SQLite only; never a model call). */
+  extract?: StoreExtractFacts;
+}
+
+/** The models a store's config names, as this shell would resolve them. */
+export interface StoreModels {
+  /** `provider/model` extract runs on (`http/qwen2.5:7b`, `cli/haiku`). */
+  extract: string;
+  /**
+   * Chat models on an HTTP host (a local model), one entry per host and model,
+   * with the steps that use it. `model` null: none pinned (the host's only
+   * chat model is used). The URL never carries a user name or password.
+   */
+  chat: { base_url: string; model: string | null; stages: string[] }[];
+  /** The embedding model, when semantic search is on. `host` for Ollama only. */
+  embedding?: { provider: string; model: string; host?: string };
+}
+
+/** Extract facts from the store itself. Absent fields: nothing to report, or an older store. */
+export interface StoreExtractFacts {
+  /** Lines copied and not yet extracted. */
+  waiting?: number;
+  /** Chunks set aside after failing twice; their lines are kept. */
+  quarantined?: { chunks: number; lines: number };
+  /** Extract has failed in this many runs in a row (only from `EXTRACT_FAILING_RUNS`). */
+  failing?: { since: string; runs: number; kind: string; detail: string; switched_to: "cli" | null };
+  /** The last run that made extract calls (display only). */
+  last_run?: ExtractLastRun;
 }
 
 export interface DoctorContext {
@@ -199,6 +271,8 @@ export interface DoctorContext {
   probeStore(dir: string): StoreProbe;
   /** Latest published version, only with `--online`. */
   fetchLatest?: () => Promise<string | null>;
+  /** Read-only questions to a local model host (Ollama), only with `--online`. */
+  ollama?: OllamaHostRead;
   /** Wait before the one retry of a file that did not parse. */
   sleep?: (ms: number) => Promise<void>;
   /**
@@ -1072,16 +1146,118 @@ export function supportsReadOnlyOpen(nodeVersion: string = process.versions.node
 
 const READ_ONLY_OPEN = supportsReadOnlyOpen();
 
+const STAGES: readonly IntelligenceStageName[] = ["extract", "summarise", "reconcile", "supersede"];
+
+/**
+ * The models a store's config.json names, resolved as this shell would run
+ * them (the environment can switch the provider). Reads the parsed document
+ * only: no network, and never a key.
+ */
+export function storeModelsOf(doc: unknown, env: Record<string, string | undefined>): StoreModels {
+  const config = mergeConfig<ServerConfig>(
+    defaultServerConfig(),
+    doc && typeof doc === "object" ? doc : {},
+  );
+  const intel = config.intelligence;
+  const penv = env as NodeJS.ProcessEnv;
+  const chat: StoreModels["chat"] = [];
+  for (const stage of STAGES) {
+    if (resolveStageProviderType(intel, stage, penv) !== "http") continue;
+    const base_url = printableUrl(httpBaseUrlOf(intel.http));
+    const model = intel.stages?.[stage]?.model?.trim() || httpModelOf(intel.http);
+    const same = chat.find((c) => c.base_url === base_url && c.model === model);
+    if (same) same.stages.push(stage);
+    else chat.push({ base_url, model, stages: [stage] });
+  }
+  const intent = semanticIntentOf(config.embedding, penv);
+  return {
+    extract: stageModelLabel(intel, "extract", penv),
+    chat,
+    ...(intent
+      ? {
+          embedding: {
+            provider: intent.provider,
+            model: intent.model,
+            ...(intent.provider === "ollama" ? { host: printableUrl(ollamaHost(config.embedding.host)) } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/** One number from a query on a store that may predate the table: undefined when it cannot be read. */
+function countOrUndefined(db: DatabaseSync, sql: string): number | undefined {
+  try {
+    const row = db.prepare(sql).get() as { n?: number | bigint } | undefined;
+    const n = Number(row?.n ?? 0);
+    return Number.isFinite(n) ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Extract facts from an open read-only store. Every read is optional: an older store has fewer. */
+function readExtractFacts(db: DatabaseSync, hasMeta: boolean): StoreExtractFacts {
+  const out: StoreExtractFacts = {};
+  const waiting = countOrUndefined(
+    db,
+    `SELECT COUNT(*) AS n FROM session_events e ${EXTRACT_WATERMARK_JOIN} WHERE ${UNEXAMINED_EVENT_PREDICATE}`,
+  );
+  if (waiting !== undefined) out.waiting = waiting;
+  const chunks = countOrUndefined(
+    db,
+    `SELECT COUNT(*) AS n FROM extract_quarantine WHERE quarantined_at IS NOT NULL`,
+  );
+  if (chunks !== undefined && chunks > 0) {
+    const lines = countOrUndefined(db, `SELECT COUNT(*) AS n FROM session_events e WHERE ${QUARANTINED_EVENT_SQL}`);
+    out.quarantined = { chunks, lines: lines ?? 0 };
+  }
+  if (hasMeta) {
+    const meta = (key: string): string | undefined => {
+      try {
+        const row = db.prepare("SELECT value FROM store_meta WHERE key = ?").get(key) as
+          | { value?: unknown }
+          | undefined;
+        return typeof row?.value === "string" ? row.value : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const h = parseExtractHealth(meta(META_EXTRACT_HEALTH));
+    if (h && h.runs >= EXTRACT_FAILING_RUNS) {
+      out.failing = { since: h.since, runs: h.runs, kind: h.kind, detail: h.detail, switched_to: h.switched_to };
+    }
+    const last = parseExtractLastRun(meta(META_EXTRACT_LAST_RUN));
+    if (last) out.last_run = last;
+  }
+  return out;
+}
+
 /** Read-only probe: a read-only connection plus `query_only`, never a migration, never a write. */
-export function probeStoreOnDisk(dir: string): StoreProbe {
+export function probeStoreOnDisk(
+  dir: string,
+  env: Record<string, string | undefined> = process.env,
+): StoreProbe {
   let provider: "sqlite" | "postgres" = "sqlite";
   let sources: StoreProbe["sources"];
+  let models: StoreModels | undefined;
+  let doc: Record<string, unknown> | undefined;
   try {
-    const doc = JSON.parse(readFileSync(path.join(dir, CONFIG_FILENAME), "utf-8"));
-    if (doc?.storage?.provider === "postgres") provider = "postgres";
-    if (Array.isArray(doc?.sources)) {
-      sources = doc.sources
-        .filter((s: unknown) => s && typeof s === "object")
+    doc = JSON.parse(readFileSync(path.join(dir, CONFIG_FILENAME), "utf-8"));
+  } catch {
+    // No config, or one doctor cannot read: defaults.
+  }
+  try {
+    models = storeModelsOf(doc ?? {}, env);
+  } catch {
+    // A config doctor cannot resolve: models unknown.
+  }
+  try {
+    if (!doc || typeof doc !== "object") throw new Error("no config");
+    if ((doc.storage as { provider?: unknown } | undefined)?.provider === "postgres") provider = "postgres";
+    if (Array.isArray(doc.sources)) {
+      sources = (doc.sources as Record<string, unknown>[])
+        .filter((s) => s && typeof s === "object")
         .map((s: Record<string, unknown>) => ({
           kind: String(s.kind ?? ""),
           home: String(s.home ?? ""),
@@ -1092,9 +1268,10 @@ export function probeStoreOnDisk(dir: string): StoreProbe {
   } catch {
     // No config, or one doctor cannot read: sources stay unknown.
   }
-  if (provider === "postgres") return { provider, ...(sources ? { sources } : {}) };
+  const cfg = { ...(sources ? { sources } : {}), ...(models ? { models } : {}) };
+  if (provider === "postgres") return { provider, ...cfg };
   const dbPath = path.join(dir, "memory.db");
-  if (!existsSync(dbPath)) return { provider, missing: true, ...(sources ? { sources } : {}) };
+  if (!existsSync(dbPath)) return { provider, missing: true, ...cfg };
   // Size is the file plus any write-ahead log not yet folded into it.
   let sizeBytes: number | undefined;
   let walBytes = 0;
@@ -1137,6 +1314,7 @@ export function probeStoreOnDisk(dir: string): StoreProbe {
       const n = Number(row?.value);
       if (Number.isFinite(n)) minWriteSchema = n;
     }
+    const extract = readExtractFacts(db, Boolean(meta));
     return {
       provider,
       schema,
@@ -1146,10 +1324,11 @@ export function probeStoreOnDisk(dir: string): StoreProbe {
       backups,
       ...(held.files > 0 ? { held: held.files } : {}),
       ...(held.setAside > 0 ? { heldSetAside: held.setAside } : {}),
-      ...(sources ? { sources } : {}),
+      ...cfg,
+      ...(Object.keys(extract).length > 0 ? { extract } : {}),
     };
   } catch {
-    return { provider, unreadable: true, ...(sources ? { sources } : {}) };
+    return { provider, unreadable: true, ...cfg };
   } finally {
     try {
       db?.close();
@@ -1195,9 +1374,25 @@ export interface DoctorReport {
   /** The installed Facthouse that tools following the install run, when resolved. */
   installed?: InstalledFacthouse;
   findings: Finding[];
+  /** Local model hosts the stores' configs name, as they answered (only with `--online`). */
+  local_models?: LocalModelHost[];
   unreadable: string[];
   projects_skipped: number;
   not_checked: string;
+}
+
+/** One local model host, as it answered doctor's three GETs (`--online`). */
+export interface LocalModelHost {
+  /** The host root, never with a user name or password. */
+  host: string;
+  /** Ollama's version; null when the host did not answer like Ollama. */
+  ollama: string | null;
+  /** Installed model names (GET /api/tags); `"failed"` when unread. Absent when not Ollama. */
+  installed?: string[] | "failed";
+  /** Loaded now (GET /api/ps), with `ollama ps`'s PROCESSOR; `"failed"` when unread. */
+  loaded?: { name: string; context: number | null; processor: string | null }[] | "failed";
+  /** The models the configs want here, which steps use each, and whether it is installed. */
+  wanted: { model: string | null; uses: string[]; installed?: boolean }[];
 }
 
 function regLabel(r: Registration): string {
@@ -1417,6 +1612,199 @@ function pinFindings(
   return out;
 }
 
+/** `490 lines in 49 min (≈10 lines/min)`. */
+function runPace(r: ExtractLastRun): string {
+  const min = r.ms / 60_000;
+  const took = min < 1 ? `${Math.max(1, Math.round(r.ms / 1000))} s` : `${Math.round(min)} min`;
+  const rate = min > 0 && r.lines > 0 ? ` (≈${formatCount(Math.max(1, Math.round(r.lines / min)))} lines/min)` : "";
+  return `${formatCount(r.lines)} line${r.lines === 1 ? "" : "s"} in ${took}${rate}`;
+}
+
+function formatCount(n: number): string {
+  return n.toLocaleString("en-GB");
+}
+
+/** Where the last run's window came from, in the run line's words. */
+function windowWords(r: ExtractLastRun): string | null {
+  if (r.window == null) return null;
+  const source =
+    r.window_source && r.window_source in WINDOW_SOURCE_WORDS
+      ? WINDOW_SOURCE_WORDS[r.window_source as ExtractWindowSource]
+      : null;
+  return `window ${formatCount(r.window)} tokens${source ? ` (${source})` : ""}`;
+}
+
+/** The extract findings for one store, from the store alone (no network). */
+function extractFindings(
+  s: StoreReport,
+  platform: NodeJS.Platform,
+): Finding[] {
+  const out: Finding[] = [];
+  const x = s.extract;
+  if (!x) return out;
+  if (x.failing) {
+    out.push({
+      severity: "warn",
+      text: `${s.dir}: extract has failed in ${x.failing.runs} runs in a row that tried to extract (since ${healthDate(x.failing.since)}). ${x.failing.detail}`,
+      fix: `${x.failing.switched_to === "cli" ? CLI_FALLBACK_SENTENCE : LINES_KEPT_SENTENCE} One clean run clears this.`,
+    });
+  }
+  if (x.quarantined) {
+    out.push({
+      severity: "info",
+      text: `${s.dir}: ${quarantineValue(x.quarantined.chunks, x.quarantined.lines)}, set aside after failing twice.`,
+      fix: `Re-read them: ${retryQuarantineCommand(s.dir)}`,
+    });
+  }
+  const r = x.last_run;
+  if (r && r.window != null && r.window < HTTP_EXTRACT_MIN_WINDOW && r.model.startsWith("http/")) {
+    out.push({
+      severity: "warn",
+      text: `${s.dir}: the last extract run got a ${formatCount(r.window)}-token context from its host; extract needs at least ${formatCount(HTTP_EXTRACT_MIN_WINDOW)}.`,
+      fix: contextFixLine(platform),
+    });
+  }
+  return out;
+}
+
+/** A well-known host that is not Ollama (doctor has no model check for it). */
+function knownOtherHost(baseUrl: string): string | null {
+  const key = hostRoot(baseUrl).toLowerCase();
+  const hit = HTTP_WELL_KNOWN_BASE_URLS.find(
+    (h) => h.host !== "Ollama" && hostRoot(h.base_url).toLowerCase() === key,
+  );
+  return hit ? hit.host : null;
+}
+
+/**
+ * `--online`: ask each local model host the stores name what it is, what it
+ * has installed and what it has loaded. Three GETs per host; nothing loads,
+ * unloads or runs a model, and nothing changes the host.
+ */
+async function checkLocalModels(
+  stores: StoreReport[],
+  ollama: OllamaHostRead,
+  findings: Finding[],
+): Promise<LocalModelHost[]> {
+  // Group what the configs want by host root.
+  const hosts = new Map<string, { host: string; other: string | null; ollamaOnly: boolean; wanted: Map<string, LocalModelHost["wanted"][number]> }>();
+  const want = (base: string, model: string | null, uses: string[], ollamaOnly: boolean) => {
+    const root = hostRoot(base);
+    const key = root.toLowerCase();
+    let h = hosts.get(key);
+    if (!h) {
+      h = { host: root, other: knownOtherHost(base), ollamaOnly, wanted: new Map() };
+      hosts.set(key, h);
+    }
+    if (ollamaOnly) h.ollamaOnly = true;
+    const mk = model == null ? "" : ollamaModelKey(model);
+    const w = h.wanted.get(mk) ?? { model, uses: [] };
+    for (const u of uses) if (!w.uses.includes(u)) w.uses.push(u);
+    h.wanted.set(mk, w);
+  };
+  for (const s of stores) {
+    for (const c of s.models?.chat ?? []) want(c.base_url, c.model, c.stages, false);
+    const e = s.models?.embedding;
+    if (e?.provider === "ollama" && e.host) want(e.host, e.model, ["embedding"], true);
+  }
+
+  const out: LocalModelHost[] = [];
+  for (const h of hosts.values()) {
+    const wanted = [...h.wanted.values()];
+    const version = await ollama.version(h.host);
+    if (version == null) {
+      if (h.other && !h.ollamaOnly) {
+        findings.push({
+          severity: "info",
+          text: `${h.host} did not answer like Ollama (it looks like ${h.other}); doctor checks models on Ollama only.`,
+        });
+      } else {
+        findings.push({
+          severity: "warn",
+          text: `${h.host} did not answer like Ollama, so ${wantedList(wanted)} could not be checked: it is not running, or it is another kind of host (doctor checks models on Ollama only).`,
+          fix: "If it is Ollama, start it: open the Ollama app, or run ollama serve.",
+        });
+      }
+      out.push({ host: h.host, ollama: null, wanted });
+      continue;
+    }
+    const installed = await ollama.installed(h.host);
+    const running = await ollama.running(h.host);
+    const loaded =
+      running === "failed"
+        ? "failed"
+        : running.map((r) => ({ name: r.name, context: r.window, processor: ollamaProcessor(r) }));
+    if (installed === "failed") {
+      findings.push({ severity: "info", text: `Could not read which models ${h.host} has installed, so they were not checked.` });
+    } else {
+      const keys = new Set(installed.map(ollamaModelKey));
+      for (const w of wanted) {
+        if (w.model == null) continue;
+        w.installed = keys.has(ollamaModelKey(w.model));
+        if (!w.installed) {
+          const what = w.uses.includes("embedding")
+            ? "semantic search cannot embed with it"
+            : "extract cannot run on it";
+          findings.push({
+            severity: "warn",
+            text: `${w.model} (${w.uses.join(", ")}) is not installed on ${h.host}, so ${what}.`,
+            fix: `Install it: ollama pull ${w.model}`,
+          });
+        }
+      }
+    }
+    if (running === "failed") {
+      findings.push({ severity: "info", text: `Could not read what ${h.host} has loaded.` });
+    } else {
+      findings.push(...loadedFindings(h.host, wanted, running));
+    }
+    out.push({ host: h.host, ollama: version, ...(installed !== undefined ? { installed } : {}), loaded, wanted });
+  }
+  return out;
+}
+
+function wantedList(wanted: LocalModelHost["wanted"]): string {
+  const named = wanted.filter((w) => w.model != null).map((w) => w.model!);
+  return named.length > 0 ? named.join(", ") : "its models";
+}
+
+/**
+ * What the host has loaded, as it bears on extract: the extract model running
+ * partly or wholly on the CPU now, or other models loaded that may push it
+ * there when extract next loads it. Facthouse names the fix; it never unloads.
+ */
+function loadedFindings(host: string, wanted: LocalModelHost["wanted"], running: OllamaRunningRow[]): Finding[] {
+  const out: Finding[] = [];
+  for (const w of wanted) {
+    if (w.model == null || !w.uses.includes("extract")) continue;
+    const key = ollamaModelKey(w.model);
+    const mine = running.filter((r) => ollamaModelKey(r.name) === key);
+    const others = running.filter((r) => ollamaModelKey(r.name) !== key);
+    const othersText = others.map((r) => `${r.name} (${ollamaProcessor(r) ?? "processor not reported"})`).join(", ");
+    const stop = others.map((r) => `ollama stop ${r.name}`).join("; ");
+    const onCpu = mine.find((r) => r.size != null && r.sizeVram != null && r.sizeVram < r.size);
+    if (onCpu) {
+      out.push({
+        severity: "warn",
+        text:
+          `${w.model} is loaded on ${host} with ${ollamaProcessor(onCpu)} now, so extract is slow while it stays that way.` +
+          (others.length > 0 ? ` Also loaded: ${othersText}.` : ""),
+        fix:
+          others.length > 0
+            ? `Unloading the other models frees GPU memory (${stop}); Facthouse does not unload them.`
+            : `A smaller model fits better, or a smaller context (not below ${formatCount(HTTP_EXTRACT_MIN_WINDOW)}).`,
+      });
+    } else if (mine.length === 0 && others.some((r) => (r.sizeVram ?? 0) > 0)) {
+      out.push({
+        severity: "info",
+        text: `${host} has other models loaded now (${othersText}); while they stay loaded, ${w.model} may not fit on the GPU when extract loads it.`,
+        fix: `If extract is slow, unload them first (${stop}); Facthouse does not unload them.`,
+      });
+    }
+  }
+  return out;
+}
+
 export async function runDoctor(
   ctx: DoctorContext,
   opts: { online?: boolean } = {},
@@ -1624,6 +2012,13 @@ export async function runDoctor(
     findings.unshift({ severity: "ok", text: "Every tool found is on one exact version per store." });
   }
 
+  // Model health: after the version verdict above, which speaks for pins only.
+  for (const s of stores) findings.push(...extractFindings(s, ctx.platform));
+  let localModels: LocalModelHost[] | undefined;
+  if (opts.online && ctx.ollama) {
+    localModels = await checkLocalModels(stores, ctx.ollama, findings);
+  }
+
   return {
     engine: {
       version: ctx.cliVersion,
@@ -1638,6 +2033,7 @@ export async function runDoctor(
     hooks_not_understood: disc.hooksNotUnderstood,
     ...(installed ? { installed } : {}),
     findings,
+    ...(localModels !== undefined ? { local_models: localModels } : {}),
     unreadable: disc.unreadable,
     projects_skipped: disc.projectsSkipped,
     not_checked: CLIENTS_NOT_CHECKED,
@@ -1685,6 +2081,7 @@ export function formatDoctor(report: DoctorReport): string {
     if (s.cli) bits.push("this command line's store");
     lines.push(`    ${s.dir}`);
     lines.push(`      ${bits.join(" · ")}`);
+    lines.push(...modelLines(s));
   }
   for (const o of report.other_stores) {
     lines.push(`    ${o.label}`);
@@ -1723,6 +2120,12 @@ export function formatDoctor(report: DoctorReport): string {
       `  ${report.projects_skipped} project folder${report.projects_skipped === 1 ? "" : "s"} Claude Code lists ${report.projects_skipped === 1 ? "was" : "were"} not checked (missing, network paths, or over ${MAX_PROJECTS_CHECKED}).`,
     );
   }
+  if (report.local_models) {
+    lines.push("");
+    lines.push("  Local models (asked with --online)");
+    if (report.local_models.length === 0) lines.push("    no store here uses a local model");
+    for (const h of report.local_models) lines.push(...hostLines(h));
+  }
   lines.push("");
   lines.push("  Checks");
   for (const f of report.findings) {
@@ -1731,6 +2134,75 @@ export function formatDoctor(report: DoctorReport): string {
   }
   lines.push("");
   return lines.join("\n");
+}
+
+/** A store's models and extract facts, under its line in Stores. */
+function modelLines(s: StoreReport): string[] {
+  const out: string[] = [];
+  const m = s.models;
+  if (m && !s.missing) {
+    const bits = [`extract ${m.extract}`];
+    const local = m.chat.find((c) => c.stages.includes("extract"));
+    if (local) bits[0] += ` at ${local.base_url}`;
+    if (m.embedding) bits.push(`embedding ${m.embedding.provider}/${m.embedding.model}`);
+    out.push(`      models: ${bits.join(" · ")}`);
+  }
+  const x = s.extract;
+  if (x) {
+    const bits: string[] = [];
+    if (x.waiting !== undefined) bits.push(`${formatCount(x.waiting)} line${x.waiting === 1 ? "" : "s"} waiting`);
+    if (x.quarantined) bits.push(`quarantined ${quarantineValue(x.quarantined.chunks, x.quarantined.lines)}`);
+    if (x.failing) bits.push(`failing in ${x.failing.runs} runs in a row`);
+    if (bits.length > 0) out.push(`      extract: ${bits.join(" · ")}`);
+    const r = x.last_run;
+    if (r) {
+      const parts = [
+        r.at ? `last run ${healthDate(r.at)}` : "last run",
+        r.model,
+        runPace(r),
+        `${formatCount(r.calls)} call${r.calls === 1 ? "" : "s"}, ${formatCount(r.clean)} clean`,
+      ];
+      const cuts = totalCuts(r.cuts_by_rule);
+      if (cuts > 0) parts.push(`${formatCount(cuts)} answer${cuts === 1 ? "" : "s"} not used, chunk${cuts === 1 ? "" : "s"} read again`);
+      if (r.loops > 0) parts.push(`${formatCount(r.loops)} line${r.loops === 1 ? "" : "s"} read again after the answer looped`);
+      const w = windowWords(r);
+      if (w) parts.push(w);
+      out.push(`      ${parts.join(" · ")}`);
+    }
+  }
+  return out;
+}
+
+/** One local model host under "Local models". */
+function hostLines(h: LocalModelHost): string[] {
+  const out = [`    ${h.host}`];
+  if (h.ollama == null) {
+    out.push("      did not answer like Ollama");
+    return out;
+  }
+  out.push(`      Ollama ${h.ollama}`);
+  for (const w of h.wanted) {
+    const state =
+      w.model == null
+        ? "no model pinned"
+        : w.installed === undefined
+          ? "not checked"
+          : w.installed
+            ? "installed"
+            : "not installed";
+    out.push(`      ${w.model ?? "chat model"} (${w.uses.join(", ")}): ${state}`);
+  }
+  if (h.loaded === "failed") out.push("      loaded now: could not be read");
+  else if (h.loaded && h.loaded.length === 0) out.push("      loaded now: none");
+  else if (h.loaded) {
+    out.push("      loaded now:");
+    for (const l of h.loaded) {
+      const bits = [l.processor ?? "processor not reported"];
+      if (l.context != null) bits.unshift(`${formatCount(l.context)}-token context`);
+      out.push(`        ${l.name} · ${bits.join(" · ")}`);
+    }
+  }
+  return out;
 }
 
 function readTextOrNull(p: string): string | null {
@@ -1789,6 +2261,7 @@ export function machineDoctorContext(opts: {
     listDir: listDirOnDisk,
     probeStore: probeStoreOnDisk,
     fetchLatest: () => fetchLatestFromNpm(),
+    ollama: ollamaHostRead(),
     installed: resolveInstalled({
       env: process.env,
       platform: process.platform,

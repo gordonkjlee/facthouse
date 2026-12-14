@@ -96,6 +96,11 @@ export async function readExtractHealth(db: Db): Promise<ExtractHealth | null> {
     // A store from before `store_meta` records no streak.
     return null;
   }
+  return parseExtractHealth(raw);
+}
+
+/** The streak from its stored text (doctor reads it without a `Db`). Unreadable: null. */
+export function parseExtractHealth(raw: string | null | undefined): ExtractHealth | null {
   if (!raw) return null;
   try {
     const h = JSON.parse(raw) as Partial<ExtractHealth>;
@@ -219,8 +224,18 @@ export async function readExtractLastRun(db: Db): Promise<ExtractLastRun | null>
     const row = (await db
       .prepare(`SELECT value FROM store_meta WHERE key = ?`)
       .get(META_EXTRACT_LAST_RUN)) as { value?: string } | undefined;
-    if (!row?.value) return null;
-    const r = JSON.parse(row.value) as Partial<ExtractLastRun>;
+    return parseExtractLastRun(row?.value);
+  } catch {
+    return null;
+  }
+}
+
+/** The last extract run from its stored text (doctor reads it without a `Db`). Unreadable: null. */
+export function parseExtractLastRun(raw: string | null | undefined): ExtractLastRun | null {
+  if (!raw) return null;
+  try {
+    const r = JSON.parse(raw) as Partial<ExtractLastRun>;
+    if (r == null || typeof r !== "object") return null;
     if (typeof r.model !== "string" || typeof r.lines !== "number" || typeof r.ms !== "number") return null;
     return {
       model: r.model,
