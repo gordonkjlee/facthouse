@@ -133,3 +133,138 @@ describe("import --from <store>: a re-run with nothing new", () => {
     expect(second.out.join("")).not.toContain("Backup ");
   });
 });
+
+/**
+ * Round-1 challenge (F1): "nothing new" must mean the re-run wrote nothing.
+ * Each case merges once, adds one row of one kind to the source, and re-runs.
+ */
+async function richSource(dir: string): Promise<void> {
+  mkdirSync(dir, { recursive: true });
+  const db = openDatabase(path.join(dir, "memory.db"));
+  try {
+    await applySchema(db);
+    await db
+      .prepare(`INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at) VALUES ('conv-s', 'claude-code', 'C--dev-app', ?, ?)`)
+      .run(T(1), T(1));
+    for (let i = 1; i <= 3; i++) {
+      await db
+        .prepare(
+          `INSERT INTO session_events (id, client_session_id, sequence, event_type, role, content_type, content, created_at)
+           VALUES (?, 'conv-s', ?, 'message', 'user', 'text', ?, ?)`,
+        )
+        .run(`ls${i}`, i, `line ${i}`, T(i));
+    }
+    await db
+      .prepare(`INSERT INTO extract_watermarks (kind, conversation_id, last_event_sequence, updated_at) VALUES ('client', 'conv-s', 2, ?)`)
+      .run(T(1));
+    await db.prepare(`INSERT INTO domains (name, subdomains, created_at) VALUES ('people', '[]', ?)`).run(T(1));
+    await db
+      .prepare(
+        `INSERT INTO facts (id, content, domain, confidence, importance, source_type, status, is_latest, created_at, session_id, access_count, source_quality)
+         VALUES ('fs1', 'Robin likes tea', 'people', 0.7, 0.5, 'conversation', 'active', 1, ?, 'conv-s', 0, 'explicit')`,
+      )
+      .run(T(2));
+    for (const [id, name, type, self] of [
+      ["es-self", "user", "person", 1],
+      ["es-robin", "Robin", "person", 0],
+      ["es-acme", "Acme", "organisation", 0],
+    ] as const) {
+      await db
+        .prepare(`INSERT INTO entities (id, type, name, canonical_name, created_at, access_count, is_self) VALUES (?, ?, ?, ?, ?, 0, ?)`)
+        .run(id, type, name, name.toLowerCase(), T(1), self);
+    }
+    await db.prepare(`INSERT INTO fact_entities (fact_id, entity_id, relationship) VALUES ('fs1', 'es-robin', 'mentions')`).run();
+  } finally {
+    await closeDatabase(db);
+  }
+}
+
+async function currentTarget(dir: string): Promise<void> {
+  mkdirSync(dir, { recursive: true });
+  const db = openDatabase(path.join(dir, "memory.db"));
+  try {
+    await applySchema(db);
+  } finally {
+    await closeDatabase(db);
+  }
+}
+
+async function onStore<T>(dir: string, fn: (db: Db) => Promise<T>): Promise<T> {
+  const db = openDatabase(path.join(dir, "memory.db"));
+  try {
+    return await fn(db);
+  } finally {
+    await closeDatabase(db);
+  }
+}
+
+const n = async (db: Db, sql: string) => ((await db.prepare(sql).get()) as { n: number }).n;
+
+const NEW_ROW_CASES: Array<{ kind: string; add: string; landed: string }> = [
+  {
+    kind: "an inference",
+    add: `INSERT INTO inferences (id, hypothesis, status, fact_id, created_at) VALUES ('inf1', 'Robin may visit', 'pending', 'fs1', '${T(3)}')`,
+    landed: `SELECT COUNT(*) AS n FROM inferences WHERE id = 'inf1'`,
+  },
+  {
+    kind: "a domain",
+    add: `INSERT INTO domains (name, subdomains, created_at) VALUES ('health', '[]', '${T(3)}')`,
+    landed: `SELECT COUNT(*) AS n FROM domains WHERE name = 'health'`,
+  },
+  {
+    kind: "a subdomain on a domain already here",
+    add: `UPDATE domains SET subdomains = '["tea"]' WHERE name = 'people'`,
+    landed: `SELECT COUNT(*) AS n FROM domains WHERE name = 'people' AND subdomains LIKE '%tea%'`,
+  },
+  {
+    kind: "an edge between entities already here",
+    add: `INSERT INTO entity_edges (from_entity, to_entity, relationship, strength, created_at) VALUES ('es-self', 'es-robin', 'co_mentioned', 1, '${T(3)}')`,
+    landed: `SELECT COUNT(*) AS n FROM entity_edges WHERE from_entity = 'es-self' AND to_entity = 'es-robin'`,
+  },
+  {
+    kind: "a link on a fact already here",
+    add: `INSERT INTO fact_entities (fact_id, entity_id, relationship) VALUES ('fs1', 'es-acme', 'mentions')`,
+    landed: `SELECT COUNT(*) AS n FROM fact_entities WHERE fact_id = 'fs1' AND entity_id = 'es-acme'`,
+  },
+  {
+    kind: "a copy skip",
+    add: `INSERT INTO copy_skips (source_kind, conversation_key, path, reason, checked_at) VALUES ('claude-code', 'conv-auto', 'C:/Users/alex/.claude/projects/C--dev-app/conv-auto.jsonl', 'entrypoint', '${T(3)}')`,
+    landed: `SELECT COUNT(*) AS n FROM copy_skips WHERE conversation_key = 'conv-auto'`,
+  },
+  {
+    kind: "a copy watermark path",
+    add: `INSERT INTO source_watermarks (path, byte_offset, line_number, fingerprint, updated_at, source_kind, conversation_key) VALUES ('C:/Users/alex/.claude/projects/C--dev-app/conv-s.jsonl', 10, 3, 'fp', '${T(3)}', 'claude-code', 'conv-s')`,
+    landed: `SELECT COUNT(*) AS n FROM source_watermarks WHERE conversation_key = 'conv-s'`,
+  },
+  {
+    kind: "an extract watermark that moved forward",
+    add: `UPDATE extract_watermarks SET last_event_sequence = 3 WHERE conversation_id = 'conv-s'`,
+    landed: `SELECT COUNT(*) AS n FROM extract_watermarks w WHERE w.conversation_id = 'conv-s'
+               AND w.last_event_sequence = (SELECT sequence FROM session_events WHERE id = 'ls3')`,
+  },
+];
+
+describe("import --from <store>: a re-run with one new row is not 'nothing new'", () => {
+  it.each(NEW_ROW_CASES)("$kind", async ({ add, landed }) => {
+    const from = path.join(root, "source");
+    const dataDir = path.join(root, "target");
+    await richSource(from);
+    await currentTarget(dataDir);
+    const base = { from, dataDir, dryRun: false, json: false, config: config(), openTarget, isListening: async () => false, tmpRoot: path.join(root, "tmp"), cwd: root };
+
+    expect(await runMerge({ ...base, io: io().io })).toBe(0);
+    // Precondition: the row is not in the target yet.
+    expect(await onStore(dataDir, (db) => n(db, landed))).toBe(0);
+
+    await onStore(from, async (db) => {
+      await db.exec(add);
+    });
+    const again = io();
+    expect(await runMerge({ ...base, io: again.io })).toBe(0);
+    expect(again.err.join("")).toBe("");
+    // The row lands ...
+    expect(await onStore(dataDir, (db) => n(db, landed))).toBe(1);
+    // ... so the run did not find "nothing new".
+    expect(again.out.join("")).not.toContain(MERGE_PROMPTS.nothingNew(from));
+  });
+});
