@@ -172,18 +172,18 @@ export function formatHttpModelHint(opts: {
     opts.embed.length > 0 ? ` Embed-only (not extract): ${opts.embed.join(", ")}.` : "";
   if (opts.chat.length === 0) {
     return (
-      `Host at ${opts.baseUrl} answered but listed no chat model.${embedNote} ` +
+      `Host at ${printableUrl(opts.baseUrl)} answered but listed no chat model.${embedNote} ` +
       `Set intelligence.http.model to a chat model.`
     );
   }
   if (opts.chat.length === 1) {
     return (
-      `Using ${opts.chat[0]} at ${opts.baseUrl} for this run. Pin ` +
+      `Using ${opts.chat[0]} at ${printableUrl(opts.baseUrl)} for this run. Pin ` +
       `intelligence.http.model in config.json so the next run does not guess.`
     );
   }
   return (
-    `Host at ${opts.baseUrl} lists chat models: ${opts.chat.join(", ")}.` +
+    `Host at ${printableUrl(opts.baseUrl)} lists chat models: ${opts.chat.join(", ")}.` +
     `${embedNote} Set intelligence.http.model to one of those.`
   );
 }
@@ -385,7 +385,10 @@ export async function httpChatCall(opts: {
     const name = err instanceof Error ? err.name : "";
     if (name === "TimeoutError" || name === "AbortError") return { kind: "timeout", elapsed_ms };
     const cause = err instanceof Error ? (err as Error & { cause?: { code?: string } }).cause : undefined;
-    const message = `${err instanceof Error ? err.message : String(err)}${cause?.code ? ` (${cause.code})` : ""}`;
+    // A runtime's message can quote the request URL, credentials and all.
+    const message = withoutCredentials(
+      `${err instanceof Error ? err.message : String(err)}${cause?.code ? ` (${cause.code})` : ""}`,
+    );
     return { kind: "network", unreachable: UNREACHABLE_NETWORK.test(message), message, elapsed_ms };
   }
   const elapsed_ms = Date.now() - started;
@@ -557,18 +560,37 @@ export function checkPromptWhole(opts: {
 }
 
 /**
- * A base URL fit to print: any user name and password in it are removed. The
- * credentials end at the LAST "@" before the path, as a URL parser reads them
- * (a raw "@" inside a password is valid), with or without a scheme. The rest
- * is printed as written (no normalising).
+ * A base URL fit to print: any user name and password in it are removed, and
+ * the rest is printed as written (no normalising, no added "/").
+ *
+ * A URL that parses (`scheme://…`) keeps the parser's reading: the
+ * credentials end at the last "@" before the first "/", "?" or "#" ("\\" too,
+ * for http and https), so a raw "@" inside a password is handled. Anything
+ * else that holds an "@" (no scheme, or a password with a raw "/", "?" or "#",
+ * which no parser accepts) loses everything up to its last "@", keeping a
+ * leading `scheme://`. Without an "@" it is returned as it is.
  */
 export function printableUrl(baseUrl: string): string {
+  if (!baseUrl.includes("@")) return baseUrl;
   const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(baseUrl)?.[0] ?? "";
+  const parses = scheme !== "" && URL.canParse(baseUrl);
   const rest = baseUrl.slice(scheme.length);
-  const end = rest.search(/[/?#]/);
-  const authority = end === -1 ? rest : rest.slice(0, end);
-  const at = authority.lastIndexOf("@");
-  return at === -1 ? baseUrl : scheme + rest.slice(at + 1);
+  if (parses) {
+    const special = /^(https?|wss?|ftp|file):\/\//i.test(scheme);
+    const end = rest.search(special ? /[/?#\\]/ : /[/?#]/);
+    const authority = end === -1 ? rest : rest.slice(0, end);
+    const at = authority.lastIndexOf("@");
+    return at === -1 ? baseUrl : scheme + rest.slice(at + 1);
+  }
+  return scheme + rest.slice(rest.lastIndexOf("@") + 1);
+}
+
+/**
+ * Text (an error message, a log line) with the credentials of every
+ * `scheme://` URL in it removed (a runtime's error can quote the request URL).
+ */
+export function withoutCredentials(text: string): string {
+  return text.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, (m) => printableUrl(m));
 }
 
 /** The host root for non-OpenAI routes: one trailing /v1 removed, any proxy prefix kept. */

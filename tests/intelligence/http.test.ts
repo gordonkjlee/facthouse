@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   createHttpProvider,
   formatHttpModelHint,
@@ -197,6 +197,34 @@ describe("engine-default stage routing", () => {
 });
 
 describe("HTTP extract", () => {
+  it("never logs the password of a credentialed base URL when the request fails", async () => {
+    const SECRET = "Zm9v/Ym@Fy";
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
+      errors.push(a.map(String).join(" "));
+    });
+    try {
+      const provider = createHttpProvider({
+        baseUrl: `http://alice:${SECRET}@localhost:11434/v1`,
+        model: "qwen2.5:7b",
+        sleep: async () => {},
+        // The runtime's own fetch: it refuses a URL with credentials and quotes it in its message.
+        fetch: ((url: string, init: RequestInit) => fetch(url, init)) as never,
+      });
+      const out = await provider.extractFactsFromEvents([event("Alex prefers tea.")], []);
+      expect(out.degraded).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    const unreachable = errors.filter((l) => l.includes("unreachable"));
+    expect(unreachable.length).toBeGreaterThan(0);
+    expect(unreachable.join("\n")).toContain("localhost:11434");
+    for (const line of errors) {
+      expect(line).not.toContain("Zm9v");
+      expect(line).not.toContain("alice");
+    }
+  });
+
   it("records source_quality http and usage on a valid JSON body", async () => {
     const provider = createHttpProvider({
       model: "qwen2.5:7b",

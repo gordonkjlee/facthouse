@@ -430,6 +430,45 @@ describe("credentials never reach what doctor prints", () => {
     expect(printableUrl("alex:p@ss@localhost:11434/v1")).toBe("localhost:11434/v1");
     // An @ in the path is not a credential.
     expect(printableUrl("https://proxy.example/v1/@team")).toBe("https://proxy.example/v1/@team");
+    expect(printableUrl("HTTP://alex:pw@GPU:11434/v1")).toBe("HTTP://GPU:11434/v1");
+    // A raw "/", "?" or "#" in a password: no parser accepts it, and none of it is printed.
+    expect(printableUrl("http://alice:Zm9v/YmFy+cXV4@gpu:11434/v1")).toBe("http://gpu:11434/v1");
+    expect(printableUrl("http://bob:a#b@gpu:11434")).toBe("http://gpu:11434");
+    expect(printableUrl("http://u:pa?ss@h")).toBe("http://h");
+  });
+
+  it.each([
+    ["/", "Zm9v/YmFy+cXV4"],
+    ["?", "pa?ss-9x"],
+    ["#", "a#b-9x"],
+  ])("keeps a password with a raw %s out of everything doctor prints", async (_c, pw) => {
+    const models = storeModelsOf(
+      {
+        intelligence: { http: { base_url: `http://alice:${pw}@gpu:11434/v1`, model: "qwen2.5:7b" } },
+        embedding: { provider: "ollama", host: `http://bob:${pw}@gpu:11434` },
+      },
+      {},
+    );
+    expect(models.chat[0]!.base_url).toBe("http://gpu:11434/v1");
+    expect(models.embedding!.host).toBe("http://gpu:11434");
+    const seen: string[] = [];
+    const f = (async (url: string) => {
+      seen.push(url);
+      throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${url}`);
+    }) as unknown as HttpFetcher;
+    const report = await runDoctor(ctxFor({ ...healthyProbe(), models }, { ollama: ollamaHostRead(f) }), {
+      online: true,
+    });
+    // Asked as configured.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((u) => u.includes(pw))).toBe(true);
+    expect(report.local_models!.map((h) => h.host)).toEqual(["http://gpu:11434"]);
+    for (const printed of [formatDoctor(report), JSON.stringify(report)]) {
+      expect(printed).toContain("gpu:11434");
+      expect(printed).not.toContain(pw);
+      expect(printed).not.toContain("alice");
+      expect(printed).not.toContain("bob");
+    }
   });
 
   it("keeps a password with @ out of doctor's text, JSON, hosts, models and a stored extract detail", async () => {
