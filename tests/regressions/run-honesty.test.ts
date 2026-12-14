@@ -721,3 +721,162 @@ describe("v5 a CLI both unmetered and over its week cap", () => {
     expect(text, `${text}\nmust not give the uncounted call's date ${sooner}`).not.toContain(sooner);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Design v6.1: one governing window, a result line before a timeout, legacy
+// uncounted rows, and the stats date for an unmetered provider
+// ---------------------------------------------------------------------------
+
+/** A capped-CLI extract run over the in-memory store with these caps. */
+function extractRunWithCaps(caps: Record<string, string>) {
+  return consolidate(
+    db,
+    localExtract() as never,
+    {
+      extraction: { enabled: true } as never,
+      intelligence: { provider: "cli", api_key: null, token_budget: { cli: caps } },
+    } as never,
+    null,
+    { copy: false, extract: true, integrate: false },
+  );
+}
+
+/** A stored run whose CLI stage started a session but reported no tokens (new shape: `uncounted`). */
+async function seedUncountedCliRun(createdAt: string): Promise<void> {
+  await insertIntelligenceRun(db, {
+    kind: "consolidate",
+    usage: {
+      calls: 1,
+      elapsed_ms: 10,
+      stages: { extract: { provider: "cli", model: "haiku", calls: 1, elapsed_ms: 10, uncounted: 1 } },
+    } as unknown as IntelligenceUsage,
+    createdAt,
+  });
+}
+
+function datesNear(at: number, now: number): string[] {
+  return [at - 60_000, at + 60_000].map((t) => formatResetAt(new Date(t).toISOString(), new Date(now)));
+}
+
+describe("v6.1 the refusal names the governing window", () => {
+  it("day 4M + week 10M, both over: names the week (the later reset) and the week's date, never 'daily' with it", async () => {
+    const now = Date.now();
+    const oldAt = now - 5 * DAY;
+    await seedCliRun({ tokens: 30_000_000, createdAt: new Date(oldAt).toISOString() });
+    await seedCliRun({ tokens: 5_000_000, createdAt: new Date(now - 2 * 60 * 60 * 1000).toISOString() });
+    await seedLine();
+    const result = await extractRunWithCaps({ day: "4M", week: "10M" });
+    // Precondition: the budget refused the run.
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    const text = formatConsolidate(result, STORE);
+    // The week clears once the 30M row leaves it (oldAt + 7 days); the day clears sooner.
+    const weekDates = datesNear(oldAt + WEEK, now);
+    expect(weekDates.some((d) => text.includes(d)), `${text}\nexpected the week's date ${weekDates.join(" or ")}`).toBe(true);
+    expect(text, text).toMatch(/weekly|last 7 days/i);
+    expect(text, text).toMatch(/\b10M\b/);
+    expect(text, `${text}\nmust not pair the day cap with the week's date`).not.toMatch(/daily|last 24 hours|\b4M\b/i);
+  });
+
+  it("unmetered with hour + week caps: names the longest window (the week), not the hour", async () => {
+    const now = Date.now();
+    const recordedAt = now - 60_000;
+    await seedUncountedCliRun(new Date(recordedAt).toISOString());
+    await seedLine();
+    const result = await extractRunWithCaps({ hour: "1M", week: "10M" });
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    const text = formatConsolidate(result, STORE);
+    expect(text, text).toMatch(/last 7 days|weekly/i);
+    expect(text, text).not.toMatch(/last hour|hourly/i);
+    expectHonestRefusal(text, "extract", recordedAt);
+  });
+});
+
+describe("v6.1 a result line, then silence until the idle timeout", () => {
+  it("keeps the result line's usage (507 per spawn): not an uncounted call", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const counter = path.join(scratch, "result-then-hang-spawns");
+    const envelope = {
+      type: "result",
+      is_error: false,
+      result: "",
+      usage: { input_tokens: 500, output_tokens: 7 },
+      structured_output: {
+        facts: [{ content: "The user prefers oat milk at Acme", domain: "preferences", confidence: 0.9, entities: [] }],
+        confidence: 0.9,
+      },
+    };
+    const hang = countingClaude(
+      "result-then-hang",
+      counter,
+      `process.stdin.resume();\nprocess.stdin.on("end", () => {\n` +
+        `  process.stdout.write(${JSON.stringify(SYSTEM_INIT)} + "\\n" + ${JSON.stringify(JSON.stringify(envelope))} + "\\n");\n` +
+        `  setInterval(() => {}, 1000);\n});\n`,
+    );
+    const provider = createCliProvider({ command: hang, timeoutMs: 2_000 });
+    await provider.extractFactsFromEvents([EVENT], []);
+    const usage = provider.takeUsage?.();
+    const n = spawns(counter);
+    // Precondition: the model was reached and the attempt recorded.
+    expect(n).toBeGreaterThan(0);
+    expect(usage?.calls ?? 0, JSON.stringify(usage)).toBe(n);
+    const view = budgetView(usage);
+    expect(view.used, JSON.stringify(usage)).toBe(507 * n);
+    expect(view.unmetered, JSON.stringify(usage)).toBe(false);
+  }, 60_000);
+});
+
+describe("v6.1 a legacy uncounted row (no `uncounted` key)", () => {
+  it("the refusal says the call was recorded without a token count, not that Facthouse made a call that reported none", async () => {
+    const recordedAt = Date.now() - 60_000;
+    await insertIntelligenceRun(db, {
+      kind: "consolidate",
+      // A stored row as older engines wrote it: the stage has no tokens and no `uncounted` key.
+      usage: { calls: 1, elapsed_ms: 10, stages: { extract: { provider: "cli", calls: 1 } } } as unknown as IntelligenceUsage,
+      createdAt: new Date(recordedAt).toISOString(),
+    });
+    await seedLine();
+    const result = await extractRunWithCaps({ week: "10M" });
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    const text = formatConsolidate(result, STORE);
+    expect(text, text).toMatch(/recorded a billed \w+ call without a token count/i);
+    expect(text, text).not.toMatch(/made a billed \w+ call that reported/i);
+  });
+});
+
+describe.skipIf(!runnable)("v6.1 CLI stats for an unmetered provider", () => {
+  it("shows the date the CLI is refused until, though the week cap has room", async () => {
+    const dir = path.join(scratch, "store-stats-unmetered");
+    const init = runCli(["init", dir, "--yes"], scratch);
+    expect(init.status, init.stderr).toBe(0);
+    const configPath = path.join(dir, "config.json");
+    const config = JSON.parse(readFileSync(configPath, "utf-8"));
+    config.intelligence = { ...config.intelligence, provider: "cli", token_budget: { cli: { week: "10M" } } };
+    writeFileSync(configPath, JSON.stringify(config, null, 2), "utf-8");
+    const now = Date.now();
+    const recordedAt = now - DAY;
+    const store = openDatabase(path.join(dir, "memory.db"));
+    try {
+      await insertIntelligenceRun(store, {
+        kind: "consolidate",
+        usage: {
+          calls: 1,
+          elapsed_ms: 10,
+          stages: { extract: { provider: "cli", model: "haiku", calls: 1, elapsed_ms: 10, uncounted: 1 } },
+        } as unknown as IntelligenceUsage,
+        createdAt: new Date(recordedAt).toISOString(),
+      });
+    } finally {
+      await closeDatabase(store);
+    }
+    const r = runCli(["stats", "--data", dir], scratch);
+    const out = `${r.stdout}\n${r.stderr}`;
+    expect(r.status, out).toBe(0);
+    // Precondition: the week has room.
+    expect(out, out).toMatch(/0 used · 10M remaining/);
+    const dates = datesNear(recordedAt + WEEK, now);
+    expect(
+      dates.some((d) => new RegExp(`refused until ${d}`).test(out)),
+      `${out}\nexpected "refused until ${dates.join(" or ")}"`,
+    ).toBe(true);
+  }, 60_000);
+});
