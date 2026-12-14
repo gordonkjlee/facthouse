@@ -120,18 +120,32 @@ class SqliteDb implements Db {
  */
 export function openDatabase(dbPath: string): Db {
   assertSupportedNode();
-  const raw = new DatabaseSync(dbPath);
-
-  raw.exec("PRAGMA journal_mode = WAL");
-  raw.exec("PRAGMA foreign_keys = ON");
-  raw.exec("PRAGMA busy_timeout = 5000");
-  // The store's write guard compares this with `store_meta.min_write_schema`
-  // inside every write (see store-guard.ts). Registered on every connection:
-  // a connection without it cannot write a guarded store at all.
-  raw.function(STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
+  // The busy timeout is set by the constructor, before any statement runs:
+  // the first statement on a WAL store another process is opening (or
+  // recovering) meets SQLITE_BUSY, and with no timeout yet it throws at once.
+  const raw = new DatabaseSync(dbPath, { timeout: SQLITE_BUSY_TIMEOUT_MS });
+  try {
+    raw.exec("PRAGMA journal_mode = WAL");
+    raw.exec("PRAGMA foreign_keys = ON");
+    // The store's write guard compares this with `store_meta.min_write_schema`
+    // inside every write (see store-guard.ts). Registered on every connection:
+    // a connection without it cannot write a guarded store at all.
+    raw.function(STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
+  } catch (err) {
+    // A failed open must not keep holding the file.
+    raw.close();
+    throw err;
+  }
 
   return new SqliteDb(raw);
 }
+
+/**
+ * How long one statement waits for another process's lock (or its WAL
+ * recovery) before failing with "database is locked". Every SQLite open in
+ * the engine passes it to the `DatabaseSync` constructor.
+ */
+export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
 /** The oldest Node on the 22 line whose bundled SQLite has what the store needs. */
 export const NODE_FLOOR_MESSAGE = "Facthouse needs Node 22.16 or 24+";
@@ -169,7 +183,7 @@ function assertSupportedNode(): void {
  */
 export function snapshotSqliteFile(sourcePath: string, destPath: string): void {
   assertSupportedNode();
-  const raw = new DatabaseSync(sourcePath, { readOnly: true });
+  const raw = new DatabaseSync(sourcePath, { readOnly: true, timeout: SQLITE_BUSY_TIMEOUT_MS });
   try {
     raw.prepare("VACUUM INTO ?").run(destPath);
   } finally {
