@@ -495,3 +495,322 @@ describe("(g) the continue command after Ctrl+C keeps the step flags", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// challenge-1 findings (A1-1, A1-2, A1-3, A2-1, A2-2)
+// ---------------------------------------------------------------------------
+
+const { listUnexaminedEventRows } = await import("../../src/db/extract-watermarks.js");
+const { lineTimeMs } = await import("../../src/intelligence/line-time.js");
+const { formatResetAt } = await import("../../src/intelligence/token-budget.js");
+const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+
+const SERVER = path.resolve(fileURLToPath(new URL("../../dist/index.js", import.meta.url)));
+const serverRunnable = existsSync(SERVER) && runnable;
+
+/** A fake `claude` that appends one line to `counter` each time it is spawned, then runs `rest`. */
+function countingClaude(name: string, counter: string, rest: string): string[] {
+  return fakeClaude(name, `require("fs").appendFileSync(${JSON.stringify(counter)}, "x\\n");\n${rest}`);
+}
+
+function spawns(counter: string): number {
+  return existsSync(counter) ? readFileSync(counter, "utf-8").split("\n").filter(Boolean).length : 0;
+}
+
+/** A CLI store with one conversation per entry of `conversations` (n lines each), a capped CLI. */
+async function cappedCliStore(
+  dir: string,
+  conversations: number,
+  command: string[],
+  intelligence: Record<string, unknown>,
+  seed?: (store: Db) => Promise<void>,
+): Promise<void> {
+  const init = runCli(["init", dir, "--yes"], scratch);
+  expect(init.status, init.stderr).toBe(0);
+  const configPath = path.join(dir, "config.json");
+  const config = JSON.parse(readFileSync(configPath, "utf-8"));
+  config.extraction = { ...config.extraction, enabled: true, batch_size: 1, max_content_length: 64 };
+  config.intelligence = {
+    ...config.intelligence,
+    provider: "cli",
+    cli: { ...(config.intelligence?.cli ?? {}), command },
+    ...intelligence,
+  };
+  config.sources = [];
+  writeFileSync(configPath, JSON.stringify(config, null, 2), "utf-8");
+  const store = openDatabase(path.join(dir, "memory.db"));
+  for (let c = 0; c < conversations; c++) {
+    await insertEvent(store, {
+      client_session_id: `conv-alex-${c + 1}`,
+      event_type: "message",
+      role: "user",
+      content: `${c + 1} The user prefers oat milk at Acme`,
+    });
+  }
+  if (seed) await seed(store);
+  await closeDatabase(store);
+}
+
+async function seedCliTokens(store: Db, tokens: number): Promise<void> {
+  await insertIntelligenceRun(store, {
+    kind: "consolidate",
+    usage: {
+      calls: 1,
+      elapsed_ms: 10,
+      input_tokens: tokens,
+      output_tokens: 0,
+      stages: { extract: { provider: "cli", model: "haiku", calls: 1, elapsed_ms: 10, input_tokens: tokens, output_tokens: 0 } },
+    } as IntelligenceUsage,
+    createdAt: new Date(Date.now() - 60_000).toISOString(),
+  });
+}
+
+describe.skipIf(!runnable)("A2-1 'still waiting' after the budget refused extract", () => {
+  it("CLI: consolidate -e refused by the week cap does not say lines are still waiting", async () => {
+    const dir = path.join(scratch, "store-a21");
+    const counter = path.join(scratch, "a21-spawns");
+    await cappedCliStore(dir, 3, countingClaude("a21", counter, FAILING), { token_budget: { cli: { week: "100" } } }, (s) =>
+      seedCliTokens(s, 200),
+    );
+    const r = runCli(["consolidate", "-e", "--data", dir], scratch);
+    // Precondition: the budget refused extract, so no model was asked.
+    expect(spawns(counter)).toBe(0);
+    expect(r.stderr + r.stdout, `${r.stderr}\n${r.stdout}`).toMatch(/budget/i);
+    expect(r.stderr, r.stderr).not.toMatch(/still waiting/);
+  });
+});
+
+describe.skipIf(!serverRunnable)("A2-1 server: session_start with extract refused by the budget and integrate run", () => {
+  it("does not print 'still waiting … after this run's cap' when extract never ran", async () => {
+    const dir = path.join(scratch, "store-a21-server");
+    await cappedCliStore(
+      dir,
+      3,
+      fakeClaude("a21-server", FAILING),
+      {
+        // Extract on the capped CLI; integrate's stages on the local heuristic, never billed.
+        cli: { command: fakeClaude("a21-server-cmd", FAILING), model: "haiku", integrate_model: "sonnet" },
+        stages: {
+          extract: { provider: "cli" },
+          reconcile: { provider: "heuristic" },
+          supersede: { provider: "heuristic" },
+          summarise: { provider: "heuristic" },
+        },
+        token_budget: { cli: { week: "100" } },
+      },
+      async (s) => {
+        await seedCliTokens(s, 200);
+        const session = await createSession(s, { source_tool: "test-client", project: "app" });
+        await insertSessionFact(s, {
+          session_id: session.id,
+          content: "The user prefers oat milk in coffee",
+          domain_hint: "preferences",
+        });
+      },
+    );
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(withoutStoreEnv())) if (v !== undefined) env[k] = v;
+    delete env.FACTHOUSE_PROVIDER;
+    Object.assign(env, { HOME: scratch, USERPROFILE: scratch, FACTHOUSE_DATA: dir });
+    const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "pipe" });
+    let stderr = "";
+    transport.stderr?.on("data", (b: Buffer) => (stderr += b.toString()));
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    await client.connect(transport);
+    try {
+      // Wait for the session_start run's integrate to land the pending fact.
+      const store = openDatabase(path.join(dir, "memory.db"));
+      let integrated = 0;
+      const deadline = Date.now() + 30_000;
+      try {
+        while (Date.now() < deadline) {
+          integrated = ((await store.prepare("SELECT COUNT(*) AS n FROM facts").get()) as { n: number }).n;
+          if (integrated > 0) break;
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        // Precondition: integrate ran and extract did not.
+        expect(integrated, stderr).toBeGreaterThan(0);
+        expect((await listUnexaminedEventRows(store)).length, stderr).toBe(3);
+      } finally {
+        await closeDatabase(store);
+      }
+      // The run's result handler prints right after the run.
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(stderr, stderr).not.toMatch(/still waiting/);
+    } finally {
+      await client.close();
+    }
+  }, 60_000);
+});
+
+
+describe("A2-2 an interrupted 7-day historic extract keeps the person's skip", () => {
+  /**
+   * Extract every line with a 7-day window (init's `7d`: extractLimit null,
+   * extractSince now - 7 days), stop it the way Ctrl+C does while the first
+   * model call is in flight, and return the lines older than the window that
+   * are still unexamined (a later `--all` would extract them).
+   */
+  async function interrupted(conversations: Array<{ id: string; ages: Array<number | "2020"> }>, intelligence: Record<string, unknown>) {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const now = Date.now();
+    let n = 0;
+    for (const conv of conversations) {
+      for (const age of conv.ages) {
+        n += 1;
+        await insertEvent(db, {
+          client_session_id: conv.id,
+          event_type: "message",
+          role: "user",
+          content: `${n} The user prefers oat milk at Acme`,
+          occurred_at: age === "2020" ? new Date(Date.UTC(2020, 2, n)).toISOString() : new Date(now - age).toISOString(),
+        });
+      }
+    }
+    const marker = path.join(scratch, `a22-started-${conversations.length}`);
+    const hang = fakeClaude(
+      `a22-hang-${conversations.length}`,
+      `const fs = require("fs");\nif (fs.existsSync(${JSON.stringify(marker)})) process.exit(3);\n` +
+        `fs.writeFileSync(${JSON.stringify(marker)}, "1");\nsetInterval(() => {}, 1000);\n`,
+    );
+    const provider = createCliProvider({ command: hang, timeoutMs: 60_000 });
+    const stop = new AbortController();
+    const since = new Date(now - 7 * DAY);
+    const run = consolidate(
+      db,
+      provider as never,
+      {
+        extraction: { enabled: true, batch_size: 1 } as never,
+        intelligence: { provider: "cli", api_key: null, ...intelligence },
+      } as never,
+      null,
+      { copy: false, extract: true, integrate: false },
+      { extractLimit: null, extractSince: since, abort: stop.signal } as never,
+    ).catch((e: unknown) => e);
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(marker) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    // Precondition: the first model call was in flight when the person stopped.
+    expect(existsSync(marker)).toBe(true);
+    stop.abort();
+    expect(await run).toBeInstanceOf(ConsolidateAbortError);
+    const old = (await listUnexaminedEventRows(db)).filter((e) => lineTimeMs(e) < since.getTime());
+    // Precondition: the window really split the lines (recent ones exist and were not skipped).
+    expect((await listUnexaminedEventRows(db)).some((e) => lineTimeMs(e) >= since.getTime())).toBe(true);
+    return old.map((e) => e.sequence);
+  }
+
+  it("capped run (one conversation at a time): a recent conversation, then one of three 2020 lines", async () => {
+    const old = await interrupted(
+      [
+        { id: "conv-alex-recent", ages: [DAY] },
+        { id: "conv-alex-2020", ages: ["2020", "2020", "2020"] },
+      ],
+      { token_budget: { cli: { week: "10M" } } },
+    );
+    expect(old, "lines older than the window still unexamined").toEqual([]);
+  }, 60_000);
+
+  it("uncapped run: the conversation in flight began before the window", async () => {
+    const old = await interrupted(
+      [{ id: "conv-alex-long", ages: ["2020", "2020", "2020", DAY] }],
+      {},
+    );
+    expect(old, "lines older than the window still unexamined").toEqual([]);
+  }, 60_000);
+});
+
+describe.skipIf(!runnable)("A1-1 a provider that always fails is bounded", () => {
+  const cap = { token_budget: { cli: { week: "10M" } } };
+
+  it("one capped CLI extract run over 6 conversations spawns at most 3 times", async () => {
+    const dir = path.join(scratch, "store-a11");
+    const counter = path.join(scratch, "a11-spawns");
+    await cappedCliStore(dir, 6, countingClaude("a11", counter, FAILING), cap);
+    const r = runCli(["consolidate", "-e", "--data", dir], scratch);
+    const n = spawns(counter);
+    // Precondition: the run reached the model.
+    expect(n, `${r.stderr}\n${r.stdout}`).toBeGreaterThan(0);
+    expect(n, `spawned ${n} times\n${r.stderr}`).toBeLessThanOrEqual(3);
+  }, 60_000);
+
+  it("failed calls do not block the next runs; past 10 in the window the provider is refused with the count and a date", async () => {
+    const dir = path.join(scratch, "store-a11-tolerance");
+    const counter = path.join(scratch, "a11-tolerance-spawns");
+    await cappedCliStore(dir, 6, countingClaude("a11t", counter, FAILING), cap);
+    const perRun: number[] = [];
+    let refused: { text: string; before: number } | null = null;
+    for (let i = 0; i < 8 && !refused; i++) {
+      const before = spawns(counter);
+      const r = runCli(["consolidate", "-e", "--data", dir], scratch);
+      const ran = spawns(counter) - before;
+      perRun.push(ran);
+      if (ran === 0) refused = { text: r.stderr + r.stdout, before };
+    }
+    // ≤ 3 unanswered calls a run: the first four runs stay under the tolerance of 10 and must run.
+    expect(perRun.slice(0, 4).every((n) => n > 0), `spawns per run: ${perRun.join(", ")}`).toBe(true);
+    expect(refused, `spawns per run: ${perRun.join(", ")}`).not.toBeNull();
+    expect(refused!.before, `spawns per run: ${perRun.join(", ")}`).toBeGreaterThan(10);
+    // The refusal names how many unanswered calls sit in the window and when the excess ages out.
+    expect(refused!.text, refused!.text).toContain(String(refused!.before));
+    const ages = [formatResetAt(new Date(Date.now() + WEEK).toISOString()), formatResetAt(new Date(Date.now() + WEEK - DAY).toISOString())];
+    expect(ages.some((d) => refused!.text.includes(d)), `${refused!.text}\nexpected one of ${ages.join(" / ")}`).toBe(true);
+  }, 180_000);
+});
+
+describe("A1-2 the budget stop and stats agree on when the window resets", () => {
+  it("after a slow capped run, budget_stop resets_at equals the stats resets_at (±1 s)", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let c = 0; c < 2; c++) {
+      await insertEvent(db, {
+        client_session_id: `conv-alex-${c + 1}`,
+        event_type: "message",
+        role: "user",
+        content: `${c + 1} The user prefers oat milk at Acme`,
+      });
+    }
+    const slow = fakeClaude(
+      "a12-slow",
+      "process.stdin.resume();\nprocess.stdin.on('end', () => setTimeout(() => { process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', " +
+        "usage: { input_tokens: 10, output_tokens: 2 }, structured_output: { facts: [{ content: 'The user prefers oat milk at Acme', domain: 'preferences', confidence: 0.9, entities: [] }], confidence: 0.9 } }) + '\\n'); }, 2000));\n",
+    );
+    const provider = createCliProvider({ command: slow, timeoutMs: 30_000 });
+    const result = await consolidate(
+      db,
+      provider as never,
+      {
+        extraction: { enabled: true, batch_size: 1 } as never,
+        intelligence: { provider: "cli", api_key: null, token_budget: { cli: { week: "10" } } },
+      } as never,
+      null,
+      { copy: false, extract: true, integrate: false },
+    );
+    // Precondition: the run stopped at the cap with a reset time.
+    expect(result.budgetStop?.stopped, JSON.stringify(result)).toBe(true);
+    expect(result.budgetStop!.resetsAt).not.toBeNull();
+
+    bindTokenBudget(db, { cli: { week: 10 } });
+    const week = (await getStats(db)).token_budget!.providers.cli!.windows.find((w) => w.scale === "week")!;
+    expect(week.resets_at).not.toBeNull();
+    const gap = Math.abs(Date.parse(result.budgetStop!.resetsAt!) - Date.parse(week.resets_at!));
+    expect(gap, `budget_stop ${result.budgetStop!.resetsAt} vs stats ${week.resets_at}`).toBeLessThanOrEqual(1000);
+  }, 60_000);
+});
+
+describe("A1-3 an is-error answer without usage", () => {
+  it("does not leave the capped CLI reported unmetered", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const envelope = { type: "result", is_error: true, result: "rate limit exceeded" };
+    const limited = fakeClaude(
+      "rate-limited",
+      `process.stdin.resume();\nprocess.stdin.on("end", () => { process.stdout.write(${JSON.stringify(JSON.stringify(envelope))} + "\\n"); });\n`,
+    );
+    const provider = createCliProvider({ command: limited, timeoutMs: 30_000 });
+    await provider.extractFactsFromEvents([EVENT], []);
+    const usage = provider.takeUsage?.();
+    // Precondition: the call was made and recorded.
+    expect(usage?.calls ?? 0, JSON.stringify(usage)).toBeGreaterThan(0);
+    const view = budgetView(usage);
+    expect(view.unmetered, JSON.stringify(usage)).toBe(false);
+  });
+});
