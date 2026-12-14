@@ -4,10 +4,18 @@
  * marks and order. A conversation that finishes early waits for the earlier
  * ones before anything is written.
  *
+ * No wall-clock ratios and no sleeps decide anything here. Every provider
+ * call waits on a promise the test releases, so the test chooses the order
+ * in which calls finish. "Quiesce" is one setImmediate turn: the extract path
+ * has no timers (its awaits are microtasks over synchronous SQLite), so one
+ * macrotask turn drains it. Each quiesce is followed by an assertion on how
+ * many calls have arrived, so a future timer in that path fails these tests
+ * loudly instead of letting them pass on a state that was never reached.
+ *
  * Synthetic fixtures only — Alex / Robin / Acme.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Db } from "../../src/db/connection.js";
 import type { SessionEvent } from "../../src/types/data.js";
 import type { ExtractExtras } from "../../src/intelligence/types.js";
@@ -52,57 +60,132 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const db of dbs) await closeDatabase(db);
 });
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** One macrotask turn: every microtask the extract path queued has run. */
+const quiesce = () => new Promise<void>((r) => setImmediate(r));
 
-type Step = (events: SessionEvent[], extras?: ExtractExtras) => Promise<unknown>;
+type Outcome = {
+  facts: Array<{ content: string; domain_hint: string }>;
+  degraded: boolean;
+  degradedKind?: "timeout";
+  aborted?: boolean;
+};
+
+type Call = {
+  content: string;
+  events: SessionEvent[];
+  extras?: ExtractExtras;
+  /** The "topic…" domains the call's prompt was shown, copied when it arrived. */
+  topics: string[];
+  settled: boolean;
+  release: (outcome?: Outcome) => void;
+  fail: (err: unknown) => void;
+};
 
 /**
- * A fake extractor: one fact per line. `delay(content)` decides how long a
- * call takes; `step` may wait or throw. Tracks the most calls in flight.
+ * A provider whose every extract call waits until the test settles it. By
+ * default a release returns one fact per line in `domain(content)`.
+ * `onCall` may settle a call as it arrives.
  */
-function fakeProvider(opts: {
+function gatedProvider(opts: {
   concurrency?: number;
-  delay?: (content: string) => number;
-  step?: Step;
-  degrade?: (content: string) => boolean;
+  domain?: (content: string) => string;
+  onCall?: (call: Call) => void;
 }) {
-  const stats = { inFlight: 0, maxInFlight: 0, calls: 0, callMs: 0 };
+  const calls: Call[] = [];
+  const stats = { inFlight: 0, maxInFlight: 0, callMs: 0 };
   const provider = {
     ...createHeuristicProvider(PERSONAL_VOCABULARY),
     extractConcurrency: opts.concurrency,
-    async extractFactsFromEvents(events: SessionEvent[], _w: unknown, _s: unknown, _l: unknown, extras?: ExtractExtras) {
-      stats.calls += 1;
+    async extractFactsFromEvents(
+      events: SessionEvent[],
+      _w: unknown,
+      _s: unknown,
+      _l: unknown,
+      extras?: ExtractExtras,
+    ) {
       stats.inFlight += 1;
-      const began = Date.now();
       stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight);
+      const began = Date.now();
+      const content = events.map((e) => e.content ?? "").join(" ");
       try {
-        const content = events.map((e) => e.content ?? "").join(" ");
-        await sleep(opts.delay?.(content) ?? 5);
-        if (opts.step) await opts.step(events, extras);
-        if (extras?.abort?.aborted) return { facts: [], degraded: false, aborted: true };
-        if (opts.degrade?.(content)) {
-          return { facts: [], degraded: true, degradedKind: "timeout" as const };
-        }
-        return {
-          facts: events
-            .filter((e) => e.content)
-            .map((e) => ({ content: e.content as string, domain_hint: "preferences" })),
-          degraded: false,
-        };
+        return await new Promise<Outcome>((resolve, reject) => {
+          const call: Call = {
+            content,
+            events,
+            extras,
+            topics: (extras?.vocabulary ?? [])
+              .map((d) => d.name)
+              .filter((name) => name.startsWith("topic")),
+            settled: false,
+            release: (outcome) => {
+              if (call.settled) throw new Error(`released twice: ${content}`);
+              call.settled = true;
+              resolve(
+                outcome ?? {
+                  facts: events
+                    .filter((e) => e.content)
+                    .map((e) => ({
+                      content: e.content as string,
+                      domain_hint: opts.domain?.(e.content as string) ?? "preferences",
+                    })),
+                  degraded: false,
+                },
+              );
+            },
+            fail: (err) => {
+              if (call.settled) throw new Error(`settled twice: ${content}`);
+              call.settled = true;
+              reject(err);
+            },
+          };
+          calls.push(call);
+          opts.onCall?.(call);
+        });
       } finally {
         stats.inFlight -= 1;
         stats.callMs += Date.now() - began;
       }
     },
   };
-  return { provider, stats };
+  const held = () => calls.filter((c) => !c.settled);
+  const callFor = (needle: string): Call => {
+    const found = calls.filter((c) => c.content.includes(needle));
+    expect(found, `exactly one call for "${needle}"`).toHaveLength(1);
+    return found[0]!;
+  };
+  return { provider, calls, stats, held, callFor };
+}
+
+/** Release every held call, turn after turn, until the run settles. */
+async function releaseUntilDone<T>(
+  gate: ReturnType<typeof gatedProvider>,
+  run: Promise<T>,
+): Promise<T> {
+  let done = false;
+  run.then(
+    () => (done = true),
+    () => (done = true),
+  );
+  for (let turn = 0; !done; turn++) {
+    expect(turn, "the run settles once every call is released").toBeLessThan(500);
+    for (const call of gate.held()) call.release();
+    await quiesce();
+  }
+  return run;
 }
 
 const EXTRACT_ONLY = { copy: false, extract: true, integrate: false };
 const CONFIG = { extraction: { enabled: true } };
+
+const start = (db: Db, provider: unknown, extra: Record<string, unknown> = {}, config: unknown = CONFIG) =>
+  consolidate(db, provider as never, config as never, null, EXTRACT_ONLY, {
+    extractLimit: null,
+    ...extra,
+  });
 
 async function stagedInOrder(db: Db): Promise<string[]> {
   const rows = (await db
@@ -119,52 +202,84 @@ async function marks(db: Db, n = LINES.length): Promise<number[]> {
   return out;
 }
 
+/** The store one conversation at a time leaves: the reference every other run must match. */
+async function oneAtATime(lines: string[] = LINES) {
+  const gate = gatedProvider({ concurrency: 1 });
+  const db = await freshStore(lines);
+  await releaseUntilDone(gate, start(db, gate.provider));
+  expect(gate.stats.maxInFlight).toBe(1);
+  return { rows: await stagedInOrder(db), marks: await marks(db, lines.length) };
+}
+
 describe("extract runs conversations side by side", () => {
-  it("overlaps calls up to the provider's concurrency and finishes sooner", async () => {
-    const slow = () => 80;
-    const one = fakeProvider({ concurrency: 1, delay: slow });
-    const three = fakeProvider({ concurrency: 3, delay: slow });
-
+  it("overlaps calls up to the provider's concurrency", async () => {
+    const one = gatedProvider({ concurrency: 1 });
     const db1 = await freshStore();
-    let t = Date.now();
-    await consolidate(db1, one.provider as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null });
-    const sequentialMs = Date.now() - t;
+    const run1 = start(db1, one.provider);
+    await quiesce();
+    expect(one.calls).toHaveLength(1);
+    one.calls[0]!.release();
+    await quiesce();
+    expect(one.calls).toHaveLength(2);
+    await releaseUntilDone(one, run1);
 
+    const three = gatedProvider({ concurrency: 3 });
     const db3 = await freshStore();
-    t = Date.now();
-    await consolidate(db3, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null });
-    const concurrentMs = Date.now() - t;
+    const run3 = start(db3, three.provider);
+    await quiesce();
+    // Every call is held: exactly three in flight, no more.
+    expect(three.calls).toHaveLength(3);
+    expect(three.stats.inFlight).toBe(3);
+    three.calls[0]!.release();
+    await quiesce();
+    // One finished, so one more started.
+    expect(three.calls).toHaveLength(4);
+    expect(three.stats.inFlight).toBe(3);
+    await releaseUntilDone(three, run3);
 
     expect(one.stats.maxInFlight).toBe(1);
     expect(three.stats.maxInFlight).toBe(3);
-    expect(three.stats.calls).toBe(LINES.length);
-    // Six 80 ms calls: about 480 ms one at a time, about 160 ms three at a time.
-    expect(concurrentMs).toBeLessThan(sequentialMs * 0.6);
+    expect(three.calls).toHaveLength(LINES.length);
   });
 
   it("writes rows and marks in conversation order when a later one finishes first", async () => {
-    // Conversation 1 is the slowest by far, so 2 and 3 finish before it.
-    const delay = (content: string) => (content.includes("oat milk") ? 150 : 5);
-    const one = fakeProvider({ concurrency: 1, delay });
-    const three = fakeProvider({ concurrency: 3, delay });
+    const reference = await oneAtATime();
+    // Conversation 1 is held; every other call finishes the moment it arrives.
+    const three = gatedProvider({
+      concurrency: 3,
+      onCall: (call) => {
+        if (!call.content.includes("oat milk")) call.release();
+      },
+    });
+    const db = await freshStore();
+    const run = start(db, three.provider);
+    await quiesce();
+    // Conversations 2–6 were all read while 1 is still held ...
+    expect(three.calls).toHaveLength(LINES.length);
+    expect(three.held().map((c) => c.content)).toEqual(["Alex prefers oat milk."]);
+    // ... and none of them was written past it.
+    expect(await stagedInOrder(db)).toEqual([]);
+    expect(await marks(db)).toEqual([0, 0, 0, 0, 0, 0]);
 
-    const db1 = await freshStore();
-    await consolidate(db1, one.provider as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null });
-    const db3 = await freshStore();
-    await consolidate(db3, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null });
-
-    expect(three.stats.maxInFlight).toBe(3);
-    expect(await stagedInOrder(db3)).toEqual(LINES);
-    expect(await stagedInOrder(db3)).toEqual(await stagedInOrder(db1));
-    expect(await marks(db3)).toEqual(await marks(db1));
-    expect((await marks(db3)).every((m) => m > 0)).toBe(true);
+    three.callFor("oat milk").release();
+    await run;
+    // Never more than the provider allows (overlap itself is the 5 reads above).
+    expect(three.stats.maxInFlight).toBeLessThanOrEqual(3);
+    expect(await stagedInOrder(db)).toEqual(LINES);
+    expect(await stagedInOrder(db)).toEqual(reference.rows);
+    expect(await marks(db)).toEqual(reference.marks);
+    expect((await marks(db)).every((m) => m > 0)).toBe(true);
   });
 
   it("hands integrate its candidates in conversation order", async () => {
-    const delay = (content: string) => (content.includes("oat milk") ? 120 : 5);
-    const three = fakeProvider({ concurrency: 3, delay });
+    const three = gatedProvider({
+      concurrency: 3,
+      onCall: (call) => {
+        if (!call.content.includes("oat milk")) call.release();
+      },
+    });
     const db = await freshStore();
-    const result = await consolidate(
+    const run = consolidate(
       db,
       three.provider as never,
       CONFIG as never,
@@ -172,6 +287,12 @@ describe("extract runs conversations side by side", () => {
       { copy: false, extract: true, integrate: true },
       { extractLimit: null },
     );
+    await quiesce();
+    // Precondition: conversation 1 really finishes last.
+    expect(three.calls).toHaveLength(LINES.length);
+    expect(three.held()).toHaveLength(1);
+    three.callFor("oat milk").release();
+    const result = await run;
     expect(result.factsIn).toBe(LINES.length);
     const claimed = (await db
       .prepare(`SELECT content FROM session_facts WHERE consolidation_id IS NOT NULL ORDER BY rowid ASC`)
@@ -180,28 +301,19 @@ describe("extract runs conversations side by side", () => {
   });
 
   it("does not write a finished conversation past an earlier one that failed", async () => {
-    let secondDone: () => void = () => {};
-    const secondFinished = new Promise<void>((r) => (secondDone = r));
-    const three = fakeProvider({
-      concurrency: 3,
-      delay: () => 1,
-      step: async (events) => {
-        const content = events[0]?.content ?? "";
-        if (content.includes("Robin works")) {
-          secondDone();
-          return;
-        }
-        if (content.includes("oat milk")) {
-          await secondFinished;
-          await sleep(20);
-          throw new Error("synthetic crash in conversation 1");
-        }
-      },
-    });
+    const three = gatedProvider({ concurrency: 3 });
     const db = await freshStore(LINES.slice(0, 2));
-    await expect(
-      consolidate(db, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null }),
-    ).rejects.toThrow("synthetic crash in conversation 1");
+    const run = start(db, three.provider);
+    await quiesce();
+    expect(three.calls).toHaveLength(2);
+    // Conversation 2 finishes first ...
+    three.callFor("Robin works").release();
+    await quiesce();
+    expect(three.held()).toHaveLength(1);
+    expect(await stagedInOrder(db)).toEqual([]);
+    // ... then conversation 1 fails.
+    three.callFor("oat milk").fail(new Error("synthetic crash in conversation 1"));
+    await expect(run).rejects.toThrow("synthetic crash in conversation 1");
     // Conversation 2 finished, but it was held behind 1: nothing written.
     expect(await marks(db, 2)).toEqual([0, 0]);
     expect(await stagedInOrder(db)).toEqual([]);
@@ -209,35 +321,23 @@ describe("extract runs conversations side by side", () => {
 
   it("on Ctrl+C keeps conversations that finished and leaves the one in flight unread", async () => {
     const abort = new AbortController();
-    let sawAbortInFlight = false;
-    const three = fakeProvider({
-      concurrency: 3,
-      delay: () => 1,
-      step: async (events, extras) => {
-        const content = events[0]?.content ?? "";
-        if (content.includes("oat milk")) {
-          // The in-flight call: waits until the stop reaches it.
-          await new Promise<void>((resolve) => {
-            if (extras?.abort?.aborted) return resolve();
-            extras?.abort?.addEventListener("abort", () => resolve(), { once: true });
-          });
-          sawAbortInFlight = extras?.abort?.aborted === true;
-          return;
-        }
-        if (content.includes("Robin works")) {
-          // Finishes, then the user presses Ctrl+C.
-          setTimeout(() => abort.abort(), 20);
-        }
-      },
-    });
+    const three = gatedProvider({ concurrency: 3 });
     const db = await freshStore(LINES.slice(0, 2));
-    await expect(
-      consolidate(db, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, {
-        extractLimit: null,
-        abort: abort.signal,
-      }),
-    ).rejects.toBeInstanceOf(ConsolidateAbortError);
-    expect(sawAbortInFlight).toBe(true);
+    const run = start(db, three.provider, { abort: abort.signal });
+    await quiesce();
+    expect(three.calls).toHaveLength(2);
+    // Conversation 2 finishes; it waits behind 1, unwritten.
+    three.callFor("Robin works").release();
+    await quiesce();
+    expect(await stagedInOrder(db)).toEqual([]);
+    // The user presses Ctrl+C while conversation 1 is in flight.
+    const inFlight = three.callFor("oat milk");
+    expect(inFlight.extras?.abort?.aborted).toBe(false);
+    abort.abort();
+    // The stop reached the call still being read.
+    expect(inFlight.extras?.abort?.aborted).toBe(true);
+    inFlight.release({ facts: [], degraded: false, aborted: true });
+    await expect(run).rejects.toBeInstanceOf(ConsolidateAbortError);
     const [first, second] = await marks(db, 2);
     expect(first).toBe(0);
     expect(second).toBeGreaterThan(0);
@@ -245,15 +345,18 @@ describe("extract runs conversations side by side", () => {
   });
 
   it("a degraded conversation in the middle holds only its own mark", async () => {
-    const three = fakeProvider({
+    const three = gatedProvider({
       concurrency: 3,
-      delay: () => 5,
-      degrade: (content) => content.includes("Portuguese"),
+      onCall: (call) =>
+        call.release(
+          call.content.includes("Portuguese")
+            ? { facts: [], degraded: true, degradedKind: "timeout" }
+            : undefined,
+        ),
     });
     const db = await freshStore(LINES.slice(0, 4));
-    const result = await consolidate(db, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, {
-      extractLimit: null,
-    });
+    const result = await start(db, three.provider);
+    expect(three.calls).toHaveLength(4);
     expect(result.extractionDegraded).toBe(true);
     const m = await marks(db, 4);
     expect(m[0]).toBeGreaterThan(0);
@@ -264,136 +367,200 @@ describe("extract runs conversations side by side", () => {
   });
 
   it("a lost lock stops the run without writing what finished after it", async () => {
-    let stolen = false;
-    let db!: Db;
-    const three = fakeProvider({
-      concurrency: 3,
-      delay: () => 5,
-      step: async (events) => {
-        if ((events[0]?.content ?? "").includes("Portuguese") && !stolen) {
-          stolen = true;
-          await db.prepare(`UPDATE consolidation_lock SET holder = 'another-run'`).run();
-        }
-      },
-    });
-    db = await freshStore();
-    const result = await consolidate(db, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, {
-      extractLimit: null,
-    });
-    expect(stolen).toBe(true);
+    const three = gatedProvider({ concurrency: 3 });
+    const db = await freshStore();
+    const run = start(db, three.provider);
+    await quiesce();
+    expect(three.calls).toHaveLength(3);
+    // Conversations 1 and 2 finish and are written.
+    three.callFor("oat milk").release();
+    three.callFor("Robin works").release();
+    await quiesce();
+    expect(three.calls).toHaveLength(5);
+    expect(await stagedInOrder(db)).toEqual(LINES.slice(0, 2));
+    // Another run takes the lock while 3, 4 and 5 are being read.
+    await db.prepare(`UPDATE consolidation_lock SET holder = 'another-run'`).run();
+    const result = await releaseUntilDone(three, run);
     expect(result.skipped).toBe(true);
     const m = await marks(db);
-    // Nothing from the conversation that saw the loss, or after it, is written.
-    expect(m[2]).toBe(0);
-    expect(m.slice(3).every((x) => x === 0)).toBe(true);
+    expect(m[0]).toBeGreaterThan(0);
+    expect(m[1]).toBeGreaterThan(0);
+    // Nothing from the conversations that saw the loss, or after them, is written.
+    expect(m.slice(2)).toEqual([0, 0, 0, 0]);
+    expect(await stagedInOrder(db)).toEqual(LINES.slice(0, 2));
   });
 
   it("runs one conversation at a time under a billed token budget", async () => {
-    const three = fakeProvider({ concurrency: 3, delay: () => 10 });
-    const withUsage = {
-      ...three.provider,
-      peekUsage: () => null,
-      takeUsage: () => null,
-    };
+    const three = gatedProvider({ concurrency: 3 });
+    const withUsage = { ...three.provider, peekUsage: () => null, takeUsage: () => null };
     const db = await freshStore();
-    await consolidate(
-      db,
-      withUsage as never,
-      {
-        ...CONFIG,
-        intelligence: { provider: "cli", token_budget: { cli: { week: "10M" } } },
-      } as never,
-      null,
-      EXTRACT_ONLY,
-      { extractLimit: null },
-    );
-    expect(three.stats.calls).toBe(LINES.length);
+    const run = start(db, withUsage, {}, {
+      ...CONFIG,
+      intelligence: { provider: "cli", token_budget: { cli: { week: "10M" } } },
+    });
+    await quiesce();
+    expect(three.calls).toHaveLength(1);
+    await releaseUntilDone(three, run);
+    expect(three.calls).toHaveLength(LINES.length);
     expect(three.stats.maxInFlight).toBe(1);
   });
 
   it("a cap on a provider extract does not use leaves extract side by side", async () => {
-    const three = fakeProvider({ concurrency: 3, delay: () => 20 });
+    const three = gatedProvider({ concurrency: 3 });
     const withUsage = { ...three.provider, peekUsage: () => null, takeUsage: () => null };
     const db = await freshStore();
-    await consolidate(
-      db,
-      withUsage as never,
-      {
-        ...CONFIG,
-        intelligence: { provider: "cli", token_budget: { sampling: { week: "10M" } } },
-      } as never,
-      null,
-      EXTRACT_ONLY,
-      { extractLimit: null },
-    );
+    const run = start(db, withUsage, {}, {
+      ...CONFIG,
+      intelligence: { provider: "cli", token_budget: { sampling: { week: "10M" } } },
+    });
+    await quiesce();
+    expect(three.calls).toHaveLength(3);
+    await releaseUntilDone(three, run);
     expect(three.stats.maxInFlight).toBe(3);
   });
 
   it("reports chunk times as the wall time each added, so the estimate holds", async () => {
-    const three = fakeProvider({ concurrency: 3, delay: () => 60 });
+    const three = gatedProvider({ concurrency: 3 });
     const db = await freshStore();
+    // The clock is faked only now, so the stored lines keep real times.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.now();
     let reported = 0;
-    const t = Date.now();
-    await consolidate(db, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, {
-      extractLimit: null,
-      onModelChunk: (_lines, ms) => {
+    const run = start(db, three.provider, {
+      onModelChunk: (_lines: number, ms: number) => {
         reported += ms;
       },
     });
-    const wall = Date.now() - t;
-    // Six 60 ms calls three at a time: the calls add up to about three times
-    // the wall time. The samples must add up to the wall, not the calls.
-    expect(three.stats.maxInFlight).toBe(3);
-    expect(reported).toBeLessThanOrEqual(wall + 5);
-    expect(reported).toBeLessThan(three.stats.callMs * 0.75);
+    await quiesce();
+    expect(three.calls).toHaveLength(3);
+    vi.setSystemTime(t0 + 60);
+    for (const call of three.held()) call.release();
+    await quiesce();
+    expect(three.calls).toHaveLength(6);
+    expect(three.held()).toHaveLength(3);
+    vi.setSystemTime(t0 + 120);
+    for (const call of three.held()) call.release();
+    await run;
+    const wall = Date.now() - t0;
+    expect(wall).toBe(120);
+    // Six 60 ms calls three at a time: the calls add up to three times the
+    // wall. The samples must add up to the wall, not the calls.
+    expect(three.stats.callMs).toBe(360);
+    expect(reported).toBe(wall);
+    expect((await marks(db)).every((m) => m > 0)).toBe(true);
   });
 
   it("never shows a conversation the domains of one still being read, or a later one", async () => {
-    // Conversation n names domain "topicN". Record the topic domains each
-    // call was shown, and which conversations had finished before it began.
-    const run = async (concurrency: number, delay: (n: number) => number) => {
-      const shown = new Map<number, string[]>();
-      const finishedBefore = new Map<number, Set<number>>();
-      const done = new Set<number>();
-      const provider = {
-        ...createHeuristicProvider(PERSONAL_VOCABULARY),
-        extractConcurrency: concurrency,
-        async extractFactsFromEvents(events: SessionEvent[], _w: unknown, _s: unknown, _l: unknown, extras?: ExtractExtras) {
-          const n = LINES.indexOf(events[0]?.content ?? "") + 1;
-          shown.set(
-            n,
-            (extras?.vocabulary ?? []).map((d) => d.name).filter((name) => name.startsWith("topic")),
-          );
-          finishedBefore.set(n, new Set(done));
-          await sleep(delay(n));
-          done.add(n);
-          return {
-            facts: events.map((e) => ({ content: e.content as string, domain_hint: `topic${n}` })),
-            degraded: false,
-          };
-        },
-      };
+    // Conversation n names domain "topicN".
+    const topicOf = (content: string) => `topic${LINES.indexOf(content) + 1}`;
+    const conversationOf = (call: Call) => LINES.indexOf(call.content) + 1;
+
+    // Release in the order given (one call per turn); record, for each call,
+    // which conversations had been released before it arrived.
+    const run = async (order: "forward" | "reverse") => {
+      const gate = gatedProvider({ concurrency: 3, domain: topicOf });
+      const releasedBefore = new Map<number, Set<number>>();
+      const released = new Set<number>();
       const db = await freshStore();
-      await consolidate(db, provider as never, CONFIG as never, null, EXTRACT_ONLY, { extractLimit: null });
-      return { shown, finishedBefore };
-    };
-    for (const delay of [(n: number) => (7 - n) * 15, (n: number) => n * 15]) {
-      const { shown, finishedBefore } = await run(3, delay);
+      const consolidation = start(db, gate.provider);
+      let done = false;
+      consolidation.then(() => (done = true), () => (done = true));
+      for (let turn = 0; !done; turn++) {
+        expect(turn).toBeLessThan(50);
+        await quiesce();
+        for (const call of gate.calls) {
+          const n = conversationOf(call);
+          if (!releasedBefore.has(n)) releasedBefore.set(n, new Set(released));
+        }
+        const waiting = gate.held().sort((a, b) =>
+          order === "forward"
+            ? conversationOf(a) - conversationOf(b)
+            : conversationOf(b) - conversationOf(a),
+        );
+        if (waiting.length === 0) continue;
+        released.add(conversationOf(waiting[0]!));
+        waiting[0]!.release();
+      }
+      await consolidation;
+      expect(gate.calls).toHaveLength(LINES.length);
+      const shown = new Map(gate.calls.map((c) => [conversationOf(c), c.topics]));
+      let checked = 0;
       for (let n = 1; n <= LINES.length; n++) {
-        const seen = (shown.get(n) ?? []).map((t) => Number(t.slice("topic".length)));
+        const seen = shown.get(n)!.map((t) => Number(t.slice("topic".length)));
         for (const m of seen) {
           // Only earlier conversations, and only ones that had finished.
           expect(m).toBeLessThan(n);
-          expect(finishedBefore.get(n)!.has(m)).toBe(true);
+          expect(releasedBefore.get(n)!.has(m)).toBe(true);
+          checked += 1;
         }
       }
-    }
+      return { shown, checked };
+    };
+
+    // Forward: 1 commits before 4 starts, so 4 is shown topic1.
+    const forward = await run("forward");
+    expect(forward.checked).toBeGreaterThan(0);
+    expect(forward.shown.get(4)).toContain("topic1");
+    // Reverse: 3 finishes first, but it waits behind 1 and 2 uncommitted, so
+    // the conversation that starts next (4) is shown nothing from it.
+    const reverse = await run("reverse");
+    expect(reverse.shown.get(4)).toEqual([]);
+
     // One at a time: every earlier conversation, as before.
-    const { shown: oneAtATime } = await run(1, () => 1);
-    for (let n = 1; n <= LINES.length; n++) {
-      expect(oneAtATime.get(n)).toEqual(
-        Array.from({ length: n - 1 }, (_, i) => `topic${i + 1}`),
-      );
+    const one = gatedProvider({ concurrency: 1, domain: topicOf });
+    const db = await freshStore();
+    await releaseUntilDone(one, start(db, one.provider));
+    expect(one.calls).toHaveLength(LINES.length);
+    for (const call of one.calls) {
+      const n = conversationOf(call);
+      expect(call.topics).toEqual(Array.from({ length: n - 1 }, (_, i) => `topic${i + 1}`));
+    }
+  });
+
+  it("a later chunk of a walk is shown conversations committed while it ran", async () => {
+    // a and b are one chunk each; c is two (one line per chunk). All three
+    // start together, so c's first chunk sees neither a nor b; by its second
+    // chunk both have committed, and it must be shown them.
+    const lines: Record<string, string[]> = {
+      a: ["Robin works at Acme."],
+      b: ["Alex prefers oat milk."],
+      c: ["Alex is learning Portuguese now.", "Alex cycles to Acme daily."],
+    };
+    const conversationOf = (content: string) =>
+      Object.keys(lines).find((k) => lines[k]!.includes(content))!;
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    dbs.push(db);
+    for (const [sess, contents] of Object.entries(lines)) {
+      for (const content of contents) {
+        await insertEvent(db, { client_session_id: sess, event_type: "message", role: "user", content });
+      }
+    }
+    const gate = gatedProvider({
+      concurrency: 3,
+      domain: (content) => `topic${conversationOf(content)}`,
+    });
+    const run = start(db, gate.provider, {}, {
+      extraction: { enabled: true, roles: ["user"], batch_size: 1, max_content_length: 35, min_content_length: 1 },
+    });
+    await quiesce();
+    expect(gate.calls.map((c) => c.content)).toEqual([lines.a![0], lines.b![0], lines.c![0]]);
+    gate.callFor(lines.a![0]!).release();
+    await quiesce();
+    gate.callFor(lines.b![0]!).release();
+    await quiesce();
+    expect(gate.calls).toHaveLength(3);
+    const firstChunk = gate.callFor(lines.c![0]!);
+    expect(firstChunk.topics).toEqual([]);
+    firstChunk.release();
+    await quiesce();
+    expect(gate.calls).toHaveLength(4);
+    const secondChunk = gate.callFor(lines.c![1]!);
+    expect(secondChunk.topics).toEqual(expect.arrayContaining(["topica", "topicb"]));
+    secondChunk.release();
+    await run;
+    for (const id of Object.keys(lines)) {
+      expect(await conversationExtractThrough(db, { kind: "client", id })).toBeGreaterThan(0);
     }
   });
 
@@ -401,46 +568,44 @@ describe("extract runs conversations side by side", () => {
     // One 8-chunk conversation first, 12 one-chunk ones, 3 with nothing to
     // read. A gate that made later conversations wait for earlier ones would
     // serialise behind the long one.
-    const build = async () => {
-      const db = openDatabase(":memory:");
-      await applySchema(db);
-      dbs.push(db);
-      const add = (sess: string, role: string, content: string) =>
-        insertEvent(db, { client_session_id: sess, event_type: "message", role, content });
-      for (let j = 0; j < 8; j++) {
-        await add("long", "user", `Alex note number ${String(j).padStart(2, "0")} about Acme.`);
-      }
-      for (let i = 0; i < 15; i++) {
-        if (i % 5 === 4) await add(`skip-${i}`, "assistant", `Assistant reply number ${i} for Robin.`);
-        else await add(`one-${i}`, "user", `Robin line number ${String(i).padStart(2, "0")} at Acme ok.`);
-      }
-      return db;
-    };
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    dbs.push(db);
+    const add = (sess: string, role: string, content: string) =>
+      insertEvent(db, { client_session_id: sess, event_type: "message", role, content });
+    for (let j = 0; j < 8; j++) {
+      await add("long", "user", `Alex note number ${String(j).padStart(2, "0")} about Acme.`);
+    }
+    for (let i = 0; i < 15; i++) {
+      if (i % 5 === 4) await add(`skip-${i}`, "assistant", `Assistant reply number ${i} for Robin.`);
+      else await add(`one-${i}`, "user", `Robin line number ${String(i).padStart(2, "0")} at Acme ok.`);
+    }
     const config = {
       extraction: { enabled: true, roles: ["user"], batch_size: 1, max_content_length: 40, min_content_length: 1 },
     };
-    const timed = async (concurrency: number) => {
-      const fake = fakeProvider({ concurrency, delay: () => 25 });
-      const db = await build();
-      const t = Date.now();
-      await consolidate(db, fake.provider as never, config as never, null, EXTRACT_ONLY, { extractLimit: null });
-      const ms = Date.now() - t;
-      // Every conversation was read through: nothing deadlocked or was dropped.
-      expect(await conversationExtractThrough(db, { kind: "client", id: "long" })).toBeGreaterThan(0);
-      for (let i = 0; i < 15; i++) {
-        const id = i % 5 === 4 ? `skip-${i}` : `one-${i}`;
-        expect(await conversationExtractThrough(db, { kind: "client", id })).toBeGreaterThan(0);
-      }
-      return { ms, calls: fake.stats.calls, maxInFlight: fake.stats.maxInFlight };
-    };
-    const one = await timed(1);
-    const three = await timed(3);
-    expect(three.calls).toBe(one.calls);
-    expect(three.calls).toBe(8 + 12);
-    expect(three.maxInFlight).toBe(3);
-    // The long conversation alone is 8 of 20 calls, so the best possible is
-    // about 2.5×; a head-of-line gate gave about 1.6×.
-    expect(three.ms).toBeLessThan(one.ms * 0.55);
+    const isLong = (call: Call) => call.content.startsWith("Alex note");
+    // Every short call finishes the moment it arrives; the long one is held.
+    const three = gatedProvider({
+      concurrency: 3,
+      onCall: (call) => {
+        if (!isLong(call)) call.release();
+      },
+    });
+    const run = start(db, three.provider, {}, config);
+    await quiesce();
+    // While the long conversation's first chunk is held, every short one was read.
+    expect(three.calls.filter(isLong)).toHaveLength(1);
+    expect(three.calls.filter((c) => !isLong(c) && c.settled)).toHaveLength(12);
+    expect(three.held()).toHaveLength(1);
+    await releaseUntilDone(three, run);
+    expect(three.calls).toHaveLength(8 + 12);
+    expect(three.stats.maxInFlight).toBeLessThanOrEqual(3);
+    // Every conversation was read through: nothing deadlocked or was dropped.
+    expect(await conversationExtractThrough(db, { kind: "client", id: "long" })).toBeGreaterThan(0);
+    for (let i = 0; i < 15; i++) {
+      const id = i % 5 === 4 ? `skip-${i}` : `one-${i}`;
+      expect(await conversationExtractThrough(db, { kind: "client", id })).toBeGreaterThan(0);
+    }
   });
 
   it("still reports a sibling's failure when Ctrl+C comes after it", async () => {
@@ -451,29 +616,25 @@ describe("extract runs conversations side by side", () => {
       errors.push(args);
     };
     try {
-      const three = fakeProvider({
-        concurrency: 3,
-        delay: () => 1,
-        step: async (events) => {
-          const content = events[0]?.content ?? "";
-          if (content.includes("oat milk")) {
-            setTimeout(() => abort.abort(), 20);
-            throw new Error("synthetic failure before the stop");
-          }
-          // A sibling that does not notice the stop at once.
-          await sleep(60);
-        },
-      });
+      const three = gatedProvider({ concurrency: 3 });
       const db = await freshStore(LINES.slice(0, 2));
-      const outcome = await consolidate(db, three.provider as never, CONFIG as never, null, EXTRACT_ONLY, {
-        extractLimit: null,
-        abort: abort.signal,
-      }).then(
+      const outcome = start(db, three.provider, { abort: abort.signal }).then(
         () => null,
         (err: unknown) => err,
       );
-      expect(outcome).toBeInstanceOf(ConsolidateAbortError);
-      expect(((outcome as Error & { cause?: Error }).cause)?.message).toBe(
+      await quiesce();
+      expect(three.calls).toHaveLength(2);
+      // Conversation 1 fails; then the user presses Ctrl+C; then the sibling,
+      // which had not noticed the stop, returns.
+      three.callFor("oat milk").fail(new Error("synthetic failure before the stop"));
+      await quiesce();
+      abort.abort();
+      await quiesce();
+      expect(three.held()).toHaveLength(1);
+      three.callFor("Robin works").release();
+      const err = await outcome;
+      expect(err).toBeInstanceOf(ConsolidateAbortError);
+      expect(((err as Error & { cause?: Error }).cause)?.message).toBe(
         "synthetic failure before the stop",
       );
       expect(JSON.stringify(errors.map((e) => String(e)))).toContain("synthetic failure before the stop");
