@@ -5,7 +5,7 @@
 
 import type { Db } from "../db/connection.js";
 import type { IntelligenceConfig } from "../types/config.js";
-import type { StoredIntelligenceRun } from "./usage.js";
+import type { StageUsage, StoredIntelligenceRun } from "./usage.js";
 
 const bound = new WeakMap<object, ParsedTokenBudget>();
 
@@ -103,6 +103,7 @@ export function formatBudgetStopLine(
     resetsAt: string | null;
     eventsUnexamined: number;
     unmetered?: boolean;
+    legacy?: boolean;
   },
   now = new Date(),
 ): string {
@@ -110,8 +111,21 @@ export function formatBudgetStopLine(
     stop.eventsUnexamined === 1
       ? "1 line still unexamined"
       : `${stop.eventsUnexamined} lines still unexamined`;
-  if (stop.unmetered) {
-    return `${tokenBudgetUnmeteredMessage(stop.provider)} ${waiting}.`;
+  if (stop.unmetered && isBilledProvider(stop.provider)) {
+    const sentence = tokenBudgetBreachMessage(
+      {
+        provider: stop.provider,
+        scale: stop.scale,
+        used: stop.used,
+        cap: stop.cap,
+        resets_at: stop.resetsAt,
+        unmetered: true,
+        refusing: stop.used >= stop.cap,
+        legacy: stop.legacy === true,
+      },
+      now,
+    );
+    return `${sentence} ${waiting}.`;
   }
   const copy = tokenBudgetUsageLead({
     provider: stop.provider,
@@ -143,13 +157,23 @@ export interface TokenWindowUse {
   used: number;
   cap: number;
   remaining: number;
-  /** When the oldest billed run in this window ages out. Null if nothing used. */
+  /**
+   * When this window, at its cap, is under it again: the oldest rows carrying
+   * this provider's tokens leave it one by one until the rest are below the
+   * cap. Null while the window has room.
+   */
   resets_at: string | null;
 }
 
 export interface ProviderBudgetReport {
   windows: TokenWindowUse[];
+  /**
+   * A row inside this provider's longest configured window has a stage of
+   * this provider that reported no token count.
+   */
   unmetered: boolean;
+  /** When the newest such row leaves the longest window. Null when not unmetered. */
+  unmetered_until: string | null;
 }
 
 export interface TokenBudgetReport {
@@ -164,15 +188,27 @@ export interface TokenBudgetVerdict {
   report: TokenBudgetReport;
 }
 
-/** The window that tripped the same rule as `verdictForProvider`. */
+/**
+ * Why a provider is refused, and until when. `scale`/`used`/`cap` are the
+ * governing window's: the refusing window whose reset is latest, else (only
+ * unmetered) the longest configured window. `resets_at` is the later of every
+ * refusing window's reset and `unmetered_until`.
+ */
 export interface TokenBudgetBreach {
   provider: BilledProvider;
   scale: TokenWindow;
   used: number;
   cap: number;
   resets_at: string | null;
-  /** A billed call in the window did not report tokens. */
+  /** A billed call in the longest window did not report tokens. */
   unmetered: boolean;
+  /** At least one window is at its cap. */
+  refusing: boolean;
+  /**
+   * The newest unmetered row has this provider's stage without an
+   * `uncounted` key (an older engine's row, or sampling).
+   */
+  legacy: boolean;
 }
 
 export const TOKEN_BUDGET_HOW_TO =
@@ -262,23 +298,49 @@ export function formatTokenCount(n: number): string {
   return String(Math.round(n));
 }
 
-function tokensOfProvider(
-  run: StoredIntelligenceRun,
-  provider: BilledProvider,
-): { tokens: number; unmetered: boolean; billed: boolean } {
+/**
+ * A stage that reported no token count. With the `uncounted` key (written
+ * only on CLI stages, only from 1) the key decides. Without it — judged per
+ * stage — the legacy rule: calls but no token field at all. That is how rows
+ * older engines wrote, and sampling (which never reports tokens), stay
+ * fail-closed.
+ */
+export function stageIsUnmetered(stage: StageUsage): boolean {
+  if (stage.uncounted !== undefined) return stage.uncounted >= 1;
+  return stage.calls >= 1 && stage.input_tokens == null && stage.output_tokens == null;
+}
+
+/** One stored row as one provider sees it: only that provider's stages count. */
+interface ProviderRowPart {
+  atMs: number;
+  created_at: string;
+  tokens: number;
+  billed: boolean;
+  unmetered: boolean;
+  /** An unmetered stage of this provider has no `uncounted` key. */
+  legacy: boolean;
+}
+
+function partOfProvider(run: StoredIntelligenceRun, provider: BilledProvider): ProviderRowPart {
   let tokens = 0;
-  let unmetered = false;
   let billed = false;
+  let unmetered = false;
+  let legacy = false;
   for (const stage of Object.values(run.usage.stages)) {
     if (stage.provider !== provider) continue;
     billed = true;
-    if (stage.calls >= 1 && stage.input_tokens == null && stage.output_tokens == null) {
+    if (stageIsUnmetered(stage)) {
       unmetered = true;
+      if (stage.uncounted === undefined) legacy = true;
     }
     tokens += (stage.input_tokens ?? 0) + (stage.output_tokens ?? 0);
   }
-  return { tokens, unmetered, billed };
+  const t = Date.parse(run.created_at);
+  return { atMs: Number.isFinite(t) ? t : 0, created_at: run.created_at, tokens, billed, unmetered, legacy };
 }
+
+/** Whether the newest unmetered row of a provider report is a legacy one. Not on the wire. */
+const legacyUnmetered = new WeakMap<ProviderBudgetReport, boolean>();
 
 export function longestWindowMs(windows: ParsedProviderWindows): number {
   let max = 0;
@@ -301,28 +363,44 @@ export function evaluateTokenBudget(
     for (const provider of BILLED_PROVIDERS) {
       const windows = budget[provider];
       if (!windows) continue;
-      let unmetered = false;
+      // Everything below is this provider's: its stages, its tokens, its
+      // configured windows. A row may hold stages of several providers.
+      const parts = runs
+        .map((run) => partOfProvider(run, provider))
+        .filter((p) => p.billed)
+        .sort((a, b) => a.atMs - b.atMs);
+      const longest = longestWindowMs(windows);
+      let newestUnmetered: ProviderRowPart | null = null;
+      for (const part of parts) {
+        if (part.atMs < nowMs - longest || !part.unmetered) continue;
+        if (!newestUnmetered || part.atMs >= newestUnmetered.atMs) newestUnmetered = part;
+      }
+      const unmetered = newestUnmetered !== null;
+      const unmetered_until = newestUnmetered
+        ? new Date(newestUnmetered.atMs + longest).toISOString()
+        : null;
       const uses: TokenWindowUse[] = [];
       for (const scale of TOKEN_WINDOWS) {
         const cap = windows[scale];
         if (cap == null) continue;
-        const cutoff = new Date(nowMs - TOKEN_WINDOW_MS[scale]).toISOString();
-        let used = 0;
-        let oldest: string | null = null;
-        for (const run of runs) {
-          if (run.created_at < cutoff) continue;
-          const part = tokensOfProvider(run, provider);
-          if (!part.billed) continue;
-          if (part.unmetered) unmetered = true;
-          used += part.tokens;
-          if (part.tokens > 0 && (!oldest || run.created_at < oldest)) {
-            oldest = run.created_at;
+        const span = TOKEN_WINDOW_MS[scale];
+        const inside = parts.filter((p) => p.atMs >= nowMs - span);
+        const used = inside.reduce((n, p) => n + p.tokens, 0);
+        const remaining = Math.max(0, cap - used);
+        // At the cap: the oldest rows carrying tokens leave first; the window
+        // is under its cap again once the rest are below it.
+        let resets_at: string | null = null;
+        if (used >= cap) {
+          let left = used;
+          for (const p of inside) {
+            if (p.tokens <= 0) continue;
+            left -= p.tokens;
+            if (left < cap) {
+              resets_at = new Date(p.atMs + span).toISOString();
+              break;
+            }
           }
         }
-        const remaining = Math.max(0, cap - used);
-        const resets_at = oldest
-          ? new Date(Date.parse(oldest) + TOKEN_WINDOW_MS[scale]).toISOString()
-          : null;
         const row: TokenWindowUse = { scale, used, cap, remaining, resets_at };
         uses.push(row);
         const ratio = cap > 0 ? remaining / cap : 0;
@@ -331,7 +409,11 @@ export function evaluateTokenBudget(
           tightest = { ...row, provider };
         }
       }
-      if (uses.length) providers[provider] = { windows: uses, unmetered };
+      if (uses.length) {
+        const slice: ProviderBudgetReport = { windows: uses, unmetered, unmetered_until };
+        legacyUnmetered.set(slice, newestUnmetered?.legacy === true);
+        providers[provider] = slice;
+      }
     }
   }
   const anyCap = Object.keys(providers).length > 0;
@@ -343,9 +425,9 @@ export function evaluateTokenBudget(
 }
 
 /**
- * First window that refuses more billed work for this provider.
- * Unmetered calls win over a numeric cap, matching the start-of-run gate.
- * Windows are checked in hour, day, week, month order.
+ * Whether this provider is refused, and until when. The one owner of the
+ * refusal rule: the start gate, the in-run check, stats and the stop line all
+ * read it. Null when no window is at its cap and the provider is metered.
  */
 export function breachForProvider(
   report: TokenBudgetReport,
@@ -353,31 +435,37 @@ export function breachForProvider(
 ): TokenBudgetBreach | null {
   if (!isBilledProvider(provider)) return null;
   const slice = report.providers[provider];
-  if (!slice) return null;
-  const first = slice.windows[0];
-  if (slice.unmetered && first) {
-    return {
-      provider,
-      scale: first.scale,
-      used: first.used,
-      cap: first.cap,
-      resets_at: first.resets_at,
-      unmetered: true,
-    };
-  }
-  for (const w of slice.windows) {
-    if (w.used >= w.cap) {
-      return {
-        provider,
-        scale: w.scale,
-        used: w.used,
-        cap: w.cap,
-        resets_at: w.resets_at,
-        unmetered: false,
-      };
+  if (!slice || slice.windows.length === 0) return null;
+  const refusing = slice.windows.filter((w) => w.used >= w.cap);
+  if (refusing.length === 0 && !slice.unmetered) return null;
+  // Governing window: the refusing one that clears last (ties go to the
+  // longer, listed later); if none refuses, the longest configured window.
+  let governing = refusing[0] ?? slice.windows[0]!;
+  if (refusing.length > 0) {
+    for (const w of refusing) {
+      if ((w.resets_at ?? "") >= (governing.resets_at ?? "")) governing = w;
+    }
+  } else {
+    for (const w of slice.windows) {
+      if (TOKEN_WINDOW_MS[w.scale] >= TOKEN_WINDOW_MS[governing.scale]) governing = w;
     }
   }
-  return null;
+  let resets: string | null = null;
+  const later = (t: string | null) => {
+    if (t && (!resets || Date.parse(t) > Date.parse(resets))) resets = t;
+  };
+  for (const w of refusing) later(w.resets_at);
+  if (slice.unmetered) later(slice.unmetered_until);
+  return {
+    provider,
+    scale: governing.scale,
+    used: governing.used,
+    cap: governing.cap,
+    resets_at: resets,
+    unmetered: slice.unmetered,
+    refusing: refusing.length > 0,
+    legacy: slice.unmetered && legacyUnmetered.get(slice) === true,
+  };
 }
 
 export function verdictForProvider(
@@ -386,47 +474,43 @@ export function verdictForProvider(
 ): TokenBudgetVerdict {
   const breach = breachForProvider(report, provider);
   if (!breach) return { skip: false, report };
-  if (breach.unmetered) {
-    return {
-      skip: true,
-      reason: tokenBudgetUnmeteredMessage(provider),
-      report,
-    };
+  return { skip: true, reason: tokenBudgetBreachMessage(breach), report };
+}
+
+/**
+ * The provider sentence for a refusal: why billed calls of this provider are
+ * refused, until when, and the way out. Names no step (the caller says which
+ * step did not run) and no command.
+ */
+export function tokenBudgetBreachMessage(
+  breach: Pick<TokenBudgetBreach, "provider" | "scale" | "used" | "cap" | "resets_at" | "unmetered" | "refusing" | "legacy">,
+  now = new Date(),
+): string {
+  const name = billedProviderName(breach.provider);
+  const key = `intelligence.token_budget.${breach.provider}`;
+  const when = breach.resets_at ? formatResetAt(breach.resets_at, now) : "the window has room again";
+  const figures =
+    `${formatTokenCount(breach.used)} of ${formatTokenCount(breach.cap)} in the ` +
+    TOKEN_WINDOW_LABEL[breach.scale];
+  if (!breach.unmetered) {
+    return (
+      `Billed ${name} calls are at the token budget (${figures}) until ${when}. ` +
+      `Raise or remove ${key} to go on sooner.`
+    );
   }
-  return {
-    skip: true,
-    reason: tokenBudgetRefusedMessage({
-      provider,
-      scale: breach.scale,
-      used: breach.used,
-      cap: breach.cap,
-    }),
-    report,
-  };
-}
-
-export function tokenBudgetRefusedMessage(opts: {
-  provider: string;
-  scale: TokenWindow;
-  used: number;
-  cap: number;
-}): string {
-  const name = billedProviderName(opts.provider);
+  const who = breach.legacy
+    ? `Facthouse recorded a billed ${name} call without a token count`
+    : `Facthouse made a billed ${name} call that reported no token count`;
+  if (!breach.refusing) {
+    return (
+      `${who}, so the ${name} token budget cannot be checked. Billed ${name} ` +
+      `calls are refused until ${when}, when that call leaves the ` +
+      `${TOKEN_WINDOW_LABEL[breach.scale]}, or until you remove ${key}.`
+    );
+  }
   return (
-    `Billed ${name} extract is at its token budget ` +
-    `(${formatTokenCount(opts.used)} of ${formatTokenCount(opts.cap)} in the ` +
-    `${TOKEN_WINDOW_LABEL[opts.scale]}). Chat was not examined and the ` +
-    `watermark was held. Raise or unset intelligence.token_budget, or wait ` +
-    `for the window to age.`
-  );
-}
-
-export function tokenBudgetUnmeteredMessage(provider: string): string {
-  const name = billedProviderName(provider);
-  return (
-    `Billed ${name} extract ran without reporting tokens, so the budget ` +
-    `cannot be trusted. Further ${name} extract is skipped until usage ` +
-    `envelopes appear or you unset intelligence.token_budget.`
+    `${who}, and billed ${name} calls are also at the token budget (${figures}). ` +
+    `They are refused until ${when}, or until you remove ${key}.`
   );
 }
 

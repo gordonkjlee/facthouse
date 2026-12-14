@@ -1947,7 +1947,8 @@ describe("token budget gate", () => {
       cliConfig({ cli: { week: "10M" } }),
     );
     expect(result.skipped).toBe(true);
-    expect(result.skipReason).toMatch(/without reporting tokens/);
+    // A row without the `uncounted` key (as older engines wrote it): the legacy wording.
+    expect(result.skipReason).toMatch(/recorded a billed CLI call without a token count/);
     expect(spy.calls).toBe(0);
   });
 

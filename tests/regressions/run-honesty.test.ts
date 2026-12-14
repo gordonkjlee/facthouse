@@ -1070,3 +1070,76 @@ describe("v6.3 H-2 a refusing day window outlasts unmetered_until", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Design v7: billed sampling stays fail-closed (it never reports tokens), a
+// mixed row is judged per stage, and the wording follows the newest row
+// ---------------------------------------------------------------------------
+
+/** A sampling-capped extract run over the in-memory store. */
+function samplingExtractRun() {
+  return consolidate(
+    db,
+    localExtract() as never,
+    {
+      extraction: { enabled: true } as never,
+      intelligence: { provider: "sampling", api_key: null, token_budget: { sampling: { week: "10M" } } },
+    } as never,
+    null,
+    { copy: false, extract: true, integrate: false },
+  );
+}
+
+describe("v7 L-1 billed sampling with a cap", () => {
+  it("one sampling call (no tokens, no `uncounted` key) keeps sampling refused (guard)", async () => {
+    const recordedAt = Date.now() - 60_000;
+    await insertIntelligenceRun(db, {
+      kind: "consolidate",
+      usage: { calls: 1, elapsed_ms: 10, stages: { extract: { provider: "sampling", calls: 1, elapsed_ms: 10 } } } as IntelligenceUsage,
+      createdAt: new Date(recordedAt).toISOString(),
+    });
+    await seedLine();
+    const result = await samplingExtractRun();
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    const text = formatConsolidate(result, STORE);
+    expect(text, text).toMatch(/sampling/);
+    expectHonestRefusal(text, "extract", recordedAt);
+  });
+
+  it("a mixed row (CLI stage uncounted: 1, sampling stage without the key) keeps sampling refused", async () => {
+    const recordedAt = Date.now() - 60_000;
+    await insertIntelligenceRun(db, {
+      kind: "consolidate",
+      usage: {
+        calls: 2,
+        elapsed_ms: 20,
+        stages: {
+          extract: { provider: "cli", model: "haiku", calls: 1, elapsed_ms: 10, uncounted: 1 },
+          reconcile: { provider: "sampling", calls: 1, elapsed_ms: 10 },
+        },
+      } as unknown as IntelligenceUsage,
+      createdAt: new Date(recordedAt).toISOString(),
+    });
+    await seedLine();
+    const result = await samplingExtractRun();
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    expectHonestRefusal(formatConsolidate(result, STORE), "extract", recordedAt);
+  });
+});
+
+describe("v7 I-2 a new uncounted row (-6 d) and a newer legacy one (-1 d)", () => {
+  it("the refusal uses the legacy wording (the newest unmetered row is legacy)", async () => {
+    const now = Date.now();
+    await seedUncountedCliRun(new Date(now - 6 * DAY).toISOString());
+    await seedCliRun({ unmetered: true, createdAt: new Date(now - DAY).toISOString() });
+    await seedLine();
+    const result = await extractRunWithCaps({ week: "10M" });
+    expect(result.skipped, JSON.stringify(result)).toBe(true);
+    const text = formatConsolidate(result, STORE);
+    expect(text, text).toMatch(/recorded a billed CLI call without a token count/);
+    expect(text, text).not.toMatch(/made a billed CLI call that reported/);
+    // The date is the newer (legacy) row's: it leaves the week last.
+    const dates = datesNear(now - DAY + WEEK, now);
+    expect(dates.some((d) => text.includes(d)), `${text}\nexpected ${dates.join(" or ")}`).toBe(true);
+  });
+});

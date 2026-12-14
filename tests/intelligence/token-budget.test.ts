@@ -15,6 +15,8 @@ import {
   tokenBudgetUsageLead,
   breachForProvider,
   formatBudgetStopLine,
+  stageIsUnmetered,
+  tokenBudgetBreachMessage,
   TOKEN_BUDGET_HOW_TO,
   TOKEN_BUDGET_HOW_TO_SET,
   TokenBudgetError,
@@ -220,7 +222,7 @@ describe("evaluateTokenBudget", () => {
     );
     const verdict = verdictForProvider(report, "cli");
     expect(verdict.skip).toBe(true);
-    expect(verdict.reason).toMatch(/without reporting tokens/);
+    expect(verdict.reason).toMatch(/recorded a billed CLI call without a token count/);
     expect(report.providers.cli?.unmetered).toBe(true);
     expect(report.providers.cli?.windows[0]?.used).toBe(0);
   });
@@ -281,9 +283,8 @@ describe("evaluateTokenBudget", () => {
       NOW,
     );
     expect(report.providers.cli?.windows[0]?.remaining).toBe(9_000_000);
-    expect(report.providers.cli?.windows[0]?.resets_at).toBe(
-      new Date(NOW.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-    );
+    // A window with room has no reset: resets_at is when a window at its cap is under it again.
+    expect(report.providers.cli?.windows[0]?.resets_at).toBeNull();
     expect(report.how_to).toBe(TOKEN_BUDGET_HOW_TO_SET);
     expect(report.tightest?.provider).toBe("cli");
     expect(report.tightest?.scale).toBe("week");
@@ -297,5 +298,119 @@ describe("token-budget module", () => {
       "utf8",
     );
     expect(src).not.toMatch(/from ["'][^"']*disk-budget/);
+  });
+});
+
+describe("the breach (one rule, per provider)", () => {
+  const H = 60 * 60 * 1000;
+  const D = 24 * H;
+  const at = (ms: number) => new Date(NOW.getTime() - ms).toISOString();
+  const stored = (id: string, createdAt: string, stages: Record<string, Record<string, unknown>>): StoredIntelligenceRun =>
+    ({ id, kind: "consolidate", consolidation_id: null, created_at: createdAt, usage: { calls: 1, elapsed_ms: 1, stages } }) as unknown as StoredIntelligenceRun;
+  const cliTokens = (n: number) => ({ provider: "cli", calls: 1, elapsed_ms: 1, input_tokens: n, output_tokens: 0 });
+  const cliUncounted = { provider: "cli", calls: 1, elapsed_ms: 1, uncounted: 1 };
+
+  it("judges a stage by its uncounted key, else by the legacy rule", () => {
+    expect(stageIsUnmetered({ provider: "cli", calls: 1, elapsed_ms: 1, uncounted: 1 })).toBe(true);
+    expect(stageIsUnmetered({ provider: "cli", calls: 1, elapsed_ms: 1, input_tokens: 5, uncounted: 1 })).toBe(true);
+    expect(stageIsUnmetered({ provider: "cli", calls: 1, elapsed_ms: 1, input_tokens: 5 })).toBe(false);
+    expect(stageIsUnmetered({ provider: "sampling", calls: 1, elapsed_ms: 1 })).toBe(true);
+    expect(stageIsUnmetered({ provider: "cli", calls: 0, elapsed_ms: 0 })).toBe(false);
+  });
+
+  it("resets_at walks oldest rows out until the window is under its cap", () => {
+    const report = evaluateTokenBudget(
+      [stored("a", at(6 * D), { extract: cliTokens(60) }), stored("b", at(5 * D), { extract: cliTokens(60) }), stored("c", at(D), { extract: cliTokens(60) })],
+      parseTokenBudget({ cli: { week: "100" } }),
+      NOW,
+    );
+    // 180 ≥ 100; dropping a → 120, still over; dropping b → 60 < 100.
+    expect(report.providers.cli!.windows[0]!.resets_at).toBe(new Date(NOW.getTime() - 5 * D + 7 * D).toISOString());
+  });
+
+  it("counts only this provider's stages and tokens in a mixed row", () => {
+    const report = evaluateTokenBudget(
+      [stored("m", at(H), { extract: cliTokens(50), reconcile: { provider: "sampling", calls: 1, elapsed_ms: 1 } })],
+      parseTokenBudget({ cli: { week: "100" }, sampling: { week: "100" } }),
+      NOW,
+    );
+    expect(report.providers.cli!.windows[0]!.used).toBe(50);
+    expect(report.providers.cli!.unmetered).toBe(false);
+    expect(report.providers.sampling!.windows[0]!.used).toBe(0);
+    expect(report.providers.sampling!.unmetered).toBe(true);
+  });
+
+  it("an unmetered row outside the provider's longest window does not count", () => {
+    const report = evaluateTokenBudget(
+      [stored("old", at(10 * D), { extract: cliUncounted })],
+      parseTokenBudget({ cli: { day: "100", week: "1000" } }),
+      NOW,
+    );
+    expect(report.providers.cli!.unmetered).toBe(false);
+    expect(report.providers.cli!.unmetered_until).toBeNull();
+    expect(breachForProvider(report, "cli")).toBeNull();
+  });
+
+  it("unmetered_until is the newest unmetered row plus the longest window", () => {
+    const report = evaluateTokenBudget(
+      [stored("u1", at(3 * D), { extract: cliUncounted }), stored("u2", at(D), { extract: cliUncounted })],
+      parseTokenBudget({ cli: { hour: "100", week: "1000" } }),
+      NOW,
+    );
+    const breach = breachForProvider(report, "cli")!;
+    expect(breach.unmetered).toBe(true);
+    expect(breach.refusing).toBe(false);
+    expect(breach.scale).toBe("week");
+    expect(breach.resets_at).toBe(new Date(NOW.getTime() - D + 7 * D).toISOString());
+  });
+
+  it("the governing window is the refusing one that clears last; resets_at is the latest of all", () => {
+    const report = evaluateTokenBudget(
+      [stored("old", at(5 * D), { extract: cliTokens(300) }), stored("new", at(2 * H), { extract: cliTokens(50) })],
+      parseTokenBudget({ cli: { day: "40", week: "100" } }),
+      NOW,
+    );
+    const breach = breachForProvider(report, "cli")!;
+    expect(breach.scale).toBe("week");
+    expect(breach.used).toBe(350);
+    expect(breach.resets_at).toBe(new Date(NOW.getTime() - 5 * D + 7 * D).toISOString());
+  });
+
+  it("a refusing window that outlasts unmetered_until sets the date and governs", () => {
+    const report = evaluateTokenBudget(
+      [stored("u", at(6.5 * D), { extract: cliUncounted }), stored("d", at(H), { extract: cliTokens(40) })],
+      parseTokenBudget({ cli: { day: "40", week: "1000" } }),
+      NOW,
+    );
+    const breach = breachForProvider(report, "cli")!;
+    expect(breach).toMatchObject({ scale: "day", used: 40, cap: 40, unmetered: true, refusing: true });
+    expect(breach.resets_at).toBe(new Date(NOW.getTime() - H + D).toISOString());
+  });
+
+  it("the wording follows the newest unmetered row (legacy or not)", () => {
+    const budget = parseTokenBudget({ cli: { week: "1000" } });
+    const legacyRow = stored("l", at(D), { extract: { provider: "cli", calls: 1, elapsed_ms: 1 } });
+    const newRow = stored("n", at(6 * D), { extract: cliUncounted });
+    expect(verdictForProvider(evaluateTokenBudget([newRow, legacyRow], budget, NOW), "cli").reason).toMatch(
+      /^Facthouse recorded a billed CLI call without a token count, so the CLI token budget cannot be checked\./,
+    );
+    const newer = stored("n2", at(H), { extract: cliUncounted });
+    expect(verdictForProvider(evaluateTokenBudget([legacyRow, newer], budget, NOW), "cli").reason).toMatch(
+      /^Facthouse made a billed CLI call that reported no token count/,
+    );
+  });
+
+  it("three sentences: refusing only, unmetered only, both — no step, no command", () => {
+    const base = { provider: "cli" as const, scale: "week" as const, used: 120, cap: 100, resets_at: new Date(NOW.getTime() + 3 * D).toISOString(), legacy: false };
+    const when = formatResetAt(base.resets_at, NOW);
+    expect(tokenBudgetBreachMessage({ ...base, unmetered: false, refusing: true }, NOW)).toBe(
+      `Billed CLI calls are at the token budget (120 of 100 in the last 7 days) until ${when}. Raise or remove intelligence.token_budget.cli to go on sooner.`,
+    );
+    expect(tokenBudgetBreachMessage({ ...base, used: 0, unmetered: true, refusing: false }, NOW)).toBe(
+      `Facthouse made a billed CLI call that reported no token count, so the CLI token budget cannot be checked. Billed CLI calls are refused until ${when}, when that call leaves the last 7 days, or until you remove intelligence.token_budget.cli.`,
+    );
+    expect(tokenBudgetBreachMessage({ ...base, unmetered: true, refusing: true, legacy: true }, NOW)).toBe(
+      `Facthouse recorded a billed CLI call without a token count, and billed CLI calls are also at the token budget (120 of 100 in the last 7 days). They are refused until ${when}, or until you remove intelligence.token_budget.cli.`,
+    );
   });
 });

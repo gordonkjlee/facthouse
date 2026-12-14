@@ -394,6 +394,8 @@ export interface ConsolidationBudgetStop {
   eventsUnexamined: number;
   /** A billed call in the window did not report tokens. */
   unmetered?: boolean;
+  /** Unmetered by a row without the `uncounted` key (the sentence's wording). */
+  legacy?: boolean;
 }
 
 /** Same predicate as `formatConsolidate` / MCP consolidate JSON. */
@@ -496,6 +498,10 @@ export async function consolidate(
   let extractFit: { splits: number; cuts: number } | undefined;
   let extractPaused: ExtractPaused | undefined;
   let recoveredClaims = 0;
+  // One clock for the whole run so a long extract does not slide the window.
+  // The run's usage row is stored at this instant too, so the in-run check,
+  // the stop line and stats read the same row at the same time.
+  const budgetNow = new Date();
   const finish = async (result: ConsolidationResult) => {
     // A skipped run integrated nothing; its recovered facts are simply pending.
     if (recoveredClaims > 0 && !result.skipped) result.recoveredClaims = recoveredClaims;
@@ -520,6 +526,7 @@ export async function consolidate(
       intelligence,
       consolidationId,
       caller,
+      budgetNow,
     );
     if (usage) result.usage = usage;
     return result;
@@ -542,8 +549,6 @@ export async function consolidate(
   };
   const parsedBudget =
     getBoundTokenBudget(db) ?? parseIntelligenceTokenBudget(intel);
-  // One clock for the whole run so a long extract does not slide the window.
-  const budgetNow = new Date();
   let budgetRuns: StoredIntelligenceRun[] = [];
   if (parsedBudget && (doExtract || doIntegrate)) {
     budgetRuns = await loadRunsForBudget(
@@ -650,6 +655,7 @@ export async function consolidate(
       resetsAt: breach.resets_at,
       eventsUnexamined,
       ...(breach.unmetered ? { unmetered: true } : {}),
+      ...(breach.unmetered && breach.legacy ? { legacy: true } : {}),
     };
   };
 
@@ -2106,7 +2112,7 @@ export async function consolidate(
     }
     // Release lock on error if not already released
     await releaseLock(db, consolidationId);
-    await persistIntelligenceUsage(db, intelligence, consolidationId, caller);
+    await persistIntelligenceUsage(db, intelligence, consolidationId, caller, budgetNow);
     throw err;
   }
 }
@@ -2117,6 +2123,8 @@ async function persistIntelligenceUsage(
   intelligence: IntelligenceProvider,
   consolidationId: string,
   caller: ConsolidateCaller = {},
+  /** The run's start: the row sits where the budget checks placed it in flight. */
+  startedAt?: Date,
 ): Promise<IntelligenceUsage | null> {
   const usage = takeProviderUsage(intelligence);
   if (!usage || usage.calls < 1) return usage;
@@ -2125,6 +2133,7 @@ async function persistIntelligenceUsage(
       kind: "consolidate",
       consolidationId,
       usage,
+      ...(startedAt ? { createdAt: startedAt.toISOString() } : {}),
       trigger: caller.trigger ?? null,
       sourceTool: caller.sourceTool ?? null,
       project: caller.project ?? null,
