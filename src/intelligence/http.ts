@@ -556,9 +556,19 @@ export function checkPromptWhole(opts: {
   return "whole";
 }
 
-/** A base URL fit to print: any user:password in it is removed. */
+/**
+ * A base URL fit to print: any user name and password in it are removed. The
+ * credentials end at the LAST "@" before the path, as a URL parser reads them
+ * (a raw "@" inside a password is valid), with or without a scheme. The rest
+ * is printed as written (no normalising).
+ */
 export function printableUrl(baseUrl: string): string {
-  return baseUrl.replace(/^(\w+:\/\/)[^/@]*@/, "$1");
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(baseUrl)?.[0] ?? "";
+  const rest = baseUrl.slice(scheme.length);
+  const end = rest.search(/[/?#]/);
+  const authority = end === -1 ? rest : rest.slice(0, end);
+  const at = authority.lastIndexOf("@");
+  return at === -1 ? baseUrl : scheme + rest.slice(at + 1);
 }
 
 /** The host root for non-OpenAI routes: one trailing /v1 removed, any proxy prefix kept. */

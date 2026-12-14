@@ -23,7 +23,10 @@ import { applySchema } from "../../src/db/schema.js";
 import { insertEvent } from "../../src/db/sessions.js";
 import { noteExtractRun, writeExtractLastRun, type ExtractLastRun } from "../../src/db/extract-health.js";
 import { ollamaHostRead } from "../../src/intelligence/ollama-check.js";
-import { ollamaProcessor, parseOllamaPsAll, type HttpFetcher } from "../../src/intelligence/http.js";
+import { ollamaProcessor, parseOllamaPsAll, printableUrl, type HttpFetcher } from "../../src/intelligence/http.js";
+import { createStageRouter } from "../../src/intelligence/stage-router.js";
+import { defaultServerConfig, mergeConfig } from "../../src/config.js";
+import type { ServerConfig } from "../../src/types/config.js";
 import { storeCommand } from "../../src/identity.js";
 import { SCHEMA_VERSION } from "../../src/db/schema-version.js";
 
@@ -406,6 +409,93 @@ describe("doctor model health, --online against a scripted Ollama host", () => {
     );
     expect(f.seen).toEqual([]);
     expect(report.local_models).toEqual([]);
+  });
+});
+
+describe("credentials never reach what doctor prints", () => {
+  let dir: string | undefined;
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  it("printableUrl removes a user name and password up to the last @ before the path, with or without a scheme", () => {
+    expect(printableUrl("http://localhost:11434/v1")).toBe("http://localhost:11434/v1");
+    expect(printableUrl("http://alex:pw@localhost:11434/v1")).toBe("http://localhost:11434/v1");
+    expect(printableUrl("http://alex@localhost:11434")).toBe("http://localhost:11434");
+    // A raw @ inside a password is valid: a URL parser reads the host after the last one.
+    expect(new URL("http://alex:p@ss@localhost:11434/v1").hostname).toBe("localhost");
+    expect(printableUrl("http://alex:p@ss@localhost:11434/v1")).toBe("http://localhost:11434/v1");
+    expect(printableUrl("alex:pw@localhost:11434")).toBe("localhost:11434");
+    expect(printableUrl("alex:p@ss@localhost:11434/v1")).toBe("localhost:11434/v1");
+    // An @ in the path is not a credential.
+    expect(printableUrl("https://proxy.example/v1/@team")).toBe("https://proxy.example/v1/@team");
+  });
+
+  it("keeps a password with @ out of doctor's text, JSON, hosts, models and a stored extract detail", async () => {
+    const SECRET = "p@ss-9x";
+    const chatUrl = `http://alex:${SECRET}@localhost:11434/v1`;
+    const embedHost = `alex:${SECRET}@localhost:11434`;
+    // The stored detail comes from the real router: no chat model at the host.
+    const config = mergeConfig<ServerConfig>(defaultServerConfig(), {
+      intelligence: { provider: "http", http: { base_url: chatUrl } },
+    });
+    const notFound = (async () => ({ ok: false, status: 404, text: async () => "" })) as unknown as HttpFetcher;
+    const router = createStageRouter(config.intelligence, { env: {}, fetch: notFound });
+    const out = await router.extractFactsFromEvents([], [], undefined, undefined, undefined);
+    expect(out.degradedDetail).toBeDefined();
+    expect(out.degradedDetail).toContain("localhost:11434");
+    expect(out.degradedDetail).not.toContain(SECRET);
+
+    dir = mkdtempSync(path.join(tmpdir(), "fh-doctor-model-"));
+    const db = openDatabase(path.join(dir, "memory.db"));
+    await applySchema(db);
+    const stop = { kind: "unreachable", detail: out.degradedDetail!, switchedTo: null };
+    await noteExtractRun(db, { calls: 1, cleanCalls: 0, providerStop: stop }, new Date("2026-12-12T09:00:00Z"));
+    await noteExtractRun(db, { calls: 1, cleanCalls: 0, providerStop: stop }, new Date("2026-12-13T09:00:00Z"));
+    await closeDatabase(db);
+    writeFileSync(
+      path.join(dir, "config.json"),
+      JSON.stringify({
+        intelligence: { http: { base_url: chatUrl, model: "qwen2.5:7b" } },
+        embedding: { provider: "ollama", host: embedHost },
+      }),
+    );
+    const probe = probeStoreOnDisk(dir, {});
+    expect(probe.models!.chat[0]!.base_url).toBe("http://localhost:11434/v1");
+    expect(probe.models!.embedding!.host).toBe("localhost:11434");
+    expect(probe.extract!.failing!.detail).toBe(out.degradedDetail);
+
+    const f = host({
+      "/api/version": { body: { version: "0.40.0" } },
+      "/api/tags": { body: { models: [] } },
+      "/api/ps": { body: { models: [] } },
+    });
+    const report = await runDoctor(ctxFor(probe, { ollama: ollamaHostRead(f) }), { online: true });
+    // Requests carry what was configured.
+    expect(f.seen.some((x) => x.url.includes(SECRET))).toBe(true);
+    expect(report.local_models!.map((h) => h.host).sort()).toEqual(["http://localhost:11434", "localhost:11434"]);
+    for (const printed of [formatDoctor(report), JSON.stringify(report)]) {
+      expect(printed).toContain("localhost:11434");
+      expect(printed).not.toContain(SECRET);
+      expect(printed).not.toContain("ss-9x");
+      expect(printed).not.toContain("alex:");
+    }
+  });
+
+  it("reads no API key while naming the embedding model", () => {
+    const read: string[] = [];
+    const env = new Proxy({} as Record<string, string | undefined>, {
+      get(_t, key) {
+        if (typeof key === "string") read.push(key);
+        return key === "VOYAGE_API_KEY" || key === "ACME_EMBED_KEY" ? "sk-should-not-be-read" : undefined;
+      },
+      has: () => false,
+    });
+    const models = storeModelsOf({ embedding: { provider: "voyage", api_key_env: "ACME_EMBED_KEY" } }, env);
+    expect(models.embedding).toEqual({ provider: "voyage", model: "voyage-4-lite" });
+    expect(read.filter((k) => /KEY/i.test(k) || k === "ACME_EMBED_KEY")).toEqual([]);
+    expect(JSON.stringify(models)).not.toContain("sk-should-not-be-read");
   });
 });
 

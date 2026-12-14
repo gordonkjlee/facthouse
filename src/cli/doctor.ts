@@ -58,8 +58,9 @@ import {
 } from "../intelligence/http.js";
 import { ollamaHostRead, type OllamaHostRead } from "../intelligence/ollama-check.js";
 import { resolveStageProviderType, stageModelLabel } from "../intelligence/stage-router.js";
-import { semanticIntentOf } from "../embedding/provider.js";
-import { ollamaHost } from "../embedding/ollama.js";
+import { resolveEmbeddingProviderType } from "../embedding/provider.js";
+import { DEFAULT_MODEL as OLLAMA_DEFAULT_EMBED_MODEL, ollamaHost } from "../embedding/ollama.js";
+import { DEFAULT_MODEL as VOYAGE_DEFAULT_EMBED_MODEL } from "../embedding/voyage.js";
 import {
   HTTP_EXTRACT_MIN_WINDOW,
   HTTP_WELL_KNOWN_BASE_URLS,
@@ -1186,13 +1187,17 @@ export function storeModelsOf(doc: unknown, env: Record<string, string | undefin
       chat.push(entry);
     }
   }
-  const intent = semanticIntentOf(config.embedding, penv);
+  // The type and model only: building the provider would read an API key from
+  // the environment, and doctor reads no secrets.
+  const type = resolveEmbeddingProviderType(config.embedding?.provider ?? null, penv);
   let embedding: StoreModels["embedding"];
-  if (intent) {
-    const configured = intent.provider === "ollama" ? ollamaHost(config.embedding.host) : undefined;
+  if (type) {
+    const configured = type === "ollama" ? ollamaHost(config.embedding.host ?? undefined) : undefined;
     embedding = {
-      provider: intent.provider,
-      model: intent.model,
+      provider: type,
+      model:
+        config.embedding.model ??
+        (type === "ollama" ? OLLAMA_DEFAULT_EMBED_MODEL : VOYAGE_DEFAULT_EMBED_MODEL),
       ...(configured !== undefined ? { host: printableUrl(configured) } : {}),
     };
     if (configured !== undefined) REQUEST_URL.set(embedding, configured);
