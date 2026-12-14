@@ -327,6 +327,37 @@ describe("doctor model health, --online against a scripted Ollama host", () => {
     expect(f.seen.some((s) => /\/api\/(generate|chat|show|pull|delete)|\/v1\//.test(s.url))).toBe(false);
   });
 
+  it("asks the host at the URL as configured, credentials included, and never prints them", async () => {
+    const models = storeModelsOf(
+      {
+        intelligence: { http: { base_url: "http://alex:s3cr3t-pw@localhost:11434/v1", model: "qwen2.5:7b" } },
+        embedding: { provider: "ollama", host: "http://alex:s3cr3t-pw@localhost:11434" },
+      },
+      {},
+    );
+    const f = host({
+      "/api/version": { body: { version: "0.40.0" } },
+      "/api/tags": { body: { models: [{ name: "nomic-embed-text:latest" }] } },
+      "/api/ps": ps([{ name: "llava:7b", size: 6 * GB, size_vram: 6 * GB }]),
+    });
+    const report = await runDoctor(ctxFor({ ...healthyProbe(), models }, { ollama: ollamaHostRead(f) }), {
+      online: true,
+    });
+    // The user's own host: the requests carry what they configured.
+    expect(f.seen.map((x) => x.url)).toEqual([
+      "http://alex:s3cr3t-pw@localhost:11434/api/version",
+      "http://alex:s3cr3t-pw@localhost:11434/api/tags",
+      "http://alex:s3cr3t-pw@localhost:11434/api/ps",
+    ]);
+    // Findings name the host (a model is missing) without the credentials.
+    expect(report.findings.some((x) => x.text.includes("is not installed on http://localhost:11434"))).toBe(true);
+    for (const printed of [formatDoctor(report), JSON.stringify(report), JSON.stringify(models)]) {
+      expect(printed).toContain("localhost:11434");
+      expect(printed).not.toContain("s3cr3t-pw");
+      expect(printed).not.toContain("alex:");
+    }
+  });
+
   it("says when the host does not answer, and how to start Ollama", async () => {
     const f = host({ "/api/version": "throw" });
     const report = await runDoctor(ctxFor(healthyProbe(), { ollama: ollamaHostRead(f) }), { online: true });
