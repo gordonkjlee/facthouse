@@ -29,7 +29,9 @@ import {
   readOnlyUri,
   sharedHistory,
   STALE_PAIR_CAP,
+  storeDigest,
   suggestDomainMap,
+  type MergeOptions,
   type MergeSummary,
 } from "../db/store-merge.js";
 
@@ -64,12 +66,13 @@ export const MERGE_PROMPTS = {
     (engine ? `; it was upgraded by Facthouse ${engine}` : "") +
     ". Update this facthouse command, then merge. Nothing was changed.",
   tempSpace: (needed: number, free: number, dir: string) =>
-    `Not enough disk space in ${humanPath(dir)} for the temporary copy of the other store: about ${mb(needed)} needed, ${mb(free)} free.`,
+    `Not enough disk space in ${humanPath(dir)} for the temporary copies of the other store and of this one (to check what the merge would add): about ${mb(needed)} needed, ${mb(free)} free.`,
   nothingNew: (from: string) => `Nothing new to merge: everything in ${humanPath(from)} is already here.`,
   locked:
     "Another process is consolidating this store. Wait for it to finish, then run the merge again.",
   badMap: (file: string, reason: string) => `Could not read the domain map ${humanPath(file)}: ${reason}`,
   copying: (from: string) => `Reading ${humanPath(from)} through a copy (that store is not changed).`,
+  checking: "Checking what is new, on a copy of this store\u2026",
   dryRunHead: (from: string, data: string) =>
     `Dry run: merging ${humanPath(from)} into ${humanPath(data)} would do this (nothing was changed):`,
   doneHead: (from: string, data: string) => `Merged ${humanPath(from)} into ${humanPath(data)}.`,
@@ -264,8 +267,9 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
   const embedding = intent ? { model: intent.model, ...(intent.dimensions != null ? { dimensions: intent.dimensions } : {}) } : null;
   try {
     const targetFile = sqliteMemoryPath(o.dataDir);
-    // The copy of the other store (and, for a dry run, of this one) lives in the temp folder.
-    const tmpNeeded = fileSize(sqliteMemoryPath(o.from)) * 2 + (o.dryRun ? fileSize(targetFile) : 0);
+    // Both copies live in the temp folder: the other store's, and this one's,
+    // on which the merge is tried first to see whether it would add anything.
+    const tmpNeeded = fileSize(sqliteMemoryPath(o.from)) * 2 + fileSize(targetFile);
     const tmpFree = (o.freeBytes ?? defaultFreeBytes)(tmpRoot);
     if (tmpFree < tmpNeeded) return refuse(MERGE_PROMPTS.tempSpace(tmpNeeded, tmpFree, tmpRoot));
     if (!o.json) line(io.out, MERGE_PROMPTS.copying(o.from));
@@ -280,48 +284,35 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
     const needed = fileSize(targetFile) * 2 + fileSize(sourceCopy);
     const budget = parseDiskBudget(o.config.retention?.disk_budget);
     const after = fileSize(targetFile) + fileSize(sourceCopy);
+    const mergeOpts = { sourcePath: o.from, domainMap, bitemporal, embedding, chunkMs: o.chunkMs, now: o.now };
 
     if (o.dryRun) {
-      const snap = path.join(work, "target.db");
-      snapshotSqliteFile(targetFile, snap);
-      const db = openDatabase(snap);
-      try {
-        if ((await getSchemaVersion(db)) < SCHEMA_VERSION) await applySchema(db);
-        await attachSource(db, sourceCopy);
-        const notes: string[] = [];
-        if (listening) notes.push(MERGE_PROMPTS.listening(o.dataDir));
-        const shared = await sharedHistory(db);
-        if (shared.conversations.length > 0 || shared.paths.length > 0) {
-          notes.push(MERGE_PROMPTS.shared(shared.conversations.length, shared.paths.length));
-        }
-        if (free < needed) notes.push(MERGE_PROMPTS.noSpace(needed, free));
-        if (budget && after > budget) notes.push(MERGE_PROMPTS.budget(after, budget, o.dataDir));
-        let suggested: Array<{ from: string; to: string; facts: number }> = [];
-        if (mapFileToWrite) {
-          suggested = await suggestDomainMap(db);
-          writeFileSync(mapFileToWrite, formatDomainMap(suggested));
-        }
-        const summary = await mergeStore(db, {
-          sourcePath: o.from,
-          domainMap,
-          lockHolder: null,
-          bitemporal,
-          embedding,
-          chunkMs: o.chunkMs,
-          now: o.now,
-        });
-        await detachSource(db);
-        if (o.json) {
-          line(io.out, JSON.stringify({ dry_run: true, refusals: notes, summary, suggested_map: mapFileToWrite }, null, 2));
-        } else {
-          line(io.out, MERGE_PROMPTS.dryRunHead(o.from, o.dataDir));
-          for (const l of formatMergeSummary(summary, { backup: null })) line(io.out, l);
-          listPairs(io, summary);
-          for (const note of notes) line(io.out, MERGE_PROMPTS.wouldRefuse(note));
-          if (mapFileToWrite) line(io.out, MERGE_PROMPTS.mapWritten(mapFileToWrite, suggested.length));
-        }
-      } finally {
-        await closeDatabase(db);
+      if (!o.json) line(io.out, MERGE_PROMPTS.checking);
+      const plan = await planMerge(targetFile, sourceCopy, work, { ...mergeOpts, suggestMap: mapFileToWrite !== null });
+      const notes: string[] = [];
+      if (listening) notes.push(MERGE_PROMPTS.listening(o.dataDir));
+      if (plan.shared.conversations.length > 0 || plan.shared.paths.length > 0) {
+        notes.push(MERGE_PROMPTS.shared(plan.shared.conversations.length, plan.shared.paths.length));
+      }
+      if (free < needed) notes.push(MERGE_PROMPTS.noSpace(needed, free));
+      if (budget && after > budget) notes.push(MERGE_PROMPTS.budget(after, budget, o.dataDir));
+      if (mapFileToWrite) writeFileSync(mapFileToWrite, formatDomainMap(plan.suggested));
+      if (o.json) {
+        line(
+          io.out,
+          JSON.stringify(
+            { dry_run: true, changes: plan.changes, refusals: notes, summary: plan.summary, suggested_map: mapFileToWrite },
+            null,
+            2,
+          ),
+        );
+      } else {
+        line(io.out, MERGE_PROMPTS.dryRunHead(o.from, o.dataDir));
+        if (!plan.changes) line(io.out, MERGE_PROMPTS.nothingNew(o.from));
+        for (const l of formatMergeSummary(plan.summary, { backup: null })) line(io.out, l);
+        listPairs(io, plan.summary);
+        for (const note of notes) line(io.out, MERGE_PROMPTS.wouldRefuse(note));
+        if (mapFileToWrite) line(io.out, MERGE_PROMPTS.mapWritten(mapFileToWrite, plan.suggested.length));
       }
       return 0;
     }
@@ -343,10 +334,30 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
           return refuse(MERGE_PROMPTS.shared(shared.conversations.length, shared.paths.length));
         }
       } catch {
-        // A target too old for this query: checked again once it is upgraded.
+        // A target too old for this query: checked again on the upgraded copy below.
       } finally {
         await closeDatabase(probe);
       }
+    }
+
+    // Try the merge on a copy of this store first. Only a merge that changes
+    // something opens the store for writing (upgrade, lease, backup): a re-run
+    // with nothing new must not take a backup and rotate an older one out.
+    if (!o.json) line(io.out, MERGE_PROMPTS.checking);
+    const plan = await planMerge(targetFile, sourceCopy, work, mergeOpts);
+    if (plan.shared.conversations.length > 0 || plan.shared.paths.length > 0) {
+      return refuse(MERGE_PROMPTS.shared(plan.shared.conversations.length, plan.shared.paths.length));
+    }
+    if (!plan.changes) {
+      if (o.json) {
+        line(io.out, JSON.stringify({ dry_run: false, changes: false, summary: plan.summary, backup: null }, null, 2));
+      } else {
+        line(io.out, MERGE_PROMPTS.nothingNew(o.from));
+        for (const l of formatMergeSummary(plan.summary, { backup: null })) line(io.out, l);
+        listPairs(io, plan.summary);
+        if (plan.summary.lines.unextracted > 0) line(io.out, MERGE_PROMPTS.next(plan.summary.lines.unextracted, o.dataDir));
+      }
+      return 0;
     }
 
     const db = await o.openTarget(o.dataDir);
@@ -368,22 +379,12 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
       if (await o.isListening(o.dataDir)) return refuse(MERGE_PROMPTS.listening(o.dataDir));
       const backup = await backupStore(db, path.join(o.dataDir, BACKUPS_DIR), await getSchemaVersion(db));
       await attachSource(db, sourceCopy);
-      const summary = await mergeStore(db, {
-        sourcePath: o.from,
-        domainMap,
-        lockHolder: holder,
-        bitemporal,
-        embedding,
-        chunkMs: o.chunkMs,
-        now: o.now,
-        afterChunk: o.afterChunk,
-      });
+      const summary = await mergeStore(db, { ...mergeOpts, lockHolder: holder, afterChunk: o.afterChunk });
       await detachSource(db);
       if (o.json) {
-        line(io.out, JSON.stringify({ dry_run: false, summary, backup }, null, 2));
+        line(io.out, JSON.stringify({ dry_run: false, changes: true, summary, backup }, null, 2));
       } else {
         line(io.out, MERGE_PROMPTS.doneHead(o.from, o.dataDir));
-        if (nothingAdded(summary)) line(io.out, MERGE_PROMPTS.nothingNew(o.from));
         for (const l of formatMergeSummary(summary, { backup })) line(io.out, l);
         listPairs(io, summary);
         if (summary.lines.unextracted > 0) line(io.out, MERGE_PROMPTS.next(summary.lines.unextracted, o.dataDir));
@@ -399,13 +400,43 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
   }
 }
 
-function nothingAdded(s: MergeSummary): boolean {
-  return (
-    s.facts.added + s.facts.absorbed + s.facts.advanced + s.lines.added + s.consolidations + s.spendRows +
-      s.candidates + s.checks + s.relations + s.entities.created + s.stale.superseded + s.stale.flagged +
-      s.embeddings.copied ===
-    0
-  );
+interface MergePlan {
+  summary: MergeSummary;
+  /** Whether the merge changed any row of the copy: the one "is there anything new" verdict. */
+  changes: boolean;
+  shared: { conversations: string[]; paths: string[] };
+  suggested: Array<{ from: string; to: string; facts: number }>;
+}
+
+/**
+ * The merge, tried on a copy of the target in the work folder (upgraded if
+ * older): the dry run's whole answer, and the real run's pre-pass. The target
+ * itself is only read. `changes` compares a digest of every row of the copy
+ * before and after, so a write the summary does not count still counts.
+ */
+async function planMerge(
+  targetFile: string,
+  sourceCopy: string,
+  work: string,
+  opts: Omit<MergeOptions, "lockHolder" | "afterChunk"> & { suggestMap?: boolean },
+): Promise<MergePlan> {
+  const { suggestMap, ...mergeOpts } = opts;
+  const snap = path.join(work, "target.db");
+  snapshotSqliteFile(targetFile, snap);
+  const db = openDatabase(snap);
+  try {
+    if ((await getSchemaVersion(db)) < SCHEMA_VERSION) await applySchema(db);
+    const before = storeDigest(snap);
+    await attachSource(db, sourceCopy);
+    const shared = await sharedHistory(db);
+    const suggested = suggestMap ? await suggestDomainMap(db) : [];
+    const summary = await mergeStore(db, { ...mergeOpts, lockHolder: null });
+    await detachSource(db);
+    const after = storeDigest(snap);
+    return { summary, changes: before !== after, shared, suggested };
+  } finally {
+    await closeDatabase(db);
+  }
 }
 
 function listPairs(io: MergeIo, s: MergeSummary): void {
