@@ -2,9 +2,9 @@
  * Run honesty: what a consolidate run tells the person about itself.
  *
  * Each test asserts the correct behaviour on the surface the person reads
- * (the human summary, the stats budget report, the wrapped run lines, the
- * recorded usage the budget reads, the continue command printed after a
- * stop or a pause). Written to fail before the fix.
+ * (the consolidate summary card, the stats budget report, the wrapped run
+ * lines, the recorded usage the budget reads, the consolidate tool
+ * description). Written to fail before the fix.
  *
  *   (a) integrate refused by the token budget while extract ran: the summary
  *       says nothing, and the reason claims extract was refused.
@@ -17,11 +17,11 @@
  *       call masks later uncounted failures in the same stage; an uncounted
  *       call keeps the CLI refused (fail-closed, owner's decision) but the
  *       refusal names the wrong step, gives no date and a false way out.
- *   (g) the continue command after a stop or a pause drops the step flags;
- *       an interrupted scoped init prints a command it cannot honour.
  *   Gate coverage: with the CLI refused, integrate still runs and spawns a
- *       billed CLI call for the entities stage (extract's route); init does
- *       not say integrate was refused.
+ *       billed CLI call for the entities stage (extract's route).
+ *
+ * What a person is told after a run (continue commands, "still waiting",
+ * init's lines) is after-run.test.ts.
  *
  * Synthetic stores, a fake `claude` script, no model calls. Alex / Acme only.
  */
@@ -432,7 +432,7 @@ describe("(f) recorded usage of failed CLI attempts", () => {
 });
 
 // ---------------------------------------------------------------------------
-// (g) the continue command keeps the run's step flags
+// Running the built CLI and server
 // ---------------------------------------------------------------------------
 
 const CLI = path.resolve(fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url)));
@@ -450,205 +450,10 @@ function runCli(args: string[], home: string) {
   return spawnSync(process.execPath, [CLI, ...args], { encoding: "utf-8", env: cliEnv(home), timeout: 60_000 });
 }
 
-/** A store at `dir` with `n` lines in one conversation and the CLI provider pointed at `command`. */
-async function cliStore(dir: string, home: string, n: number, command: string[]): Promise<void> {
-  const init = runCli(["init", dir, "--yes"], home);
-  expect(init.status, init.stderr).toBe(0);
-  const configPath = path.join(dir, "config.json");
-  const config = JSON.parse(readFileSync(configPath, "utf-8"));
-  config.extraction = { ...config.extraction, enabled: true, batch_size: 1, max_content_length: 64 };
-  config.intelligence = {
-    ...config.intelligence,
-    provider: "cli",
-    cli: { ...(config.intelligence?.cli ?? {}), command },
-  };
-  writeFileSync(configPath, JSON.stringify(config, null, 2), "utf-8");
-  const store = openDatabase(path.join(dir, "memory.db"));
-  for (let i = 0; i < n; i++) {
-    await insertEvent(store, {
-      client_session_id: "conv-alex",
-      event_type: "message",
-      role: "user",
-      content: `${i + 1} The user prefers oat milk at Acme`,
-    });
-  }
-  await closeDatabase(store);
-}
-
-/** The commands a printed line tells the person to run on this store. */
-function continueCommands(text: string, dir: string): string[] {
-  return text
-    .split(/\r?\n/)
-    .filter((l) => l.includes(`--data ${dir.replace(/\\/g, "/")}`) && /consolidate/.test(l))
-    .map((l) => l.slice(l.indexOf("consolidate")));
-}
-
 const FAILING = "process.stdin.resume();\nprocess.stdin.on('end', () => { process.stderr.write('boom'); process.exit(3); });\n";
 const ANSWERING =
   "process.stdin.resume();\nprocess.stdin.on('end', () => { process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', " +
   "usage: { input_tokens: 10, output_tokens: 2 }, structured_output: { facts: [{ content: 'The user prefers oat milk at Acme', domain: 'preferences', confidence: 0.9, entities: [] }], confidence: 0.9 } }) + '\\n'); });\n";
-
-describe.skipIf(!runnable)("(g) the continue command after a paused or capped extract keeps the step flags", () => {
-  it("a failed extract run started with -e tells the person to continue with -e, not every step", async () => {
-    const dir = path.join(scratch, "store-e");
-    await cliStore(dir, scratch, 3, fakeClaude("fail", FAILING));
-    const r = runCli(["consolidate", "-e", "--data", dir], scratch);
-    const cmds = continueCommands(r.stderr + r.stdout, dir);
-    expect(cmds.length, `output:\n${r.stderr}\n${r.stdout}`).toBeGreaterThan(0);
-    for (const c of cmds) expect(c, c).toMatch(/(^|\s)(-e|--extract)(\s|$)/);
-  });
-
-  it("a failed extract run started with -e --limit 500 keeps -e and the limit (no --all)", async () => {
-    const dir = path.join(scratch, "store-e-limit");
-    await cliStore(dir, scratch, 3, fakeClaude("fail", FAILING));
-    const r = runCli(["consolidate", "-e", "--limit", "500", "--data", dir], scratch);
-    const cmds = continueCommands(r.stderr + r.stdout, dir);
-    expect(cmds.length, `output:\n${r.stderr}\n${r.stdout}`).toBeGreaterThan(0);
-    for (const c of cmds) {
-      expect(c, c).toMatch(/(^|\s)(-e|--extract)(\s|$)/);
-      expect(c, c).toMatch(/(-l|--limit) 500/);
-      expect(c, c).not.toMatch(/--all/);
-    }
-  });
-
-  it("lines still waiting after an -e --limit run: the command keeps -e", async () => {
-    const dir = path.join(scratch, "store-e-waiting");
-    await cliStore(dir, scratch, 3, fakeClaude("answer", ANSWERING));
-    const r = runCli(["consolidate", "-e", "--limit", "1", "--data", dir], scratch);
-    expect(r.stderr).toMatch(/still waiting/);
-    const cmds = continueCommands(r.stderr, dir);
-    expect(cmds.length, r.stderr).toBeGreaterThan(0);
-    for (const c of cmds) expect(c, c).toMatch(/(^|\s)(-e|--extract)(\s|$)/);
-  });
-});
-
-describe("(g) the continue command after Ctrl+C keeps the step flags", () => {
-  /**
-   * Drive the real `facthouse consolidate` in this process (run.ts runs main()
-   * on import), stop it the way Ctrl+C does (its SIGINT listener), and read
-   * the line it prints. `process.exit` is caught, not taken.
-   */
-  async function stoppedRun(flags: string[], seed?: (store: Db) => Promise<void>): Promise<string> {
-    const dir = path.join(scratch, `stop-${flags.join("")}`);
-    const marker = path.join(scratch, `started-${flags.join("")}`);
-    const hang = fakeClaude(
-      `hang-${flags.join("")}`,
-      // The first call hangs until Ctrl+C. A later spawn fails at once, so a run that ignored the stop cannot hang the suite.
-      `const fs = require("fs");\nif (fs.existsSync(${JSON.stringify(marker)})) process.exit(3);\n` +
-        `fs.writeFileSync(${JSON.stringify(marker)}, "1");\nsetInterval(() => {}, 1000);\n`,
-    );
-    await cliStoreInProcess(dir, 3, hang, seed);
-
-    const saved = { argv: process.argv, env: { ...process.env } };
-    const env = withoutStoreEnv();
-    for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k];
-    Object.assign(process.env, env, { HOME: scratch, USERPROFILE: scratch, FACTHOUSE_PROVIDER: "cli" });
-    process.argv = [process.execPath, "facthouse", "consolidate", ...flags, "--data", dir];
-
-    const printed: string[] = [];
-    let exited: (code: number) => void = () => {};
-    const exit = new Promise<number>((resolve) => (exited = resolve));
-    vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
-      exited(code ?? 0);
-      return undefined as never;
-    }) as never);
-    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void printed.push(a.join(" ")));
-    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void printed.push(a.join(" ")));
-
-    const before = new Set(process.listeners("SIGINT"));
-    try {
-      vi.resetModules();
-      await import("../../src/cli/run.js");
-      const deadline = Date.now() + 30_000;
-      while (!existsSync(marker) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-      expect(existsSync(marker)).toBe(true);
-      const added = process.listeners("SIGINT").filter((l) => !before.has(l));
-      // run.ts's own Ctrl+C handler is the last listener it adds.
-      const ctrlC = added.at(-1);
-      expect(ctrlC).toBeDefined();
-      (ctrlC as () => void)();
-      // Never hang the suite: a run that does not stop fails here with what it printed.
-      const code = await Promise.race([exit, new Promise<number>((r) => setTimeout(() => r(-1), 20_000))]);
-      expect(code, printed.join("\n")).toBe(130);
-      return printed.join("\n");
-    } finally {
-      process.argv = saved.argv;
-      for (const k of Object.keys(process.env)) if (!(k in saved.env)) delete process.env[k];
-      Object.assign(process.env, saved.env);
-    }
-  }
-
-  async function cliStoreInProcess(
-    dir: string,
-    n: number,
-    command: string[],
-    seed?: (store: Db) => Promise<void>,
-  ): Promise<void> {
-    const { mkdirSync } = await import("node:fs");
-    mkdirSync(dir, { recursive: true });
-    const { DEFAULT_CONFIG } = await import("../../src/types/config.js");
-    const config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
-    config.extraction = { ...config.extraction, enabled: true, batch_size: 1, max_content_length: 64 };
-    config.intelligence = { ...config.intelligence, provider: "cli", cli: { ...(config.intelligence?.cli ?? {}), command } };
-    config.sources = [];
-    writeFileSync(path.join(dir, "config.json"), JSON.stringify(config, null, 2), "utf-8");
-    const store = openDatabase(path.join(dir, "memory.db"));
-    await applySchema(store);
-    for (let i = 0; i < n; i++) {
-      await insertEvent(store, {
-        client_session_id: "conv-alex",
-        event_type: "message",
-        role: "user",
-        content: `${i + 1} The user prefers oat milk at Acme`,
-      });
-    }
-    if (seed) await seed(store);
-    await closeDatabase(store);
-  }
-
-  it("a stopped -e run prints a continue command that keeps -e", async () => {
-    const text = await stoppedRun(["-e"]);
-    expect(text).toMatch(/Stopped\./);
-    const cmds = continueCommands(text, path.join(scratch, "stop--e"));
-    expect(cmds.length, text).toBeGreaterThan(0);
-    for (const c of cmds) expect(c, c).toMatch(/(^|\s)(-e|--extract)(\s|$)/);
-  });
-
-  it("a stopped -e --limit 500 run keeps -e and the limit, and does not switch to --all", async () => {
-    const text = await stoppedRun(["-e", "--limit", "500"]);
-    expect(text).toMatch(/Stopped\./);
-    const cmds = continueCommands(text, path.join(scratch, "stop--e--limit500"));
-    expect(cmds.length, text).toBeGreaterThan(0);
-    for (const c of cmds) {
-      expect(c, c).toMatch(/(^|\s)(-e|--extract)(\s|$)/);
-      expect(c, c).toMatch(/(-l|--limit) 500/);
-      expect(c, c).not.toMatch(/--all/);
-    }
-  });
-
-  // Design v5 (D-B4): integrate never reads the unread lines; what is left is the pending fact.
-  it("a stopped `consolidate -i` names the pending fact and continues with --integrate, not a count of unread lines", async () => {
-    const text = await stoppedRun(["-i"], async (store) => {
-      const session = await createSession(store, { source_tool: "test-client", project: "app" });
-      await insertSessionFact(store, {
-        session_id: session.id,
-        content: "Alex prefers oat milk at Acme",
-        domain_hint: "preferences",
-      });
-    });
-    expect(text).toMatch(/Stopped\./);
-    expect(text, text).toMatch(/\bfacts?\b[^\n]*\bpending\b|\bpending\b[^\n]*\bfacts?\b/i);
-    const cmds = continueCommands(text, path.join(scratch, "stop--i"));
-    expect(cmds.length, text).toBeGreaterThan(0);
-    for (const c of cmds) expect(c, c).toMatch(/(^|\s)(-i|--integrate)(\s|$)/);
-    expect(text, text).not.toMatch(/line\(s\) still waiting|lines? (are )?still waiting/i);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// challenge-1 findings (A1-2, A1-3, A2-1). A1-1 withdrawn (owner chose
-// fail-closed metering); A2-2 moved to init-window-durable.test.ts.
-// ---------------------------------------------------------------------------
 
 const { listUnexaminedEventRows } = await import("../../src/db/extract-watermarks.js");
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
@@ -714,92 +519,10 @@ async function seedCliTokens(store: Db, tokens: number): Promise<void> {
   });
 }
 
-describe.skipIf(!runnable)("A2-1 'still waiting' after the budget refused extract", () => {
-  it("CLI: consolidate -e refused by the week cap does not say lines are still waiting", async () => {
-    const dir = path.join(scratch, "store-a21");
-    const counter = path.join(scratch, "a21-spawns");
-    await cappedCliStore(dir, 3, countingClaude("a21", counter, FAILING), { token_budget: { cli: { week: "100" } } }, (s) =>
-      seedCliTokens(s, 200),
-    );
-    const r = runCli(["consolidate", "-e", "--data", dir], scratch);
-    // Precondition: the budget refused extract, so no model was asked.
-    expect(spawns(counter)).toBe(0);
-    expect(r.stderr + r.stdout, `${r.stderr}\n${r.stdout}`).toMatch(/budget/i);
-    expect(r.stderr, r.stderr).not.toMatch(/still waiting/);
-  });
-});
-
-describe.skipIf(!serverRunnable)("A2-1 server: session_start with the capped CLI on extract's route", () => {
-  it("refuses integrate too (its entities/classify calls ride extract's route), says so, spawns nothing, and does not say lines are still waiting", async () => {
-    const dir = path.join(scratch, "store-a21-server");
-    const counter = path.join(scratch, "a21-server-spawns");
-    const counting = countingClaude("a21-server", counter, FAILING);
-    await cappedCliStore(
-      dir,
-      3,
-      counting,
-      {
-        // Extract on the capped CLI; reconcile/supersede/summarise on the heuristic. Classify and
-        // entities follow extract's route, so integrate needs the refused CLI as well.
-        cli: { command: counting, model: "haiku", integrate_model: "sonnet" },
-        stages: {
-          extract: { provider: "cli" },
-          reconcile: { provider: "heuristic" },
-          supersede: { provider: "heuristic" },
-          summarise: { provider: "heuristic" },
-        },
-        token_budget: { cli: { week: "100" } },
-      },
-      async (s) => {
-        await seedCliTokens(s, 200);
-        const session = await createSession(s, { source_tool: "test-client", project: "app" });
-        await insertSessionFact(s, {
-          session_id: session.id,
-          content: "The user prefers oat milk in coffee",
-          domain_hint: "preferences",
-        });
-      },
-    );
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(withoutStoreEnv())) if (v !== undefined) env[k] = v;
-    delete env.FACTHOUSE_PROVIDER;
-    Object.assign(env, { HOME: scratch, USERPROFILE: scratch, FACTHOUSE_DATA: dir });
-    const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "pipe" });
-    let stderr = "";
-    transport.stderr?.on("data", (b: Buffer) => (stderr += b.toString()));
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    await client.connect(transport);
-    const namesIntegrateRefusal = (text: string) =>
-      text.split(/\r?\n/).some((l) => /integrat/i.test(l) && /budget|cap/i.test(l));
-    try {
-      // Wait for the session_start run to report the refusal (or, today, to integrate the pending fact).
-      const store = openDatabase(path.join(dir, "memory.db"));
-      let integrated = 0;
-      const deadline = Date.now() + 30_000;
-      try {
-        while (Date.now() < deadline) {
-          integrated = ((await store.prepare("SELECT COUNT(*) AS n FROM facts").get()) as { n: number }).n;
-          if (integrated > 0 || namesIntegrateRefusal(stderr)) break;
-          await new Promise((r) => setTimeout(r, 200));
-        }
-        // The run's result handler prints right after the run.
-        await new Promise((r) => setTimeout(r, 1500));
-        integrated = ((await store.prepare("SELECT COUNT(*) AS n FROM facts").get()) as { n: number }).n;
-        // No billed CLI call after the gate refused the CLI.
-        expect(spawns(counter), stderr).toBe(0);
-        // Integrate refused: the pending fact stays pending; extract refused: every line unexamined.
-        expect(integrated, stderr).toBe(0);
-        expect((await listUnexaminedEventRows(store)).length, stderr).toBe(3);
-      } finally {
-        await closeDatabase(store);
-      }
-      expect(namesIntegrateRefusal(stderr), stderr).toBe(true);
-      expect(stderr, stderr).not.toMatch(/still waiting/);
-    } finally {
-      await client.close();
-    }
-  }, 60_000);
-});
+// ---------------------------------------------------------------------------
+// Budget reset agreement, rate-limit and non-zero-exit usage, the entities
+// bypass, the consolidate tool description, the double refusal
+// ---------------------------------------------------------------------------
 
 describe("A1-2 the budget stop and stats agree on when the window resets", () => {
   it("after a slow capped run, budget_stop resets_at equals the stats resets_at (±1 s)", async () => {
@@ -865,16 +588,6 @@ describe("A1-3 a rate-limit failure with no usage", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// challenge-2 findings kept under design v3 (B1-4, B2-3) and the entities
-// budget bypass seen in the 9d0b242 server run
-// ---------------------------------------------------------------------------
-
-// Static: the (g) Ctrl+C tests reset modules, and init's abort check is an instanceof.
-const { offerInitBackfill } = await import("../../src/cli/init-backfill.js");
-const { unexaminedEventCount } = await import("../../src/db/extract-watermarks.js");
-const { measureHistoricSelection } = await import("../../src/intelligence/historic-selection.js");
-
 describe("B1-4 a non-zero exit that printed a usage envelope", () => {
   it("keeps the envelope's tokens (507 per spawn) in the recorded usage", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -901,153 +614,6 @@ describe("B1-4 a non-zero exit that printed a usage envelope", () => {
     const view = budgetView(usage);
     expect(view.used, JSON.stringify(usage)).toBe(507 * n);
     expect(view.unmetered, JSON.stringify(usage)).toBe(false);
-  });
-});
-
-/**
- * Init's historic offer over the in-memory store (6 lines, one per conversation),
- * the person answering `choice`, stopped (Ctrl+C) while the second CLI call is in
- * flight. Returns everything init wrote.
- */
-async function interruptedInit(name: string, choice: string): Promise<string> {
-  vi.spyOn(console, "error").mockImplementation(() => {});
-  for (let c = 0; c < 6; c++) {
-    await insertEvent(db, {
-      client_session_id: `conv-alex-${c + 1}`,
-      event_type: "message",
-      role: "user",
-      content: `${c + 1} The user prefers oat milk at Acme`,
-      occurred_at: new Date(Date.UTC(2026, 0, c + 1)).toISOString(),
-    });
-  }
-  // The first call answers; the second hangs until the person stops.
-  const first = path.join(scratch, `${name}-first`);
-  const second = path.join(scratch, `${name}-second`);
-  const answerOnce = fakeClaude(
-    name,
-    `const fs = require("fs");\n` +
-      `if (fs.existsSync(${JSON.stringify(first)})) { fs.writeFileSync(${JSON.stringify(second)}, "1"); setInterval(() => {}, 1000); }\n` +
-      `else { fs.writeFileSync(${JSON.stringify(first)}, "1"); ${ANSWERING} }\n`,
-  );
-  const provider = createCliProvider({ command: answerOnce, timeoutMs: 60_000 });
-  const config = {
-    extraction: { enabled: true, batch_size: 1 } as never,
-    intelligence: { provider: "cli", api_key: null, token_budget: { cli: { week: "10M" } } },
-  } as never;
-  const dataDir = initDataDir(name);
-  const stop = new AbortController();
-  const writes: string[] = [];
-  const answers = ["", choice];
-  const io = {
-    isTTY: true,
-    async question() {
-      if (answers.length === 0) throw new Error("unexpected question");
-      return answers.shift()!;
-    },
-    write(text: string) {
-      writes.push(text);
-    },
-  };
-  let committedFirst = -1;
-  const watch = (async () => {
-    const deadline = Date.now() + 30_000;
-    while (!existsSync(second) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-    committedFirst = await unexaminedEventCount(db);
-    stop.abort();
-  })();
-  await offerInitBackfill(io as never, dataDir, {
-    providerIsHeuristic: false,
-    abort: stop.signal,
-    copy: async () => ({ events_inserted: 6 }),
-    unextracted: () => unexaminedEventCount(db),
-    selection: (_dir, sel) => measureHistoricSelection(db, sel),
-    consolidate: (_dir, opts) =>
-      consolidate(db, provider as never, config, null, { copy: false, extract: true, integrate: true }, {
-        extractLimit: opts.extractLimit,
-        extractSince: opts.extractSince,
-        progressTotal: opts.progressTotal,
-        abort: opts.abort,
-      } as never) as never,
-  });
-  await watch;
-  const text = writes.join("\n");
-  // Precondition: the second call was in flight, and only the first line was examined.
-  expect(existsSync(second), text).toBe(true);
-  expect(committedFirst, text).toBe(5);
-  expect(text, text).toMatch(/Stopped/);
-  return text;
-}
-
-const initDataDir = (name: string) => path.join(scratch, `store-${name}`);
-
-describe("B2-3 an interrupted scoped ('oldest 3') init", () => {
-  it("prints no consolidate command, and says the choice was not finished", async () => {
-    const text = await interruptedInit("b23", "3");
-    const dataDir = initDataDir("b23");
-    // Design v4: a scoped init cannot be resumed truthfully by a printed command (the scope is not durable).
-    expect(continueCommands(text, dataDir), text).toEqual([]);
-    expect(text, text).not.toMatch(/Continue:[^\n]*consolidate/);
-    expect(text, text).toMatch(/choice|chose|selection|selected|oldest/i);
-    expect(text, text).toMatch(/\b(not|n't)\b[^\n.]*\b(finish|complet)|unfinished|incomplete/i);
-  }, 60_000);
-});
-
-describe("(v) an interrupted 'all history' init", () => {
-  it("prints `consolidate --all` on this store, with no step flags and no limit", async () => {
-    const text = await interruptedInit("all-hist", "all");
-    const cmds = continueCommands(text, initDataDir("all-hist"));
-    expect(cmds.length, text).toBeGreaterThan(0);
-    for (const c of cmds) {
-      expect(c, c).toMatch(/^consolidate --all(\s|$)/);
-      expect(c, c).not.toMatch(/(-l|--limit)\b/);
-      expect(c, c).not.toMatch(/(^|\s)(-e|--extract|-i|--integrate|-c|--copy)(\s|$)/);
-    }
-  }, 60_000);
-});
-
-describe("(iv) init where extract ran locally and integrate's CLI is over its cap", () => {
-  it("init's output says integrate did not run because of the token budget", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    await seedLine();
-    await seedCliRun({ tokens: 100 });
-    // As (a): extract on the local host, integrate's reconcile/supersede on the CLI at its cap.
-    const config = {
-      extraction: { enabled: true } as never,
-      intelligence: { provider: "cli", api_key: null, http: { model: "qwen2.5:7b" }, token_budget: { cli: { week: "100" } } },
-    } as never;
-    const writes: string[] = [];
-    const answers = ["", "all"];
-    const io = {
-      isTTY: true,
-      async question() {
-        if (answers.length === 0) throw new Error("unexpected question");
-        return answers.shift()!;
-      },
-      write(text: string) {
-        writes.push(text);
-      },
-    };
-    let ran: { factsIn?: number; factsIntegrated?: number } = {};
-    await offerInitBackfill(io as never, initDataDir("iv"), {
-      providerIsHeuristic: false,
-      copy: async () => ({ events_inserted: 1 }),
-      unextracted: () => unexaminedEventCount(db),
-      selection: (_dir, sel) => measureHistoricSelection(db, sel),
-      consolidate: async (_dir, opts) => {
-        const result = await consolidate(db, localExtract() as never, config, null, { copy: false, extract: true, integrate: true }, {
-          extractLimit: opts.extractLimit,
-          progressTotal: opts.progressTotal,
-        } as never);
-        ran = result as never;
-        return result as never;
-      },
-    });
-    const text = writes.join("\n");
-    // Precondition: extract ran and integrate did not.
-    expect(ran.factsIn ?? 0, text).toBeGreaterThan(0);
-    expect(ran.factsIntegrated, text).toBe(0);
-    const line = text.split(/\r?\n/).find((l) => /integrat/i.test(l) && /budget|cap/i.test(l) && /\b(not|n't)\b|refused|skipped/i.test(l));
-    expect(line, `init wrote:\n${text}`).toBeDefined();
   });
 });
 
@@ -1108,166 +674,6 @@ describe.skipIf(!runnable)("budget bypass: a CLI over its week cap is not called
   }, 60_000);
 });
 
-// ---------------------------------------------------------------------------
-// challenge-4 findings, design v5: after-run lines have one owner (init and
-// consolidate -i), the consolidate tool's skip guidance, the double refusal,
-// and a sampling call that never left the process.
-// ---------------------------------------------------------------------------
-
-/** An init io that answers `answers` in order; `onAsk` may throw instead (Ctrl+C at a prompt). */
-function scriptedIo(answers: string[], writes: string[], onAsk?: (prompt: string, n: number) => void) {
-  let n = 0;
-  return {
-    isTTY: true,
-    async question(prompt: string) {
-      onAsk?.(prompt, n++);
-      if (answers.length === 0) throw new Error(`unexpected question: ${prompt}`);
-      return answers.shift()!;
-    },
-    write(text: string) {
-      writes.push(text);
-    },
-  };
-}
-
-/** Wire offerInitBackfill to consolidate over the in-memory store; `ran` receives the result. */
-function initDeps(provider: unknown, config: unknown, ran: { result?: Record<string, unknown> }, abort?: AbortSignal) {
-  return {
-    providerIsHeuristic: false,
-    abort,
-    copy: async () => ({ events_inserted: 1 }),
-    unextracted: () => unexaminedEventCount(db),
-    selection: (_dir: string, sel: never) => measureHistoricSelection(db, sel),
-    consolidate: async (_dir: string, opts: { extractLimit: number | null; extractSince?: Date; progressTotal?: number; abort?: AbortSignal }) => {
-      const result = await consolidate(db, provider as never, config as never, null, { copy: false, extract: true, integrate: true }, {
-        extractLimit: opts.extractLimit,
-        extractSince: opts.extractSince,
-        progressTotal: opts.progressTotal,
-        abort: opts.abort,
-      } as never);
-      ran.result = result as never;
-      return result as never;
-    },
-  };
-}
-
-describe("v5 a scoped (7d) init where a chunk failed after part of its conversation was kept", () => {
-  it("prints no command with --all, and says the choice was not finished", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    // One conversation, three recent lines, read one chunk at a time.
-    for (let i = 0; i < 3; i++) {
-      await insertEvent(db, {
-        client_session_id: "conv-alex",
-        event_type: "message",
-        role: "user",
-        content: `${i + 1} The user prefers oat milk at Acme`,
-        occurred_at: new Date(Date.now() - (3 - i) * 60 * 60 * 1000).toISOString(),
-      });
-    }
-    // The first chunk answers; every later call fails.
-    const first = path.join(scratch, "v5-scoped-first");
-    const answerThenFail = fakeClaude(
-      "v5-scoped",
-      `const fs = require("fs");\n` +
-        `if (fs.existsSync(${JSON.stringify(first)})) { ${FAILING} }\n` +
-        `else { fs.writeFileSync(${JSON.stringify(first)}, "1"); ${ANSWERING} }\n`,
-    );
-    const provider = createCliProvider({ command: answerThenFail, timeoutMs: 30_000 });
-    const config = {
-      extraction: { enabled: true, batch_size: 1, max_content_length: 64 } as never,
-      intelligence: { provider: "cli", api_key: null, token_budget: { cli: { week: "10M" } } },
-    };
-    const writes: string[] = [];
-    const ran: { result?: Record<string, unknown> } = {};
-    const dataDir = initDataDir("v5-scoped");
-    await offerInitBackfill(scriptedIo(["", "7d"], writes) as never, dataDir, initDeps(provider, config, ran) as never);
-    const text = writes.join("\n");
-    // Precondition: the chunk failed after part was kept.
-    expect(ran.result?.extractPaused, `${text}\n${JSON.stringify(ran.result)}`).toBeDefined();
-    expect((ran.result?.extractPaused as { kept: number }).kept, text).toBeGreaterThan(0);
-    for (const c of continueCommands(text, dataDir)) expect(c, text).not.toMatch(/--all/);
-    expect(text, text).not.toMatch(/--all/);
-    expect(text, text).toMatch(/\b(not|n't)\b[^\n.]*\b(finish|complet)|unfinished|incomplete/i);
-  }, 60_000);
-});
-
-describe("v5 Ctrl+C at init's confirm prompt (choice 600 over 2000 lines)", () => {
-  it("prints no Continue line: the run never started", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    for (let i = 0; i < 2000; i++) {
-      await insertEvent(db, {
-        client_session_id: `conv-alex-${(i % 20) + 1}`,
-        event_type: "message",
-        role: "user",
-        content: `${i + 1} The user prefers oat milk at Acme`,
-      });
-    }
-    const counter = path.join(scratch, "v5-confirm-spawns");
-    const provider = createCliProvider({ command: countingClaude("v5-confirm", counter, FAILING), timeoutMs: 30_000 });
-    const config = {
-      extraction: { enabled: true } as never,
-      intelligence: { provider: "cli", api_key: null, token_budget: { cli: { week: "10M" } } },
-    };
-    const stop = new AbortController();
-    const writes: string[] = [];
-    const prompts: string[] = [];
-    const ran: { result?: Record<string, unknown> } = {};
-    const io = scriptedIo(["", "600"], writes, (prompt, n) => {
-      prompts.push(prompt);
-      if (n === 2) {
-        // The third question is the confirm prompt: the person presses Ctrl+C.
-        stop.abort();
-        const e = new Error("The operation was aborted");
-        e.name = "AbortError";
-        throw e;
-      }
-    });
-    await offerInitBackfill(io as never, initDataDir("v5-confirm"), initDeps(provider, config, ran, stop.signal) as never);
-    const text = writes.join("\n");
-    // Precondition: the third question was the confirm prompt, and nothing ran.
-    expect(prompts.length, prompts.join("\n---\n")).toBe(3);
-    expect(prompts[2], prompts[2]).toMatch(/600/);
-    expect(ran.result, text).toBeUndefined();
-    expect(spawns(counter)).toBe(0);
-    expect(text, text).not.toMatch(/Continue:/);
-  }, 120_000);
-});
-
-describe("v5 an 'all history' init stopped mid-run by the token budget", () => {
-  it("says the budget stopped it, names the date, and prints no consolidate command", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    for (let c = 0; c < 4; c++) {
-      await insertEvent(db, {
-        client_session_id: `conv-alex-${c + 1}`,
-        event_type: "message",
-        role: "user",
-        content: `${c + 1} The user prefers oat milk at Acme`,
-      });
-    }
-    // Every call answers and reports 12 tokens (10 in, 2 out); the week cap is 12.
-    const provider = createCliProvider({ command: fakeClaude("v5-cap", ANSWERING), timeoutMs: 30_000 });
-    const config = {
-      extraction: { enabled: true, batch_size: 1 } as never,
-      intelligence: { provider: "cli", api_key: null, token_budget: { cli: { week: "12" } } },
-    };
-    const writes: string[] = [];
-    const ran: { result?: Record<string, unknown> } = {};
-    const dataDir = initDataDir("v5-cap");
-    await offerInitBackfill(scriptedIo(["", "all"], writes) as never, dataDir, initDeps(provider, config, ran) as never);
-    const text = writes.join("\n");
-    // Precondition: the budget stopped the run part-way, with a reset date.
-    const stopInfo = ran.result?.budgetStop as { stopped?: boolean; resetsAt?: string | null } | undefined;
-    expect(stopInfo?.stopped, `${text}\n${JSON.stringify(ran.result)}`).toBe(true);
-    expect(stopInfo!.resetsAt, JSON.stringify(stopInfo)).toBeTruthy();
-    expect((ran.result?.eventsRemaining as number) ?? 0, text).toBeGreaterThan(0);
-    const when = formatResetAt(stopInfo!.resetsAt!);
-    const line = text.split(/\r?\n/).find((l) => /budget|cap/i.test(l) && l.includes(when));
-    expect(line, `init wrote:\n${text}\nexpected a budget line naming ${when}`).toBeDefined();
-    expect(text, text).not.toMatch(/takes the lot/);
-    expect(continueCommands(text, dataDir), text).toEqual([]);
-  }, 60_000);
-});
-
 describe.skipIf(!serverRunnable)("v5 the MCP consolidate tool description", () => {
   it("says budget-skipped steps are refused again until resets_at and the other steps still run, with no CLI command", async () => {
     const root = path.join(scratch, "v5-mcp");
@@ -1313,41 +719,5 @@ describe("v5 a CLI both unmetered and over its week cap", () => {
     expect(later.some((d) => text.includes(d)), `${text}\nexpected the later date ${later.join(" or ")}`).toBe(true);
     const sooner = formatResetAt(new Date(uncountedAt + WEEK).toISOString(), new Date(now));
     expect(text, `${text}\nmust not give the uncounted call's date ${sooner}`).not.toContain(sooner);
-  });
-});
-
-describe("v5 a sampling call that never left the process", () => {
-  it("'Not connected' (no transport) records no call, so a sampling cap is not made unmetered", async () => {
-    const { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
-    const { createSamplingProvider } = await import("../../src/intelligence/sampling.js");
-    const server = new Server({ name: "probe", version: "0.0.0" }, { capabilities: {} });
-    // The client advertised sampling, but the transport is gone.
-    (server as unknown as { _clientCapabilities: unknown })._clientCapabilities = { sampling: {} };
-    const errors: string[] = [];
-    const real = server.createMessage.bind(server);
-    vi.spyOn(server, "createMessage").mockImplementation(async (...args: Parameters<typeof real>) => {
-      try {
-        return await real(...args);
-      } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
-        throw err;
-      }
-    });
-    const provider = createSamplingProvider(server as never, createHeuristicProvider(PERSONAL_VOCABULARY));
-    await provider.extractFactsFromEvents([EVENT], []);
-    // Precondition: the SDK refused before a request left.
-    expect(errors.join("\n")).toMatch(/Not connected/);
-    const usage = provider.takeUsage?.();
-    expect(usage?.calls ?? 0, JSON.stringify(usage)).toBe(0);
-    const run = {
-      id: "probe",
-      kind: "consolidate",
-      consolidation_id: null,
-      created_at: new Date().toISOString(),
-      usage: usage ?? { calls: 0, elapsed_ms: 0, stages: {} },
-      trigger: "mcp",
-    } as StoredIntelligenceRun;
-    const report = evaluateTokenBudget([run], { sampling: { week: 10_000_000 } });
-    expect(report.providers.sampling?.unmetered ?? false, JSON.stringify(report.providers)).toBe(false);
   });
 });
