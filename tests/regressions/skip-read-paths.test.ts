@@ -245,8 +245,11 @@ describe("prune and lines skipped by choice", () => {
     await pruneEvents(db, 0);
     expect(await countOld(), "plain prune keeps them").toBe(2);
 
-    const removed = await (pruneEvents as (...a: unknown[]) => Promise<{ skipped?: number }>)(db, 0, { skipped: true });
-    expect(removed.skipped).toBe(2);
+    const prune = await import("../../src/db/prune.js");
+    const pruneSkipped = (prune as unknown as { pruneSkippedEvents?: (d: Db) => Promise<{ events: number }> }).pruneSkippedEvents;
+    expect(pruneSkipped, "prune --skipped has its own delete").toBeTypeOf("function");
+    const removed = await pruneSkipped!(db);
+    expect(removed.events).toBe(2);
     expect(await countOld()).toBe(0);
     expect((await getStats(db)).extract as Record<string, unknown>).not.toHaveProperty("skipped_by_choice");
   });
