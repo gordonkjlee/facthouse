@@ -197,29 +197,37 @@ describe("engine-default stage routing", () => {
 });
 
 describe("HTTP extract", () => {
-  it("never logs the password of a credentialed base URL when the request fails", async () => {
-    const SECRET = "Zm9v/Ym@Fy";
+  it.each([
+    ["an @ and a /", "Zm9v/Ym@Fy"],
+    ["a space", "my pass"],
+    ["a tab", "my\tpass"],
+  ])("never logs or throws the password of a credentialed base URL (%s) when the request fails", async (_what, SECRET) => {
+    const baseUrl = `http://alice:${SECRET}@127.0.0.1:9/v1`;
+    // The runtime's own fetch: it refuses a URL with credentials and quotes it in its message.
+    const realFetch = ((url: string, init: RequestInit) => fetch(url, init)) as never;
     const errors: string[] = [];
     const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
       errors.push(a.map(String).join(" "));
     });
+    let thrown = "";
     try {
-      const provider = createHttpProvider({
-        baseUrl: `http://alice:${SECRET}@localhost:11434/v1`,
-        model: "qwen2.5:7b",
-        sleep: async () => {},
-        // The runtime's own fetch: it refuses a URL with credentials and quotes it in its message.
-        fetch: ((url: string, init: RequestInit) => fetch(url, init)) as never,
-      });
+      const provider = createHttpProvider({ baseUrl, model: "qwen2.5:7b", sleep: async () => {}, fetch: realFetch });
       const out = await provider.extractFactsFromEvents([event("Alex prefers tea.")], []);
       expect(out.degraded).toBe(true);
+      await httpChatJson({ baseUrl, model: "qwen2.5:7b", prompt: "{}", timeoutMs: 2000, fetchImpl: realFetch }).catch(
+        (e: unknown) => {
+          thrown = e instanceof Error ? e.message : String(e);
+        },
+      );
     } finally {
       spy.mockRestore();
     }
     const unreachable = errors.filter((l) => l.includes("unreachable"));
     expect(unreachable.length).toBeGreaterThan(0);
-    expect(unreachable.join("\n")).toContain("localhost:11434");
-    for (const line of errors) {
+    expect(unreachable.join("\n")).toContain("127.0.0.1:9");
+    expect(thrown).toContain("127.0.0.1:9");
+    for (const line of [...errors, thrown]) {
+      expect(line).not.toContain("pass");
       expect(line).not.toContain("Zm9v");
       expect(line).not.toContain("alice");
     }

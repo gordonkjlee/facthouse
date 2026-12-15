@@ -21,7 +21,14 @@ import {
 import { openDatabase, closeDatabase } from "../../src/db/connection.js";
 import { applySchema } from "../../src/db/schema.js";
 import { insertEvent } from "../../src/db/sessions.js";
-import { noteExtractRun, writeExtractLastRun, type ExtractLastRun } from "../../src/db/extract-health.js";
+import {
+  noteExtractRun,
+  readExtractHealth,
+  writeExtractLastRun,
+  type ExtractLastRun,
+} from "../../src/db/extract-health.js";
+import { getStats } from "../../src/db/stats.js";
+import { formatStats } from "../../src/cli/query.js";
 import { ollamaHostRead } from "../../src/intelligence/ollama-check.js";
 import { ollamaProcessor, parseOllamaPsAll, printableUrl, type HttpFetcher } from "../../src/intelligence/http.js";
 import { createStageRouter } from "../../src/intelligence/stage-router.js";
@@ -519,6 +526,47 @@ describe("credentials never reach what doctor prints", () => {
       expect(printed).not.toContain(SECRET);
       expect(printed).not.toContain("ss-9x");
       expect(printed).not.toContain("alex:");
+    }
+  });
+
+  it.each([
+    // 0.57.0 cut a password at its first "@": "http://alex:p@ss@gpu…" was stored as this.
+    ["a password cut at its first @", "No chat model to use at http://ss@gpu:11434/v1. Set intelligence.http.model.", "ss@"],
+    // …and did not redact a URL with no scheme at all.
+    ["a URL with no scheme", "No chat model to use at alex:secret@gpu:11434/v1. Set intelligence.http.model.", "secret"],
+  ])("redacts a stored extract detail written by an older Facthouse (%s), for doctor and stats", async (_what, stored, leak) => {
+    dir = mkdtempSync(path.join(tmpdir(), "fh-doctor-model-"));
+    const db = openDatabase(path.join(dir, "memory.db"));
+    await applySchema(db);
+    const legacy = {
+      since: "2026-12-12T09:00:00.000Z",
+      runs: 2,
+      kind: "unreachable",
+      detail: stored,
+      switched_to: null,
+      updated_at: "2026-12-13T09:00:00.000Z",
+    };
+    await db
+      .prepare(`INSERT INTO store_meta (key, value) VALUES ('extract_health', ?)`)
+      .run(JSON.stringify(legacy));
+    // Every reader goes through the one parser.
+    const h = await readExtractHealth(db);
+    expect(h).not.toBeNull();
+    expect(h!.detail).toBe("No chat model to use at gpu:11434/v1. Set intelligence.http.model.".replace(
+      "at gpu",
+      stored.includes("http://") ? "at http://gpu" : "at gpu",
+    ));
+    const statsText = formatStats(await getStats(db), dir);
+    expect(statsText).toContain("gpu:11434/v1");
+    expect(statsText).not.toContain(leak);
+    await closeDatabase(db);
+
+    const probe = probeStoreOnDisk(dir, {});
+    expect(probe.extract!.failing!.detail).toBe(h!.detail);
+    const report = await runDoctor(ctxFor(probe));
+    for (const printed of [formatDoctor(report), JSON.stringify(report)]) {
+      expect(printed).toContain("gpu:11434/v1");
+      expect(printed).not.toContain(leak);
     }
   });
 

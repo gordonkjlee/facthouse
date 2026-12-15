@@ -5,6 +5,7 @@
  * embedding provider — those fail differently.
  */
 
+import { printableUrl, withoutCredentials } from "../redact-url.js";
 import { envValue, LOG_PREFIX } from "../identity.js";
 import {
   HTTP_DEFAULT_BASE_URL,
@@ -388,6 +389,7 @@ export async function httpChatCall(opts: {
     // A runtime's message can quote the request URL, credentials and all.
     const message = withoutCredentials(
       `${err instanceof Error ? err.message : String(err)}${cause?.code ? ` (${cause.code})` : ""}`,
+      [url, opts.baseUrl],
     );
     return { kind: "network", unreachable: UNREACHABLE_NETWORK.test(message), message, elapsed_ms };
   }
@@ -559,39 +561,7 @@ export function checkPromptWhole(opts: {
   return "whole";
 }
 
-/**
- * A base URL fit to print: any user name and password in it are removed, and
- * the rest is printed as written (no normalising, no added "/").
- *
- * A URL that parses (`scheme://…`) keeps the parser's reading: the
- * credentials end at the last "@" before the first "/", "?" or "#" ("\\" too,
- * for http and https), so a raw "@" inside a password is handled. Anything
- * else that holds an "@" (no scheme, or a password with a raw "/", "?" or "#",
- * which no parser accepts) loses everything up to its last "@", keeping a
- * leading `scheme://`. Without an "@" it is returned as it is.
- */
-export function printableUrl(baseUrl: string): string {
-  if (!baseUrl.includes("@")) return baseUrl;
-  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(baseUrl)?.[0] ?? "";
-  const parses = scheme !== "" && URL.canParse(baseUrl);
-  const rest = baseUrl.slice(scheme.length);
-  if (parses) {
-    const special = /^(https?|wss?|ftp|file):\/\//i.test(scheme);
-    const end = rest.search(special ? /[/?#\\]/ : /[/?#]/);
-    const authority = end === -1 ? rest : rest.slice(0, end);
-    const at = authority.lastIndexOf("@");
-    return at === -1 ? baseUrl : scheme + rest.slice(at + 1);
-  }
-  return scheme + rest.slice(rest.lastIndexOf("@") + 1);
-}
-
-/**
- * Text (an error message, a log line) with the credentials of every
- * `scheme://` URL in it removed (a runtime's error can quote the request URL).
- */
-export function withoutCredentials(text: string): string {
-  return text.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, (m) => printableUrl(m));
-}
+export { printableUrl, withoutCredentials };
 
 /** The host root for non-OpenAI routes: one trailing /v1 removed, any proxy prefix kept. */
 export function hostRoot(baseUrl: string): string {
@@ -1585,7 +1555,7 @@ export function createHttpProvider(
       usageAcc.record(stageName, { provider: "http", model, elapsed_ms });
       console.error(
         `${LOG_PREFIX} http ${stageName}:`,
-        err instanceof Error ? err.message : err,
+        withoutCredentials(err instanceof Error ? err.message : String(err), [baseUrl]),
       );
       return null;
     }

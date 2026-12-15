@@ -13,6 +13,7 @@
  */
 
 import type { Db } from "./connection.js";
+import { withoutCredentials } from "../redact-url.js";
 
 /** The `store_meta` key. */
 export const META_EXTRACT_HEALTH = "extract_health";
@@ -109,7 +110,12 @@ export function parseExtractHealth(raw: string | null | undefined): ExtractHealt
       since: h.since,
       runs: h.runs,
       kind: typeof h.kind === "string" ? h.kind : "other",
-      detail: typeof h.detail === "string" && h.detail.trim() !== "" ? h.detail : chunksFailedDetail(),
+      // Redacted on read: an older Facthouse stored host URLs with part of a
+      // password left in (it cut at the first "@", or not at all without a scheme).
+      detail:
+        typeof h.detail === "string" && h.detail.trim() !== ""
+          ? withoutCredentials(h.detail)
+          : chunksFailedDetail(),
       switched_to: h.switched_to === "cli" ? "cli" : null,
       updated_at: typeof h.updated_at === "string" ? h.updated_at : h.since,
     };
