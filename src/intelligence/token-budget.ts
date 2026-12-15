@@ -212,7 +212,7 @@ export interface TokenBudgetBreach {
 }
 
 export const TOKEN_BUDGET_HOW_TO =
-  "To cap billed extract, add to config.json in this store's data directory:\n" +
+  "To cap billed calls (extract, integrate and the CLI fallback), add to config.json in this store's data directory:\n" +
   '"intelligence": { "token_budget": { "cli": { "week": "10M" } } }\n' +
   "hour, day, week, and month are rolling. Omit a scale to leave it unlimited. " +
   "Then run consolidate as usual.";

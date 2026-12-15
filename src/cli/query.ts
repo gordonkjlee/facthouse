@@ -30,6 +30,7 @@ import {
   TOKEN_BUDGET_HOW_TO,
   billedCapName,
   billedProviderName,
+  breachForProvider,
   budgetSkipLine,
   formatBudgetStopLine,
   formatResetAt,
@@ -496,9 +497,11 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
       for (const line of budget.how_to.split("\n")) lines.push(`    ${line}`);
     } else {
       for (const [provider, slice] of providers) {
-        if (slice.unmetered) {
+        const breach = slice.unmetered ? breachForProvider(budget, provider) : null;
+        if (breach?.resets_at) {
           lines.push(
-            `    ${billedProviderName(provider).padEnd(22)}  tokens were not reported`,
+            `    ${billedProviderName(provider).padEnd(22)}  tokens were not reported · ` +
+              `refused until ${formatResetAt(breach.resets_at)}`,
           );
         }
         for (const w of slice.windows) {
