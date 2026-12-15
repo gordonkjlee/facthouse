@@ -310,8 +310,7 @@ function initDeps(provider: unknown, config: unknown, ran: { result?: Record<str
   };
 }
 
-// PR 2 of fix/run-honesty: single owner for what a person is told after a run. Unskip when that PR lands.
-describe.skip("PR 2: single after-run owner", () => {
+describe("PR 2: single after-run owner", () => {
   beforeEach(async () => {
     delete process.env.FACTHOUSE_PROVIDER;
     db = openDatabase(":memory:");
