@@ -1,0 +1,245 @@
+/**
+ * Lines skipped by choice (local-model PR 3, design v2): no read path sends
+ * them to the model unless the person asks, and the person has an exit.
+ *
+ * - F1: the quarantine retry loads a chunk's whole range, so a skipped line
+ *   inside it is sent.
+ * - F2: the evidence window before a chunk is loaded below the mark, so
+ *   skipped lines reach the prompt as working memory.
+ * - (5) `consolidate --since` refuses impossible, future and today's dates
+ *   and accepts a past date.
+ * - (6) `--read-skipped` reads skipped lines once, on request.
+ *
+ * Synthetic stores, recording providers, no model calls. Alex / Acme only.
+ */
+
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Db } from "../../src/db/connection.js";
+import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
+import { withoutStoreEnv } from "../helpers/cli-env.js";
+
+const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+const { applySchema } = await import("../../src/db/schema.js");
+const { insertEvent } = await import("../../src/db/sessions.js");
+const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+const { bindTokenBudget } = await import("../../src/intelligence/token-budget.js");
+const { quarantineCounts } = await import("../../src/db/extract-quarantine.js");
+
+const DAY = 24 * 60 * 60 * 1000;
+const OLD = (d: number) => new Date(Date.UTC(2020, 2, d)).toISOString();
+const RECENT = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
+
+let db: Db;
+let scratch: string;
+const prevProvider = process.env.FACTHOUSE_PROVIDER;
+
+beforeEach(async () => {
+  delete process.env.FACTHOUSE_PROVIDER;
+  db = openDatabase(":memory:");
+  await applySchema(db);
+  scratch = mkdtempSync(path.join(tmpdir(), "fh-skip-read-"));
+});
+
+afterEach(async () => {
+  await closeDatabase(db).catch(() => undefined);
+  bindTokenBudget(db, null);
+  vi.restoreAllMocks();
+  if (prevProvider === undefined) delete process.env.FACTHOUSE_PROVIDER;
+  else process.env.FACTHOUSE_PROVIDER = prevProvider;
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+type Seen = { sent: string[]; context: string[] };
+
+/**
+ * Records every line sent as a candidate and every line given as working
+ * memory. A chunk containing `failOn` degrades (the provider answered, the
+ * chunk did not read).
+ */
+function recordingExtract(seen: Seen, failOn?: string) {
+  return {
+    ...createHeuristicProvider(PERSONAL_VOCABULARY),
+    async extractFactsFromEvents(events: Array<{ content?: unknown }>, workingMemory: Array<{ content?: unknown }> = []) {
+      for (const e of events) seen.sent.push(String(e.content));
+      for (const e of workingMemory) seen.context.push(String(e.content));
+      if (failOn && events.some((e) => String(e.content).includes(failOn))) {
+        return { facts: [], degraded: true, degradedKind: "other" };
+      }
+      return {
+        facts: events.map(() => ({ content: "The user prefers oat milk", domain_hint: "preferences" })),
+        degraded: false,
+      };
+    },
+  };
+}
+
+const EXTRACT_ONLY = { copy: false, extract: true, integrate: false };
+const config = (batch = 1) =>
+  ({
+    extraction: { enabled: true, batch_size: batch },
+    intelligence: { provider: "cli", api_key: null },
+  }) as never;
+const sevenDays = () => new Date(Date.now() - 7 * DAY);
+
+async function line(conversation: string, content: string, at: string): Promise<void> {
+  await insertEvent(db, { client_session_id: conversation, event_type: "message", role: "user", content, occurred_at: at });
+}
+
+const old = (s: string[]) => s.filter((c) => c.startsWith("old"));
+
+describe("F1 the quarantine retry never sends a line skipped by choice", () => {
+  it("a skipped line inside a quarantined chunk's range is not re-read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // conv-alex-a: recent, 2020, recent — one chunk of its two recent lines spans the old one.
+    await line("conv-alex-a", "new a1 fail-me at Acme", RECENT(2 * DAY));
+    await line("conv-alex-a", "old a2 from Alex at Acme", OLD(1));
+    await line("conv-alex-a", "new a3 from Alex at Acme", RECENT(DAY));
+    const seen: Seen = { sent: [], context: [] };
+    // The person's 7-day choice, on a run whose first chunk fails; conv-alex-b gives a clean call.
+    let n = 0;
+    const cleanLine = async () => line(`conv-alex-b${++n}`, `new b${n} from Alex at Acme`, RECENT(60_000));
+    await cleanLine();
+    await consolidate(db, recordingExtract(seen, "fail-me") as never, config(10), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+    } as never);
+    for (let run = 0; run < 4 && (await quarantineCounts(db)).chunks === 0; run++) {
+      await cleanLine();
+      await consolidate(db, recordingExtract({ sent: [], context: [] }, "fail-me") as never, config(10), null, EXTRACT_ONLY, {} as never);
+    }
+    // Precondition: the failing chunk is quarantined.
+    expect((await quarantineCounts(db)).chunks).toBeGreaterThan(0);
+
+    const retry: Seen = { sent: [], context: [] };
+    await consolidate(db, recordingExtract(retry) as never, config(10), null, EXTRACT_ONLY, {
+      retryQuarantine: true,
+    } as never);
+    expect(retry.sent.some((c) => c.startsWith("new a1")), "the retry re-read the chunk").toBe(true);
+    expect(old(retry.sent), "skipped by choice, sent by the retry").toEqual([]);
+    expect(old(retry.context), "skipped by choice, given as working memory").toEqual([]);
+  });
+});
+
+describe("F2 the evidence window never carries a line skipped by choice", () => {
+  it("a later run's working memory leaves out the skipped lines before it", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await line("conv-alex", "old 1 from Alex at Acme", OLD(1));
+    await line("conv-alex", "old 2 from Alex at Acme", OLD(2));
+    await line("conv-alex", "new 3 from Alex at Acme", RECENT(DAY));
+    const first: Seen = { sent: [], context: [] };
+    await consolidate(db, recordingExtract(first) as never, config(), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+    } as never);
+    // Precondition: the 7-day run read only the recent line.
+    expect(first.sent.map((c) => c.split(" ")[0])).toEqual(["new"]);
+
+    await line("conv-alex", "new 4 from Alex at Acme", RECENT(60_000));
+    const later: Seen = { sent: [], context: [] };
+    await consolidate(db, recordingExtract(later) as never, config(), null, EXTRACT_ONLY, {} as never);
+    expect(later.sent.map((c) => c.split(" ")[1])).toEqual(["4"]);
+    expect(later.context.some((c) => c.startsWith("new 3")), "the read line is still context").toBe(true);
+    expect(old(later.context), "skipped by choice, given as working memory").toEqual([]);
+  });
+});
+
+describe("(6) --read-skipped: the exit for lines skipped by choice", () => {
+  it("reads every skipped line once, then they are no longer skipped", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await line("conv-alex", "old 1 from Alex at Acme", OLD(1));
+    await line("conv-alex", "new 2 from Alex at Acme", RECENT(DAY));
+    await line("conv-alex", "old 3 from Alex at Acme", OLD(3));
+    await line("conv-alex", "new 4 from Alex at Acme", RECENT(60_000));
+    const first: Seen = { sent: [], context: [] };
+    await consolidate(db, recordingExtract(first) as never, config(), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+    } as never);
+    // Precondition: the window read the recent lines only.
+    expect(old(first.sent)).toEqual([]);
+    expect(first.sent).toHaveLength(2);
+
+    const asked: Seen = { sent: [], context: [] };
+    await consolidate(db, recordingExtract(asked) as never, config(), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      readSkipped: true,
+    } as never);
+    expect(asked.sent.sort(), "each skipped line read once, nothing else").toEqual([
+      "old 1 from Alex at Acme",
+      "old 3 from Alex at Acme",
+    ]);
+
+    const after: Seen = { sent: [], context: [] };
+    await consolidate(db, recordingExtract(after) as never, config(), null, EXTRACT_ONLY, { extractLimit: null } as never);
+    expect(after.sent, "nothing read twice").toEqual([]);
+  });
+});
+
+const CLI = path.resolve(fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url)));
+
+describe.runIf(existsSync(CLI))("(5) consolidate --since dates, and --read-skipped on the command line", () => {
+  function store(): { dir: string; env: NodeJS.ProcessEnv; spawns: () => number } {
+    const dir = path.join(scratch, "store");
+    const env = { ...withoutStoreEnv(), HOME: scratch, USERPROFILE: scratch, FACTHOUSE_PROVIDER: "cli" } as NodeJS.ProcessEnv;
+    const init = spawnSync(process.execPath, [CLI, "init", dir, "--yes"], { encoding: "utf-8", env });
+    expect(init.status, init.stderr).toBe(0);
+    const counter = path.join(scratch, "spawns.txt");
+    const claude = path.join(scratch, "claude.cjs");
+    writeFileSync(
+      claude,
+      `require("fs").appendFileSync(${JSON.stringify(counter)}, "x\\n");\nprocess.stdin.resume();\nprocess.stdin.on('end', () => process.exit(3));\n`,
+    );
+    const configPath = path.join(dir, "config.json");
+    const doc = JSON.parse(readFileSync(configPath, "utf-8"));
+    doc.extraction = { ...doc.extraction, enabled: true, batch_size: 1 };
+    doc.intelligence = { ...doc.intelligence, provider: "cli", cli: { ...(doc.intelligence?.cli ?? {}), command: [process.execPath, claude] } };
+    doc.sources = [];
+    writeFileSync(configPath, JSON.stringify(doc, null, 2));
+    return {
+      dir,
+      env,
+      spawns: () => (existsSync(counter) ? readFileSync(counter, "utf-8").trim().split("\n").filter(Boolean).length : 0),
+    };
+  }
+  const run = (s: { dir: string; env: NodeJS.ProcessEnv }, args: string[]) =>
+    spawnSync(process.execPath, [CLI, "consolidate", ...args, "--data", s.dir], { encoding: "utf-8", env: s.env, timeout: 60_000 });
+  const localDate = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+  it("refuses a date that does not exist, today and the future; accepts a past date", () => {
+    const s = store();
+    const impossible = run(s, ["--since", "2026-02-30", "-e"]);
+    expect(impossible.status).not.toBe(0);
+    expect(impossible.stderr).toMatch(/--since.*(no such date|not a date)/i);
+
+    const today = run(s, ["--since", localDate(new Date()), "-e"]);
+    expect(today.status).not.toBe(0);
+    expect(today.stderr).toMatch(/--since.*(today|future)/i);
+
+    const future = run(s, ["--since", localDate(new Date(Date.now() + 40 * DAY)), "-e"]);
+    expect(future.status).not.toBe(0);
+    expect(future.stderr).toMatch(/--since.*(today|future)/i);
+
+    const past = run(s, ["--since", "2026-11-01", "-e"]);
+    expect(past.status, past.stderr).toBe(0);
+    expect(s.spawns(), "an empty store makes no call").toBe(0);
+  }, 90_000);
+
+  it("refuses --since with --retry-quarantine; accepts --read-skipped", () => {
+    const s = store();
+    const both = run(s, ["--since", "30d", "--retry-quarantine"]);
+    expect(both.status).not.toBe(0);
+    expect(both.stderr).toMatch(/--since/);
+    expect(both.stderr).toMatch(/--retry-quarantine/);
+    expect(both.stderr).not.toMatch(/Unknown option/);
+
+    const read = run(s, ["--read-skipped", "-e"]);
+    expect(read.status, read.stderr).toBe(0);
+  }, 90_000);
+});
