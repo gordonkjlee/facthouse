@@ -54,9 +54,9 @@ describe("the model each step runs on", () => {
 
 describe("closing lines", () => {
   it("init's last line says how long the import took", () => {
-    expect(INIT_PROMPTS.integrated(1189, 0, "/home/alex/.facthouse", 8_460_000)).toBe(
+    expect(INIT_PROMPTS.integrated(1189, 8_460_000)).toBe(
       "Integrated 1189 fact(s) in 2h 21m.",
     );
-    expect(INIT_PROMPTS.integrated(3, 0, "/home/alex/.facthouse")).toBe("Integrated 3 fact(s).");
+    expect(INIT_PROMPTS.integrated(3)).toBe("Integrated 3 fact(s).");
   });
 });

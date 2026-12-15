@@ -523,11 +523,41 @@ export interface BudgetStepSkip {
   resetsAt: string | null;
 }
 
+/** What did not happen when these steps were refused (no reason, no command). */
+function refusedStepsClause(steps: ReadonlyArray<BudgetStepSkip["step"]>): string {
+  const extract = steps.includes("extract");
+  const integrate = steps.includes("integrate");
+  if (extract && integrate) {
+    return "Extract and integrate did not run, so no lines were examined, the watermark was held and extracted facts stay pending.";
+  }
+  return extract
+    ? "Extract did not run, so no lines were examined and the watermark was held."
+    : "Integrate did not run, so extracted facts stay pending.";
+}
+
 /** The summary line for a refused step: what did not happen, then the provider sentence. */
 export function budgetSkipLine(skip: BudgetStepSkip): string {
-  return skip.step === "extract"
-    ? `Extract did not run, so no lines were examined and the watermark was held. ${skip.reason}`
-    : `Integrate did not run, so extracted facts stay pending. ${skip.reason}`;
+  return `${refusedStepsClause([skip.step])} ${skip.reason}`;
+}
+
+/**
+ * The lines for every step the budget refused in a run, each refusal said
+ * once: steps refused for the same reason share one line, and a step refused
+ * on the provider a budget stop already named (`stopProvider`) gets the
+ * clause only — the stop line carries that provider's sentence.
+ */
+export function budgetSkipLines(
+  skips: ReadonlyArray<BudgetStepSkip>,
+  stopProvider?: string,
+): string[] {
+  const groups: Array<{ steps: Array<BudgetStepSkip["step"]>; reason: string | null }> = [];
+  for (const skip of skips) {
+    const reason = stopProvider !== undefined && skip.provider === stopProvider ? null : skip.reason;
+    const group = groups.find((g) => g.reason === reason);
+    if (!group) groups.push({ steps: [skip.step], reason });
+    else if (!group.steps.includes(skip.step)) group.steps.push(skip.step);
+  }
+  return groups.map((g) => (g.reason === null ? refusedStepsClause(g.steps) : `${refusedStepsClause(g.steps)} ${g.reason}`));
 }
 
 /**

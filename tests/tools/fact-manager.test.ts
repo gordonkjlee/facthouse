@@ -370,6 +370,7 @@ describe("mcpConsolidatePayload", () => {
       examinedThrough: 2,
       budgetStop: {
         stopped: true,
+        step: "extract",
         provider: "cli",
         scale: "week",
         used: 120,
@@ -382,6 +383,7 @@ describe("mcpConsolidatePayload", () => {
     expect(body.skipped).toBe(false);
     expect(body.budget_stop).toEqual({
       stopped: true,
+      step: "extract",
       provider: "cli",
       scale: "week",
       used: 120,

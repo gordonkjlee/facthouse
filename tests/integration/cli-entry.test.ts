@@ -1193,9 +1193,12 @@ describe.skipIf(!runnable)("cli entry — consolidate steps", () => {
 
     const stopped = run(["consolidate", "--data", dir], { FACTHOUSE_PROVIDER: "cli" });
     expect(stopped.status).toBe(0);
-    expect(stopped.stdout).toContain("Stopped at the token budget");
-    expect(stopped.stdout).toContain("CLI weekly cap");
-    expect(stopped.stdout).toContain("1 line still unexamined");
+    // The after-run line on stderr, said once; the card points at it.
+    expect(stopped.stderr).toContain("Stopped at the token budget");
+    expect(stopped.stderr).toContain("CLI weekly cap");
+    expect(stopped.stderr).toContain("1 line still unexamined");
+    expect((stopped.stdout + stopped.stderr).split("Stopped at the token budget").length - 1).toBe(1);
+    expect(stopped.stdout).toContain("Budget             stopped part-way — see the message above");
     expect(stopped.stderr).not.toContain("still waiting to be extracted");
 
     const during = run(["stats", "--json", "--data", dir]);

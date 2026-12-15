@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.58.0](https://github.com/gordonkjlee/facthouse/compare/v0.57.0...v0.58.0) (2026-12-15)
+
+
+### Features
+
+* **doctor:** local model and extract health; credentials never reach requests or output ([#435](https://github.com/gordonkjlee/facthouse/issues/435)) ([b39ea7a](https://github.com/gordonkjlee/facthouse/commit/b39ea7a0a2cf7d26a4e02e54284fbce72bf709dc))
+
+
+### Bug Fixes
+
+* **budget:** honest refusals — the right step, the true date, and no block from calls that never reached the model ([#434](https://github.com/gordonkjlee/facthouse/issues/434)) ([dcf1ea0](https://github.com/gordonkjlee/facthouse/commit/dcf1ea066801cc8d197ff794f3b921534fd84373))
+* **merge:** a merge with nothing new leaves the target alone and says so truthfully ([#433](https://github.com/gordonkjlee/facthouse/issues/433)) ([02bdc0f](https://github.com/gordonkjlee/facthouse/commit/02bdc0fbd30493236ca1265a4bdbf27a28263a49))
+* **stats:** re-reading only parked chunks does not raise the extract warning ([#425](https://github.com/gordonkjlee/facthouse/issues/425)) ([24a7189](https://github.com/gordonkjlee/facthouse/commit/24a718953e8bb1f430a43988c12b1176631830fa))
+* **store:** wait for a busy store instead of failing with database is locked ([#432](https://github.com/gordonkjlee/facthouse/issues/432)) ([07e5bc1](https://github.com/gordonkjlee/facthouse/commit/07e5bc17afdadd7602a0851f4f23dd70acf6db83))
+
 ## [0.57.0](https://github.com/gordonkjlee/facthouse/compare/v0.56.0...v0.57.0) (2026-12-13)
 
 

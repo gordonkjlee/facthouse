@@ -3,8 +3,9 @@ import {
   createTtyProgress,
   progressCallbacks,
   progressModels,
-  reportStoppedRun,
 } from "../../src/cli/tty-progress.js";
+import { afterRunLines } from "../../src/cli/after-run.js";
+import { ALL_STEPS } from "../../src/intelligence/steps.js";
 import { defaultServerConfig } from "../../src/config.js";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
 import { EXTRACT_CAP_EVENTS } from "../../src/intelligence/steps.js";
@@ -377,30 +378,26 @@ describe("run wiring", () => {
     expect(typeof wiring.elapsedMs()).toBe("number");
   });
 
-  it("a stopped consolidate ends the live line, then prints how to continue on this store", () => {
+  it("a stopped consolidate ends the live line, then the after-run lines name this store", () => {
     const o = fakeOut(true);
     const p = createTtyProgress({ out: o.out, tickMs: 0 });
     p.start({ models: MODELS, dataDir: STORE });
     p.onExtractProgress(1200, 7416);
-    const printed: string[] = [];
-    const stopped = reportStoppedRun(
-      { aborted: true, eventsRemaining: 6216 },
-      { progress: p, json: false, dataDir: STORE, write: (l) => { printed.push(l); o.out.write(`${l}\n`); } },
+    // consolidateInProcess calls beforeOutput before it prints anything.
+    progressCallbacks(p).beforeOutput();
+    const lines = afterRunLines(
+      { aborted: true, skipped: false, eventsRemaining: 6216, eventsExamined: 0 },
+      { steps: { ...ALL_STEPS }, extractLimit: undefined, choice: "run" },
+      STORE,
     );
-    expect(stopped).toBe(true);
-    expect(printed[0]).toBe(INIT_PROMPTS.extractInterrupted(6216, STORE));
-    expect(printed[0]).toContain(`--data ${STORE}`);
+    for (const l of lines) o.out.write(`${l.text}\n`);
+    expect(lines.map((l) => l.text)).toEqual([
+      "Stopped. 6216 line(s) still waiting.",
+      `Continue: facthouse consolidate --data ${STORE}`,
+    ]);
     const rows = screen(o.text());
     expect(rows.findIndex((r) => r.startsWith("Stopped."))).toBeGreaterThan(
       rows.findIndex((r) => r.startsWith("Reading lines")),
     );
-    expect(reportStoppedRun({ eventsRemaining: 0 }, { progress: p, json: false, dataDir: STORE, write: () => {} })).toBe(false);
-  });
-
-  it("a stopped --json run prints no stop line", () => {
-    const printed: string[] = [];
-    const p = createTtyProgress({ json: true, out: fakeOut(true).out, tickMs: 0 });
-    reportStoppedRun({ aborted: true, eventsRemaining: 5 }, { progress: p, json: true, dataDir: STORE, write: (l) => printed.push(l) });
-    expect(printed).toEqual([]);
   });
 });

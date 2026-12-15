@@ -44,6 +44,30 @@ export function stepsFromFlags(flags: {
 }
 
 /**
+ * The flags that select `steps` again, with a leading space (or "" for the
+ * default run): the inverse of stepsFromFlags. All three steps → no step
+ * flags; otherwise the named steps in pipeline order. With extract, the
+ * line limit: null → --all, n → --limit n, undefined → the default cap.
+ */
+export function consolidateFlags(
+  steps: ConsolidateSteps,
+  extractLimit: number | null | undefined,
+): string {
+  const all = steps.copy && steps.extract && steps.integrate;
+  const flags: string[] = [];
+  if (!all) {
+    if (steps.copy) flags.push("--copy");
+    if (steps.extract) flags.push("--extract");
+    if (steps.integrate) flags.push("--integrate");
+  }
+  if (steps.extract) {
+    if (extractLimit === null) flags.push("--all");
+    else if (typeof extractLimit === "number") flags.push(`--limit ${extractLimit}`);
+  }
+  return flags.length ? ` ${flags.join(" ")}` : "";
+}
+
+/**
  * Extract is the only step whose cost scales with the backlog: one model
  * call per conversation chunk. Every run extracts at most this many of the
  * oldest unexamined events unless told otherwise (`--all`, `--limit N`), so a

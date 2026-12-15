@@ -17,6 +17,7 @@ import { prunableEvents } from "./prune.js";
 import { getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.js";
 import { extractWatermark, unexaminedEventCount } from "./extract-watermarks.js";
 import { quarantineCounts } from "./extract-quarantine.js";
+import { countPendingFacts } from "./session-facts.js";
 import { extractFailing } from "./extract-health.js";
 
 import { currencyClause } from "./facts.js";
@@ -312,10 +313,7 @@ export async function getStats(
       ...(await quarantineField(db)),
       ...(await failingField(db)),
     },
-    pending_facts: await count(
-      db,
-      `SELECT COUNT(*) as count FROM session_facts WHERE consolidation_id IS NULL`,
-    ),
+    pending_facts: await countPendingFacts(db),
     intelligence: rollupRuns(await listIntelligenceRuns(db)),
     ...(await tokenBudgetStats(db)),
     briefing: await briefingStats(db, briefingTokens),

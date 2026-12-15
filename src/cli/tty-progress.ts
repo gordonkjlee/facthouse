@@ -114,20 +114,6 @@ export function progressCallbacks(progress: TtyProgress) {
   };
 }
 
-/**
- * A `consolidate` the user stopped: end the live line, then say what is still
- * waiting and the exact command that continues on this store. Returns whether
- * the run was stopped (the caller exits 130).
- */
-export function reportStoppedRun(
-  result: { aborted?: boolean; eventsRemaining: number } | undefined,
-  opts: { progress: TtyProgress; json: boolean; dataDir: string; write: (line: string) => void },
-): boolean {
-  if (!result?.aborted) return false;
-  opts.progress.stop();
-  if (!opts.json) opts.write(INIT_PROMPTS.extractInterrupted(result.eventsRemaining, opts.dataDir));
-  return true;
-}
 
 export function createTtyProgress(
   opts: {

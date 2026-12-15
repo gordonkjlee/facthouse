@@ -771,8 +771,8 @@ export const INIT_PROMPTS = {
     `Turn ${n} copied line(s) into knowledge now?  [all]\n` +
     "  Extract reads transcripts. Integrate writes facts.\n" +
     "  all    every remaining line (model calls; can take hours)\n" +
-    "  7d     last 7 days; older lines are skipped (not extracted later)\n" +
-    "  30d    last 30 days; older lines are skipped (not extracted later)\n" +
+    "  7d     last 7 days; older lines are skipped as this run reaches them (later runs may still read some)\n" +
+    "  30d    last 30 days; older lines are skipped as this run reaches them (later runs may still read some)\n" +
     "  <n>    oldest n lines (any whole number)\n" +
     `  N      not now — later: ${storeCommand("consolidate --all", dataDir)}\n` +
     (opts?.hasCursor
@@ -860,10 +860,6 @@ export const INIT_PROMPTS = {
   semanticBackfill: (dataDir: string) =>
     `Not yet embedded. To embed them: ${storeCommand("consolidate --integrate", dataDir)}`,
   embedFailed: (err: string) => `Embedding failed — ${err}`,
-  extractInterrupted: (remaining: number, dataDir: string) =>
-    remaining > 0
-      ? `Stopped. ${remaining} line(s) still waiting.\nContinue: ${storeCommand("consolidate --all", dataDir)}`
-      : "Stopped.",
   extractTimedOut: (idleSeconds: number) =>
     `No output from the model for ${idleSeconds}s. That chunk was not examined and stays eligible.`,
   extractSkippedHeuristic:
@@ -873,11 +869,14 @@ export const INIT_PROMPTS = {
    * what was paused: one conversation pausing is not the run stopping.
    * `stop`: `none` (only those conversations paused), `stopped` (the model
    * then stopped; nothing took over), `cli` (the rest went to the CLI).
+   * `again`: when the paused lines are read again — `next` run, once the
+   * cause is `fixed`, or once the token `budget` allows. No command: the
+   * after-run owner (`afterRunLines`) prints at most one next step.
    */
   extractPaused: (
     p: { conversations: number; kept: number; others: number; atRisk: number; parking: number },
     stop: "none" | "stopped" | "cli",
-    dataDir: string,
+    again: "next" | "fixed" | "budget",
   ) => {
     const n = p.conversations;
     const head =
@@ -899,32 +898,31 @@ export const INIT_PROMPTS = {
             ? " Facts from the lines before each failed chunk were kept."
             : ` In ${p.kept} of them, facts from the lines before the failed chunk were kept.`;
     const whose = n === 1 ? "Its" : "Their";
-    const again =
-      stop === "stopped"
-        ? ` ${whose} remaining lines are read again once the cause above is fixed.`
-        : ` ${whose} remaining lines are read again next run.`;
+    const when =
+      again === "fixed"
+        ? "once the cause above is fixed"
+        : again === "budget"
+          ? "once the token budget allows (see the date above)"
+          : "next run";
+    const readAgain = ` ${whose} remaining lines are read again ${when}.`;
     const risk =
       p.atRisk > 0
         ? p.atRisk === 1
-          ? " 1 of these chunks will be set aside (quarantined) if it fails again next run."
-          : ` ${p.atRisk} of these chunks will be set aside (quarantined) if they fail again next run.`
+          ? " 1 of these chunks will be set aside (quarantined) if it fails again the next time it is read."
+          : ` ${p.atRisk} of these chunks will be set aside (quarantined) if they fail again the next time they are read.`
         : "";
     const parking =
       p.parking > 0
         ? p.parking === 1
-          ? ` 1 of these chunks has failed in ${QUARANTINE_AFTER_RUNS} runs in a row and will be set aside (quarantined) next run.`
-          : ` ${p.parking} of these chunks have failed in ${QUARANTINE_AFTER_RUNS} runs in a row and will be set aside (quarantined) next run.`
+          ? ` 1 of these chunks has failed in ${QUARANTINE_AFTER_RUNS} runs in a row and will be set aside (quarantined) the next time it is read.`
+          : ` ${p.parking} of these chunks have failed in ${QUARANTINE_AFTER_RUNS} runs in a row and will be set aside (quarantined) the next time they are read.`
         : "";
-    return `${head}${after}.${kept}${again}${risk}${parking} Continue: ${storeCommand("consolidate", dataDir)}`;
+    return `${head}${after}.${kept}${readAgain}${risk}${parking}`;
   },
-  extractDegradedHeld: (dataDir: string) =>
-    `Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract. Re-run ${storeCommand("consolidate", dataDir)} once the cause above is fixed.`,
-  /** After the init offer ran extract + integrate. Same channel as the prompts. */
-  integrated: (facts: number, remaining: number, dataDir: string, elapsedMs?: number) => {
+  /** After the init offer ran extract + integrate: the count only (the owner says what is left). */
+  integrated: (facts: number, elapsedMs?: number) => {
     const took = elapsedMs != null ? ` in ${formatDuration(elapsedMs)}` : "";
-    return remaining > 0
-      ? `Integrated ${facts} fact(s)${took}. ${remaining} line(s) remain — ${storeCommand("consolidate --all", dataDir)} takes the lot.`
-      : `Integrated ${facts} fact(s)${took}.`;
+    return `Integrated ${facts} fact(s)${took}.`;
   },
   captureDeclined:
     `Capture: copy is off (record). capture_fact is how facts get in; a client hook can pipe into ${CLI_NAME} record.`,

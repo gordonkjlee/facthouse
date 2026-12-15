@@ -27,6 +27,8 @@ const formatConsolidate = (r: Parameters<typeof query.formatConsolidate>[0]) =>
 const formatStats = (s: Parameters<typeof query.formatStats>[0]) => query.formatStats(s, STORE);
 const RETRY_QUARANTINE_COMMAND = query.retryQuarantineCommand(STORE);
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
+const { afterRunLines } = await import("../../src/cli/after-run.js");
+const { ALL_STEPS } = await import("../../src/intelligence/steps.js");
 const { QUARANTINE_AFTER_RUNS } = await import("../../src/db/extract-quarantine.js");
 const { PERSONAL_VOCABULARY } = await import("../fixtures/vocabulary.js");
 
@@ -296,8 +298,11 @@ describe("extract quarantine", () => {
 
     const text = formatConsolidate(last!);
     expect(text).toContain("1 chunk(s), 1 line(s) kept");
-    expect(text).toContain(RETRY_QUARANTINE_COMMAND);
     expect(text).not.toMatch(/\bevents?\b/i);
+    // The retry command is the after-run owner's line, printed above the card, once.
+    expect(text).not.toContain(RETRY_QUARANTINE_COMMAND);
+    const after = afterRunLines(last!, { steps: { ...ALL_STEPS }, extractLimit: undefined, choice: "run" }, STORE);
+    expect(after.map((l) => l.text)).toContain(`Re-read quarantined chunks: ${RETRY_QUARANTINE_COMMAND}`);
 
     expect(mcpConsolidatePayload(last!).quarantine).toEqual({
       newly_quarantined: 1,

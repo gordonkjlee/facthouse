@@ -291,6 +291,17 @@ export async function releaseStrandedClaims(
   return Number(result.changes);
 }
 
+/**
+ * Session facts waiting for integrate (extracted, not yet claimed by a run).
+ * The one definition: stats `pending_facts` and a run's `pendingFacts` read it.
+ */
+export async function countPendingFacts(db: Db): Promise<number> {
+  const row = (await db
+    .prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`)
+    .get()) as { n: number | string | bigint } | undefined;
+  return Number(row?.n ?? 0);
+}
+
 /** Count the session facts still claimed by a run. */
 export async function countClaimedFacts(
   db: Db,
