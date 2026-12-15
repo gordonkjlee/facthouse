@@ -232,7 +232,7 @@ describe("runSettings with directories", () => {
       dataDir: "C:\\Users\\alex\\.facthouse",
       json: false,
       stdinIsTTY: true,
-      io: fakeIo(["add", "", OLD, "", "", "", "", "", "n"]),
+      io: fakeIo(["add", "", OLD, "", "", "", "", "", "n", ""]),
       wizardDeps: deps,
       stdout: out,
       stderr: sink(),
@@ -309,7 +309,7 @@ describe("runSettings with directories", () => {
 
   it("a sources key that does not parse skips the editor and says why", async () => {
     const err = sink();
-    const io = fakeIo(["", "", "", "n"]);
+    const io = fakeIo(["", "", "", "n", ""]);
     await runSettings({
       dataDir: "/tmp/s",
       json: false,

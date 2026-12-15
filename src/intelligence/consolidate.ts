@@ -778,6 +778,7 @@ export async function consolidate(
           probes: runSession.windowProbes ?? 0,
           splits: extractFit?.splits ?? 0,
           events: runSession.events ?? newExtractEventCounts(),
+          ...(extracted.read ? { read: extracted.read } : {}),
         });
         for (const line of wrapRunLines(lines, process.stderr.isTTY ? process.stderr.columns : undefined)) {
           console.error(`${LOG_PREFIX} ${line}`);
@@ -808,6 +809,14 @@ export async function consolidate(
           cuts_by_rule: { ...ev.cuts },
           loops: ev.penaltyRereads,
           at: new Date().toISOString(),
+          ...(extracted.read
+            ? {
+                read: extracted.read.scope,
+                repeats: extracted.read.repeats,
+                left_out: extracted.read.leftOut,
+                shortened: extracted.read.shortened,
+              }
+            : {}),
         });
       }
       if (extracted.calls) {

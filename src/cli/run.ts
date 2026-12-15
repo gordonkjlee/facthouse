@@ -957,6 +957,7 @@ async function runStatsCmd() {
       db,
       semanticIntentOf(config.embedding),
       resolveBriefingTokens(config.briefing?.max_tokens),
+      readScopeOf(config),
     ),
     "read",
   );

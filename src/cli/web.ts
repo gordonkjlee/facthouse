@@ -5,6 +5,7 @@
  * `--yes` must refuse to call this.
  */
 
+import { DEFAULT_READ_SCOPE, READ_SCOPES, isReadScope } from "../intelligence/read-scope.js";
 import { requestUrl } from "../redact-url.js";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -237,6 +238,13 @@ function moreFieldHtml(
       return `<div class="http-only"${httpOn ? "" : " hidden"}><label>${escapeHtml(promptLabel(INIT_PROMPTS.moreHttpBaseUrl("")))} <input name="httpBaseUrl"${val(pick("httpBaseUrl", shown?.httpBaseUrl))} placeholder="${escapeHtml(HTTP_DEFAULT_BASE_URL)}" autocomplete="off"></label></div>`;
     case "httpModel":
       return `<div class="http-only"${httpOn ? "" : " hidden"}><label>${escapeHtml(promptLabel(INIT_PROMPTS.moreHttpModel("", [])))} <input name="httpModel"${val(pick("httpModel", shown?.httpModel))} autocomplete="off"></label></div>`;
+    case "extractRead": {
+      const current = pick("extractRead", shown?.extractRead) ?? DEFAULT_READ_SCOPE;
+      const options = READ_SCOPES.map(
+        (v) => `<option value="${v}"${current === v ? " selected" : ""}>${v}</option>`,
+      ).join("");
+      return `<label>${escapeHtml(promptLabel(INIT_PROMPTS.moreExtractRead("")))} <select name="extractRead">${options}</select></label>`;
+    }
     case "httpExtractOnFail": {
       const current =
         pick("httpExtractOnFail", shown?.httpExtractOnFail) ?? "cli";
@@ -739,6 +747,12 @@ function applyMoreFromParams(
         const v = (params.get("httpModel") ?? "").trim();
         if (shown && v === shown.httpModel) break;
         if (v) overlay.httpModel = v;
+        break;
+      }
+      case "extractRead": {
+        const raw = (params.get("extractRead") ?? "").trim().toLowerCase();
+        if (!isReadScope(raw) || (shown && raw === shown.extractRead)) break;
+        overlay.extractRead = raw;
         break;
       }
       case "httpExtractOnFail": {

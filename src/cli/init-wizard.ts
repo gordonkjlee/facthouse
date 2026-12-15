@@ -35,6 +35,7 @@ import { grokGroupNames } from "../sources/grok.js";
 import {
   INIT_PROMPTS,
   MORE_SETTING_IDS,
+  isReadScope,
   SHIPPED_MORE_SHOWN,
   defaultHomeForKind,
   walksOnInitMore,
@@ -544,6 +545,21 @@ export async function askMoreSettings(
         const chosen = overlay.httpModel ?? shown.httpModel;
         if (chosen) {
           await checkChosenLocalModel(io, deps.ollama, probeBase, chosen, survey, deps.platform());
+        }
+        break;
+      }
+      case "extractRead": {
+        for (;;) {
+          const raw = (await io.question(INIT_PROMPTS.moreExtractRead(shown.extractRead)))
+            .trim()
+            .toLowerCase();
+          // Enter keeps it; the write omits a value the file already means.
+          if (raw === "") break;
+          if (isReadScope(raw)) {
+            overlay.extractRead = raw;
+            break;
+          }
+          io.write(INIT_PROMPTS.moreExtractReadInvalid);
         }
         break;
       }

@@ -5,6 +5,7 @@
  * can never disagree about what the store contains.
  */
 
+import { DEFAULT_READ_SCOPE, type ReadScope } from "../intelligence/read-scope.js";
 import { countCopySkips } from "./copy-skips.js";
 import { getSchemaVersion } from "./schema.js";
 import { packageVersion } from "../package-version.js";
@@ -130,6 +131,8 @@ export interface KnowledgeStats {
   extract: {
     watermark: number;
     unextracted_events: number;
+    /** What extract reads of tool lines, from config (`extraction.read`). Always set by getStats. */
+    read?: ReadScope;
     /**
      * Present only when a chunk is quarantined: it failed in two consecutive
      * runs that otherwise reached the provider, so extract skipped it and its
@@ -228,6 +231,7 @@ export async function getStats(
   db: Db,
   intent?: SemanticIntent | null,
   briefingTokens: number = DEFAULT_BRIEFING_TOKENS,
+  readScope: ReadScope = DEFAULT_READ_SCOPE,
 ): Promise<KnowledgeStats> {
   const domainDistribution = (await db
     .prepare(
@@ -304,6 +308,7 @@ export async function getStats(
     extract: {
       watermark: await extractWatermark(db),
       unextracted_events: await unexaminedEventCount(db),
+      read: readScope,
       ...(await quarantineField(db)),
       ...(await failingField(db)),
     },

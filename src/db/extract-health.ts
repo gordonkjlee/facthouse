@@ -212,6 +212,14 @@ export interface ExtractLastRun {
   loops: number;
   /** When the run ended (ISO). */
   at: string;
+  /** The read scope the run used (`extraction.read`); display only. */
+  read?: string;
+  /** Tool results not sent because the same output was already sent. */
+  repeats?: number;
+  /** Tool lines not sent (`conversation`). */
+  left_out?: number;
+  /** Tool lines sent as an excerpt. */
+  shortened?: number;
 }
 
 /** Record the last extract run. Call inside the consolidation lease. */
@@ -258,6 +266,10 @@ export function parseExtractLastRun(raw: string | null | undefined): ExtractLast
         half: r.cuts_by_rule?.half ?? 0,
       },
       loops: typeof r.loops === "number" ? r.loops : 0,
+      ...(typeof r.read === "string" ? { read: r.read } : {}),
+      ...(typeof r.repeats === "number" ? { repeats: r.repeats } : {}),
+      ...(typeof r.left_out === "number" ? { left_out: r.left_out } : {}),
+      ...(typeof r.shortened === "number" ? { shortened: r.shortened } : {}),
       at: typeof r.at === "string" ? r.at : "",
     };
   } catch {

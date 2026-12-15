@@ -299,6 +299,8 @@ describe("init knobs — one definition", () => {
         "moreHttpModel",
         "moreHttpOnFail",
         "moreHttpOnFailInvalid",
+        "moreExtractRead",
+        "moreExtractReadInvalid",
         "modelCheckLoad",
         "modelCheckNoHost",
         "modelCheckPsUnread",
@@ -396,6 +398,7 @@ describe("init knobs — one definition", () => {
       "httpExtract",
       "httpBaseUrl",
       "httpModel",
+      "extractRead",
       "httpExtractOnFail",
     ]);
     expect(INIT_PROMPTS.intro).toContain(INIT_PROMPTS.storeDir);
