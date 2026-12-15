@@ -353,7 +353,7 @@ function hero(data: SpendDashboard): string {
     : calls === 0
       ? "No billed consolidation in the last 24 hours."
       : `The model did not report tokens. ${fmtInt(calls)} uses in the last 24 hours.`;
-  // The paused text reads the same breach as the refusal (not `tightest`):
+  // The refused text reads the same breach as the refusal (not `tightest`):
   // of the refused providers, the one that clears last, and its date.
   const breach = budget
     ? latestClearingRefusal(
@@ -364,7 +364,7 @@ function hero(data: SpendDashboard): string {
     const name = billedProviderName(breach.provider);
     const until = breach.resets_at ? formatResetAt(breach.resets_at) : "the window has room again";
     if (breach.unmetered) {
-      costLeadBudget = `Tokens were not reported, so billed ${name} calls are paused until ${until}.`;
+      costLeadBudget = `Tokens were not reported, so billed ${name} calls are refused until ${until}.`;
       costBody = "";
     } else {
       costLeadBudget = tokenBudgetUsageLead({
@@ -375,7 +375,7 @@ function hero(data: SpendDashboard): string {
         cap: breach.cap,
         resets_at: breach.resets_at,
       }).lead;
-      costBody = `Billed ${name} calls are paused until ${until}, or you raise the cap.`;
+      costBody = `Billed ${name} calls are refused until ${until}, or until you raise the cap.`;
     }
   } else if (tight) {
     const lines = tokenBudgetUsageLead(tight);

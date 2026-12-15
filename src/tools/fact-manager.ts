@@ -600,7 +600,14 @@ export function createFactManager(
             `steps_skipped lists steps the token budget refused in this run, with ` +
             `the reason and resets_at; those steps will be refused again until ` +
             `resets_at. Other steps run only if the budget does not refuse them ` +
-            `as well. Tell the user the reason.`,
+            `as well. Tell the user the reason.\n\n` +
+            `budget_stop is present when the token budget stopped this run: step ` +
+            `"extract" means extract stopped after the batch that reached the cap ` +
+            `(events_unexamined wait); step "integrate" means integrate did not ` +
+            `start, and steps_skipped carries the same refusal. Tell the user once, ` +
+            `with resets_at. skip_reason is set only when the whole run was ` +
+            `skipped; on a partial run it is null and steps_skipped says what did ` +
+            `not run.`,
           {
             all: z
               .boolean()
@@ -687,6 +694,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
   } | null;
   budget_stop: {
     stopped: true;
+    step: "extract" | "integrate";
     provider: string;
     scale: string;
     used: number;
@@ -748,6 +756,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     budget_stop: result.budgetStop
       ? {
           stopped: true,
+          step: result.budgetStop.step,
           provider: result.budgetStop.provider,
           scale: result.budgetStop.scale,
           used: result.budgetStop.used,
