@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.59.0](https://github.com/gordonkjlee/facthouse/compare/v0.58.0...v0.59.0) (2026-12-15)
+
+
+### Features
+
+* **extract:** choose how much of each tool line extract reads (default: excerpts) ([#439](https://github.com/gordonkjlee/facthouse/issues/439)) ([18f769d](https://github.com/gordonkjlee/facthouse/commit/18f769de49ee197360954abc167424a188a8130d))
+
+
+### Bug Fixes
+
+* **cli:** one owner for what a run tells you afterwards — honest continue commands, refusals once ([#436](https://github.com/gordonkjlee/facthouse/issues/436)) ([ac6f806](https://github.com/gordonkjlee/facthouse/commit/ac6f8061353792b3bb18d206622c8faff1f946d6))
+* **web:** init and settings pages save from a real browser; integrate model kept when named ([#438](https://github.com/gordonkjlee/facthouse/issues/438)) ([8d71eca](https://github.com/gordonkjlee/facthouse/commit/8d71eca6a30839078bdfb4213d83d4515fe27607))
+
 ## [0.58.0](https://github.com/gordonkjlee/facthouse/compare/v0.57.0...v0.58.0) (2026-12-15)
 
 
