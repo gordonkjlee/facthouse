@@ -596,7 +596,11 @@ export function createFactManager(
             `(budget_stop says if the cap ended the run); null means the remaining ` +
             `lines wait, and fallback_blocked, when present, says why the fallback ` +
             `was not used. While switched_to is null, do not call consolidate ` +
-            `again until the user has fixed the cause.`,
+            `again until the user has fixed the cause.\n\n` +
+            `steps_skipped lists steps the token budget refused in this run, with ` +
+            `the reason and resets_at; those steps will be refused again until ` +
+            `resets_at. Other steps run only if the budget does not refuse them ` +
+            `as well. Tell the user the reason.`,
           {
             all: z
               .boolean()
@@ -692,6 +696,12 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     events_unexamined: number;
     unmetered?: boolean;
   } | null;
+  steps_skipped: Array<{
+    step: "extract" | "integrate";
+    provider: string;
+    reason: string;
+    resets_at: string | null;
+  }>;
   extract_stop: {
     kind: ExtractDegradedKind;
     detail: string;
@@ -748,6 +758,12 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
           ...(result.budgetStop.unmetered ? { unmetered: true } : {}),
         }
       : null,
+    steps_skipped: (result.budgetSkipped ?? []).map((s) => ({
+      step: s.step,
+      provider: s.provider,
+      reason: s.reason,
+      resets_at: s.resetsAt,
+    })),
     extract_stop: result.extractStop
       ? {
           kind: result.extractStop.kind,

@@ -675,7 +675,7 @@ describe.skipIf(!runnable)("budget bypass: a CLI over its week cap is not called
 });
 
 describe.skipIf(!serverRunnable)("v5 the MCP consolidate tool description", () => {
-  it("says budget-skipped steps are refused again until resets_at and the other steps still run, with no CLI command", async () => {
+  it("says budget-skipped steps are refused again until resets_at, other steps run only if the budget does not refuse them too, with no CLI command", async () => {
     const root = path.join(scratch, "v5-mcp");
     const init = runCli(["init", root, "--yes"], scratch);
     expect(init.status, init.stderr).toBe(0);

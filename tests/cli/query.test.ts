@@ -705,6 +705,19 @@ describe("formatConsolidate", () => {
     };
   }
 
+  it("names a step the budget refused while another ran, and a wholly skipped run's steps", () => {
+    const integrate = { step: "integrate" as const, provider: "cli" as const, reason: "Billed CLI calls are at the token budget.", resetsAt: null };
+    const extract = { ...integrate, step: "extract" as const };
+    const partial = formatConsolidate(run({ budgetSkipped: [integrate] }));
+    expect(partial).toContain("  Integrate did not run, so extracted facts stay pending. Billed CLI calls are at the token budget.");
+    const whole = formatConsolidate(run({ skipped: true, skipReason: "stale", budgetSkipped: [extract, integrate] }));
+    expect(whole).toContain(
+      "  Skipped            Extract did not run, so no lines were examined and the watermark was held. Billed CLI calls are at the token budget. " +
+        "Integrate did not run, so extracted facts stay pending. Billed CLI calls are at the token budget.",
+    );
+    expect(whole).not.toContain("stale");
+  });
+
   it("says how long the run took when the caller timed it, and nothing when it did not", () => {
     expect(query.formatConsolidate(run(), STORE, 8_460_000)).toContain("  Took               2h 21m");
     expect(formatConsolidate(run())).not.toContain("Took");

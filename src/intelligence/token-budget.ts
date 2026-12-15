@@ -514,6 +514,48 @@ export function tokenBudgetBreachMessage(
   );
 }
 
+/** A step the token budget refused in a run: which, for which provider, why, and until when. */
+export interface BudgetStepSkip {
+  step: "extract" | "integrate";
+  provider: BilledProvider;
+  /** The provider sentence (`tokenBudgetBreachMessage`). */
+  reason: string;
+  resetsAt: string | null;
+}
+
+/** The summary line for a refused step: what did not happen, then the provider sentence. */
+export function budgetSkipLine(skip: BudgetStepSkip): string {
+  return skip.step === "extract"
+    ? `Extract did not run, so no lines were examined and the watermark was held. ${skip.reason}`
+    : `Integrate did not run, so extracted facts stay pending. ${skip.reason}`;
+}
+
+/**
+ * Of several providers a step needs, the refused one that clears last (its
+ * breach `resets_at` is latest), so "refused again until resets_at" holds.
+ * Every provider is evaluated; null when none is refused.
+ */
+export function latestClearingRefusal(
+  breaches: Array<TokenBudgetBreach | null>,
+): TokenBudgetBreach | null {
+  let pick: TokenBudgetBreach | null = null;
+  for (const b of breaches) {
+    if (!b) continue;
+    if (!pick || Date.parse(b.resets_at ?? "") > Date.parse(pick.resets_at ?? "")) pick = b;
+  }
+  return pick;
+}
+
+/** The skip a refused step records, from the provider that clears last. */
+export function budgetStepSkip(step: BudgetStepSkip["step"], breach: TokenBudgetBreach): BudgetStepSkip {
+  return {
+    step,
+    provider: breach.provider,
+    reason: tokenBudgetBreachMessage(breach),
+    resetsAt: breach.resets_at,
+  };
+}
+
 export function parseIntelligenceTokenBudget(
   intelligence: IntelligenceConfig | undefined,
 ): ParsedTokenBudget | null {
