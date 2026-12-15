@@ -68,6 +68,17 @@ import { LOG_PREFIX } from "../identity.js";
 import { extractRunLines, totalCuts, wrapRunLines } from "./http.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
+  TOOL_RUN_LOOK_BACK,
+  asRawLines,
+  prepareCandidates,
+  rawOf,
+  readScopeOf,
+  shapeContext,
+  type CutLine,
+  type RawLine,
+  type ReadScope,
+} from "./read-scope.js";
+import {
   latestConversationSituation,
   applySituation,
   NEWEST_CONSOLIDATION,
@@ -2522,7 +2533,20 @@ type ExtractResult = {
   examined?: number;
   /** The run's provider session: window, its source and counted events (display only). */
   session?: ExtractSession;
+  /** What extract read of tool lines this run, and what it did not send (display only). */
+  read?: ExtractReadCounts;
 };
+
+/** The read scope a run used, and the tool lines it did not send whole. */
+export interface ExtractReadCounts {
+  scope: ReadScope;
+  /** Tool results not sent because the same output was already sent this run. */
+  repeats: number;
+  /** Tool lines not sent (`conversation`). */
+  leftOut: number;
+  /** Tool lines sent as an excerpt. */
+  shortened: number;
+}
 
 /**
  * Conversations a run paused at a failed chunk. Each keeps its mark; its
@@ -2560,19 +2584,6 @@ export interface ExtractFallback {
   allowed: boolean;
   /** Why it is not allowed, when a cap refused it. */
   blockedReason?: string;
-}
-
-function truncateForPrompt(
-  events: SessionEvent[],
-  maxContentLength: number,
-): SessionEvent[] {
-  return events.map((e) => ({
-    ...e,
-    content:
-      e.content && e.content.length > maxContentLength
-        ? e.content.slice(0, maxContentLength)
-        : e.content,
-  }));
 }
 
 /** A billed cap is set for the provider extract runs on. */
@@ -2793,6 +2804,28 @@ async function extractFactsFromEvents(
   const minContentLength = config?.extraction?.min_content_length ?? 0;
   const evidenceLimit = Math.min(EXTRACT_EVIDENCE_SLICE, workingMemorySize);
   const rereadLimit = Math.min(EXTRACT_REREAD_WINDOW, workingMemorySize);
+  // What extract reads of tool lines: read once per run.
+  const scope = readScopeOf(config);
+  const read: ExtractReadCounts = { scope, repeats: 0, leftOut: 0, shortened: 0 };
+  const isCandidate = (e: SessionEvent): boolean =>
+    isEligibleEvent(e, eventTypes, roles, minContentLength);
+  /**
+   * The D lines just before `firstSequence`, for pairing a tool result with
+   * its call. Only `excerpts` shapes by kind, so only it reads them.
+   */
+  const toolRunBefore = async (
+    ref: ConversationRef,
+    firstSequence: number | undefined,
+  ): Promise<RawLine[]> =>
+    scope === "excerpts" && firstSequence != null
+      ? asRawLines(await loadSessionWindow(db, firstSequence - 1, ref, TOOL_RUN_LOOK_BACK))
+      : [];
+  /** A window of raw D lines, shaped once. */
+  const shapeWindow = async (
+    ref: ConversationRef,
+    lines: readonly RawLine[],
+  ): Promise<CutLine[]> =>
+    shapeContext(lines, await toolRunBefore(ref, lines[0]?.sequence), scope, maxContentLength);
 
   const quarantineLeaseLost = async (): Promise<boolean> =>
     !!ownsLock && !(await ownsLock());
@@ -2827,27 +2860,28 @@ async function extractFactsFromEvents(
         throwIfAborted(abort);
         if (await quarantineLeaseLost()) return partial();
         const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
-        const lines = await loadConversationEventsBetween(
-          db,
-          ref,
-          row.start_sequence,
-          row.end_sequence,
+        const lines = asRawLines(
+          await loadConversationEventsBetween(db, ref, row.start_sequence, row.end_sequence),
         );
-        const eligible = lines.filter((e) =>
-          isEligibleEvent(e, eventTypes, roles, minContentLength),
-        );
-        const work = packEventsForExtract(
-          truncateForPrompt(eligible, maxContentLength),
-          batchSize,
+        // The same owner over the held range; repeats are this range's own.
+        const prepared = prepareCandidates(
+          lines,
+          await toolRunBefore(ref, row.start_sequence),
+          scope,
           maxContentLength,
+          isCandidate,
         );
+        read.repeats += prepared.repeats;
+        read.leftOut += prepared.leftOut;
+        read.shortened += prepared.shortened;
+        const work = packEventsForExtract(prepared.send, batchSize, maxContentLength);
         // The same working memory the walk would give these lines: the
         // conversation's latest situation, summary and the lines before them.
         const situation = await latestConversationSituation(db, ref.id);
         const summary = await latestSessionSummary(db, ref.id);
-        const evidence = truncateForPrompt(
-          await loadSessionWindow(db, row.start_sequence - 1, ref, evidenceLimit),
-          maxContentLength,
+        const evidence = await shapeWindow(
+          ref,
+          asRawLines(await loadSessionWindow(db, row.start_sequence - 1, ref, evidenceLimit)),
         );
         const got: ExtractPending[] = [];
         let ok = true;
@@ -2889,9 +2923,9 @@ async function extractFactsFromEvents(
             continue;
           }
           if (!outcome.degraded && needsReread(outcome)) {
-            const reminder = truncateForPrompt(
-              await loadSessionWindow(db, row.start_sequence - 1, ref, rereadLimit),
-              maxContentLength,
+            const reminder = await shapeWindow(
+              ref,
+              asRawLines(await loadSessionWindow(db, row.start_sequence - 1, ref, rereadLimit)),
             );
             outcome = rereadThatFit(
               await intelligence.extractFactsFromEvents(
@@ -3009,6 +3043,7 @@ async function extractFactsFromEvents(
       // parked chunks were tried (no provider check ran), so a run of failed
       // re-reads says nothing about the provider unless it stopped.
       calls: { made: calls, clean: cleanCalls, onlyReReads: true },
+      read,
     };
   }
   const counted = await unexaminedEventCount(db);
@@ -3075,8 +3110,9 @@ async function extractFactsFromEvents(
         through: number;
         loaded: SessionEvent[];
         inWindow: SessionEvent[];
-        eligible: SessionEvent[];
-        chunks: SessionEvent[][];
+        /** Lines sent: each a cut of its raw line. */
+        sent: number;
+        chunks: CutLine[][];
       };
   type ConversationWalk = {
     thisPending: ExtractPending[];
@@ -3087,7 +3123,7 @@ async function extractFactsFromEvents(
     /** A clean finish: streaks the mark passed are cleared. */
     clean: boolean;
     degraded: boolean;
-    /** Lines chosen but not eligible, counted at commit (clean finish only). */
+    /** Lines chosen but not sent (ineligible, left out, repeats), counted at commit (clean finish only). */
     remainder: number;
     /** Planned lines never sent (after a failed chunk): returned to the budget at commit. */
     refund?: number;
@@ -3126,7 +3162,7 @@ async function extractFactsFromEvents(
     plan: Extract<ConversationPlan, { kind: "walk" }>,
     index: number,
   ): Promise<ConversationWalk> {
-    const { ref, through, loaded, inWindow, eligible, chunks } = plan;
+    const { ref, through, loaded, inWindow, sent, chunks } = plan;
     const thisPending: ExtractPending[] = [];
     // The domains this walk names in its prompts: the store's, plus those
     // named by the conversations committed so far (always earlier ones:
@@ -3149,11 +3185,11 @@ async function extractFactsFromEvents(
     const ownDomains: string[] = [];
     let prior = await latestConversationSituation(db, ref.id);
     const priorSummary = await latestSessionSummary(db, ref.id);
-    const dbEvidence = truncateForPrompt(
-      await loadSessionWindow(db, through, ref, evidenceLimit),
-      maxContentLength,
-    );
-    const earlierThisRun: SessionEvent[] = [];
+    // Windows hold raw lines and are shaped once (a sent line is never cut again).
+    const dbEvidenceRaw = asRawLines(await loadSessionWindow(db, through, ref, evidenceLimit));
+    const evidenceBefore = await toolRunBefore(ref, dbEvidenceRaw[0]?.sequence);
+    const dbEvidence = shapeContext(dbEvidenceRaw, evidenceBefore, scope, maxContentLength);
+    const earlierThisRun: RawLine[] = [];
     const work = [...chunks];
     const lost: ConversationWalk = {
       thisPending,
@@ -3258,8 +3294,10 @@ async function extractFactsFromEvents(
       const chunk = work.shift()!;
       const evidence =
         earlierThisRun.length > 0
-          ? truncateForPrompt(
-              [...dbEvidence, ...earlierThisRun].slice(-evidenceLimit),
+          ? shapeContext(
+              [...dbEvidenceRaw, ...earlierThisRun].slice(-evidenceLimit),
+              evidenceBefore,
+              scope,
               maxContentLength,
             )
           : dbEvidence;
@@ -3330,7 +3368,7 @@ async function extractFactsFromEvents(
         return degradedWalk(chunk, outcome.degradedKind, true, outcome.countOnlyWithCleanCall === true);
       }
       if (needsReread(outcome)) {
-        const reminder = truncateForPrompt(
+        const reminder = asRawLines(
           await loadSessionWindow(
             db,
             through,
@@ -3338,8 +3376,8 @@ async function extractFactsFromEvents(
             rereadLimit,
             prior?.now_start_sequence ?? undefined,
           ),
-          maxContentLength,
         );
+        const reminderLines = [...reminder, ...earlierThisRun].slice(-rereadLimit);
         outcome = rereadThatFit(
           await intelligence.extractFactsFromEvents(
             chunk,
@@ -3348,10 +3386,7 @@ async function extractFactsFromEvents(
             relatedFacts,
             {
               ...extras,
-              reminderEvents: truncateForPrompt(
-                reminder.concat(earlierThisRun).slice(-rereadLimit),
-                maxContentLength,
-              ),
+              reminderEvents: await shapeWindow(ref, reminderLines),
             },
           ),
         );
@@ -3390,7 +3425,7 @@ async function extractFactsFromEvents(
             situation: null,
             closedGist: null,
           });
-          earlierThisRun.push(...chunk);
+          earlierThisRun.push(...chunk.map(rawOf));
           examinedLines += chunk.length;
           onProgress?.(examinedLines, total);
           const rereadBudget = await noteBudgetAfterBatch();
@@ -3427,7 +3462,7 @@ async function extractFactsFromEvents(
         situation,
         closedGist: built.closedGist,
       });
-      earlierThisRun.push(...chunk);
+      earlierThisRun.push(...chunk.map(rawOf));
       examinedLines += chunk.length;
       onProgress?.(examinedLines, total);
       const batchBudget = await noteBudgetAfterBatch();
@@ -3441,7 +3476,7 @@ async function extractFactsFromEvents(
       mark: lastSeq(loaded),
       clean: true,
       degraded: false,
-      remainder: Math.max(0, inWindow.length - eligible.length),
+      remainder: Math.max(0, inWindow.length - sent),
       budgetCut: false,
       lockLost: false,
       domains: ownDomains,
@@ -3498,24 +3533,40 @@ async function extractFactsFromEvents(
         ? loaded
         : loaded.filter((e) => lineTimeMs(e) >= sinceMs);
       budget -= sinceMs === undefined ? loaded.length : inWindow.length;
-      const eligible = inWindow.filter((e) =>
-        isEligibleEvent(e, eventTypes, roles, minContentLength),
+      // Every loaded line goes to the read-scope owner, so pairing sees each
+      // tool run's boundaries; the eligibility rules apply to the raw line
+      // first, as before. Serial, so repeats are the same at any concurrency.
+      const inWindowSet = sinceMs === undefined ? null : new Set(inWindow);
+      const prepared = prepareCandidates(
+        asRawLines(loaded),
+        await toolRunBefore(ref, loaded[0]?.sequence),
+        scope,
+        maxContentLength,
+        (e) => (inWindowSet === null || inWindowSet.has(e)) && isCandidate(e),
       );
-      if (eligible.length === 0) {
+      read.repeats += prepared.repeats;
+      read.leftOut += prepared.leftOut;
+      read.shortened += prepared.shortened;
+      if (prepared.send.length === 0) {
+        // Nothing to send (ineligible, left out or repeats): examined, no call.
         // A wholly-old skip (inWindow empty) does not move the chosen-work counter.
         return {
           index,
           plan: { kind: "skip", ref, maxLoaded: lastSeq(loaded), chosen: inWindow.length },
         };
       }
-      const chunks = packEventsForExtract(
-        truncateForPrompt(eligible, maxContentLength),
-        batchSize,
-        maxContentLength,
-      );
+      const chunks = packEventsForExtract(prepared.send, batchSize, maxContentLength);
       return {
         index,
-        plan: { kind: "walk", ref, through, loaded, inWindow, eligible, chunks },
+        plan: {
+          kind: "walk",
+          ref,
+          through,
+          loaded,
+          inWindow,
+          sent: prepared.send.length,
+          chunks,
+        },
       };
     }
     return null;
@@ -3758,6 +3809,7 @@ async function extractFactsFromEvents(
     paused,
     examined: examinedLines,
     session,
+    read,
   };
 }
 
