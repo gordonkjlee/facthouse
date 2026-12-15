@@ -56,9 +56,10 @@ describe("one sibling write for extraction.read", () => {
 
   it("settings patch writes only extraction.read and keeps the rest of the document", () => {
     const doc = { extraction: { enabled: true, max_content_length: 1500 }, sources: [], extra: 1 };
-    const { next, written } = patchConfigDocument(doc, { extractRead: "excerpts" });
+    const other = DEFAULT_READ_SCOPE === "all" ? "excerpts" : "all";
+    const { next, written } = patchConfigDocument(doc, { extractRead: other });
     expect(written).toEqual(["extraction.read"]);
-    expect(next).toEqual({ ...doc, extraction: { enabled: true, max_content_length: 1500, read: "excerpts" } });
+    expect(next).toEqual({ ...doc, extraction: { enabled: true, max_content_length: 1500, read: other } });
     expect(patchConfigDocument(doc, { extractRead: DEFAULT_READ_SCOPE }).written).toEqual([]);
   });
 

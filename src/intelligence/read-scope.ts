@@ -23,8 +23,13 @@ import type { SessionEvent } from "../types/data.js";
 export const READ_SCOPES = ["all", "excerpts", "conversation"] as const;
 export type ReadScope = (typeof READ_SCOPES)[number];
 
-/** The default read scope, set from the recorded read-scope eval. */
-export const DEFAULT_READ_SCOPE: ReadScope = "all";
+/**
+ * The default read scope, set from the recorded read-scope eval (local
+ * qwen2.5:7b, 5 seeds): `excerpts` lost no gated fact beyond the run-to-run
+ * spread of `all` and sent about half the prompt characters; `conversation`
+ * lost facts that live only in file reads and edits.
+ */
+export const DEFAULT_READ_SCOPE: ReadScope = "excerpts";
 
 export function isReadScope(value: unknown): value is ReadScope {
   return typeof value === "string" && (READ_SCOPES as readonly string[]).includes(value);
