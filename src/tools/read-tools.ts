@@ -346,13 +346,16 @@ export function registerReadTools(
       `is well below \`facts.active_latest\`, facts are findable by wording but ` +
       `not yet by meaning — call consolidate. Search does not wait for full ` +
       `coverage: unembedded facts still match on words.\n\n` +
-      `\`extract.read\` is what extract reads of tool lines: all, excerpts or ` +
-      `conversation (tool lines skipped). ` +
+      `\`extract.read\` is what extract reads of tool lines: \`all\` (each line ` +
+      `whole, up to a length cap), \`excerpts\` (the start of file reads and ` +
+      `searches, the start and end of command output, the new text of edits) or ` +
+      `\`conversation\` (tool lines left out of the prompt; they still count as ` +
+      `examined). ` +
       `\`extract.unextracted_events\` is how many transcript lines extract has ` +
       `not examined. \`pending_facts\` is I not yet integrated. ` +
       `A large unextracted count with a healthy fact count means capture is ` +
       `writing D that extract has not examined. \`extract.quarantined\` ` +
-      `(chunks, lines) is present only when extract holds skipped chunks — the ` +
+      `(chunks, lines) is present only when extract has set chunks aside — the ` +
       `same chunks consolidate's quarantine reports. Mention it to the user: ` +
       `those lines are kept but not in memory yet, and re-reading them is ` +
       `their choice on the command line. \`extract.failing\` is present only ` +
