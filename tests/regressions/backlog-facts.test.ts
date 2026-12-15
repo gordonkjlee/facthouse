@@ -241,7 +241,7 @@ describe("briefing line for an old backlog (spec decision 4)", () => {
   it("says so when the oldest waiting line is over 14 days old", async () => {
     await measuredBacklog(db, [25 * DAY, 20 * DAY, DAY]);
     const text = await buildBriefing(db);
-    expect(text).toMatch(/2 lines? (are )?waiting/i);
+    expect(text).toMatch(/2 lines? (are |were )?waiting/i);
     expect(text).toMatch(/20 days/);
     // Tool text names no CLI command.
     expect(text).not.toMatch(/facthouse consolidate|--since|--all|--skipped/);
@@ -251,7 +251,7 @@ describe("briefing line for an old backlog (spec decision 4)", () => {
     await measuredBacklog(db, [25 * DAY, 20 * DAY, DAY]);
     await seed(db, [DAY, DAY, DAY, DAY, DAY], "conv-alex-later");
     const text = await buildBriefing(db);
-    expect(text).toMatch(/\b2 lines? (are )?waiting/i);
+    expect(text).toMatch(/\b2 lines? (are |were )?waiting/i);
     expect(text).toMatch(/as of/i);
   });
 
