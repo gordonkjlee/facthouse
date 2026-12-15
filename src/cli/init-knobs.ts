@@ -7,6 +7,7 @@
  * question inlined in init.ts.
  */
 
+import { withoutUrlCredentials } from "../redact-url.js";
 import {
   DEFAULT_CONFIG,
   captureSourceKindsList,
@@ -202,7 +203,7 @@ function writeHttpField(
 ): Record<string, unknown> {
   const http = ensureObj(working, "http");
   if (overlay.httpBaseUrl !== undefined) {
-    http.base_url = overlay.httpBaseUrl;
+    http.base_url = withoutUrlCredentials(overlay.httpBaseUrl);
     written.push("intelligence.http.base_url");
   }
   if (overlay.httpModel !== undefined) {
@@ -221,7 +222,7 @@ function persistUrlIfNotOptedIn(
     return;
   }
   const http = ensureObj(working, "http");
-  http.base_url = overlay.httpBaseUrl ?? HTTP_DEFAULT_BASE_URL;
+  http.base_url = withoutUrlCredentials(overlay.httpBaseUrl ?? HTTP_DEFAULT_BASE_URL);
   written.push("intelligence.http.base_url");
 }
 

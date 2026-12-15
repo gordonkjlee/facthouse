@@ -1,47 +1,65 @@
 /**
- * Credentials out of anything Facthouse prints or stores: one definition for
- * a URL (`printableUrl`) and for text that may quote one (`withoutCredentials`).
+ * Credentials out of model-host URLs, at the source.
+ *
+ * A user name and password in a model-host URL (`intelligence.http.base_url`,
+ * the Ollama embedding host) are not supported: Node's fetch refuses such a
+ * URL, so nothing that worked stops working when they are dropped. They are
+ * removed once, where the URL is read or typed (`withoutUrlCredentials`), so
+ * every request, message, stored detail and doctor field is built from a
+ * credential-free URL, and printing needs no guessing.
+ *
+ * `withoutCredentials` is only a narrow guard for text Facthouse did not
+ * build from a clean URL: details an older release stored, and a third
+ * party's error text.
  */
 
-/**
- * A base URL fit to print: any user name and password in it are removed, and
- * the rest is printed as written (no normalising, no added "/").
- *
- * A URL that parses (`scheme://…`) keeps the parser's reading: the
- * credentials end at the last "@" before the first "/", "?" or "#" ("\\" too,
- * for http and https), so a raw "@" inside a password is handled. Anything
- * else that holds an "@" (no scheme, or a password with a raw "/", "?" or "#",
- * which no parser accepts) loses everything up to its last "@", keeping a
- * leading `scheme://`. Without an "@" it is returned as it is.
- */
-export function printableUrl(baseUrl: string): string {
-  if (!baseUrl.includes("@")) return baseUrl;
-  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(baseUrl)?.[0] ?? "";
-  const parses = scheme !== "" && URL.canParse(baseUrl);
-  const rest = baseUrl.slice(scheme.length);
-  if (parses) {
-    const special = /^(https?|wss?|ftp|file):\/\//i.test(scheme);
-    const end = rest.search(special ? /[/?#\\]/ : /[/?#]/);
-    const authority = end === -1 ? rest : rest.slice(0, end);
-    const at = authority.lastIndexOf("@");
-    return at === -1 ? baseUrl : scheme + rest.slice(at + 1);
-  }
-  return scheme + rest.slice(rest.lastIndexOf("@") + 1);
+import { LOG_PREFIX } from "./identity.js";
+
+let warned = false;
+
+/** Tests only: let the once-per-process warning print again. */
+export function resetUrlCredentialWarning(): void {
+  warned = false;
 }
 
 /**
- * Text (an error message, a log line, a stored detail) with credentials
- * removed. First every literal URL given (the request URL, the configured
- * base URL) is replaced by its printable form, which also covers a password
- * with a space or tab; then every `scheme://` URL in the text; then any other
- * word holding an "@" (a URL with no scheme, or what an older Facthouse
- * stored after cutting a password at its first "@").
+ * The URL without its user name and password. For one configured URL the rule
+ * is unambiguous: with an "@" in it, everything between the scheme's "://"
+ * (or the start, with no scheme) and the LAST "@" is the user information,
+ * and goes. Warns once per process (never with the secret) when it removes
+ * anything.
  */
-export function withoutCredentials(text: string, urls: readonly string[] = []): string {
-  let out = text;
-  for (const url of [...urls].filter((u) => u.includes("@")).sort((x, y) => y.length - x.length)) {
-    out = out.split(url).join(printableUrl(url));
+export function withoutUrlCredentials(url: string): string {
+  const at = url.lastIndexOf("@");
+  if (at === -1) return url;
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(url)?.[0] ?? "";
+  if (at < scheme.length) return url;
+  if (!warned) {
+    warned = true;
+    console.error(
+      `${LOG_PREFIX} A user name and password in a model-host URL are not supported and were ignored.`,
+    );
   }
-  out = out.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, (m) => printableUrl(m));
-  return out.replace(/\S*@\S*/g, (m) => printableUrl(m));
+  return scheme + url.slice(at + 1);
+}
+
+/**
+ * `scheme://user…@` where the user information ends before the first "/"
+ * (any "@" before the path is user information), or `user:password@` with
+ * or without a scheme, where a ":" comes before the "@" inside one word (a
+ * ":" right before "//" is a scheme, not a password). A word with no ":"
+ * before its "@" (a model id such as `name@20250514`, an email address) and
+ * an "@" after a URL's path are never touched.
+ */
+const SCHEME_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi;
+const USER_PASSWORD = /([a-z][a-z0-9+.-]*:\/\/)?[^\s:/?#@()<>"'[\]]+:(?!\/\/)[^\s@]*@(?=\S)/gi;
+
+/**
+ * Text Facthouse did not build from a clean URL (an older stored detail, a
+ * third party's error) with the user information of any URL in it removed.
+ */
+export function withoutCredentials(text: string): string {
+  return text
+    .replace(SCHEME_USERINFO, "$1")
+    .replace(USER_PASSWORD, (_m, scheme: string | undefined) => scheme ?? "");
 }

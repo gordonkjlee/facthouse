@@ -1,6 +1,6 @@
 import { EXTRACT_CAP_EVENTS, HISTORIC_CONFIRM_LINES } from "../../src/intelligence/steps.js";
 import { readFileSync } from "node:fs";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
@@ -761,5 +761,23 @@ describe("legacy intelligence.cli.graduate_model on a settings write", () => {
     const cli = intel?.cli as Record<string, unknown>;
     expect(cli.integrate_model).toBe("new");
     expect(cli).not.toHaveProperty("graduate_model");
+  });
+});
+
+describe("a model-host URL typed with a user name and password", () => {
+  it("is written to config.json without them", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { intel } = applyMoreOverlayToIntelligence(
+        {},
+        { httpExtract: true, httpBaseUrl: "http://admin:2024/hunter2@gpu-box:11434/v1", httpModel: "qwen2.5:7b" },
+        "patch",
+      );
+      const http = intel?.http as Record<string, unknown>;
+      expect(http.base_url).toBe("http://gpu-box:11434/v1");
+      expect(JSON.stringify(intel)).not.toContain("hunter2");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

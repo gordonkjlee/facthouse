@@ -4,7 +4,7 @@
  * waiting). `--online`: a scripted Ollama host answers three GETs; nothing is
  * loaded, unloaded or run. Synthetic homes and stores only; no real Ollama.
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +30,8 @@ import {
 import { getStats } from "../../src/db/stats.js";
 import { formatStats } from "../../src/cli/query.js";
 import { ollamaHostRead } from "../../src/intelligence/ollama-check.js";
-import { ollamaProcessor, parseOllamaPsAll, printableUrl, type HttpFetcher } from "../../src/intelligence/http.js";
+import { ollamaProcessor, parseOllamaPsAll, type HttpFetcher } from "../../src/intelligence/http.js";
+import { resetUrlCredentialWarning, withoutCredentials, withoutUrlCredentials } from "../../src/redact-url.js";
 import { createStageRouter } from "../../src/intelligence/stage-router.js";
 import { defaultServerConfig, mergeConfig } from "../../src/config.js";
 import type { ServerConfig } from "../../src/types/config.js";
@@ -337,37 +338,6 @@ describe("doctor model health, --online against a scripted Ollama host", () => {
     expect(f.seen.some((s) => /\/api\/(generate|chat|show|pull|delete)|\/v1\//.test(s.url))).toBe(false);
   });
 
-  it("asks the host at the URL as configured, credentials included, and never prints them", async () => {
-    const models = storeModelsOf(
-      {
-        intelligence: { http: { base_url: "http://alex:s3cr3t-pw@localhost:11434/v1", model: "qwen2.5:7b" } },
-        embedding: { provider: "ollama", host: "http://alex:s3cr3t-pw@localhost:11434" },
-      },
-      {},
-    );
-    const f = host({
-      "/api/version": { body: { version: "0.40.0" } },
-      "/api/tags": { body: { models: [{ name: "nomic-embed-text:latest" }] } },
-      "/api/ps": ps([{ name: "llava:7b", size: 6 * GB, size_vram: 6 * GB }]),
-    });
-    const report = await runDoctor(ctxFor({ ...healthyProbe(), models }, { ollama: ollamaHostRead(f) }), {
-      online: true,
-    });
-    // The user's own host: the requests carry what they configured.
-    expect(f.seen.map((x) => x.url)).toEqual([
-      "http://alex:s3cr3t-pw@localhost:11434/api/version",
-      "http://alex:s3cr3t-pw@localhost:11434/api/tags",
-      "http://alex:s3cr3t-pw@localhost:11434/api/ps",
-    ]);
-    // Findings name the host (a model is missing) without the credentials.
-    expect(report.findings.some((x) => x.text.includes("is not installed on http://localhost:11434"))).toBe(true);
-    for (const printed of [formatDoctor(report), JSON.stringify(report), JSON.stringify(models)]) {
-      expect(printed).toContain("localhost:11434");
-      expect(printed).not.toContain("s3cr3t-pw");
-      expect(printed).not.toContain("alex:");
-    }
-  });
-
   it("says when the host does not answer, and how to start Ollama", async () => {
     const f = host({ "/api/version": "throw" });
     const report = await runDoctor(ctxFor(healthyProbe(), { ollama: ollamaHostRead(f) }), { online: true });
@@ -419,114 +389,131 @@ describe("doctor model health, --online against a scripted Ollama host", () => {
   });
 });
 
-describe("credentials never reach what doctor prints", () => {
+describe("credentials in a model-host URL are dropped where the URL is read", () => {
   let dir: string | undefined;
   afterEach(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
     dir = undefined;
+    resetUrlCredentialWarning();
   });
 
-  it("printableUrl removes a user name and password up to the last @ before the path, with or without a scheme", () => {
-    expect(printableUrl("http://localhost:11434/v1")).toBe("http://localhost:11434/v1");
-    expect(printableUrl("http://alex:pw@localhost:11434/v1")).toBe("http://localhost:11434/v1");
-    expect(printableUrl("http://alex@localhost:11434")).toBe("http://localhost:11434");
-    // A raw @ inside a password is valid: a URL parser reads the host after the last one.
-    expect(new URL("http://alex:p@ss@localhost:11434/v1").hostname).toBe("localhost");
-    expect(printableUrl("http://alex:p@ss@localhost:11434/v1")).toBe("http://localhost:11434/v1");
-    expect(printableUrl("alex:pw@localhost:11434")).toBe("localhost:11434");
-    expect(printableUrl("alex:p@ss@localhost:11434/v1")).toBe("localhost:11434/v1");
-    // An @ in the path is not a credential.
-    expect(printableUrl("https://proxy.example/v1/@team")).toBe("https://proxy.example/v1/@team");
-    expect(printableUrl("HTTP://alex:pw@GPU:11434/v1")).toBe("HTTP://GPU:11434/v1");
-    // A raw "/", "?" or "#" in a password: no parser accepts it, and none of it is printed.
-    expect(printableUrl("http://alice:Zm9v/YmFy+cXV4@gpu:11434/v1")).toBe("http://gpu:11434/v1");
-    expect(printableUrl("http://bob:a#b@gpu:11434")).toBe("http://gpu:11434");
-    expect(printableUrl("http://u:pa?ss@h")).toBe("http://h");
-  });
+  /** Every password shape from four review rounds. */
+  const LEAKS: Array<[string, string]> = [
+    ["digits then /", "2024/hunter2"],
+    ["digits then ?", "12?ss"],
+    ["digits then #", "12#ss"],
+    ["digits then \\", "12\\ss"],
+    ["an @", "p@ss-9x"],
+    ["a /", "Zm9v/YmFy+cXV4"],
+    ["a ?", "pa?ss-9x"],
+    ["a #", "a#b-9x"],
+    ["a \\", "a\\b-9x"],
+    ["a space", "my pass-9x"],
+    ["a tab", "my\tpass-9x"],
+  ];
 
-  it.each([
-    ["/", "Zm9v/YmFy+cXV4"],
-    ["?", "pa?ss-9x"],
-    ["#", "a#b-9x"],
-  ])("keeps a password with a raw %s out of everything doctor prints", async (_c, pw) => {
-    const models = storeModelsOf(
-      {
-        intelligence: { http: { base_url: `http://alice:${pw}@gpu:11434/v1`, model: "qwen2.5:7b" } },
-        embedding: { provider: "ollama", host: `http://bob:${pw}@gpu:11434` },
-      },
-      {},
-    );
-    expect(models.chat[0]!.base_url).toBe("http://gpu:11434/v1");
-    expect(models.embedding!.host).toBe("http://gpu:11434");
-    const seen: string[] = [];
-    const f = (async (url: string) => {
-      seen.push(url);
-      throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${url}`);
-    }) as unknown as HttpFetcher;
-    const report = await runDoctor(ctxFor({ ...healthyProbe(), models }, { ollama: ollamaHostRead(f) }), {
-      online: true,
-    });
-    // Asked as configured.
-    expect(seen.length).toBeGreaterThan(0);
-    expect(seen.every((u) => u.includes(pw))).toBe(true);
-    expect(report.local_models!.map((h) => h.host)).toEqual(["http://gpu:11434"]);
-    for (const printed of [formatDoctor(report), JSON.stringify(report)]) {
-      expect(printed).toContain("gpu:11434");
-      expect(printed).not.toContain(pw);
-      expect(printed).not.toContain("alice");
-      expect(printed).not.toContain("bob");
+  it("withoutUrlCredentials drops everything between :// (or the start) and the last @", () => {
+    expect(withoutUrlCredentials("http://localhost:11434/v1")).toBe("http://localhost:11434/v1");
+    expect(withoutUrlCredentials("http://alex:pw@localhost:11434/v1")).toBe("http://localhost:11434/v1");
+    expect(withoutUrlCredentials("http://alex@localhost:11434")).toBe("http://localhost:11434");
+    expect(withoutUrlCredentials("HTTP://alex:pw@GPU:11434/v1")).toBe("HTTP://GPU:11434/v1");
+    expect(withoutUrlCredentials("alex:pw@localhost:11434")).toBe("localhost:11434");
+    for (const [, pw] of LEAKS) {
+      expect(withoutUrlCredentials(`http://admin:${pw}@gpu-box:11434/v1`)).toBe("http://gpu-box:11434/v1");
+      expect(withoutUrlCredentials(`admin:${pw}@gpu-box:11434`)).toBe("gpu-box:11434");
     }
   });
 
-  it("keeps a password with @ out of doctor's text, JSON, hosts, models and a stored extract detail", async () => {
-    const SECRET = "p@ss-9x";
-    const chatUrl = `http://alex:${SECRET}@localhost:11434/v1`;
-    const embedHost = `alex:${SECRET}@localhost:11434`;
-    // The stored detail comes from the real router: no chat model at the host.
-    const config = mergeConfig<ServerConfig>(defaultServerConfig(), {
-      intelligence: { provider: "http", http: { base_url: chatUrl } },
+  it("warns once per process, without the secret", () => {
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
+      errors.push(a.map(String).join(" "));
     });
-    const notFound = (async () => ({ ok: false, status: 404, text: async () => "" })) as unknown as HttpFetcher;
-    const router = createStageRouter(config.intelligence, { env: {}, fetch: notFound });
-    const out = await router.extractFactsFromEvents([], [], undefined, undefined, undefined);
-    expect(out.degradedDetail).toBeDefined();
-    expect(out.degradedDetail).toContain("localhost:11434");
-    expect(out.degradedDetail).not.toContain(SECRET);
+    try {
+      withoutUrlCredentials("http://localhost:11434/v1");
+      expect(errors).toEqual([]);
+      withoutUrlCredentials("http://admin:2024/hunter2@gpu-box:11434/v1");
+      withoutUrlCredentials("http://bob:a#b@gpu-box:11434");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("not supported and were ignored");
+    expect(errors[0]).not.toMatch(/admin|hunter2|bob|gpu-box/);
+  });
 
-    dir = mkdtempSync(path.join(tmpdir(), "fh-doctor-model-"));
-    const db = openDatabase(path.join(dir, "memory.db"));
-    await applySchema(db);
-    const stop = { kind: "unreachable", detail: out.degradedDetail!, switchedTo: null };
-    await noteExtractRun(db, { calls: 1, cleanCalls: 0, providerStop: stop }, new Date("2026-12-12T09:00:00Z"));
-    await noteExtractRun(db, { calls: 1, cleanCalls: 0, providerStop: stop }, new Date("2026-12-13T09:00:00Z"));
-    await closeDatabase(db);
-    writeFileSync(
-      path.join(dir, "config.json"),
-      JSON.stringify({
-        intelligence: { http: { base_url: chatUrl, model: "qwen2.5:7b" } },
-        embedding: { provider: "ollama", host: embedHost },
-      }),
-    );
-    const probe = probeStoreOnDisk(dir, {});
-    expect(probe.models!.chat[0]!.base_url).toBe("http://localhost:11434/v1");
-    expect(probe.models!.embedding!.host).toBe("localhost:11434");
-    expect(probe.extract!.failing!.detail).toBe(out.degradedDetail);
-
+  it.each(LEAKS)("a password with %s never reaches a request or anything doctor prints", async (_what, pw) => {
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
+      errors.push(a.map(String).join(" "));
+    });
+    let report;
     const f = host({
       "/api/version": { body: { version: "0.40.0" } },
       "/api/tags": { body: { models: [] } },
       "/api/ps": { body: { models: [] } },
     });
-    const report = await runDoctor(ctxFor(probe, { ollama: ollamaHostRead(f) }), { online: true });
-    // Requests carry what was configured.
-    expect(f.seen.some((x) => x.url.includes(SECRET))).toBe(true);
-    expect(report.local_models!.map((h) => h.host).sort()).toEqual(["http://localhost:11434", "localhost:11434"]);
-    for (const printed of [formatDoctor(report), JSON.stringify(report)]) {
-      expect(printed).toContain("localhost:11434");
-      expect(printed).not.toContain(SECRET);
-      expect(printed).not.toContain("ss-9x");
-      expect(printed).not.toContain("alex:");
+    try {
+      const models = storeModelsOf(
+        {
+          intelligence: { http: { base_url: `http://admin:${pw}@gpu-box:11434/v1`, model: "qwen2.5:7b" } },
+          embedding: { provider: "ollama", host: `bob:${pw}@gpu-box:11434` },
+        },
+        {},
+      );
+      expect(models.chat[0]!.base_url).toBe("http://gpu-box:11434/v1");
+      expect(models.embedding!.host).toBe("gpu-box:11434");
+      report = await runDoctor(ctxFor({ ...healthyProbe(), models }, { ollama: ollamaHostRead(f) }), {
+        online: true,
+      });
+    } finally {
+      spy.mockRestore();
     }
+    // The requests go to the clean URL.
+    expect(f.seen.length).toBeGreaterThan(0);
+    expect(f.seen.map((x) => x.url).join(" ")).not.toContain("admin");
+    expect(report.local_models!.map((h) => h.host).sort()).toEqual(["gpu-box:11434", "http://gpu-box:11434"]);
+    for (const printed of [formatDoctor(report), JSON.stringify(report), ...errors]) {
+      expect(printed).not.toContain(pw);
+      expect(printed).not.toContain("admin");
+      expect(printed).not.toContain("bob");
+    }
+    expect(formatDoctor(report)).toContain("gpu-box:11434");
+  });
+
+  it("builds stored extract details from the clean URL (the real router path)", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const config = mergeConfig<ServerConfig>(defaultServerConfig(), {
+        intelligence: { provider: "http", http: { base_url: "http://admin:2024/hunter2@gpu-box:11434/v1" } },
+      });
+      const notFound = (async () => ({ ok: false, status: 404, text: async () => "" })) as unknown as HttpFetcher;
+      const router = createStageRouter(config.intelligence, { env: {}, fetch: notFound });
+      const out = await router.extractFactsFromEvents([], [], undefined, undefined, undefined);
+      expect(out.degradedDetail).toBe("No chat model to use at http://gpu-box:11434/v1. Set intelligence.http.model.");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("withoutCredentials leaves model ids, emails and an @ in a URL's path alone", () => {
+    for (const text of [
+      "claude-sonnet-4@20250514 refused the prompt",
+      "@cf/meta/llama-3.1-8b-instruct is not installed",
+      "write to admin@example.com",
+      "see (http://host/x@y) now",
+      "http://gpu-box/v1/@team answered",
+    ]) {
+      expect(withoutCredentials(text)).toBe(text);
+    }
+    // What it is for: user information in someone else's text.
+    expect(withoutCredentials("at http://admin:2024/hunter2@gpu-box:11434/v1.")).toBe("at http://gpu-box:11434/v1.");
+    expect(withoutCredentials("at http://alex:p@ss@gpu:11434/v1.")).toBe("at http://gpu:11434/v1.");
+    expect(withoutCredentials("at http://ss@gpu:11434/v1.")).toBe("at http://gpu:11434/v1.");
+    expect(withoutCredentials("at alex:secret@gpu:11434/v1.")).toBe("at gpu:11434/v1.");
+    expect(withoutCredentials("fetch failed: http://alice:my%20pass@127.0.0.1:9/v1")).toBe(
+      "fetch failed: http://127.0.0.1:9/v1",
+    );
   });
 
   it.each([
@@ -534,6 +521,7 @@ describe("credentials never reach what doctor prints", () => {
     ["a password cut at its first @", "No chat model to use at http://ss@gpu:11434/v1. Set intelligence.http.model.", "ss@"],
     // …and did not redact a URL with no scheme at all.
     ["a URL with no scheme", "No chat model to use at alex:secret@gpu:11434/v1. Set intelligence.http.model.", "secret"],
+    ["a password with digits then /", "No chat model to use at http://admin:2024/hunter2@gpu:11434/v1. Set intelligence.http.model.", "hunter2"],
   ])("redacts a stored extract detail written by an older Facthouse (%s), for doctor and stats", async (_what, stored, leak) => {
     dir = mkdtempSync(path.join(tmpdir(), "fh-doctor-model-"));
     const db = openDatabase(path.join(dir, "memory.db"));

@@ -198,37 +198,40 @@ describe("engine-default stage routing", () => {
 
 describe("HTTP extract", () => {
   it.each([
+    ["digits then /", "2024/hunter2"],
     ["an @ and a /", "Zm9v/Ym@Fy"],
     ["a space", "my pass"],
     ["a tab", "my\tpass"],
-  ])("never logs or throws the password of a credentialed base URL (%s) when the request fails", async (_what, SECRET) => {
-    const baseUrl = `http://alice:${SECRET}@127.0.0.1:9/v1`;
-    // The runtime's own fetch: it refuses a URL with credentials and quotes it in its message.
-    const realFetch = ((url: string, init: RequestInit) => fetch(url, init)) as never;
+  ])("drops the credentials of a base URL (%s) before any request, log line or detail", async (_what, SECRET) => {
+    const seen: string[] = [];
+    const refused = (async (url: string) => {
+      seen.push(url);
+      throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    }) as unknown as HttpFetcher;
     const errors: string[] = [];
     const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
       errors.push(a.map(String).join(" "));
     });
-    let thrown = "";
+    let detail = "";
     try {
-      const provider = createHttpProvider({ baseUrl, model: "qwen2.5:7b", sleep: async () => {}, fetch: realFetch });
+      const provider = createHttpProvider({
+        baseUrl: `http://alice:${SECRET}@127.0.0.1:9/v1`,
+        model: "qwen2.5:7b",
+        sleep: async () => {},
+        fetch: refused,
+      });
       const out = await provider.extractFactsFromEvents([event("Alex prefers tea.")], []);
       expect(out.degraded).toBe(true);
-      await httpChatJson({ baseUrl, model: "qwen2.5:7b", prompt: "{}", timeoutMs: 2000, fetchImpl: realFetch }).catch(
-        (e: unknown) => {
-          thrown = e instanceof Error ? e.message : String(e);
-        },
-      );
+      detail = out.degradedDetail ?? "";
     } finally {
       spy.mockRestore();
     }
-    const unreachable = errors.filter((l) => l.includes("unreachable"));
-    expect(unreachable.length).toBeGreaterThan(0);
-    expect(unreachable.join("\n")).toContain("127.0.0.1:9");
-    expect(thrown).toContain("127.0.0.1:9");
-    for (const line of [...errors, thrown]) {
-      expect(line).not.toContain("pass");
-      expect(line).not.toContain("Zm9v");
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((u) => u.startsWith("http://127.0.0.1:9/"))).toBe(true);
+    expect(errors.some((l) => l.includes("unreachable"))).toBe(true);
+    expect(detail).toContain("http://127.0.0.1:9/v1");
+    for (const line of [...errors, detail, ...seen]) {
+      expect(line).not.toContain(SECRET);
       expect(line).not.toContain("alice");
     }
   });

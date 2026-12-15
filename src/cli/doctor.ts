@@ -52,7 +52,6 @@ import {
   httpModelOf,
   ollamaModelKey,
   ollamaProcessor,
-  printableUrl,
   totalCuts,
   WINDOW_SOURCE_WORDS,
   type OllamaRunningRow,
@@ -1155,18 +1154,6 @@ const STAGES: readonly IntelligenceStageName[] = ["extract", "summarise", "recon
  * them (the environment can switch the provider). Reads the parsed document
  * only: no network, and never a key.
  */
-/**
- * The URL as configured (a user name and password included), for `--online`
- * requests only. Held beside the printed entry, never on it, so nothing doctor
- * prints or serialises (`--json`) can carry the credentials.
- */
-const REQUEST_URL = new WeakMap<object, string>();
-
-/** The URL to send `--online` requests to for a model entry: as configured, else as printed. */
-function requestUrlOf(entry: object, printed: string): string {
-  return REQUEST_URL.get(entry) ?? printed;
-}
-
 export function storeModelsOf(doc: unknown, env: Record<string, string | undefined>): StoreModels {
   const config = mergeConfig<ServerConfig>(
     defaultServerConfig(),
@@ -1177,15 +1164,13 @@ export function storeModelsOf(doc: unknown, env: Record<string, string | undefin
   const chat: StoreModels["chat"] = [];
   for (const stage of STAGES) {
     if (resolveStageProviderType(intel, stage, penv) !== "http") continue;
-    const configured = httpBaseUrlOf(intel.http);
-    const base_url = printableUrl(configured);
+    // Credential-free: dropped where the URL is read.
+    const base_url = httpBaseUrlOf(intel.http);
     const model = intel.stages?.[stage]?.model?.trim() || httpModelOf(intel.http);
     const same = chat.find((c) => c.base_url === base_url && c.model === model);
     if (same) same.stages.push(stage);
     else {
-      const entry = { base_url, model, stages: [stage] };
-      REQUEST_URL.set(entry, configured);
-      chat.push(entry);
+      chat.push({ base_url, model, stages: [stage] });
     }
   }
   // The type and model only: building the provider would read an API key from
@@ -1193,15 +1178,14 @@ export function storeModelsOf(doc: unknown, env: Record<string, string | undefin
   const type = resolveEmbeddingProviderType(config.embedding?.provider ?? null, penv);
   let embedding: StoreModels["embedding"];
   if (type) {
-    const configured = type === "ollama" ? ollamaHost(config.embedding.host ?? undefined) : undefined;
+    const host = type === "ollama" ? ollamaHost(config.embedding.host ?? undefined) : undefined;
     embedding = {
       provider: type,
       model:
         config.embedding.model ??
         (type === "ollama" ? OLLAMA_DEFAULT_EMBED_MODEL : VOYAGE_DEFAULT_EMBED_MODEL),
-      ...(configured !== undefined ? { host: printableUrl(configured) } : {}),
+      ...(host !== undefined ? { host } : {}),
     };
-    if (configured !== undefined) REQUEST_URL.set(embedding, configured);
   }
   return {
     extract: stageModelLabel(intel, "extract", penv),
@@ -1717,14 +1701,13 @@ async function checkLocalModels(
   findings: Finding[],
 ): Promise<LocalModelHost[]> {
   // Group what the configs want by host root.
-  // `host` is printed (no credentials); `request` is the configured root the GETs go to.
-  const hosts = new Map<string, { host: string; request: string; other: string | null; ollamaOnly: boolean; wanted: Map<string, LocalModelHost["wanted"][number]> }>();
-  const want = (base: string, request: string, model: string | null, uses: string[], ollamaOnly: boolean) => {
+  const hosts = new Map<string, { host: string; other: string | null; ollamaOnly: boolean; wanted: Map<string, LocalModelHost["wanted"][number]> }>();
+  const want = (base: string, model: string | null, uses: string[], ollamaOnly: boolean) => {
     const root = hostRoot(base);
     const key = root.toLowerCase();
     let h = hosts.get(key);
     if (!h) {
-      h = { host: root, request: hostRoot(request), other: knownOtherHost(base), ollamaOnly, wanted: new Map() };
+      h = { host: root, other: knownOtherHost(base), ollamaOnly, wanted: new Map() };
       hosts.set(key, h);
     }
     if (ollamaOnly) h.ollamaOnly = true;
@@ -1734,15 +1717,15 @@ async function checkLocalModels(
     h.wanted.set(mk, w);
   };
   for (const s of stores) {
-    for (const c of s.models?.chat ?? []) want(c.base_url, requestUrlOf(c, c.base_url), c.model, c.stages, false);
+    for (const c of s.models?.chat ?? []) want(c.base_url, c.model, c.stages, false);
     const e = s.models?.embedding;
-    if (e?.provider === "ollama" && e.host) want(e.host, requestUrlOf(e, e.host), e.model, ["embedding"], true);
+    if (e?.provider === "ollama" && e.host) want(e.host, e.model, ["embedding"], true);
   }
 
   const out: LocalModelHost[] = [];
   for (const h of hosts.values()) {
     const wanted = [...h.wanted.values()];
-    const version = await ollama.version(h.request);
+    const version = await ollama.version(h.host);
     if (version == null) {
       if (h.other && !h.ollamaOnly) {
         findings.push({
@@ -1759,8 +1742,8 @@ async function checkLocalModels(
       out.push({ host: h.host, ollama: null, wanted });
       continue;
     }
-    const installed = await ollama.installed(h.request);
-    const running = await ollama.running(h.request);
+    const installed = await ollama.installed(h.host);
+    const running = await ollama.running(h.host);
     const loaded =
       running === "failed"
         ? "failed"
