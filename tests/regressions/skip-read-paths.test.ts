@@ -134,6 +134,44 @@ describe("F1 the quarantine retry never sends a line skipped by choice", () => {
   });
 });
 
+describe("3a a 7-day choice made after a chunk was set aside also skips its old lines", () => {
+  it("quarantine first, then the choice: the automatic re-read of parked chunks sends no older line", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await line("conv-alex-a", "new a1 fail-me at Acme", RECENT(2 * DAY));
+    await line("conv-alex-a", "old a2 from Alex at Acme", OLD(1));
+    await line("conv-alex-a", "new a3 from Alex at Acme", RECENT(DAY));
+    let n = 0;
+    const cleanLine = async () => line(`conv-alex-b${++n}`, `new b${n} from Alex at Acme`, RECENT(60_000));
+    // No choice yet: the chunk holding the old line fails until it is set aside.
+    for (let run = 0; run < 5 && (await quarantineCounts(db)).chunks === 0; run++) {
+      await cleanLine();
+      await consolidate(db, recordingExtract({ sent: [], context: [] }, "fail-me") as never, config(10), null, EXTRACT_ONLY, {} as never);
+    }
+    // Precondition: set aside before the person chose.
+    expect((await quarantineCounts(db)).chunks).toBeGreaterThan(0);
+
+    // The person's 7-day choice (a run that only records it: nothing new to read).
+    await consolidate(db, recordingExtract({ sent: [], context: [] }) as never, config(10), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+    } as never);
+
+    // An automatic run on a local model re-reads parked chunks once (autoRetryParked).
+    const seen: Seen = { sent: [], context: [] };
+    await consolidate(
+      db,
+      { ...recordingExtract(seen), type: "http" } as never,
+      { extraction: { enabled: true, batch_size: 10 }, intelligence: { provider: "http", api_key: null, http: { base_url: "http://localhost:11434/v1", model: "qwen2.5:7b" } } } as never,
+      null,
+      EXTRACT_ONLY,
+      {} as never,
+    );
+    expect(seen.sent.some((c) => c.startsWith("new a1")), "the parked chunk was re-read").toBe(true);
+    expect(old(seen.sent), "skipped by choice, sent by the re-read").toEqual([]);
+    expect(old(seen.context), "skipped by choice, given as working memory").toEqual([]);
+  });
+});
+
 describe("F2 the evidence window never carries a line skipped by choice", () => {
   it("a later run's working memory leaves out the skipped lines before it", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
