@@ -705,17 +705,20 @@ describe("formatConsolidate", () => {
     };
   }
 
-  it("names a step the budget refused while another ran, and a wholly skipped run's steps", () => {
+  // The card keeps counts only: refusals, dates and commands are the after-run
+  // lines printed above it (tests/cli/after-run.test.ts), said once.
+  it("points a refused step at the message above and never repeats the refusal", () => {
     const integrate = { step: "integrate" as const, provider: "cli" as const, reason: "Billed CLI calls are at the token budget.", resetsAt: null };
     const extract = { ...integrate, step: "extract" as const };
     const partial = formatConsolidate(run({ budgetSkipped: [integrate] }));
-    expect(partial).toContain("  Integrate did not run, so extracted facts stay pending. Billed CLI calls are at the token budget.");
+    expect(partial).not.toMatch(/did not run|Billed CLI calls/);
     const whole = formatConsolidate(run({ skipped: true, skipReason: "stale", budgetSkipped: [extract, integrate] }));
-    expect(whole).toContain(
-      "  Skipped            Extract did not run, so no lines were examined and the watermark was held. Billed CLI calls are at the token budget. " +
-        "Integrate did not run, so extracted facts stay pending. Billed CLI calls are at the token budget.",
+    expect(whole).toContain("  Skipped            token budget — see the message above");
+    expect(whole).not.toMatch(/did not run|Billed CLI calls|stale/);
+    // A skip with no budget refusal (another run held the store) still says why.
+    expect(formatConsolidate(run({ skipped: true, skipReason: "Another consolidation is in progress" }))).toContain(
+      "  Skipped            Another consolidation is in progress",
     );
-    expect(whole).not.toContain("stale");
   });
 
   it("says how long the run took when the caller timed it, and nothing when it did not", () => {
@@ -790,12 +793,13 @@ describe("formatConsolidate", () => {
     expect(formatConsolidate(run({ corroborations: 1 }))).toContain("Corroborations     1");
   });
 
-  it("prints one line when the run stopped on the token budget", () => {
+  it("prints one row when the run stopped on the token budget", () => {
     const out = formatConsolidate(
       run({
         eventsRemaining: 12,
         budgetStop: {
           stopped: true,
+          step: "extract",
           provider: "cli",
           scale: "week",
           used: 10_000_000,
@@ -806,9 +810,8 @@ describe("formatConsolidate", () => {
         },
       }),
     );
-    expect(out).toContain(
-      "Stopped at the token budget. 10M used · 0 remaining. 10M CLI weekly cap · resets 15 Jan. 12 lines still unexamined.",
-    );
+    expect(out).toContain("  Budget             stopped part-way — see the message above");
+    expect(out).not.toContain("Stopped at the token budget");
     expect(out).not.toContain("Skipped");
   });
 

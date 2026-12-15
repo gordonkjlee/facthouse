@@ -31,8 +31,6 @@ import {
   billedCapName,
   billedProviderName,
   breachForProvider,
-  budgetSkipLine,
-  formatBudgetStopLine,
   formatResetAt,
   formatTokenCount,
 } from "../intelligence/token-budget.js";
@@ -205,12 +203,16 @@ export function formatConsolidate(
   dataDir: string,
   elapsedMs?: number,
 ): string {
+  // Counts only. What remains, what was refused and what to type are the
+  // after-run owner's lines (afterRunLines), printed above the card.
   const lines: string[] = ["", "Facthouse consolidate", ""];
-  const stepSkips = (r.budgetSkipped ?? []).map(budgetSkipLine);
   if (r.skipped) {
     // Copy runs before the lock, so a skipped run may still have copied.
     lines.push(`  Lines copied       ${r.eventsCopied}`);
-    const why = stepSkips.length > 0 ? stepSkips.join(" ") : (r.skipReason ?? "nothing to do");
+    const why =
+      (r.budgetSkipped ?? []).length > 0
+        ? "token budget — see the message above"
+        : (r.skipReason ?? "nothing to do");
     lines.push(`  Skipped            ${why}`);
     lines.push(`  Lines remaining    ${r.eventsRemaining}`);
     return lines.join("\n");
@@ -231,10 +233,8 @@ export function formatConsolidate(
   if (r.corroborations > 0) lines.push(`  Corroborations     ${r.corroborations}`);
   lines.push(`  Lines remaining    ${r.eventsRemaining}`);
   if (r.budgetStop?.stopped) {
-    lines.push(`  ${formatBudgetStopLine(r.budgetStop)}`);
+    lines.push(`  Budget             stopped part-way — see the message above`);
   }
-  // A step the budget refused while another ran: say which, and why.
-  for (const line of stepSkips) lines.push(`  ${line}`);
   if (r.extractStop) {
     lines.push(
       `  Extraction         stopped: ${EXTRACT_STOP_WORDS[r.extractStop.kind] ?? "the model stopped"}` +
@@ -264,9 +264,6 @@ export function formatConsolidate(
     }
     if (q.chunks > 0) {
       lines.push(`  Quarantined        ${quarantineValue(q.chunks, q.lines)}`);
-      // A run that just retried has said what happened; do not tell the
-      // person to run the command they just ran.
-      if (!q.retryRequested) lines.push(`  Re-read them       ${retryQuarantineCommand(dataDir)}`);
     } else if (q.retryRequested && q.retried === 0) {
       lines.push(`  Quarantined        none held — nothing to retry`);
     }

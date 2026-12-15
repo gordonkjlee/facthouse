@@ -11,6 +11,17 @@ import path from "node:path";
 import { storeCommand } from "../../src/identity.js";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
 import { formatPrune, formatStats, retryQuarantineCommand } from "../../src/cli/query.js";
+import { afterRunLines, type AfterRunResult, type RunScope } from "../../src/cli/after-run.js";
+import { ALL_STEPS } from "../../src/intelligence/steps.js";
+
+const RUN: RunScope = { steps: { ...ALL_STEPS }, extractLimit: undefined, choice: "run" };
+
+/** The after-run owner's command line for `result` on the spaced store. */
+function ownerCommand(result: AfterRunResult, scope: RunScope = RUN): string {
+  const lines = afterRunLines(result, scope, SPACED).filter((l) => /\bfacthouse /.test(l.text));
+  expect(lines.length, JSON.stringify(result)).toBe(1);
+  return lines[0].text;
+}
 
 const SPACED = "C:/Users/alex/.facthouse trial";
 const NAMED = `--data "${SPACED}"`;
@@ -48,10 +59,18 @@ describe("storeCommand", () => {
 
 describe("every printed store command names its store", () => {
   const messages: Record<string, string> = {
-    extractInterrupted: INIT_PROMPTS.extractInterrupted(5, SPACED),
-    extractPaused: INIT_PROMPTS.extractPaused({ conversations: 2, kept: 1, others: 3, atRisk: 1, parking: 0 }, "none", SPACED),
-    extractDegradedHeld: INIT_PROMPTS.extractDegradedHeld(SPACED),
-    integrated: INIT_PROMPTS.integrated(3, 7, SPACED),
+    afterRunStopped: ownerCommand({ aborted: true, skipped: false, eventsRemaining: 5, eventsExamined: 0 }),
+    afterRunStoppedIntegrate: ownerCommand(
+      { aborted: true, skipped: false, eventsRemaining: 0, eventsExamined: 0, pendingFacts: 2 },
+      { ...RUN, steps: { copy: false, extract: false, integrate: true } },
+    ),
+    afterRunDegraded: ownerCommand({ skipped: false, eventsRemaining: 5, extractionDegraded: true }),
+    afterRunWaiting: ownerCommand({ skipped: false, eventsRemaining: 7 }),
+    afterRunQuarantine: ownerCommand({
+      skipped: false,
+      eventsRemaining: 0,
+      quarantine: { newlyQuarantined: 1, retried: 0, cleared: 0, chunks: 1, lines: 3, retryRequested: false },
+    }),
     copyNext: INIT_PROMPTS.copyNext(SPACED),
     semanticBackfill: INIT_PROMPTS.semanticBackfill(SPACED),
     retryQuarantine: retryQuarantineCommand(SPACED),
@@ -76,7 +95,8 @@ describe("every printed store command names its store", () => {
   });
 
   it("Stopped with nothing waiting prints no command", () => {
-    expect(INIT_PROMPTS.extractInterrupted(0, SPACED)).toBe("Stopped.");
+    const lines = afterRunLines({ aborted: true, skipped: false, eventsRemaining: 0, eventsExamined: 0 }, RUN, SPACED);
+    expect(lines.map((l) => l.text)).toEqual(["Stopped."]);
   });
 });
 

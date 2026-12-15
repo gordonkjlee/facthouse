@@ -110,14 +110,14 @@ import {
   type ServerConfig,
 } from "../types/config.js";
 import { reapCliChildren } from "../intelligence/cli.js";
-import { isConsolidateAbort } from "../intelligence/abort.js";
+import { ConsolidateAbortError } from "../intelligence/abort.js";
 import { measureHistoricSelection } from "../intelligence/historic-selection.js";
 import {
   createTtyProgress,
   progressCallbacks,
   progressModels,
-  reportStoppedRun,
 } from "./tty-progress.js";
+import { afterRunLines, type RunScope } from "./after-run.js";
 import type { SessionEvent } from "../types/data.js";
 import {
   CONFIG_FILENAME,
@@ -616,22 +616,8 @@ async function runInit() {
           );
           const elapsedMs = progress.elapsedMs();
           progress.stop();
-          return r
-            ? {
-                elapsedMs,
-                factsIntegrated: r.factsIntegrated,
-                eventsRemaining: r.eventsRemaining,
-                skipped: r.skipped,
-                skipReason: r.skipReason,
-                extractionDegraded: r.extractionDegraded,
-                prefixCommitted: r.prefixCommitted,
-                examinedThrough: r.examinedThrough,
-                ...(r.extractPaused ? { extractPaused: r.extractPaused } : {}),
-                ...(r.extractStop ? { extractStop: { switchedTo: r.extractStop.switchedTo } } : {}),
-                aborted: r.aborted,
-                embedding: r.embedding,
-              }
-            : undefined;
+          // The whole result: the after-run owner reads what it needs.
+          return r ? { ...r, elapsedMs } : undefined;
         },
       });
       historicAborted = backfill.aborted;
@@ -1222,14 +1208,9 @@ async function runConsolidate() {
       fatal: false,
       ...progressCallbacks(progress),
     });
-    if (
-      reportStoppedRun(result, {
-        progress,
-        json,
-        dataDir,
-        write: (line) => console.log(line),
-      })
-    ) {
+    // consolidateInProcess has printed the after-run lines on both exits.
+    if (result?.aborted || abort.signal.aborted) {
+      progress.stop();
       process.exit(130);
     }
   } finally {
@@ -1331,6 +1312,38 @@ async function consolidateStore(
   return consolidateInProcess(dataDir, provider, config, embedding, steps, opts);
 }
 
+/** The after-run owner's lines on stderr, each prefixed. */
+function printAfterRun(result: ConsolidationResult, scope: RunScope, dataDir: string): void {
+  for (const line of afterRunLines(result, scope, dataDir)) console.error(`[facthouse] ${line.text}`);
+}
+
+/**
+ * A stop whose partial result could not be built: only what can be counted
+ * now. Nothing examined is claimed, so a resume limit is never cut short.
+ */
+function abortFallback(eventsRemaining: number): ConsolidationResult {
+  return {
+    consolidationId: "",
+    factsIn: 0,
+    factsIntegrated: 0,
+    factsRejected: 0,
+    entitiesCreated: 0,
+    entitiesLinked: 0,
+    supersessions: 0,
+    keptAlongside: 0,
+    corroborations: 0,
+    relations: [],
+    eventsCopied: 0,
+    eventsRemaining,
+    eventsExamined: 0,
+    summary: null,
+    openThreads: [],
+    skipped: false,
+    examinedThrough: 0,
+    aborted: true,
+  };
+}
+
 /**
  * Open the DB at dataDir, run consolidate() with the given provider and steps,
  * report, then close. The copy step reads `config.sources` through the same
@@ -1346,6 +1359,7 @@ export async function consolidateInProcess(
 ): Promise<ConsolidationResult | undefined> {
   const storeConfig = loadShippedStoreConfig(dataDir);
   const db = await openStore(dataDir, storeConfig);
+  const scope: RunScope = { steps, extractLimit: opts.extractLimit, choice: "run" };
 
   try {
     await prepareForCli(db, dataDir, "write");
@@ -1368,39 +1382,10 @@ export async function consolidateInProcess(
       onEmbedEnd: opts.onEmbedEnd,
     });
     opts.beforeOutput?.();
-    if (opts.print !== false && result.skipped && result.skipReason) {
-      console.error(`[facthouse] ${result.skipReason}`);
-    }
-    if (opts.print !== false && result.extractionDegraded) {
-      console.error(
-        `[facthouse] ${
-          result.extractPaused
-            ? INIT_PROMPTS.extractPaused(
-                result.extractPaused,
-                result.extractStop === undefined
-                  ? "none"
-                  : result.extractStop.switchedTo === "cli"
-                    ? "cli"
-                    : "stopped",
-                dataDir,
-              )
-            : INIT_PROMPTS.extractDegradedHeld(dataDir)
-        }`,
-      );
-    }
-    if (
-      opts.print !== false &&
-      steps.extract &&
-      !result.extractionDegraded &&
-      !result.budgetStop &&
-      result.eventsRemaining > 0
-    ) {
-      console.error(
-        `[facthouse] ${result.eventsRemaining} line(s) still waiting to be extracted. ` +
-          `Run ${storeCommand("consolidate --all", dataDir)} to take them all now, or --limit N for the oldest N.`,
-      );
-    }
+    // One rule for both exits: the owner's lines on stderr whenever printing
+    // (with or without --json), then the card or the JSON on stdout.
     if (opts.print !== false) {
+      printAfterRun(result, scope, dataDir);
       console.log(
         opts.json
           ? JSON.stringify(result)
@@ -1410,28 +1395,17 @@ export async function consolidateInProcess(
     return result;
   } catch (err: unknown) {
     opts.beforeOutput?.();
-    if (isConsolidateAbort(err)) {
-      const remaining = await unexaminedEventCount(db).catch(() => 0);
+    if (err instanceof ConsolidateAbortError) {
+      // What the run did, from the run; else only what can be counted. Never
+      // null here: null means the run never started.
+      const stopped: ConsolidationResult =
+        err.partial ?? abortFallback(await unexaminedEventCount(db).catch(() => 0));
+      if (opts.print !== false) {
+        printAfterRun(stopped, scope, dataDir);
+        if (opts.json) console.log(JSON.stringify(stopped));
+      }
       if (opts.fatal !== false) process.exit(130);
-      return {
-        consolidationId: "",
-        factsIn: 0,
-        factsIntegrated: 0,
-        factsRejected: 0,
-        entitiesCreated: 0,
-        entitiesLinked: 0,
-        supersessions: 0,
-        keptAlongside: 0,
-        corroborations: 0,
-        relations: [],
-        eventsCopied: 0,
-        eventsRemaining: remaining,
-        summary: null,
-        openThreads: [],
-        skipped: false,
-        examinedThrough: 0,
-        aborted: true,
-      };
+      return stopped;
     }
     console.error(errorMessage(err));
     process.exit(1);

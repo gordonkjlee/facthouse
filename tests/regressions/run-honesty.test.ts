@@ -51,6 +51,18 @@ const { evaluateTokenBudget, bindTokenBudget, formatResetAt } = await import("..
 const { extractRunLines, wrapRunLines } = await import("../../src/intelligence/http.js");
 const { newExtractEventCounts } = await import("../../src/intelligence/types.js");
 const { formatConsolidate } = await import("../../src/cli/query.js");
+const { afterRunLines } = await import("../../src/cli/after-run.js");
+const { ALL_STEPS } = await import("../../src/intelligence/steps.js");
+
+/**
+ * What `facthouse consolidate` prints after a run: the after-run lines
+ * (stderr), then the card (stdout). The card keeps counts only; refusals,
+ * dates and next steps are the after-run lines.
+ */
+function printedSummary(result: Parameters<typeof formatConsolidate>[0]): string {
+  const lines = afterRunLines(result, { steps: { ...ALL_STEPS }, extractLimit: undefined, choice: "run" }, STORE);
+  return [...lines.map((l) => l.text), formatConsolidate(result, STORE)].join("\n");
+}
 
 const STORE = "C:/dev/app/.facthouse";
 const DAY = 24 * 60 * 60 * 1000;
@@ -231,7 +243,7 @@ describe("(a) integrate refused by the token budget while extract ran", () => {
     expect(result.factsIn).toBeGreaterThan(0);
     expect(result.factsIntegrated).toBe(0);
 
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     const integrateLine = text.split("\n").find((l) => /integrat/i.test(l) && /budget|cap/i.test(l));
     expect(integrateLine, `summary:\n${text}`).toBeDefined();
     expect(text).not.toMatch(/extract is at its token budget|Chat was not examined/i);
@@ -338,7 +350,7 @@ describe("(f) recorded usage of failed CLI attempts", () => {
     const result = await cappedRun("extract");
     // Fail-closed (owner decision): the uncounted call keeps the CLI refused.
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    expectHonestRefusal(formatConsolidate(result, STORE), "extract", recordedAt);
+    expectHonestRefusal(printedSummary(result), "extract", recordedAt);
   });
 
   it("an is-error answer that reports usage keeps its tokens", async () => {
@@ -425,7 +437,7 @@ describe("(f) recorded usage of failed CLI attempts", () => {
     );
     // Precondition: the budget refused the run.
     expect(result.skipped).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     expect(text, text).toMatch(/integrat/i);
     expect(text, text).not.toMatch(/\bextract (ran|is skipped|is at)\b|Further \w+ extract/i);
   });
@@ -580,7 +592,7 @@ describe("A1-3 a rate-limit failure with no usage", () => {
     await seedPendingFact();
     const result = await cappedRun("integrate");
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    expectHonestRefusal(formatConsolidate(result, STORE), "integrate", recordedAt);
+    expectHonestRefusal(printedSummary(result), "integrate", recordedAt);
     // The budget report agrees: the CLI is refused until a date.
     bindTokenBudget(db, { cli: { week: 10_000_000 } });
     const cli = (await getStats(db)).token_budget!.providers.cli!;
@@ -711,7 +723,7 @@ describe("v5 a CLI both unmetered and over its week cap", () => {
     const result = await cappedRun("extract");
     // Precondition: the budget refused the run.
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     // Cause 1: an uncounted call. Cause 2: the window is over its 10M cap.
     expect(text, text).toMatch(/token count|without reporting tokens|unmetered|uncounted/i);
     expect(text, text).toMatch(/\b10M\b/);
@@ -768,7 +780,7 @@ describe("v6.1 the refusal names the governing window", () => {
     const result = await extractRunWithCaps({ day: "4M", week: "10M" });
     // Precondition: the budget refused the run.
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     // The week clears once the 30M row leaves it (oldAt + 7 days); the day clears sooner.
     const weekDates = datesNear(oldAt + WEEK, now);
     expect(weekDates.some((d) => text.includes(d)), `${text}\nexpected the week's date ${weekDates.join(" or ")}`).toBe(true);
@@ -784,7 +796,7 @@ describe("v6.1 the refusal names the governing window", () => {
     await seedLine();
     const result = await extractRunWithCaps({ hour: "1M", week: "10M" });
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     expect(text, text).toMatch(/last 7 days|weekly/i);
     expect(text, text).not.toMatch(/last hour|hourly/i);
     expectHonestRefusal(text, "extract", recordedAt);
@@ -837,7 +849,7 @@ describe("v6.1 a legacy uncounted row (no `uncounted` key)", () => {
     await seedLine();
     const result = await extractRunWithCaps({ week: "10M" });
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     expect(text, text).toMatch(/recorded a billed \w+ call without a token count/i);
     expect(text, text).not.toMatch(/made a billed \w+ call that reported/i);
   });
@@ -905,7 +917,7 @@ describe("v6.2 G-1 unmetered and over one window, with room in a longer one", ()
     const result = await extractRunWithCaps({ day: "4M", week: "100M" });
     // Precondition: the budget refused the run.
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     // The day is the window over its cap: its figures and its label govern.
     expect(text, text).toMatch(/\b5M of 4M\b/);
     expect(text, text).toMatch(/last 24 hours|daily/i);
@@ -1030,7 +1042,7 @@ describe("v6.3 H-1 a row with tokens and an uncounted stage", () => {
     const result = await extractRunWithCaps({ week: "10M" });
     // Precondition: the budget refused the run.
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     // Both the week's walk (drop R1 → 3M < 10M) and unmetered_until land at R1 + 7 d.
     const dates = datesNear(r1At + WEEK, now);
     expect(dates.some((d) => text.includes(d)), `${text}\nexpected the date ${dates.join(" or ")}`).toBe(true);
@@ -1060,7 +1072,7 @@ describe("v6.3 H-2 a refusing day window outlasts unmetered_until", () => {
     const result = await extractRunWithCaps({ day: "4M", week: "100M" });
     // Precondition: the budget refused the run.
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     expect(text, text).toMatch(/\b4M of 4M\b/);
     expect(text, text).toMatch(/last 24 hours|daily/i);
     const dayDates = datesNear(dayAt + DAY, now);
@@ -1101,7 +1113,7 @@ describe("v7 L-1 billed sampling with a cap", () => {
     await seedLine();
     const result = await samplingExtractRun();
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     expect(text, text).toMatch(/sampling/);
     expectHonestRefusal(text, "extract", recordedAt);
   });
@@ -1123,7 +1135,7 @@ describe("v7 L-1 billed sampling with a cap", () => {
     await seedLine();
     const result = await samplingExtractRun();
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    expectHonestRefusal(formatConsolidate(result, STORE), "extract", recordedAt);
+    expectHonestRefusal(printedSummary(result), "extract", recordedAt);
   });
 });
 
@@ -1135,7 +1147,7 @@ describe("v7 I-2 a new uncounted row (-6 d) and a newer legacy one (-1 d)", () =
     await seedLine();
     const result = await extractRunWithCaps({ week: "10M" });
     expect(result.skipped, JSON.stringify(result)).toBe(true);
-    const text = formatConsolidate(result, STORE);
+    const text = printedSummary(result);
     expect(text, text).toMatch(/recorded a billed CLI call without a token count/);
     expect(text, text).not.toMatch(/made a billed CLI call that reported/);
     // The date is the newer (legacy) row's: it leaves the week last.
