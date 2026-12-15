@@ -20,7 +20,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,6 +38,8 @@ const { quarantineCounts } = await import("../../src/db/extract-quarantine.js");
 const { ConsolidateAbortError } = await import("../../src/intelligence/abort.js");
 const { prunableEvents, pruneEvents } = await import("../../src/db/prune.js");
 const { getStats } = await import("../../src/db/stats.js");
+const { buildBriefing } = await import("../../src/tools/resources.js");
+const { probeStoreOnDisk } = await import("../../src/cli/doctor.js");
 
 const DAY = 24 * 60 * 60 * 1000;
 const OLD = (d: number) => new Date(Date.UTC(2020, 2, d)).toISOString();
@@ -172,6 +174,75 @@ describe("3a a 7-day choice made after a chunk was set aside also skips its old 
   });
 });
 
+describe("4a-F1 a set-aside chunk and lines skipped by choice", () => {
+  /** Fail the chunk holding `fail-me` until it is set aside (a clean conversation each run). */
+  async function quarantineIt(target: Db): Promise<void> {
+    let n = 0;
+    for (let run = 0; run < 5 && (await quarantineCounts(target)).chunks === 0; run++) {
+      n += 1;
+      await insertEvent(target, { client_session_id: `conv-alex-b${n}`, event_type: "message", role: "user", content: `new b${n} from Alex at Acme`, occurred_at: RECENT(60_000) });
+      await consolidate(target, recordingExtract({ sent: [], context: [] }, "fail-me") as never, config(10), null, EXTRACT_ONLY, {} as never);
+    }
+    expect((await quarantineCounts(target)).chunks, "precondition: set aside").toBeGreaterThan(0);
+  }
+
+  it("set aside first, then a choice skipping every line of it: the chunk is no longer set aside", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await line("conv-alex-a", "old a1 fail-me at Acme", OLD(1));
+    await line("conv-alex-a", "old a2 from Alex at Acme", OLD(2));
+    await quarantineIt(db);
+    await consolidate(db, recordingExtract({ sent: [], context: [] }) as never, config(10), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+    } as never);
+    expect((await quarantineCounts(db)).chunks, "a chunk with no line left to read").toBe(0);
+    expect((await getStats(db)).extract).not.toHaveProperty("quarantined");
+  });
+
+  it("a choice first, then a chunk set aside around a skipped line: only its readable lines count, in stats and doctor", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const dir = path.join(scratch, "q-store");
+    mkdirSync(dir, { recursive: true });
+    const file = openDatabase(path.join(dir, "memory.db"));
+    await applySchema(file);
+    await insertEvent(file, { client_session_id: "conv-alex-a", event_type: "message", role: "user", content: "new a1 fail-me at Acme", occurred_at: RECENT(2 * DAY) });
+    await insertEvent(file, { client_session_id: "conv-alex-a", event_type: "message", role: "user", content: "old a2 from Alex at Acme", occurred_at: OLD(1) });
+    await insertEvent(file, { client_session_id: "conv-alex-a", event_type: "message", role: "user", content: "new a3 fail-me at Acme", occurred_at: RECENT(DAY) });
+    await consolidate(file, recordingExtract({ sent: [], context: [] }, "fail-me") as never, config(10), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+    } as never);
+    let statsLines: number | undefined;
+    try {
+      await quarantineIt(file);
+      statsLines = (await getStats(file)).extract.quarantined?.lines;
+      await file.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally {
+      await closeDatabase(file);
+    }
+    expect(statsLines, "stats: the two readable lines").toBe(2);
+    const probe = probeStoreOnDisk(dir, {});
+    expect((probe.extract as { quarantined?: { lines: number } } | undefined)?.quarantined?.lines, "doctor: the same two").toBe(2);
+  });
+});
+
+describe("4b-F1 the empty-store briefing after a history choice", () => {
+  it("says the lines were skipped by the person's choice, not examined", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await line("conv-alex", "old 1 from Alex at Acme", OLD(1));
+    await line("conv-alex", "old 2 from Alex at Acme", OLD(2));
+    await line("conv-alex", "old 3 from Alex at Acme", OLD(3));
+    await consolidate(db, recordingExtract({ sent: [], context: [] }) as never, config(), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+    } as never);
+    const text = await buildBriefing(db);
+    expect(text).not.toMatch(/were examined/i);
+    expect(text).toMatch(/skipped/i);
+    expect(text).not.toMatch(/facthouse |--since|--skipped/);
+  });
+});
+
 describe("F2 the evidence window never carries a line skipped by choice", () => {
   it("a later run's working memory leaves out the skipped lines before it", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -303,6 +374,36 @@ describe.runIf(existsSync(CLI))("(5) consolidate --since dates, and prune --skip
     const past = run(s, ["--since", "2026-11-01", "-e"]);
     expect(past.status, past.stderr).toBe(0);
     expect(s.spawns(), "an empty store makes no call").toBe(0);
+  }, 90_000);
+
+  it("4a-F2 after prune --apply, the vacuum command it prints shrinks the file", async () => {
+    const s = store();
+    const configPath = path.join(s.dir, "config.json");
+    const doc = JSON.parse(readFileSync(configPath, "utf-8"));
+    doc.retention = { ...(doc.retention ?? {}), prune_keep_per_session: 0 };
+    writeFileSync(configPath, JSON.stringify(doc, null, 2));
+    const target = openDatabase(path.join(s.dir, "memory.db"));
+    for (let i = 1; i <= 400; i++) {
+      await insertEvent(target, { client_session_id: "conv-alex", event_type: "message", role: "user", content: `read ${i} ${"x".repeat(4000)}`, occurred_at: RECENT(DAY) });
+    }
+    const max = ((await target.prepare("SELECT MAX(sequence) AS m FROM session_events").get()) as { m: number }).m;
+    await target
+      .prepare("INSERT INTO extract_watermarks (kind, conversation_id, last_event_sequence, updated_at) VALUES ('client', 'conv-alex', ?, ?)")
+      .run(max, new Date().toISOString());
+    await target.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    await closeDatabase(target);
+
+    const applied = spawnSync(process.execPath, [CLI, "prune", "--apply", "--data", s.dir], { encoding: "utf-8", env: s.env });
+    expect(applied.status, applied.stderr).toBe(0);
+    const printed = /prune --apply --vacuum/.test(applied.stdout);
+    // Precondition: lines were removed, and the report tells the person how to shrink the file.
+    expect(applied.stdout).toMatch(/Removed/);
+    expect(printed).toBe(true);
+    const size = () => readFileSync(path.join(s.dir, "memory.db")).length;
+    const before = size();
+    const vacuum = spawnSync(process.execPath, [CLI, "prune", "--apply", "--vacuum", "--data", s.dir], { encoding: "utf-8", env: s.env });
+    expect(vacuum.status, vacuum.stderr).toBe(0);
+    expect(size(), "following the printed command shrinks the file").toBeLessThan(before);
   }, 90_000);
 
   it("refuses --since with --retry-quarantine; prune --skipped is a dry run until --apply", () => {
