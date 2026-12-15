@@ -299,6 +299,34 @@ describe("runSettings", () => {
     expect(stdout.chunks.join("")).toContain(SETTINGS_PROMPTS.noChanges);
   });
 
+  it("integrate equal to extract: Enter, or retyping the shown model, writes nothing", async () => {
+    for (const integrateAnswer of ["", "haiku"]) {
+      let wrote = false;
+      const stdout = { chunks: [] as string[] };
+      const io = fakeIo(["", "", integrateAnswer, "", "n"]);
+      const doc: Record<string, unknown> = {
+        intelligence: { cli: { model: "haiku", integrate_model: "haiku" } },
+      };
+      const code = await runSettings({
+        dataDir: "/tmp/alex-store",
+        json: false,
+
+        stdinIsTTY: true,
+        io,
+        stdout: collect(stdout),
+        stderr: collect({ chunks: [] }),
+        readDocument: () => structuredClone(doc),
+        writeDocument: () => {
+          wrote = true;
+        },
+      });
+      expect(code).toBe(0);
+      expect(io.prompts.some((p) => p.startsWith("Integrate model  [haiku]"))).toBe(true);
+      expect(wrote).toBe(false);
+      expect(stdout.chunks.join("")).toContain(SETTINGS_PROMPTS.noChanges);
+    }
+  });
+
   it("writes timeout and reports JSON paths", async () => {
     const stdout = { chunks: [] as string[] };
     const io = fakeIo(["", "", "", "60000", "n"]);
