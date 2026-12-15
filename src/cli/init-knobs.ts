@@ -326,22 +326,12 @@ export function applyMoreOverlayToIntelligence(
       cli.model = overlay.cliModel;
       written.push("intelligence.cli.model");
     }
+    // A named integrate model is always written, even when it equals the
+    // extract model: a missing key loads CLI_DEFAULT_INTEGRATE_MODEL, not the
+    // extract model. Omit-if-unchanged is the caller's job (the overlay).
     if (overlay.cliIntegrateModel !== undefined) {
-      const extract =
-        (
-          overlay.cliModel ??
-          (typeof cli.model === "string" ? cli.model : undefined) ??
-          CLI_DEFAULT_MODEL
-        ).trim() || CLI_DEFAULT_MODEL;
-      if (overlay.cliIntegrateModel.trim() === extract) {
-        if (cli.integrate_model !== undefined) {
-          delete cli.integrate_model;
-          written.push("intelligence.cli.integrate_model");
-        }
-      } else {
-        cli.integrate_model = overlay.cliIntegrateModel;
-        written.push("intelligence.cli.integrate_model");
-      }
+      cli.integrate_model = overlay.cliIntegrateModel;
+      written.push("intelligence.cli.integrate_model");
     }
     if (overlay.cliTimeoutMs !== undefined) {
       cli.timeout_ms = overlay.cliTimeoutMs;

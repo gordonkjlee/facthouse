@@ -25,6 +25,8 @@ import {
 } from "./init-knobs.js";
 import {
   CAPTURE_SOURCE_KINDS,
+  CLI_DEFAULT_INTEGRATE_MODEL,
+  CLI_DEFAULT_MODEL,
   isCaptureSourceKind,
   isStageOnFail,
   type CaptureSourceKind,
@@ -45,6 +47,12 @@ export function newWizardToken(): string {
   return randomBytes(24).toString("base64url");
 }
 
+/**
+ * The POST gate after the token: the Origin must be exactly this server's
+ * loopback origin. `null` (sandboxed frames, file://, a no-referrer page) and
+ * an absent Origin are refused. The served pages make a browser send their
+ * own origin because `wrapPage` sets the referrer policy to `same-origin`.
+ */
 export function originAllowed(
   origin: string | undefined,
   port: number,
@@ -171,13 +179,17 @@ export async function listenLoopback(opts: {
   return { url, port, close, finished };
 }
 
+// Referrer policy `same-origin`: the page URL carries the token, so no
+// Referer leaves this origin; and a form POST still carries the real Origin,
+// which `originAllowed` checks. `no-referrer` would make the browser send
+// `Origin: null`, and every save would be refused.
 function wrapPage(title: string, inner: string): string {
   return `<!DOCTYPE html>
 <html lang="en-GB" data-theme="system">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<meta name="referrer" content="no-referrer"/>
+<meta name="referrer" content="same-origin"/>
 <title>${escapeHtml(title)}</title>
 <style>
 ${ledgerInspectCss()}
@@ -227,9 +239,9 @@ function moreFieldHtml(
     : Boolean(shown?.httpExtract);
   switch (id) {
     case "cliModel":
-      return `<label>${escapeHtml(promptLabel(INIT_PROMPTS.moreCliModel("")))} <input name="cliModel"${val(pick("cliModel", shown?.cliModel))} autocomplete="off" placeholder="haiku"></label>`;
+      return `<label>${escapeHtml(promptLabel(INIT_PROMPTS.moreCliModel("")))} <input name="cliModel"${val(pick("cliModel", shown?.cliModel))} autocomplete="off" placeholder="${escapeHtml(CLI_DEFAULT_MODEL)}"></label>`;
     case "cliIntegrateModel":
-      return `<label>${escapeHtml(promptLabel(INIT_PROMPTS.moreCliIntegrateModel("")))} <input name="cliIntegrateModel"${val(pick("cliIntegrateModel", shown?.cliIntegrateModel))} autocomplete="off" placeholder="haiku"></label>`;
+      return `<label>${escapeHtml(promptLabel(INIT_PROMPTS.moreCliIntegrateModel("")))} <input name="cliIntegrateModel"${val(pick("cliIntegrateModel", shown?.cliIntegrateModel))} autocomplete="off" placeholder="${escapeHtml(CLI_DEFAULT_INTEGRATE_MODEL)}"></label>`;
     case "cliTimeoutMs":
       return `<label>${escapeHtml(promptLabel(INIT_PROMPTS.moreCliTimeout("")))} <input name="cliTimeoutMs"${val(pick("cliTimeoutMs", shown?.cliTimeoutMs))} inputmode="numeric" autocomplete="off"></label>`;
     case "httpExtract":
