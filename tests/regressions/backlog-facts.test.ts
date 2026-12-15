@@ -3,9 +3,11 @@
  *
  * - `--since` composes with the line budget (today `since` lifts it:
  *   `budget = since ? Infinity : limit`) and is a CLI flag.
- * - stats / get_stats `extract.backlog`: lines waiting, the oldest waiting
- *   line's said time, and an estimate from the store's own last run
- *   (`store_meta.extract_last_run`), never a constant.
+ * - stats / get_stats `extract.backlog`: lines waiting (live), the oldest
+ *   waiting line's said time as of the last extract run (cached by that run,
+ *   never scanned on a read), and an estimate from the store's own last run
+ *   (`store_meta.extract_last_run`) only when the lines were read by the
+ *   model extract is set to now.
  * - doctor reads the same facts from the store alone.
  * - the briefing names an old backlog only when the oldest waiting line is
  *   more than 14 days old.
@@ -88,6 +90,7 @@ async function seed(target: Db, ages: number[], conversation?: string): Promise<
 /** 60 lines in 6 minutes: 10 lines a minute. */
 const LAST_RUN = {
   model: "http/qwen2.5:7b",
+  read_by: "http/qwen2.5:7b",
   window: 8192,
   window_source: "host",
   lines: 60,
@@ -156,25 +159,59 @@ describe.runIf(existsSync(CLI))("consolidate --since on the command line", () =>
   }, 90_000);
 });
 
+/**
+ * One conversation with lines of the given ages; an extract run reads the
+ * oldest one (so the run records the backlog), then the last run is
+ * replaced by LAST_RUN so the pace is known: 10 lines a minute.
+ */
+async function measuredBacklog(target: Db, ages: number[]): Promise<void> {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  await seed(target, ages, "conv-alex");
+  const seen: string[] = [];
+  await consolidate(
+    target,
+    recordingExtract(seen) as never,
+    { extraction: { enabled: true, batch_size: 1 }, intelligence: { provider: "cli", api_key: null } } as never,
+    null,
+    { copy: false, extract: true, integrate: false },
+    { extractLimit: 1 } as never,
+  );
+  // Precondition: the run read exactly the oldest line.
+  expect(seen).toEqual(["line 1 from Alex at Acme"]);
+  await writeExtractLastRun(target, LAST_RUN as never);
+}
+
+type Backlog = { waiting: number; oldest_waiting_at: string | null; as_of: string | null; estimate_hours: number | null; basis: string };
+const backlogOf = async (target: Db, extractModel?: string) =>
+  (((await (getStats as (...a: unknown[]) => Promise<{ extract: { backlog?: Backlog } }>)(target, undefined, undefined, { extractModel }))
+    .extract.backlog));
+
 describe("backlog facts in stats / get_stats", () => {
-  it("waiting lines, the oldest waiting line and an estimate from the last run", async () => {
-    await seed(db, [20 * DAY, 2 * DAY, DAY]);
-    await writeExtractLastRun(db, LAST_RUN);
-    const stats = await getStats(db);
-    const backlog = (stats.extract as { backlog?: Record<string, unknown> }).backlog;
+  it("waiting lines, the oldest waiting line as of the last run, and an estimate from that run", async () => {
+    await measuredBacklog(db, [25 * DAY, 20 * DAY, 2 * DAY, DAY]);
+    const backlog = await backlogOf(db, "http/qwen2.5:7b");
     expect(backlog).toBeDefined();
     expect(backlog!.waiting).toBe(3);
     expect(Date.parse(String(backlog!.oldest_waiting_at))).toBeCloseTo(Date.now() - 20 * DAY, -5);
+    expect(backlog!.as_of).toEqual(expect.any(String));
     // 3 lines at 10 lines/min = 0.3 min = 0.005 h.
     expect(backlog!.estimate_hours as number).toBeCloseTo(0.005, 4);
     expect(backlog!.basis).toBe("last run");
   });
 
-  it("no estimate before a run has measured this store", async () => {
+  it("no estimate when the last run's lines were read by another model", async () => {
+    await measuredBacklog(db, [25 * DAY, 20 * DAY, DAY]);
+    const backlog = await backlogOf(db, "cli/haiku");
+    expect(backlog!.waiting).toBe(2);
+    expect(backlog!.estimate_hours).toBeNull();
+  });
+
+  it("nothing measured before an extract run: the count, no age, no estimate", async () => {
     await seed(db, [DAY]);
-    const backlog = (((await getStats(db)).extract as { backlog?: Record<string, unknown> }).backlog);
+    const backlog = await backlogOf(db, "http/qwen2.5:7b");
     expect(backlog).toBeDefined();
     expect(backlog!.waiting).toBe(1);
+    expect(backlog!.oldest_waiting_at).toBeNull();
     expect(backlog!.estimate_hours).toBeNull();
   });
 });
@@ -185,10 +222,13 @@ describe("backlog facts in doctor (read-only)", () => {
     mkdirSync(dir, { recursive: true });
     const file = openDatabase(path.join(dir, "memory.db"));
     await applySchema(file);
-    await seed(file, [20 * DAY, DAY]);
-    await writeExtractLastRun(file, LAST_RUN);
+    await measuredBacklog(file, [25 * DAY, 20 * DAY, DAY]);
     await file.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     await closeDatabase(file);
+    writeFileSync(
+      path.join(dir, "config.json"),
+      JSON.stringify({ intelligence: { http: { base_url: "http://localhost:11434/v1", model: "qwen2.5:7b" } } }),
+    );
     const probe = probeStoreOnDisk(dir, {});
     const x = probe.extract as Record<string, unknown> | undefined;
     expect(x?.waiting).toBe(2);
@@ -199,16 +239,16 @@ describe("backlog facts in doctor (read-only)", () => {
 
 describe("briefing line for an old backlog (spec decision 4)", () => {
   it("says so when the oldest waiting line is over 14 days old", async () => {
-    await seed(db, [20 * DAY, DAY]);
+    await measuredBacklog(db, [25 * DAY, 20 * DAY, DAY]);
     const text = await buildBriefing(db);
     expect(text).toMatch(/2 lines? (are )?waiting/i);
     expect(text).toMatch(/20 days/);
     // Tool text names no CLI command.
-    expect(text).not.toMatch(/facthouse consolidate|--since|--all/);
+    expect(text).not.toMatch(/facthouse consolidate|--since|--all|--read-skipped/);
   });
 
   it("stays quiet when the oldest waiting line is newer than 14 days", async () => {
-    await seed(db, [13 * DAY, DAY]);
+    await measuredBacklog(db, [15 * DAY, 13 * DAY, DAY]);
     const text = await buildBriefing(db);
     // The empty-store next step may still say lines are waiting; the old-backlog line names an age.
     expect(text).not.toMatch(/\d+ days/);
