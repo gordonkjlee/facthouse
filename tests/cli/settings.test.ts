@@ -303,7 +303,7 @@ describe("runSettings", () => {
     for (const integrateAnswer of ["", "haiku"]) {
       let wrote = false;
       const stdout = { chunks: [] as string[] };
-      const io = fakeIo(["", "", integrateAnswer, "", "n"]);
+      const io = fakeIo(["", "", integrateAnswer, "", "n", ""]);
       const doc: Record<string, unknown> = {
         intelligence: { cli: { model: "haiku", integrate_model: "haiku" } },
       };
