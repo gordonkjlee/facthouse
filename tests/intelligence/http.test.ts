@@ -23,6 +23,7 @@ import {
   usesStageRouter,
 } from "../../src/intelligence/stage-router.js";
 import { createHeuristicProvider } from "../../src/intelligence/heuristic.js";
+import { resetUrlCredentialWarning } from "../../src/redact-url.js";
 import { ConsolidateAbortError } from "../../src/intelligence/abort.js";
 import type { IntelligenceConfig } from "../../src/types/config.js";
 import type { SessionEvent } from "../../src/types/data.js";
@@ -198,11 +199,13 @@ describe("engine-default stage routing", () => {
 
 describe("HTTP extract", () => {
   it.each([
-    ["digits then /", "2024/hunter2"],
-    ["an @ and a /", "Zm9v/Ym@Fy"],
-    ["a space", "my pass"],
-    ["a tab", "my\tpass"],
-  ])("drops the credentials of a base URL (%s) before any request, log line or detail", async (_what, SECRET) => {
+    // [what, password, the parser reads it as credentials (so the request drops it)]
+    ["digits then /", "2024/hunter2", false],
+    ["an @ and a /", "Zm9v/Ym@Fy", false],
+    ["an @", "p@ss", true],
+    ["a space", "my pass", true],
+    ["a tab", "my\tpass", true],
+  ])("never logs or stores the password of a base URL (%s)", async (_what, SECRET, stripped) => {
     const seen: string[] = [];
     const refused = (async (url: string) => {
       seen.push(url);
@@ -225,12 +228,14 @@ describe("HTTP extract", () => {
       detail = out.degradedDetail ?? "";
     } finally {
       spy.mockRestore();
+      resetUrlCredentialWarning();
     }
     expect(seen.length).toBeGreaterThan(0);
-    expect(seen.every((u) => u.startsWith("http://127.0.0.1:9/"))).toBe(true);
+    // Requests go where the URL parser sends them: credentials dropped only when it reads them as such.
+    expect(seen.every((u) => u.startsWith("http://127.0.0.1:9/"))).toBe(stripped);
     expect(errors.some((l) => l.includes("unreachable"))).toBe(true);
     expect(detail).toContain("http://127.0.0.1:9/v1");
-    for (const line of [...errors, detail, ...seen]) {
+    for (const line of [...errors, detail]) {
       expect(line).not.toContain(SECRET);
       expect(line).not.toContain("alice");
     }

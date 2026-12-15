@@ -13,14 +13,14 @@
  */
 
 import type { EmbeddingProvider, EmbeddingResult, InputType } from "./types.js";
-import { withoutUrlCredentials } from "../redact-url.js";
+import { requestUrl } from "../redact-url.js";
 
 export const DEFAULT_HOST = "http://localhost:11434";
 export const DEFAULT_MODEL = "nomic-embed-text";
 
 export function ollamaHost(host?: string): string {
   // Credentials are not supported in a model-host URL: dropped here, once.
-  return withoutUrlCredentials(host ?? DEFAULT_HOST).replace(/\/+$/, "");
+  return requestUrl(host ?? DEFAULT_HOST).replace(/\/+$/, "");
 }
 
 export async function probeOllama(

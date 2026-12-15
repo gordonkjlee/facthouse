@@ -31,7 +31,7 @@ import { getStats } from "../../src/db/stats.js";
 import { formatStats } from "../../src/cli/query.js";
 import { ollamaHostRead } from "../../src/intelligence/ollama-check.js";
 import { ollamaProcessor, parseOllamaPsAll, type HttpFetcher } from "../../src/intelligence/http.js";
-import { resetUrlCredentialWarning, withoutCredentials, withoutUrlCredentials } from "../../src/redact-url.js";
+import { displayUrl, requestUrl, resetUrlCredentialWarning, withoutCredentials } from "../../src/redact-url.js";
 import { createStageRouter } from "../../src/intelligence/stage-router.js";
 import { defaultServerConfig, mergeConfig } from "../../src/config.js";
 import type { ServerConfig } from "../../src/types/config.js";
@@ -389,7 +389,7 @@ describe("doctor model health, --online against a scripted Ollama host", () => {
   });
 });
 
-describe("credentials in a model-host URL are dropped where the URL is read", () => {
+describe("credentials in a model-host URL: requests follow the parser, print hides them", () => {
   let dir: string | undefined;
   afterEach(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -397,7 +397,7 @@ describe("credentials in a model-host URL are dropped where the URL is read", ()
     resetUrlCredentialWarning();
   });
 
-  /** Every password shape from four review rounds. */
+  /** Every password shape from the review rounds. */
   const LEAKS: Array<[string, string]> = [
     ["digits then /", "2024/hunter2"],
     ["digits then ?", "12?ss"],
@@ -412,51 +412,83 @@ describe("credentials in a model-host URL are dropped where the URL is read", ()
     ["a tab", "my\tpass-9x"],
   ];
 
-  it("withoutUrlCredentials drops everything between :// (or the start) and the last @", () => {
-    expect(withoutUrlCredentials("http://localhost:11434/v1")).toBe("http://localhost:11434/v1");
-    expect(withoutUrlCredentials("http://alex:pw@localhost:11434/v1")).toBe("http://localhost:11434/v1");
-    expect(withoutUrlCredentials("http://alex@localhost:11434")).toBe("http://localhost:11434");
-    expect(withoutUrlCredentials("HTTP://alex:pw@GPU:11434/v1")).toBe("HTTP://GPU:11434/v1");
-    expect(withoutUrlCredentials("alex:pw@localhost:11434")).toBe("localhost:11434");
-    for (const [, pw] of LEAKS) {
-      expect(withoutUrlCredentials(`http://admin:${pw}@gpu-box:11434/v1`)).toBe("http://gpu-box:11434/v1");
-      expect(withoutUrlCredentials(`admin:${pw}@gpu-box:11434`)).toBe("gpu-box:11434");
-    }
-  });
-
-  it("warns once per process, without the secret", () => {
+  const quiet = () => {
     const errors: string[] = [];
     const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
       errors.push(a.map(String).join(" "));
     });
+    return { errors, restore: () => spy.mockRestore() };
+  };
+
+  it("requestUrl leaves a URL without credentials byte for byte, and does not warn", () => {
+    const q = quiet();
     try {
-      withoutUrlCredentials("http://localhost:11434/v1");
-      expect(errors).toEqual([]);
-      withoutUrlCredentials("http://admin:2024/hunter2@gpu-box:11434/v1");
-      withoutUrlCredentials("http://bob:a#b@gpu-box:11434");
+      for (const url of [
+        "http://localhost:11434/v1",
+        "https://gw.example.com/@org/v1",
+        "http://h/v1?key=a@b",
+        "http://h/@acme.com/v1",
+        "https://gw.example.com/v1#frag@x",
+        // An empty user name is no credential to the parser.
+        "http://@localhost:11434/v1",
+      ]) {
+        expect(requestUrl(url)).toBe(url);
+      }
     } finally {
-      spy.mockRestore();
+      q.restore();
     }
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toContain("not supported and were ignored");
-    expect(errors[0]).not.toMatch(/admin|hunter2|bob|gpu-box/);
+    expect(q.errors).toEqual([]);
   });
 
-  it.each(LEAKS)("a password with %s never reaches a request or anything doctor prints", async (_what, pw) => {
-    const errors: string[] = [];
-    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
-      errors.push(a.map(String).join(" "));
-    });
+  it("requestUrl removes user information exactly as the URL parser reads it, and nothing else", () => {
+    const q = quiet();
+    try {
+      expect(requestUrl("http://alex:pw@localhost:11434/v1")).toBe("http://localhost:11434/v1");
+      expect(requestUrl("http://alex@localhost:11434")).toBe("http://localhost:11434");
+      expect(requestUrl("HTTP://alex:pw@GPU:11434/v1")).toBe("HTTP://GPU:11434/v1");
+      expect(requestUrl("http://alex:p@ss@localhost:11434/v1?x=a@b")).toBe("http://localhost:11434/v1?x=a@b");
+      expect(requestUrl("http://alex:my pass@localhost:11434/v1")).toBe("http://localhost:11434/v1");
+      // The host it keeps is the host the parser chose.
+      expect(new URL(requestUrl("http://alex:p@ss@localhost:11434/v1")).host).toBe(
+        new URL("http://alex:p@ss@localhost:11434/v1").host,
+      );
+      // Not credentials to the parser: the request goes where it would anyway.
+      expect(requestUrl("http://admin:2024/hunter2@gpu-box:11434/v1")).toBe(
+        "http://admin:2024/hunter2@gpu-box:11434/v1",
+      );
+      expect(requestUrl("alex:pw@localhost:11434")).toBe("alex:pw@localhost:11434");
+      expect(requestUrl("http://admin:a#b@gpu-box:11434")).toBe("http://admin:a#b@gpu-box:11434");
+    } finally {
+      q.restore();
+    }
+    // Warned once, and only because something was removed; never with the secret.
+    expect(q.errors).toHaveLength(1);
+    expect(q.errors[0]).toContain("not supported and were ignored");
+    expect(q.errors[0]).not.toMatch(/alex|\bpw\b|my pass|p@ss|localhost/);
+  });
+
+  it("displayUrl hides everything through the last @", () => {
+    expect(displayUrl("http://localhost:11434/v1")).toBe("http://localhost:11434/v1");
+    expect(displayUrl("alex:pw@localhost:11434")).toBe("localhost:11434");
+    for (const [, pw] of LEAKS) {
+      expect(displayUrl(`http://admin:${pw}@gpu-box:11434/v1`)).toBe("http://gpu-box:11434/v1");
+      expect(displayUrl(`admin:${pw}@gpu-box:11434`)).toBe("gpu-box:11434");
+    }
+  });
+
+  it.each(LEAKS)("a password with %s never reaches anything doctor prints or logs", async (_what, pw) => {
+    const q = quiet();
     let report;
     const f = host({
       "/api/version": { body: { version: "0.40.0" } },
       "/api/tags": { body: { models: [] } },
       "/api/ps": { body: { models: [] } },
     });
+    const chatUrl = `http://admin:${pw}@gpu-box:11434/v1`;
     try {
       const models = storeModelsOf(
         {
-          intelligence: { http: { base_url: `http://admin:${pw}@gpu-box:11434/v1`, model: "qwen2.5:7b" } },
+          intelligence: { http: { base_url: chatUrl, model: "qwen2.5:7b" } },
           embedding: { provider: "ollama", host: `bob:${pw}@gpu-box:11434` },
         },
         {},
@@ -467,13 +499,12 @@ describe("credentials in a model-host URL are dropped where the URL is read", ()
         online: true,
       });
     } finally {
-      spy.mockRestore();
+      q.restore();
     }
-    // The requests go to the clean URL.
-    expect(f.seen.length).toBeGreaterThan(0);
-    expect(f.seen.map((x) => x.url).join(" ")).not.toContain("admin");
+    // The GETs go where the engine's own requests go.
+    expect(f.seen.some((x) => x.url.startsWith(`${requestUrl(chatUrl).replace(/\/v1$/, "")}/api/`))).toBe(true);
     expect(report.local_models!.map((h) => h.host).sort()).toEqual(["gpu-box:11434", "http://gpu-box:11434"]);
-    for (const printed of [formatDoctor(report), JSON.stringify(report), ...errors]) {
+    for (const printed of [formatDoctor(report), JSON.stringify(report), ...q.errors]) {
       expect(printed).not.toContain(pw);
       expect(printed).not.toContain("admin");
       expect(printed).not.toContain("bob");
@@ -513,6 +544,11 @@ describe("credentials in a model-host URL are dropped where the URL is read", ()
     expect(withoutCredentials("at alex:secret@gpu:11434/v1.")).toBe("at gpu:11434/v1.");
     expect(withoutCredentials("fetch failed: http://alice:my%20pass@127.0.0.1:9/v1")).toBe(
       "fetch failed: http://127.0.0.1:9/v1",
+    );
+    // The configured URL, quoted as written (a space in its password), goes first.
+    const configured = "http://alice:my pass@127.0.0.1:9/v1";
+    expect(withoutCredentials(`failed: ${configured}/chat/completions`, [configured])).toBe(
+      "failed: http://127.0.0.1:9/v1/chat/completions",
     );
   });
 

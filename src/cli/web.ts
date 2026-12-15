@@ -5,7 +5,7 @@
  * `--yes` must refuse to call this.
  */
 
-import { withoutUrlCredentials } from "../redact-url.js";
+import { requestUrl } from "../redact-url.js";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
@@ -729,7 +729,7 @@ function applyMoreFromParams(
         const v = (params.get("httpBaseUrl") ?? "").trim();
         if (shown && v === shown.httpBaseUrl) break;
         // Credentials are not supported in a model-host URL: dropped as typed.
-        if (v) overlay.httpBaseUrl = withoutUrlCredentials(v);
+        if (v) overlay.httpBaseUrl = requestUrl(v);
         else if (opts.initEmpty) overlay.httpBaseUrl = HTTP_DEFAULT_BASE_URL;
         break;
       }

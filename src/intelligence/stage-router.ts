@@ -5,6 +5,7 @@
  * supersede on cli. Classify/entities follow extract.
  */
 
+import { displayUrl } from "../redact-url.js";
 import { LOG_PREFIX } from "../identity.js";
 import {
   CLI_DEFAULT_MODEL,
@@ -356,7 +357,7 @@ export function createStageRouter(
             degraded: true,
             degradedKind: "unreachable",
             providerStop: true,
-            degradedDetail: `No chat model to use at ${baseUrl}. Set intelligence.http.model.`,
+            degradedDetail: `No chat model to use at ${displayUrl(baseUrl)}. Set intelligence.http.model.`,
           };
         }
         return httpFor(model).extractFactsFromEvents(...args);

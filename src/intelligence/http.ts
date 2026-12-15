@@ -5,7 +5,7 @@
  * embedding provider — those fail differently.
  */
 
-import { withoutCredentials, withoutUrlCredentials } from "../redact-url.js";
+import { displayUrl, requestUrl, withoutCredentials } from "../redact-url.js";
 import { envValue, LOG_PREFIX } from "../identity.js";
 import {
   HTTP_DEFAULT_BASE_URL,
@@ -63,7 +63,7 @@ export function httpModelOf(config: HttpProviderConfig | undefined): string | nu
 export function httpBaseUrlOf(config: HttpProviderConfig | undefined): string {
   const raw = config?.base_url?.trim() || HTTP_DEFAULT_BASE_URL;
   // Credentials are not supported in a model-host URL: dropped here, once.
-  return withoutUrlCredentials(raw).replace(/\/+$/, "");
+  return requestUrl(raw).replace(/\/+$/, "");
 }
 
 /** True when the store asked for HTTP, even if the model is not pinned yet. */
@@ -158,7 +158,7 @@ export function wellKnownHttpUrlHint(): string {
 
 export function httpExtractFailHint(baseUrl: string): string {
   return (
-    `Nothing usable at ${baseUrl}. OpenAI-compat chat is POST /v1/chat/completions; ` +
+    `Nothing usable at ${displayUrl(baseUrl)}. OpenAI-compat chat is POST /v1/chat/completions; ` +
     `typical roots: ${wellKnownHttpUrlHint()}. A running host lists names at GET {base}/models ` +
     `(chat models, not nomic-embed-text). Set intelligence.http.base_url and ` +
     `intelligence.http.model in this store's config.json.`
@@ -174,18 +174,18 @@ export function formatHttpModelHint(opts: {
     opts.embed.length > 0 ? ` Embed-only (not extract): ${opts.embed.join(", ")}.` : "";
   if (opts.chat.length === 0) {
     return (
-      `Host at ${opts.baseUrl} answered but listed no chat model.${embedNote} ` +
+      `Host at ${displayUrl(opts.baseUrl)} answered but listed no chat model.${embedNote} ` +
       `Set intelligence.http.model to a chat model.`
     );
   }
   if (opts.chat.length === 1) {
     return (
-      `Using ${opts.chat[0]} at ${opts.baseUrl} for this run. Pin ` +
+      `Using ${opts.chat[0]} at ${displayUrl(opts.baseUrl)} for this run. Pin ` +
       `intelligence.http.model in config.json so the next run does not guess.`
     );
   }
   return (
-    `Host at ${opts.baseUrl} lists chat models: ${opts.chat.join(", ")}.` +
+    `Host at ${displayUrl(opts.baseUrl)} lists chat models: ${opts.chat.join(", ")}.` +
     `${embedNote} Set intelligence.http.model to one of those.`
   );
 }
@@ -390,6 +390,7 @@ export async function httpChatCall(opts: {
     // A runtime's message can quote the request URL, credentials and all.
     const message = withoutCredentials(
       `${err instanceof Error ? err.message : String(err)}${cause?.code ? ` (${cause.code})` : ""}`,
+      [url, opts.baseUrl],
     );
     return { kind: "network", unreachable: UNREACHABLE_NETWORK.test(message), message, elapsed_ms };
   }
@@ -994,7 +995,7 @@ export function createHttpProvider(
   fallback: IntelligenceProvider = createHeuristicProvider(),
   vocabulary: DomainDef[] = [],
 ): IntelligenceProvider {
-  const baseUrl = withoutUrlCredentials(userOpts.baseUrl ?? HTTP_DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const baseUrl = requestUrl(userOpts.baseUrl ?? HTTP_DEFAULT_BASE_URL).replace(/\/+$/, "");
   const model = userOpts.model;
   const timeoutMs = userOpts.timeoutMs ?? HTTP_DEFAULT_TIMEOUT_MS;
   const fetchImpl = userOpts.fetch ?? fetch;
@@ -1263,7 +1264,7 @@ export function createHttpProvider(
         return fail("timeout", {
           providerStop: true,
           degradedDetail:
-            `${model} at ${baseUrl} did not answer within ${Math.round(timeoutMs / 1000)}s, twice. ` +
+            `${model} at ${displayUrl(baseUrl)} did not answer within ${Math.round(timeoutMs / 1000)}s, twice. ` +
             "A slow host can be given longer with intelligence.http.timeout_ms.",
         });
       }
@@ -1326,7 +1327,7 @@ export function createHttpProvider(
             providerStop: true,
             // The host's own text goes to the log only: this sentence is kept
             // and shown in later briefings, so it carries no response body.
-            degradedDetail: `${baseUrl} refused ${model} (HTTP ${out.status}). Check intelligence.http.model; the server log has the host's reply.`,
+            degradedDetail: `${displayUrl(baseUrl)} refused ${model} (HTTP ${out.status}). Check intelligence.http.model; the server log has the host's reply.`,
           });
         }
         if (cls === "transient" && !retriedTransient) {
@@ -1368,7 +1369,7 @@ export function createHttpProvider(
         return fail("no-usage", {
           providerStop: true,
           degradedDetail:
-            `${baseUrl} does not report token usage, so Facthouse cannot tell whether ${model} ` +
+            `${displayUrl(baseUrl)} does not report token usage, so Facthouse cannot tell whether ${model} ` +
             "read the whole prompt. Use a host that reports usage (Ollama, llama.cpp, vLLM, LM Studio).",
         });
       }
@@ -1553,7 +1554,7 @@ export function createHttpProvider(
       usageAcc.record(stageName, { provider: "http", model, elapsed_ms });
       console.error(
         `${LOG_PREFIX} http ${stageName}:`,
-        withoutCredentials(err instanceof Error ? err.message : String(err)),
+        withoutCredentials(err instanceof Error ? err.message : String(err), [baseUrl]),
       );
       return null;
     }
