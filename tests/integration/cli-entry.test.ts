@@ -1296,7 +1296,7 @@ describe.skipIf(!runnable)("prune", () => {
 });
 
 describe("facthouse import --from <store> (merge)", () => {
-  it("routes a store to the merge: dry run changes nothing, the real run merges", () => {
+  it("routes a store to the merge: dry run changes nothing, the real run merges", async () => {
     const a = path.join(root, "a");
     const b = path.join(root, "b");
     expect(run(["init", a, "--yes"]).status).toBe(0);
@@ -1306,6 +1306,20 @@ describe("facthouse import --from <store> (merge)", () => {
     expect(dry.status).toBe(0);
     expect(dry.stdout).toContain("nothing was changed");
     expect(existsSync(path.join(root, "facthouse-domain-map.txt"))).toBe(true);
+    // Two empty stores: nothing to add, so no write and no backup.
+    const empty = run(["import", "--from", a, "--data", b], {}, root);
+    expect(empty.status).toBe(0);
+    expect(empty.stdout).toContain("Nothing new to merge");
+    expect(empty.stdout).not.toContain("Backup");
+    const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+    const src = openDatabase(path.join(a, "memory.db"));
+    await src
+      .prepare(
+        `INSERT INTO facts (id, content, domain, confidence, importance, source_type, status, is_latest, created_at, access_count, source_quality)
+         VALUES ('fa1', 'Robin likes tea', 'people', 0.7, 0.5, 'conversation', 'active', 1, '2026-11-10T10:00:00.000Z', 0, 'explicit')`,
+      )
+      .run();
+    await closeDatabase(src);
     const real = run(["import", "--from", a, "--data", b], {}, root);
     expect(real.status).toBe(0);
     expect(real.stdout).toContain("Merged");
