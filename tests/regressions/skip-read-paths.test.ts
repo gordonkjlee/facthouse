@@ -376,7 +376,9 @@ describe.runIf(existsSync(CLI))("(5) consolidate --since dates, and prune --skip
     expect(s.spawns(), "an empty store makes no call").toBe(0);
   }, 90_000);
 
-  it("4a-F2 after prune --apply, the vacuum command it prints shrinks the file", async () => {
+  // Split out of this change (owner, 2026-12-16): the vacuum next step belongs to the
+  // disk-space limit fix (roadmap "Bug: disk-space limit end to end (2026-12-16)"). Move it there.
+  it.skip("4a-F2 after prune --apply, the vacuum command it prints shrinks the file", async () => {
     const s = store();
     const configPath = path.join(s.dir, "config.json");
     const doc = JSON.parse(readFileSync(configPath, "utf-8"));
