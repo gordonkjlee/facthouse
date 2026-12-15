@@ -2172,9 +2172,9 @@ describe("token budget gate", () => {
     const sessionId = await setupSession();
     await insertSessionFact(db, { session_id: sessionId, content: "The user prefers oat milk", domain_hint: "preferences" });
     const day = 24 * 60 * 60 * 1000;
-    // The CLI clears in 2 days; the API in 5. Both are at their caps.
-    await seedCliRun({ tokens: 100, createdAt: new Date(Date.now() - 5 * day).toISOString() });
-    await seedCliRun({ tokens: 100, provider: "api", createdAt: new Date(Date.now() - 2 * day).toISOString() });
+    // The API (reconcile, listed first) clears in 2 days; the CLI in 5. Both are at their caps.
+    await seedCliRun({ tokens: 100, provider: "api", createdAt: new Date(Date.now() - 5 * day).toISOString() });
+    await seedCliRun({ tokens: 100, createdAt: new Date(Date.now() - 2 * day).toISOString() });
     const result = await consolidate(
       db,
       extractingSpy().provider as never,
@@ -2195,10 +2195,10 @@ describe("token budget gate", () => {
     expect(result.skipped).toBe(true);
     expect(result.budgetSkipped).toHaveLength(1);
     const skip = result.budgetSkipped![0]!;
-    expect(skip).toMatchObject({ step: "integrate", provider: "api" });
+    expect(skip).toMatchObject({ step: "integrate", provider: "cli" });
     const resets = Date.parse(skip.resetsAt!);
     expect(Math.abs(resets - (Date.now() + 5 * day))).toBeLessThan(60_000);
-    expect(skip.reason).toMatch(/^Billed API calls/);
+    expect(skip.reason).toMatch(/^Billed CLI calls/);
   });
 
   it("integrate is refused when only extract's route (classify, entities) is over its cap", async () => {
