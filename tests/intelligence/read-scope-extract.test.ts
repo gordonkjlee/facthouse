@@ -386,3 +386,83 @@ describe("speaker follows what was sent; backing follows raw D", () => {
     expect(await backing(sf!.id)).toContainEqual({ kind: "primary", event_id: result.id });
   });
 });
+
+describe("lines the mark passes count as examined on a walk that stops early", () => {
+  /** 8 blocks of one user message and nine tool lines (80 lines, one conversation). */
+  async function seedBlocks() {
+    for (let b = 0; b < 8; b++) {
+      await say("conv-a", `Alex noted item ${b} for the Acme release.`);
+      for (let t = 0; t < 9; t++) {
+        if (t % 2 === 0) await toolCall("conv-a", "Bash", { command: `step ${b}.${t}` }, `t${b}-${t}`);
+        else await toolResult("conv-a", `output of step ${b}.${t} `.repeat(4), `t${b}-${t - 1}`);
+      }
+    }
+  }
+
+  it("conversation: a call that fails on the third chunk counts every line the mark passed", async () => {
+    await seedBlocks();
+    let n = 0;
+    const { provider, calls } = recording(() => []);
+    const failing = {
+      ...provider,
+      async extractFactsFromEvents(...args: Parameters<typeof provider.extractFactsFromEvents>) {
+        n += 1;
+        if (n === 3) return { facts: [], degraded: true, degradedKind: "other" } as ExtractionOutcome;
+        return provider.extractFactsFromEvents(...args);
+      },
+    };
+    const result = await consolidate(
+      db,
+      failing as never,
+      config("conversation", { batch_size: 1, max_content_length: 60 }),
+      null,
+      EXTRACT_ONLY,
+      { extractLimit: 40 },
+    );
+    // Two clean chunks, then the failed one (a provider check may follow).
+    expect(calls[0]!.events).toEqual(["Alex noted item 0 for the Acme release."]);
+    expect(n).toBeGreaterThanOrEqual(3);
+    // The mark passed block 1 (10 lines) and block 2's message: 11 lines examined.
+    expect(await unexaminedEventCount(db)).toBe(80 - 11);
+    expect(result.eventsExamined).toBe(11);
+    const { afterRunLines } = await import("../../src/cli/after-run.js");
+    const text = afterRunLines(
+      result as never,
+      { steps: EXTRACT_ONLY, extractLimit: 40, choice: "run" },
+      "C:/dev/app/.facthouse",
+    )
+      .map((l) => l.text)
+      .join("\n");
+    expect(text).toContain("--limit 29");
+  });
+});
+
+describe("windows pair a tool result with its call exactly as candidates do", () => {
+  it("a result cut as a command candidate is cut as a command in later evidence windows", async () => {
+    const FACT = "Deployed build 4.12.0 to Acme staging";
+    await say("conv-a", "Alex asked to deploy the Acme build.");
+    await toolCall("conv-a", "Grep", { pattern: "deploy" }); // its empty result was dropped at copy
+    await say("conv-a", "ok"); // below min_content_length: not a candidate, still a run boundary
+    await toolCall("conv-a", "Bash", { command: "npm run deploy" });
+    const text = "h".repeat(883 - FACT.length - 1) + "\n" + FACT;
+    expect(text.length).toBe(883);
+    await toolResult("conv-a", text);
+    // Long enough to start a new chunk, so the result is in its evidence window.
+    await say("conv-a", `Thanks, Alex will tell the Acme team. ${"More notes on the release. ".repeat(70)}`);
+    const { provider, calls } = recording(() => []);
+    await consolidate(
+      db,
+      provider as never,
+      config("excerpts", { batch_size: 1, max_content_length: 2000, min_content_length: 10 }),
+      null,
+      EXTRACT_ONLY,
+      { extractLimit: null },
+    );
+    const asCandidate = calls.flatMap((c) => c.events).find((e) => e.startsWith("hhh"));
+    expect(asCandidate).toBeDefined();
+    expect(asCandidate).toContain(FACT); // command: head 300 + tail 300
+    const inWindows = calls.flatMap((c) => c.workingMemory).filter((e) => e.startsWith("hhh"));
+    expect(inWindows.length).toBeGreaterThan(0);
+    for (const w of inWindows) expect(w).toBe(asCandidate);
+  });
+});

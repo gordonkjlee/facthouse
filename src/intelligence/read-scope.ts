@@ -27,7 +27,11 @@ export type ReadScope = (typeof READ_SCOPES)[number];
  * The default read scope, set from the recorded read-scope eval (local
  * qwen2.5:7b, 5 seeds): `excerpts` lost no gated fact beyond the run-to-run
  * spread of `all` and sent about half the prompt characters; `conversation`
- * lost facts that live only in file reads and edits.
+ * lost facts that live only in file reads and edits. The 7B model rarely
+ * extracted facts that live only in tool output even under `all`, so the
+ * head and tail gates had little power; that the head, tail and edit text is
+ * sent is proved by the fixture self-test, not by recall. Facts in the middle
+ * of long outputs are lost (measured: 3 found under `all`, 0 under `excerpts`).
  */
 export const DEFAULT_READ_SCOPE: ReadScope = "excerpts";
 
@@ -592,6 +596,20 @@ export function pairToolNames(
   return out;
 }
 
+/** Each line's tool name by line id, paired once. */
+export type ToolNames = ReadonlyMap<string, string | null>;
+
+/**
+ * Pair once over contiguous D lines (`before` is up to `TOOL_RUN_LOOK_BACK`
+ * lines preceding `lines`) and key the names by line id, so candidates and
+ * every evidence or reminder window shape the same raw line as the same kind.
+ * A window that holds only some of these lines still reads its names here.
+ */
+export function toolNamesOf(before: readonly SessionEvent[], lines: readonly SessionEvent[]): ToolNames {
+  const names = pairToolNames(before, lines);
+  return new Map(lines.map((e, i) => [e.id, names[i] ?? null]));
+}
+
 function sideOf(e: SessionEvent): ToolSide {
   return e.event_type === "tool_call" ? "call" : "result";
 }
@@ -615,7 +633,8 @@ export interface PreparedCandidates {
  * D line in order, so pairing sees each run's boundaries; `isCandidate` is the
  * eligibility already applied today (window, event types, roles, minimum
  * length), and it is applied to the raw line first. `before` is up to
- * `TOOL_RUN_LOOK_BACK` D lines preceding `lines`.
+ * `TOOL_RUN_LOOK_BACK` D lines preceding `lines`. `pairing`, when given, is
+ * the conversation's one pairing (`toolNamesOf`), shared with its windows.
  */
 export function prepareCandidates(
   lines: readonly RawLine[],
@@ -623,16 +642,17 @@ export function prepareCandidates(
   scope: ReadScope,
   cap: number,
   isCandidate: (e: RawLine) => boolean = () => true,
+  pairing?: ToolNames,
 ): PreparedCandidates {
   refuseCut(lines, "prepareCandidates");
   refuseCut(before, "prepareCandidates");
-  const names = scope === "excerpts" ? pairToolNames(before, lines) : null;
+  const names = scope === "excerpts" ? (pairing ?? toolNamesOf(before, lines)) : null;
   const seen = new Set<string>();
   const send: CutLine[] = [];
   let repeats = 0;
   let leftOut = 0;
   let shortened = 0;
-  lines.forEach((raw, index) => {
+  lines.forEach((raw) => {
     if (!isCandidate(raw)) return;
     const tool = isToolLine(raw);
     if (tool && scope === "conversation") {
@@ -649,7 +669,7 @@ export function prepareCandidates(
     }
     let cut: CutLine;
     if (tool && names) {
-      const name = names[index] ?? null;
+      const name = names.get(raw.id) ?? null;
       cut = cutLine(raw, toolKindOf(name), sideOf(raw), cap, name);
       if (cut.content !== raw.content) shortened += 1;
     } else {
@@ -665,12 +685,16 @@ export function prepareCandidates(
  * An evidence or reminder window, shaped once from raw lines with the same
  * per-mode shaping as candidates and no repeat skip. In `conversation` its
  * tool lines are left out, so a window may hold fewer than its limit.
+ * A window is not contiguous D (lines not sent are missing from it), so in a
+ * run pass the conversation's `pairing`; without it the window is paired over
+ * `before` and itself.
  */
 export function shapeContext(
   lines: readonly RawLine[],
   before: readonly RawLine[],
   scope: ReadScope,
   cap: number,
+  pairing?: ToolNames,
 ): CutLine[] {
   refuseCut(lines, "shapeContext");
   refuseCut(before, "shapeContext");
@@ -678,10 +702,10 @@ export function shapeContext(
     return lines.filter((e) => !isToolLine(e)).map((e) => prefixCut(e, cap));
   }
   if (scope === "all") return lines.map((e) => prefixCut(e, cap));
-  const names = pairToolNames(before, lines);
-  return lines.map((raw, index) => {
+  const names = pairing ?? toolNamesOf(before, lines);
+  return lines.map((raw) => {
     if (!isToolLine(raw)) return prefixCut(raw, cap);
-    const name = names[index] ?? null;
+    const name = names.get(raw.id) ?? null;
     return cutLine(raw, toolKindOf(name), sideOf(raw), cap, name);
   });
 }

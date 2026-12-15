@@ -74,9 +74,11 @@ import {
   rawOf,
   readScopeOf,
   shapeContext,
+  toolNamesOf,
   type CutLine,
   type RawLine,
   type ReadScope,
+  type ToolNames,
 } from "./read-scope.js";
 import {
   latestConversationSituation,
@@ -2917,23 +2919,32 @@ async function extractFactsFromEvents(
   const read: ExtractReadCounts = { scope, repeats: 0, leftOut: 0, shortened: 0 };
   const isCandidate = (e: SessionEvent): boolean =>
     isEligibleEvent(e, eventTypes, roles, minContentLength);
+  // How far back an evidence or reminder window can reach before `through`.
+  const windowReach = Math.max(evidenceLimit, rereadLimit);
   /**
-   * The D lines just before `firstSequence`, for pairing a tool result with
-   * its call. Only `excerpts` shapes by kind, so only it reads them.
+   * The conversation's one pairing of tool results with their calls, over
+   * contiguous D lines: every line a window can hold before `through`, then
+   * `lines` (the lines this plan or retry loads), with the tool-run look-back
+   * before them. Candidates and windows read their kinds from it, so the same
+   * raw line is always cut as the same kind. Only `excerpts` shapes by kind.
    */
-  const toolRunBefore = async (
+  const pairingFor = async (
     ref: ConversationRef,
-    firstSequence: number | undefined,
-  ): Promise<RawLine[]> =>
-    scope === "excerpts" && firstSequence != null
-      ? asRawLines(await loadSessionWindow(db, firstSequence - 1, ref, TOOL_RUN_LOOK_BACK))
-      : [];
-  /** A window of raw D lines, shaped once. */
-  const shapeWindow = async (
-    ref: ConversationRef,
+    through: number,
     lines: readonly RawLine[],
-  ): Promise<CutLine[]> =>
-    shapeContext(lines, await toolRunBefore(ref, lines[0]?.sequence), scope, maxContentLength);
+  ): Promise<ToolNames | undefined> => {
+    if (scope !== "excerpts") return undefined;
+    const reach = windowReach + TOOL_RUN_LOOK_BACK;
+    const earlier = asRawLines(await loadSessionWindow(db, through, ref, reach));
+    // Fewer lines than asked for: the conversation starts inside them.
+    const full = earlier.length === reach;
+    const before = full ? earlier.slice(0, TOOL_RUN_LOOK_BACK) : [];
+    const context = full ? earlier.slice(TOOL_RUN_LOOK_BACK) : earlier;
+    return toolNamesOf(before, [...context, ...lines]);
+  };
+  /** A window of raw D lines, shaped once, with the conversation's pairing. */
+  const shapeWindow = (lines: readonly RawLine[], pairing: ToolNames | undefined): CutLine[] =>
+    shapeContext(lines, [], scope, maxContentLength, pairing);
 
   const quarantineLeaseLost = async (): Promise<boolean> =>
     !!ownsLock && !(await ownsLock());
@@ -2972,13 +2983,8 @@ async function extractFactsFromEvents(
           await loadConversationEventsBetween(db, ref, row.start_sequence, row.end_sequence),
         );
         // The same owner over the held range; repeats are this range's own.
-        const prepared = prepareCandidates(
-          lines,
-          await toolRunBefore(ref, row.start_sequence),
-          scope,
-          maxContentLength,
-          isCandidate,
-        );
+        const retryPairing = await pairingFor(ref, row.start_sequence - 1, lines);
+        const prepared = prepareCandidates(lines, [], scope, maxContentLength, isCandidate, retryPairing);
         read.repeats += prepared.repeats;
         read.leftOut += prepared.leftOut;
         read.shortened += prepared.shortened;
@@ -2987,9 +2993,9 @@ async function extractFactsFromEvents(
         // conversation's latest situation, summary and the lines before them.
         const situation = await latestConversationSituation(db, ref.id);
         const summary = await latestSessionSummary(db, ref.id);
-        const evidence = await shapeWindow(
-          ref,
+        const evidence = shapeWindow(
           asRawLines(await loadSessionWindow(db, row.start_sequence - 1, ref, evidenceLimit)),
+          retryPairing,
         );
         const got: ExtractPending[] = [];
         let ok = true;
@@ -3031,9 +3037,9 @@ async function extractFactsFromEvents(
             continue;
           }
           if (!outcome.degraded && needsReread(outcome)) {
-            const reminder = await shapeWindow(
-              ref,
+            const reminder = shapeWindow(
               asRawLines(await loadSessionWindow(db, row.start_sequence - 1, ref, rereadLimit)),
+              retryPairing,
             );
             outcome = rereadThatFit(
               await intelligence.extractFactsFromEvents(
@@ -3225,9 +3231,9 @@ async function extractFactsFromEvents(
         through: number;
         loaded: SessionEvent[];
         inWindow: SessionEvent[];
-        /** Lines sent: each a cut of its raw line. */
-        sent: number;
         chunks: CutLine[][];
+        /** The conversation's one pairing (excerpts only), for candidates and windows. */
+        pairing: ToolNames | undefined;
       };
   type ConversationWalk = {
     thisPending: ExtractPending[];
@@ -3238,7 +3244,10 @@ async function extractFactsFromEvents(
     /** A clean finish: streaks the mark passed are cleared. */
     clean: boolean;
     degraded: boolean;
-    /** Lines chosen but not sent (ineligible, left out, repeats), counted at commit (clean finish only). */
+    /**
+     * Lines the mark passes that were chosen but not sent (ineligible, left
+     * out, repeats), counted at commit: `unsentThrough(mark)`.
+     */
     remainder: number;
     /** Planned lines never sent (after a failed chunk): returned to the budget at commit. */
     refund?: number;
@@ -3277,7 +3286,7 @@ async function extractFactsFromEvents(
     plan: Extract<ConversationPlan, { kind: "walk" }>,
     index: number,
   ): Promise<ConversationWalk> {
-    const { ref, through, loaded, inWindow, sent, chunks } = plan;
+    const { ref, through, loaded, inWindow, chunks } = plan;
     const thisPending: ExtractPending[] = [];
     // The domains this walk names in its prompts: the store's, plus those
     // named by the conversations committed so far (always earlier ones:
@@ -3302,10 +3311,18 @@ async function extractFactsFromEvents(
     const priorSummary = await latestSessionSummary(db, ref.id);
     // Windows hold raw lines and are shaped once (a sent line is never cut again).
     const dbEvidenceRaw = asRawLines(await loadSessionWindow(db, through, ref, evidenceLimit));
-    const evidenceBefore = await toolRunBefore(ref, dbEvidenceRaw[0]?.sequence);
-    const dbEvidence = shapeContext(dbEvidenceRaw, evidenceBefore, scope, maxContentLength);
+    const dbEvidence = shapeWindow(dbEvidenceRaw, plan.pairing);
     const earlierThisRun: RawLine[] = [];
     const work = [...chunks];
+    // One definition of the lines a mark passes without sending: chosen (in
+    // the window), at or below the mark, and not sent. A clean finish passes
+    // them all; a walk that stops early passes those before its mark.
+    const sentSequences = chunks.flat().map((e) => e.sequence);
+    const unsentThrough = (mark: number | null): number =>
+      mark == null
+        ? 0
+        : inWindow.filter((e) => e.sequence <= mark).length -
+          sentSequences.filter((seq) => seq <= mark).length;
     const lost: ConversationWalk = {
       thisPending,
       keep: false,
@@ -3367,13 +3384,14 @@ async function extractFactsFromEvents(
       const failedThrough = lastSeq(chunk) ?? Number.POSITIVE_INFINITY;
       const charged = sinceMs === undefined ? loaded : inWindow;
       const refund = charged.filter((e) => e.sequence > failedThrough).length;
+      const mark = honest ? lastSeq(examined) : null;
       return {
         thisPending,
         keep: honest,
-        mark: honest ? lastSeq(examined) : null,
+        mark,
         clean: false,
         degraded: true,
-        remainder: 0,
+        remainder: unsentThrough(mark),
         refund,
         budgetCut: false,
         lockLost: false,
@@ -3390,17 +3408,20 @@ async function extractFactsFromEvents(
       tokenBreach = breach;
       return work.length > 0 ? "cut" : "stop-after";
     };
-    const cutWalk = (): ConversationWalk => ({
-      thisPending,
-      keep: true,
-      mark: lastSeq(thisPending.flatMap((p) => p.group.events)),
-      clean: false,
-      degraded: false,
-      remainder: 0,
-      budgetCut: true,
-      lockLost: false,
-      domains: ownDomains,
-    });
+    const cutWalk = (): ConversationWalk => {
+      const mark = lastSeq(thisPending.flatMap((p) => p.group.events));
+      return {
+        thisPending,
+        keep: true,
+        mark,
+        clean: false,
+        degraded: false,
+        remainder: unsentThrough(mark),
+        budgetCut: true,
+        lockLost: false,
+        domains: ownDomains,
+      };
+    };
 
     while (work.length > 0) {
       throwIfAborted(walkAbort);
@@ -3409,12 +3430,7 @@ async function extractFactsFromEvents(
       const chunk = work.shift()!;
       const evidence =
         earlierThisRun.length > 0
-          ? shapeContext(
-              [...dbEvidenceRaw, ...earlierThisRun].slice(-evidenceLimit),
-              evidenceBefore,
-              scope,
-              maxContentLength,
-            )
+          ? shapeWindow([...dbEvidenceRaw, ...earlierThisRun].slice(-evidenceLimit), plan.pairing)
           : dbEvidence;
       const relatedFacts = await relatedFactsForExtract(db, chunk);
       const extras = {
@@ -3501,7 +3517,7 @@ async function extractFactsFromEvents(
             relatedFacts,
             {
               ...extras,
-              reminderEvents: await shapeWindow(ref, reminderLines),
+              reminderEvents: shapeWindow(reminderLines, plan.pairing),
             },
           ),
         );
@@ -3591,7 +3607,7 @@ async function extractFactsFromEvents(
       mark: lastSeq(loaded),
       clean: true,
       degraded: false,
-      remainder: Math.max(0, inWindow.length - sent),
+      remainder: unsentThrough(lastSeq(loaded)),
       budgetCut: false,
       lockLost: false,
       domains: ownDomains,
@@ -3652,12 +3668,15 @@ async function extractFactsFromEvents(
       // tool run's boundaries; the eligibility rules apply to the raw line
       // first, as before. Serial, so repeats are the same at any concurrency.
       const inWindowSet = sinceMs === undefined ? null : new Set(inWindow);
+      const loadedRaw = asRawLines(loaded);
+      const pairing = await pairingFor(ref, through, loadedRaw);
       const prepared = prepareCandidates(
-        asRawLines(loaded),
-        await toolRunBefore(ref, loaded[0]?.sequence),
+        loadedRaw,
+        [],
         scope,
         maxContentLength,
         (e) => (inWindowSet === null || inWindowSet.has(e)) && isCandidate(e),
+        pairing,
       );
       read.repeats += prepared.repeats;
       read.leftOut += prepared.leftOut;
@@ -3679,8 +3698,8 @@ async function extractFactsFromEvents(
           through,
           loaded,
           inWindow,
-          sent: prepared.send.length,
           chunks,
+          pairing,
         },
       };
     }

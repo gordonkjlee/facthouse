@@ -20,6 +20,7 @@ import {
   readScopeOf,
   shapeContext,
   toolKindOf,
+  toolNamesOf,
   type CutLine,
   type RawLine,
   type ReadScope,
@@ -689,6 +690,28 @@ describe("pairing a tool result with its call", () => {
     expect(pieces(send[2]!.content!)).toEqual(["h".repeat(300), "t".repeat(300)]);
     const asRead = prepareCandidates([user("r"), call("Read", { file_path: "a" }), result(text)], [], "excerpts", 2000);
     expect(pieces(asRead.send[2]!.content!)).toEqual([text.slice(0, 600), ""]);
+  });
+});
+
+describe("one pairing for candidates and windows", () => {
+  it("toolNamesOf keys pairToolNames by line id", () => {
+    const lines = [user("go"), call("Read", { file_path: "a" }), result("read out"), call("Bash", { command: "ls" }, "b1"), result("ls out", "b1")];
+    const names = toolNamesOf([], lines);
+    expect(lines.map((e) => names.get(e.id))).toEqual(pairToolNames([], lines));
+  });
+
+  it("a window with lines missing reads its kinds from the pairing, not from its own gaps", () => {
+    const text = "h".repeat(400) + "M".repeat(400) + "t".repeat(400);
+    const d = [user("go on"), call("Grep", { pattern: "x" }), user("ok"), call("Bash", { command: "npm test" }), result(text)];
+    const pairing = toolNamesOf([], d);
+    // The window lacks "ok", so paired over itself the result would take Grep.
+    const window = [d[0]!, d[1]!, d[3]!, d[4]!];
+    const own = shapeContext(window, [], "excerpts", 2000).at(-1)!.content!;
+    const shared = shapeContext(window, [], "excerpts", 2000, pairing).at(-1)!.content!;
+    expect(own.split(CUT_MARKER_PATTERN)).toEqual(["h".repeat(400), ""]);
+    expect(shared.split(CUT_MARKER_PATTERN)).toEqual(["h".repeat(300), "t".repeat(300)]);
+    const candidate = prepareCandidates(d, [], "excerpts", 2000, () => true, pairing).send.at(-1)!.content;
+    expect(shared).toBe(candidate);
   });
 });
 
