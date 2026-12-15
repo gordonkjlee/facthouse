@@ -171,20 +171,20 @@ describe("what was paused", () => {
 });
 
 describe("the closing line", () => {
-  const store = "C:/Users/alex/.facthouse";
   const one = { conversations: 1, kept: 1, others: 3, atRisk: 0, parking: 0 };
 
   it("says one conversation paused and the others were read — never that the run stopped", () => {
-    const line = INIT_PROMPTS.extractPaused(one, "none", store);
+    const line = INIT_PROMPTS.extractPaused(one, "none", "next");
     expect(line).toMatch(/^1 conversation was paused at a chunk that failed; the other 3 were read as usual\./);
     expect(line).toContain("Facts from the lines before the failed chunk were kept.");
     expect(line).toContain("Its remaining lines are read again next run.");
     expect(line).not.toMatch(/stopped after a failed call|watermark|held|quarantined/);
-    expect(line).toContain(`facthouse consolidate --data ${store}`);
+    // No command: the after-run owner prints at most one next step.
+    expect(line).not.toMatch(/consolidate|Continue:/);
   });
 
   it("names no other conversations when it was the only one", () => {
-    const line = INIT_PROMPTS.extractPaused({ ...one, others: 0, kept: 0 }, "none", store);
+    const line = INIT_PROMPTS.extractPaused({ ...one, others: 0, kept: 0 }, "none", "next");
     expect(line).toMatch(/^1 conversation was paused at a chunk that failed\. Its remaining lines/);
     expect(line).not.toContain("were kept");
   });
@@ -193,23 +193,29 @@ describe("the closing line", () => {
     const line = INIT_PROMPTS.extractPaused(
       { conversations: 3, kept: 2, others: 1, atRisk: 2, parking: 1 },
       "none",
-      store,
+      "next",
     );
     expect(line).toMatch(/^3 conversations were each paused at a chunk that failed; the other 1 was read as usual\./);
     expect(line).toContain("In 2 of them, facts from the lines before the failed chunk were kept.");
-    expect(line).toContain("2 of these chunks will be set aside (quarantined) if they fail again next run.");
-    expect(line).toContain("1 of these chunks has failed in 2 runs in a row and will be set aside (quarantined) next run.");
+    expect(line).toContain("2 of these chunks will be set aside (quarantined) if they fail again the next time they are read.");
+    expect(line).toContain("1 of these chunks has failed in 2 runs in a row and will be set aside (quarantined) the next time it is read.");
   });
 
   it("says when the model stopped, and keeps 'once the cause above is fixed'", () => {
-    const line = INIT_PROMPTS.extractPaused({ ...one, atRisk: 1 }, "stopped", store);
+    const line = INIT_PROMPTS.extractPaused({ ...one, atRisk: 1 }, "stopped", "fixed");
     expect(line).toContain("the model then stopped, so no more conversations were read this run");
     expect(line).toContain("Its remaining lines are read again once the cause above is fixed.");
-    expect(line).toContain("1 of these chunks will be set aside (quarantined) if it fails again next run.");
+    expect(line).toContain("1 of these chunks will be set aside (quarantined) if it fails again the next time it is read.");
+  });
+
+  it("a budget-refused extract says the lines wait for the budget, with the date above", () => {
+    expect(INIT_PROMPTS.extractPaused(one, "none", "budget")).toContain(
+      "Its remaining lines are read again once the token budget allows (see the date above).",
+    );
   });
 
   it("says when the rest went to the CLI", () => {
-    expect(INIT_PROMPTS.extractPaused(one, "cli", store)).toContain("; the rest went to the CLI.");
+    expect(INIT_PROMPTS.extractPaused(one, "cli", "next")).toContain("; the rest went to the CLI.");
   });
 });
 

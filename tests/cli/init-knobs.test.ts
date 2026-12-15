@@ -232,9 +232,7 @@ describe("init knobs — one definition", () => {
         "historicCopy",
         "historicExtract",
         "historicExtractConfirm",
-        "extractDegradedHeld",
         "extractPaused",
-        "extractInterrupted",
         "embedFailed",
         "semanticBackfill",
         "copyStorewide",
@@ -672,7 +670,9 @@ describe("init knobs — one definition", () => {
   it("init's copy recipe and the extract prompt name the cap once", () => {
     expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toContain(String(EXTRACT_CAP_EVENTS));
     expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/skipped/);
-    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/not extracted later/);
+    // The window is not durable: say what this run does, not that older lines are gone for good.
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/skipped as this run reaches them/);
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toMatch(/not extracted later/);
     expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toMatch(/\bdone\b/);
     expect(INIT_PROMPTS.historicExtract(1, "C:/dev/app/.facthouse")).toMatch(/line\(s\)/);
     expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse", { hasCursor: true })).toMatch(
@@ -689,8 +689,8 @@ describe("init knobs — one definition", () => {
     expect(INIT_PROMPTS.copyNext("C:/dev/app/.facthouse")).toMatch(
       /^Run facthouse consolidate --data C:\/dev\/app\/\.facthouse /,
     );
-    expect(INIT_PROMPTS.integrated(3, 7, "C:/dev/app/.facthouse")).toMatch(/7 line\(s\) remain/);
-    expect(INIT_PROMPTS.integrated(3, 0, "C:/dev/app/.facthouse")).not.toMatch(/remain/);
+    // The count only: what remains is the after-run owner's line, never a second "--all".
+    expect(INIT_PROMPTS.integrated(3)).toBe("Integrated 3 fact(s).");
   });
 
   it("does not recommend a Stop hook as the copy path", () => {
