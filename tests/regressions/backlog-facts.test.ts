@@ -244,7 +244,7 @@ describe("briefing line for an old backlog (spec decision 4)", () => {
     expect(text).toMatch(/2 lines? (are )?waiting/i);
     expect(text).toMatch(/20 days/);
     // Tool text names no CLI command.
-    expect(text).not.toMatch(/facthouse consolidate|--since|--all|--read-skipped/);
+    expect(text).not.toMatch(/facthouse consolidate|--since|--all|--skipped/);
   });
 
   it("stays quiet when the oldest waiting line is newer than 14 days", async () => {

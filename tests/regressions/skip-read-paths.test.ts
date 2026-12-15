@@ -8,7 +8,12 @@
  *   skipped lines reach the prompt as working memory.
  * - (5) `consolidate --since` refuses impossible, future and today's dates
  *   and accepts a past date.
- * - (6) `--read-skipped` reads skipped lines once, on request.
+ * - A: recording the choice is one step a stop cannot cut short; a run
+ *   stopped at once still records every older line, so continuing with
+ *   `--all` reads nothing older.
+ * - prune never counts a skipped line as unreachable, even when no mark has
+ *   passed it; `prune --skipped` is the explicit, model-free way to delete
+ *   them (the exit for a store at its disk budget).
  *
  * Synthetic stores, recording providers, no model calls. Alex / Acme only.
  */
@@ -30,6 +35,9 @@ const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { bindTokenBudget } = await import("../../src/intelligence/token-budget.js");
 const { quarantineCounts } = await import("../../src/db/extract-quarantine.js");
+const { ConsolidateAbortError } = await import("../../src/intelligence/abort.js");
+const { prunableEvents, pruneEvents } = await import("../../src/db/prune.js");
+const { getStats } = await import("../../src/db/stats.js");
 
 const DAY = 24 * 60 * 60 * 1000;
 const OLD = (d: number) => new Date(Date.UTC(2020, 2, d)).toISOString();
@@ -149,41 +157,66 @@ describe("F2 the evidence window never carries a line skipped by choice", () => 
   });
 });
 
-describe("(6) --read-skipped: the exit for lines skipped by choice", () => {
-  it("reads every skipped line once, then they are no longer skipped", async () => {
+describe("A a stop cannot cut the recording of a choice short", () => {
+  it("a 7-day run stopped before it starts still records every older line; --all then reads none of them", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let i = 1; i <= 6; i++) await line(`conv-alex-${i}`, `old ${i} from Alex at Acme`, OLD(i));
+    await line("conv-alex-new", "new 7 from Alex at Acme", RECENT(DAY));
+    const stop = new AbortController();
+    stop.abort();
+    const stopped = await consolidate(db, recordingExtract({ sent: [], context: [] }) as never, config(), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+      abort: stop.signal,
+    } as never).catch((e: unknown) => e);
+    expect(stopped).toBeInstanceOf(ConsolidateAbortError);
+    const partial = (stopped as { partial?: { skippedByChoice?: { lines: number } } }).partial;
+    expect(partial?.skippedByChoice?.lines, "the stop carries the whole choice").toBe(6);
+
+    const resumed: Seen = { sent: [], context: [] };
+    await consolidate(db, recordingExtract(resumed) as never, config(), null, EXTRACT_ONLY, { extractLimit: null } as never);
+    expect(resumed.sent).toEqual(["new 7 from Alex at Acme"]);
+  });
+});
+
+describe("prune and lines skipped by choice", () => {
+  it("never counts a skipped line as unreachable, even with no mark past it", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let i = 1; i <= 60; i++) await line("conv-alex-old", `old ${i} from Alex at Acme`, OLD(1 + (i % 28)));
+    await line("conv-alex-new", "new 61 from Alex at Acme", RECENT(DAY));
+    await consolidate(db, recordingExtract({ sent: [], context: [] }) as never, config(), null, EXTRACT_ONLY, {
+      extractLimit: null,
+      extractSince: sevenDays(),
+    } as never);
+    // Working memory 50: without the skip rule, the 10 oldest of the 60 would go.
+    expect((await prunableEvents(db, 50)).events).toBe(0);
+  });
+
+  it("prune --skipped deletes them, and only on that explicit request", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     await line("conv-alex", "old 1 from Alex at Acme", OLD(1));
     await line("conv-alex", "new 2 from Alex at Acme", RECENT(DAY));
     await line("conv-alex", "old 3 from Alex at Acme", OLD(3));
-    await line("conv-alex", "new 4 from Alex at Acme", RECENT(60_000));
-    const first: Seen = { sent: [], context: [] };
-    await consolidate(db, recordingExtract(first) as never, config(), null, EXTRACT_ONLY, {
+    await consolidate(db, recordingExtract({ sent: [], context: [] }) as never, config(), null, EXTRACT_ONLY, {
       extractLimit: null,
       extractSince: sevenDays(),
     } as never);
-    // Precondition: the window read the recent lines only.
-    expect(old(first.sent)).toEqual([]);
-    expect(first.sent).toHaveLength(2);
+    const countOld = async () =>
+      ((await db.prepare(`SELECT COUNT(*) AS n FROM session_events WHERE content LIKE 'old %'`).get()) as { n: number }).n;
 
-    const asked: Seen = { sent: [], context: [] };
-    await consolidate(db, recordingExtract(asked) as never, config(), null, EXTRACT_ONLY, {
-      extractLimit: null,
-      readSkipped: true,
-    } as never);
-    expect(asked.sent.sort(), "each skipped line read once, nothing else").toEqual([
-      "old 1 from Alex at Acme",
-      "old 3 from Alex at Acme",
-    ]);
+    await pruneEvents(db, 0);
+    expect(await countOld(), "plain prune keeps them").toBe(2);
 
-    const after: Seen = { sent: [], context: [] };
-    await consolidate(db, recordingExtract(after) as never, config(), null, EXTRACT_ONLY, { extractLimit: null } as never);
-    expect(after.sent, "nothing read twice").toEqual([]);
+    const removed = await (pruneEvents as (...a: unknown[]) => Promise<{ skipped?: number }>)(db, 0, { skipped: true });
+    expect(removed.skipped).toBe(2);
+    expect(await countOld()).toBe(0);
+    expect((await getStats(db)).extract as Record<string, unknown>).not.toHaveProperty("skipped_by_choice");
   });
 });
 
 const CLI = path.resolve(fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url)));
 
-describe.runIf(existsSync(CLI))("(5) consolidate --since dates, and --read-skipped on the command line", () => {
+describe.runIf(existsSync(CLI))("(5) consolidate --since dates, and prune --skipped on the command line", () => {
   function store(): { dir: string; env: NodeJS.ProcessEnv; spawns: () => number } {
     const dir = path.join(scratch, "store");
     const env = { ...withoutStoreEnv(), HOME: scratch, USERPROFILE: scratch, FACTHOUSE_PROVIDER: "cli" } as NodeJS.ProcessEnv;
@@ -231,7 +264,7 @@ describe.runIf(existsSync(CLI))("(5) consolidate --since dates, and --read-skipp
     expect(s.spawns(), "an empty store makes no call").toBe(0);
   }, 90_000);
 
-  it("refuses --since with --retry-quarantine; accepts --read-skipped", () => {
+  it("refuses --since with --retry-quarantine; prune --skipped is a dry run until --apply", () => {
     const s = store();
     const both = run(s, ["--since", "30d", "--retry-quarantine"]);
     expect(both.status).not.toBe(0);
@@ -239,7 +272,8 @@ describe.runIf(existsSync(CLI))("(5) consolidate --since dates, and --read-skipp
     expect(both.stderr).toMatch(/--retry-quarantine/);
     expect(both.stderr).not.toMatch(/Unknown option/);
 
-    const read = run(s, ["--read-skipped", "-e"]);
-    expect(read.status, read.stderr).toBe(0);
+    const prune = spawnSync(process.execPath, [CLI, "prune", "--skipped", "--data", s.dir], { encoding: "utf-8", env: s.env });
+    expect(prune.status, prune.stderr).toBe(0);
+    expect(prune.stdout).toMatch(/skipped by choice/i);
   }, 90_000);
 });
