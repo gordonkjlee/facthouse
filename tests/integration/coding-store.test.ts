@@ -48,6 +48,7 @@ import { lookupNamedSubject } from "../../src/search/entity.js";
 import { DEFAULT_CONFIG } from "../../src/types/config.js";
 import type { SessionEvent } from "../../src/types/data.js";
 import type { ExtractedFact } from "../../src/intelligence/types.js";
+import { CUT_MARKER_PATTERN, READ_SCOPES } from "../../src/intelligence/read-scope.js";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const SERVER = path.join(ROOT, "dist", "index.js");
@@ -167,12 +168,15 @@ function extractionConfig() {
 function recordingExtractor() {
   const heuristic = createHeuristicProvider();
   let extractCalls = 0;
+  const received: SessionEvent[][] = [];
   return {
     extractCalls: () => extractCalls,
+    received: () => received,
     provider: {
       ...heuristic,
       async extractFactsFromEvents(events: SessionEvent[]) {
         extractCalls += 1;
+        received.push(events);
         const blob = events.map((e) => e.content ?? "").join("\n");
         const facts: ExtractedFact[] = [];
         if (/grain of the orders mart/i.test(blob)) {
@@ -400,6 +404,57 @@ describe("coding-store pipeline (recording extractor)", () => {
     expect(widgets).toEqual([]);
     await closeDatabase(db);
   });
+
+  for (const scope of READ_SCOPES) {
+    it(`read ${scope}: the extractor receives the dump as the scope says; prose still integrates`, async () => {
+      const rec = recordingExtractor();
+      const db = openDatabase(":memory:");
+      await applySchema(db);
+      const home = path.join(tmp("om-coding-scope-"), "claude-home");
+      const dump = schemaDump();
+      plantClaudeLines(home, "sess-coding-scope", [
+        JSON.stringify({
+          type: "assistant",
+          sessionId: "sess-coding-scope",
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "sqlite3 app.db .schema" } }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          sessionId: "sess-coding-scope",
+          message: {
+            role: "user",
+            content: [
+              { type: "text", text: "Bookings are the grain of the orders mart at Acme." },
+              { type: "tool_result", tool_use_id: "toolu_1", content: dump },
+            ],
+          },
+        }),
+      ]);
+      await copySources(db, [{ kind: "claude-code", home, cwd: PROJECT_CWD }]);
+      await consolidate(db, rec.provider as never, {
+        extraction: { ...extractionConfig(), read: scope } as never,
+      });
+      const sent = rec.received().flat();
+      const results = sent.filter((e) => e.event_type === "tool_result");
+      if (scope === "conversation") {
+        expect(sent.filter((e) => e.event_type !== "message")).toEqual([]);
+      } else {
+        expect(results).toHaveLength(1);
+        const text = results[0]!.content!;
+        if (scope === "all") {
+          expect(text).toBe(dump.slice(0, DEFAULT_CONFIG.extraction.max_content_length));
+        } else {
+          // A command result: head 300 + tail 300, with a marker.
+          expect(text.split(CUT_MARKER_PATTERN)).toEqual([dump.slice(0, 300), dump.slice(-300)]);
+        }
+      }
+      expect(contentsOf(await searchWithProvider(db, "bookings", null))).toContain(GRAIN_FACT);
+      await closeDatabase(db);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
