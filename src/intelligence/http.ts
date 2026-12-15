@@ -723,6 +723,8 @@ export function extractRunLines(r: {
   probes: number;
   splits: number;
   events: ExtractEventCounts;
+  /** What the read scope left out of prompts this run (`extraction.read`). */
+  read?: { shortened: number; repeats: number };
 }): string[] {
   if (r.calls === 0) return [];
   const lines: string[] = [];
@@ -769,6 +771,12 @@ export function extractRunLines(r: {
     e.hostErrors > 0 ? `${plural(e.hostErrors, "host error", "host errors")}` : "",
   ].filter(Boolean);
   if (problems.length > 0) lines.push(`Also: ${problems.join("; ")}.`);
+  if (r.read && (r.read.shortened > 0 || r.read.repeats > 0)) {
+    lines.push(
+      `Read: ${plural(r.read.shortened, "tool line", "tool lines")} shortened, ` +
+        `${plural(r.read.repeats, "repeated output", "repeated outputs")} skipped.`,
+    );
+  }
   // Only when there were events a debug run would print one by one.
   if (!extractDebugEnabled() && (cuts > 0 || reread.length > 0 || problems.length > 0)) {
     lines.push("Set FACTHOUSE_DEBUG=1 to see each one as it happens.");

@@ -86,7 +86,7 @@ describe("SETTINGS_PROMPTS", () => {
 
 describe("askMoreSettings settings walk", () => {
   it("skips the More gate and shows [Y] when extract is already HTTP", async () => {
-    const io = fakeIo(["", "", "", "", "", "", ""]);
+    const io = fakeIo(["", "", "", "", "", "", "", ""]);
     const overlay = {};
     const shown = {
       ...SHIPPED_MORE_SHOWN,
@@ -108,7 +108,7 @@ describe("askMoreSettings settings walk", () => {
   });
 
   it("first enable prompts [cli] for on_fail and omits the key on Enter", async () => {
-    const io = fakeIo(["", "", "", "y", "", "", ""]);
+    const io = fakeIo(["", "", "", "y", "", "", "", ""]);
     const overlay = {};
     await askMoreSettings(io, overlay, { cwd: () => "", exists: () => false, platform: () => "win32" }, {
       gate: false,
@@ -121,7 +121,7 @@ describe("askMoreSettings settings walk", () => {
 
   it("probes overlay URL, else shown URL, not the shipped Ollama default", async () => {
     const probed: string[] = [];
-    const io = fakeIo(["", "", "", "", "", "", ""]);
+    const io = fakeIo(["", "", "", "", "", "", "", ""]);
     const overlay = {};
     await askMoreSettings(
       io,
@@ -151,7 +151,7 @@ describe("askMoreSettings settings walk", () => {
   });
 
   it("init empty still writes URL; on_fail stays the shipped default", async () => {
-    const io = fakeIo(["y", "", "", "", "y", "", ""]);
+    const io = fakeIo(["y", "", "", "", "y", "", "", ""]);
     const overlay = {};
     await askMoreSettings(io, overlay, { cwd: () => "", exists: () => false, platform: () => "win32" }, {
       gate: true,
@@ -279,7 +279,7 @@ describe("runSettings", () => {
   it("Enter-through on a default store writes nothing", async () => {
     let wrote = false;
     const stdout = { chunks: [] as string[] };
-    const io = fakeIo(["", "", "", "", "n"]);
+    const io = fakeIo(["", "", "", "", "n", ""]);
     const doc = defaultServerConfig() as unknown as Record<string, unknown>;
     const code = await runSettings({
       dataDir: "/tmp/alex-store",
@@ -303,7 +303,7 @@ describe("runSettings", () => {
     for (const integrateAnswer of ["", "haiku"]) {
       let wrote = false;
       const stdout = { chunks: [] as string[] };
-      const io = fakeIo(["", "", integrateAnswer, "", "n"]);
+      const io = fakeIo(["", "", integrateAnswer, "", "n", ""]);
       const doc: Record<string, unknown> = {
         intelligence: { cli: { model: "haiku", integrate_model: "haiku" } },
       };
@@ -329,7 +329,7 @@ describe("runSettings", () => {
 
   it("writes timeout and reports JSON paths", async () => {
     const stdout = { chunks: [] as string[] };
-    const io = fakeIo(["", "", "", "60000", "n"]);
+    const io = fakeIo(["", "", "", "60000", "n", ""]);
     const doc: Record<string, unknown> = { consolidation: { threshold: 99 } };
     let saved: Record<string, unknown> | undefined;
     const code = await runSettings({
@@ -356,7 +356,7 @@ describe("runSettings", () => {
 
   it("EACCES is exit 1 with the eacces prompt", async () => {
     const stderr = { chunks: [] as string[] };
-    const io = fakeIo(["", "", "", "60000", "n"]);
+    const io = fakeIo(["", "", "", "60000", "n", ""]);
     const err = new Error("denied") as NodeJS.ErrnoException;
     err.code = "EACCES";
     const code = await runSettings({
@@ -378,7 +378,7 @@ describe("runSettings", () => {
 
   it("patches timeout on a postgres file without connecting", async () => {
     const stdout = { chunks: [] as string[] };
-    const io = fakeIo(["", "", "", "60000", "n"]);
+    const io = fakeIo(["", "", "", "60000", "n", ""]);
     let saved: Record<string, unknown> | undefined;
     const code = await runSettings({
       dataDir: "/tmp/alex-pg",

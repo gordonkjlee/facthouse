@@ -243,7 +243,7 @@ describe("collectInitAnswers", () => {
   });
 
   it("writes one source with cwd and ollama, then extra knobs", async () => {
-    const io = fakeIo(["copy", "", "", "", "y", "ollama", "sonnet", "", "n"]);
+    const io = fakeIo(["copy", "", "", "", "y", "ollama", "sonnet", "", "n", ""]);
     const result = await collectInitAnswers(io, seed, deps());
     expect(result.overlay.sources).toEqual([
       {
@@ -269,6 +269,7 @@ describe("collectInitAnswers", () => {
       "y",
       "http://localhost:1234/v1",
       "qwen2.5vl:7b",
+      "",
     ]);
     const result = await collectInitAnswers(io, seed, deps());
     expect(result.overlay.httpExtract).toBe(true);
@@ -278,14 +279,14 @@ describe("collectInitAnswers", () => {
   });
 
   it("More can set a heavier integrate model", async () => {
-    const io = fakeIo(["record", "y", "", "", "sonnet", "n"]);
+    const io = fakeIo(["record", "y", "", "", "sonnet", "n", ""]);
     const result = await collectInitAnswers(io, seed, deps());
     expect(result.overlay.cliModel).toBeUndefined();
     expect(result.overlay.cliIntegrateModel).toBe("sonnet");
   });
 
   it("omits extra knobs when More is Y but answers are empty", async () => {
-    const io = fakeIo(["record", "y", "", "", "", "n"]);
+    const io = fakeIo(["record", "y", "", "", "", "n", ""]);
     const result = await collectInitAnswers(io, seed, deps());
     expect(result.overlay.cliModel).toBeUndefined();
     expect(result.overlay.cliTimeoutMs).toBeUndefined();
@@ -387,14 +388,14 @@ describe("collectInitAnswers", () => {
   });
 
   it("re-prompts embedding when Y is not a provider", async () => {
-    const io = fakeIo(["record", "y", "y", "off", "", "", "n"]);
+    const io = fakeIo(["record", "y", "y", "off", "", "", "n", ""]);
     const result = await collectInitAnswers(io, seed, deps());
     expect(io.prompts.filter((p) => p === INIT_PROMPTS.embedding)).toHaveLength(2);
     expect(result.overlay.embeddingProvider).toBeUndefined();
   });
 
   it("sets voyage without extra knobs", async () => {
-    const io = fakeIo(["record", "y", "voyage", "", "", "n"]);
+    const io = fakeIo(["record", "y", "voyage", "", "", "n", ""]);
     const result = await collectInitAnswers(io, seed, deps());
     expect(result.overlay.embeddingProvider).toBe("voyage");
     expect(result.overlay.cliModel).toBeUndefined();
@@ -408,7 +409,7 @@ describe("collectInitAnswers", () => {
   });
 
   it("init More does not ask timeout", async () => {
-    const io = fakeIo(["record", "y", "", "haiku", "", "n"]);
+    const io = fakeIo(["record", "y", "", "haiku", "", "n", ""]);
     const result = await collectInitAnswers(io, seed, deps());
     expect(result.overlay.cliModel).toBe("haiku");
     expect(result.overlay.cliTimeoutMs).toBeUndefined();
@@ -450,6 +451,7 @@ describe("init-wizard file-scan", () => {
       "httpExtract",
       "httpBaseUrl",
       "httpModel",
+      "extractRead",
       "httpExtractOnFail",
     ]);
   });

@@ -199,6 +199,13 @@ export interface ExtractionConfig {
    * 0 disables the prefix and the reread pool.
    */
   working_memory_size: number;
+  /**
+   * What extract reads of tool lines: `all` (each line to max_content_length),
+   * `excerpts` (tool lines cut per tool kind) or `conversation` (tool lines
+   * not sent). Absent or unknown means the default (`DEFAULT_READ_SCOPE`); a
+   * new store's config.json does not list it. Applies to lines not yet extracted.
+   */
+  read?: string;
 }
 
 /** Default `--model` for the CLI intelligence provider (extract). One definition. */

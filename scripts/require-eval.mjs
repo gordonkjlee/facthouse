@@ -7,8 +7,8 @@
  * evals exist to prevent. Node sets the variable identically everywhere, so no
  * cross-platform env dependency is needed for one line.
  *
- * One file, six names (`first-fact`, `semantic`, `coding-store`,
- * `http-intelligence`, `http-extract`, `recall`). The package.json scripts stay so callers do not grow
+ * One file, seven names (`first-fact`, `semantic`, `coding-store`,
+ * `http-intelligence`, `http-extract`, `recall`, `read-scope`). The package.json scripts stay so callers do not grow
  * a second verb.
  */
 
@@ -38,6 +38,10 @@ const EVALS = {
   recall: {
     env: "FACTHOUSE_REQUIRE_RECALL_EVAL",
     file: "tests/integration/recall.test.ts",
+  },
+  "read-scope": {
+    env: "FACTHOUSE_REQUIRE_READ_SCOPE_EVAL",
+    file: "tests/integration/read-scope.test.ts",
   },
 };
 

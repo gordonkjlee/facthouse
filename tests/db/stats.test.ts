@@ -5,6 +5,7 @@
  * diverge, and a filter that drifts would quietly misreport the store.
  */
 
+import { DEFAULT_READ_SCOPE } from "../../src/intelligence/read-scope.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { Db } from "../../src/db/connection.js";
 
@@ -61,7 +62,7 @@ describe("getStats", () => {
     expect(s.consolidations).toBe(0);
     expect(s.domain_distribution).toEqual([]);
     expect(s.events.reclaimable).toEqual({ events: 0, bytes: 0 });
-    expect(s.extract).toEqual({ watermark: 0, unextracted_events: 0 });
+    expect(s.extract).toEqual({ watermark: 0, unextracted_events: 0, read: DEFAULT_READ_SCOPE });
     expect(s.intelligence.recent).toEqual([]);
     expect(s.intelligence.all_time.calls).toBe(0);
   });
@@ -166,7 +167,7 @@ describe("getStats", () => {
 
   it("reports zero unextracted events on an empty store", async () => {
     const s = await getStats(db);
-    expect(s.extract).toEqual({ watermark: 0, unextracted_events: 0 });
+    expect(s.extract).toEqual({ watermark: 0, unextracted_events: 0, read: DEFAULT_READ_SCOPE });
     expect(s.pending_facts).toBe(0);
   });
 

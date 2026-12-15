@@ -41,6 +41,16 @@ import {
   storeCommand,
 } from "../identity.js";
 import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
+import {
+  DEFAULT_READ_SCOPE,
+  READ_SCOPES,
+  isReadScope,
+  readScopeOf,
+  type ReadScope,
+} from "../intelligence/read-scope.js";
+
+/** The wizard asks this; it does not import the engine's modules. */
+export { isReadScope } from "../intelligence/read-scope.js";
 import { QUARANTINE_AFTER_RUNS } from "../db/extract-quarantine.js";
 import { formatDiskBudget } from "../db/disk-budget.js";
 import { formatEta } from "./eta.js";
@@ -72,6 +82,8 @@ export interface MoreOverlay {
   httpExtract?: boolean;
   httpBaseUrl?: string;
   httpModel?: string;
+  /** What extract reads of tool lines (`extraction.read`). */
+  extractRead?: ReadScope;
   httpExtractOnFail?: StageOnFail;
 }
 
@@ -82,6 +94,7 @@ export const MORE_SETTING_IDS = [
   "httpExtract",
   "httpBaseUrl",
   "httpModel",
+  "extractRead",
   "httpExtractOnFail",
 ] as const satisfies readonly (keyof MoreOverlay)[];
 export type MoreSettingId = (typeof MORE_SETTING_IDS)[number];
@@ -120,6 +133,7 @@ export type OverlayWrittenPath =
   | "intelligence.stages.summarise.provider"
   | "intelligence.stages.reconcile.provider"
   | "intelligence.stages.supersede.provider"
+  | "extraction.read"
   | "sources";
 
 export interface MoreShown {
@@ -129,6 +143,12 @@ export interface MoreShown {
   httpExtract: boolean;
   httpBaseUrl: string;
   httpModel: string;
+  extractRead: ReadScope;
+  /**
+   * `extraction.read` as written, only when it is not a read scope (it reads
+   * as the default). Any explicit choice rewrites it, the shown default too.
+   */
+  extractReadUnknown?: string;
   httpExtractOnFail: StageOnFail;
 }
 
@@ -140,6 +160,7 @@ export const SHIPPED_MORE_SHOWN: MoreShown = {
   httpExtract: false,
   httpBaseUrl: HTTP_DEFAULT_BASE_URL,
   httpModel: "",
+  extractRead: DEFAULT_READ_SCOPE,
   httpExtractOnFail: "cli",
 };
 
@@ -364,6 +385,25 @@ export function applyMoreOverlayToIntelligence(
   return { intel: working, written };
 }
 
+/**
+ * The one write for `extraction.read`, shared by settings (patch) and init
+ * (defaults). Omit-if-unchanged against the literal value in the file: absent
+ * means the default, so choosing the default writes nothing; an unknown value
+ * is rewritten by any choice, the default included. Defaults mode writes
+ * nothing for the default. A wider scope applies to lines not yet extracted.
+ */
+export function applyExtractReadOverlay(
+  extraction: Record<string, unknown> | undefined,
+  value: ReadScope | undefined,
+  mode: OverlayWriteMode,
+): { extraction: Record<string, unknown> | undefined; written: OverlayWrittenPath[] } {
+  if (value === undefined) return { extraction, written: [] };
+  const stored = mode === "patch" ? extraction?.read : undefined;
+  const unchanged = stored === undefined ? value === DEFAULT_READ_SCOPE : value === stored;
+  if (unchanged) return { extraction, written: [] };
+  return { extraction: { ...(extraction ?? {}), read: value }, written: ["extraction.read"] };
+}
+
 export function patchConfigDocument(
   doc: Record<string, unknown>,
   overlay: InitOverlay,
@@ -393,6 +433,11 @@ export function patchConfigDocument(
     } else {
       next.intelligence = intel;
     }
+  }
+  const read = applyExtractReadOverlay(asRecord(next.extraction), overlay.extractRead, "patch");
+  if (read.written.length > 0) {
+    next.extraction = read.extraction;
+    written.push(...read.written);
   }
   // Settings' directory editor: replace the one key, omit-if-unchanged.
   if (
@@ -427,6 +472,14 @@ export function applyInitOverlay(
   if (intel) {
     next.intelligence = intel as unknown as IntelligenceConfig;
   }
+  const read = applyExtractReadOverlay(
+    base.extraction as unknown as Record<string, unknown>,
+    overlay.extractRead,
+    "defaults",
+  );
+  if (read.written.length > 0) {
+    next.extraction = read.extraction as unknown as ServerConfig["extraction"];
+  }
   return next;
 }
 
@@ -443,8 +496,11 @@ export function moreShownFromConfig(
       resolveStageProviderType(config.intelligence, "extract", env) === "http",
     httpBaseUrl: httpBaseUrlOf(config.intelligence.http),
     httpModel: httpModelOf(config.intelligence.http) ?? "",
+    extractRead: readScopeOf(config),
     httpExtractOnFail: resolveStageOnFail(config.intelligence, "extract", env),
   };
+  const storedRead = (config.extraction as { read?: unknown } | undefined)?.read;
+  if (storedRead !== undefined && !isReadScope(storedRead)) shown.extractReadUnknown = String(storedRead);
   return shown;
 }
 
@@ -686,6 +742,14 @@ export const INIT_PROMPTS = {
     "  http  retry on HTTP (only useful when extract is the CLI)\n" +
     `  [${shown}]: `,
   moreHttpOnFailInvalid: "Use cli, none, or http.",
+  moreExtractRead: (shown: string) =>
+    `Extract reads (${READ_SCOPES.join(" / ")})  [${shown}]\n` +
+    "  applies to lines not yet extracted\n" +
+    `  [${shown}]: `,
+  moreExtractReadInvalid: `Use ${READ_SCOPES.join(", ")}.`,
+  moreExtractReadUnknown: (stored: string, shown: string) =>
+    `config.json has extraction.read "${stored}", which is not ${READ_SCOPES.join(", ")}; ` +
+    `extract reads ${shown}. Enter writes ${shown}.`,
   mixCopyRecord:
     "Do not install record hooks on this store — both write the same rows.",
   forceHelp:

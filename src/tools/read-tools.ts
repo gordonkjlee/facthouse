@@ -2,6 +2,7 @@
  * Read tools — search and retrieve integrated knowledge.
  */
 
+import type { ReadScope } from "../intelligence/read-scope.js";
 import { EXTRACT_FAILING_RUNS } from "../db/extract-health.js";
 import { APPLIES_WHEN_RULE, ASSERT_AS_RULE, CONFLICT_WITH_RULE } from "./assert-rule.js";
 import type { Db } from "../db/connection.js";
@@ -41,6 +42,8 @@ export function registerReadTools(
   semanticIntent?: SemanticIntent | null,
   /** The session-start briefing budget, reported by get_stats. */
   briefingTokens?: number,
+  /** What extract reads of tool lines (`extraction.read`), reported by get_stats. */
+  readScope?: ReadScope,
 ): void {
   const bitemporal = temporal?.mode === "bitemporal";
   // -----------------------------------------------------------------
@@ -343,11 +346,16 @@ export function registerReadTools(
       `is well below \`facts.active_latest\`, facts are findable by wording but ` +
       `not yet by meaning — call consolidate. Search does not wait for full ` +
       `coverage: unembedded facts still match on words.\n\n` +
+      `\`extract.read\` is what extract reads of tool lines: \`all\` (each line ` +
+      `whole, up to a length cap), \`excerpts\` (the start of file reads and ` +
+      `searches, the start and end of command output, the new text of edits) or ` +
+      `\`conversation\` (tool lines left out of the prompt; they still count as ` +
+      `examined). ` +
       `\`extract.unextracted_events\` is how many transcript lines extract has ` +
       `not examined. \`pending_facts\` is I not yet integrated. ` +
       `A large unextracted count with a healthy fact count means capture is ` +
       `writing D that extract has not examined. \`extract.quarantined\` ` +
-      `(chunks, lines) is present only when extract holds skipped chunks — the ` +
+      `(chunks, lines) is present only when extract has set chunks aside — the ` +
       `same chunks consolidate's quarantine reports. Mention it to the user: ` +
       `those lines are kept but not in memory yet, and re-reading them is ` +
       `their choice on the command line. \`extract.failing\` is present only ` +
@@ -395,7 +403,7 @@ export function registerReadTools(
       // Shared with `facthouse stats` so the tool and the CLI can't disagree.
       return {
         content: [
-          { type: "text" as const, text: JSON.stringify(await getStats(db, semanticIntent ?? null, briefingTokens)) },
+          { type: "text" as const, text: JSON.stringify(await getStats(db, semanticIntent ?? null, briefingTokens, readScope)) },
         ],
       };
     },

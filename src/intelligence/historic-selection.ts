@@ -7,6 +7,7 @@ import type { Db } from "../db/connection.js";
 import { listUnexaminedEventRows } from "../db/extract-watermarks.js";
 import { DEFAULT_CONFIG } from "../types/config.js";
 import { lineTimeMs } from "./line-time.js";
+import { DEFAULT_READ_SCOPE, historicLineCost, type ReadScope } from "./read-scope.js";
 
 export interface HistoricSelection {
   chosenCount: number;
@@ -31,6 +32,7 @@ export async function measureHistoricSelection(
   db: Db,
   choice: HistoricSelectionChoice,
   maxContentLength: number = DEFAULT_CONFIG.extraction.max_content_length,
+  scope: ReadScope = DEFAULT_READ_SCOPE,
 ): Promise<HistoricSelection> {
   const rows = await listUnexaminedEventRows(db);
   const cap = Math.max(1, maxContentLength);
@@ -52,7 +54,8 @@ export async function measureHistoricSelection(
     }
     if (chosenCount >= limit) break;
     chosenCount += 1;
-    truncatedChars += Math.min(row.content?.length ?? 0, cap);
+    // Per the read scope; repeats are ignored, so this is an upper bound.
+    truncatedChars += historicLineCost(row, scope, cap);
   }
   return { chosenCount, truncatedChars };
 }

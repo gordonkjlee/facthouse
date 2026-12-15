@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { mapTranscriptLine } from "../../src/sources/claude-code.js";
+import { lineIdentity } from "../../src/sources/jsonl-copy.js";
 
 /**
  * Synthetic Claude Code lines — not real user data.
@@ -176,6 +177,41 @@ describe("mapTranscriptLine", () => {
     expect(events[0].role).toBe("tool");
     expect(events[0].event_type).toBe("tool_result");
     expect(events[0].content).toContain("theme");
+  });
+
+  it("stores each result's tool_use_id in its own metadata (both result paths)", () => {
+    const nested = JSON.stringify({
+      type: "user",
+      sessionId: "sess-aaa",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: "first result" },
+          { type: "tool_result", tool_use_id: "toolu_2", content: "second result" },
+          { type: "tool_result", content: "no id here" },
+        ],
+      },
+    });
+    const events = mapTranscriptLine(nested, "sess-aaa", "/tmp/sess-aaa.jsonl", 4);
+    expect(events.map((e) => e.metadata?.tool_use_id)).toEqual(["toolu_1", "toolu_2", undefined]);
+    expect(events[0]!.metadata).not.toBe(events[1]!.metadata);
+    expect(events[0]!.metadata).toMatchObject({ path: "/tmp/sess-aaa.jsonl", line: 4 });
+    const top = mapTranscriptLine(
+      JSON.stringify({ type: "tool_result", tool_use_id: "toolu_3", content: "top-level result" }),
+      "sess-aaa",
+      "/tmp/sess-aaa.jsonl",
+      5,
+    );
+    expect(top[0]!.metadata?.tool_use_id).toBe("toolu_3");
+  });
+
+  it("the copy identity of a line is the raw line's, so storing the id re-copies nothing", () => {
+    const raw = JSON.stringify({
+      type: "user",
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_9", content: "db port: 5433" }] },
+    });
+    // Pinned before result ids were stored: the identity hashes the raw line only.
+    expect(lineIdentity("claude-code", "conv-1", raw, 4)).toBe("2427926908256749778");
   });
 
   it("maps assistant text and tool_use, and skips thinking blocks", () => {

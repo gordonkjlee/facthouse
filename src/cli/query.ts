@@ -454,6 +454,7 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   }
   lines.push(`    watermark           ${stats.extract.watermark}`);
   lines.push(`    unextracted lines   ${stats.extract.unextracted_events}`);
+  if (stats.extract.read) lines.push(`    reads               ${stats.extract.read}`);
   if (stats.extract.quarantined) {
     const q = stats.extract.quarantined;
     lines.push(`    quarantined         ${quarantineValue(q.chunks, q.lines)}`);
