@@ -8,6 +8,7 @@ import {
   SPEND_BOARD_CSS,
 } from "../../src/cli/stats-html.js";
 import { spendDashboardFromStats } from "../../src/cli/spend-dashboard.js";
+import { formatResetAt } from "../../src/intelligence/token-budget.js";
 
 function stats(over: Partial<KnowledgeStats> = {}): KnowledgeStats {
   return {
@@ -216,7 +217,7 @@ describe("renderSpendBoard", () => {
     expect(html).toContain('data-mode="cost" class="on"');
   });
 
-  it("warns when the cap is spent and says extract is paused", () => {
+  it("warns when the cap is spent and says billed calls are paused until the reset", () => {
     const html = renderSpendBoard(
       stats({
         facts: { active_latest: 1, total: 1 },
@@ -248,8 +249,9 @@ describe("renderSpendBoard", () => {
       }),
     );
     expect(html).toContain("10M used · 0 remaining");
-    expect(html).toContain("Billed extract is paused");
-    expect(html).toContain("resets");
+    // Billed calls (extract, integrate, the CLI fallback), not extract alone, with the breach's date.
+    expect(html).toContain(`Billed CLI calls are paused until ${formatResetAt("2026-09-05T12:00:00.000Z")}, or you raise the cap.`);
+    expect(html).not.toContain("Billed extract");
     expect(html).toContain("spend-hero-card warn");
     expect(html).toContain("is-full");
     expect(html).toContain("width:100.0%");

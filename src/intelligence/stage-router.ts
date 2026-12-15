@@ -51,6 +51,20 @@ export const INTEGRATE_STAGE_NAMES = [
   "summarise",
 ] as const satisfies readonly IntelligenceStageName[];
 
+/**
+ * Every stage integrate calls a provider for: reconcile, supersede, summarise,
+ * plus the extract stage's route (integrate asks it to classify facts and
+ * name their entities). The token-budget gate reads this so integrate cannot
+ * spend on a provider it refused.
+ */
+export function integrateProviderStages(
+  config: IntelligenceConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): Array<{ stage: IntelligenceStageName; provider: IntelligenceProviderType }> {
+  const stages: IntelligenceStageName[] = [...INTEGRATE_STAGE_NAMES, "extract"];
+  return stages.map((stage) => ({ stage, provider: resolveStageProviderType(config, stage, env) }));
+}
+
 export function httpIsConfigured(config: IntelligenceConfig): boolean {
   return httpModelOf(config.http) != null;
 }

@@ -140,12 +140,49 @@ export function reapCliChildren(): void {
 // Subprocess invocation
 // ---------------------------------------------------------------------------
 
+/**
+ * What an attempt's stdout says about billing, read on every outcome
+ * (success, is-error, no structured output, non-zero exit, timeout, abort).
+ */
+export interface AttemptReach {
+  /**
+   * stdout carried a line (the stream-json `system` init line, or any later
+   * one): the process started a session, so the attempt is a billed call. A
+   * spawn error or a wrapper that cannot load prints nothing there.
+   */
+  started: boolean;
+  /** Tokens from the last `type:"result"` line's `usage`; empty when it has none. */
+  tokens: { input_tokens?: number; output_tokens?: number };
+}
+
+/** Read an attempt's stdout for `AttemptReach`. One definition: every outcome goes through here. */
+export function readAttemptReach(stdout: string): AttemptReach {
+  let started = false;
+  let lastResult: Record<string, unknown> | undefined;
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.length === 0) continue;
+    started = true;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (obj === null || typeof obj !== "object" || Array.isArray(obj)) continue;
+    const rec = obj as Record<string, unknown>;
+    if (rec.type === "result") lastResult = rec;
+  }
+  return { started, tokens: parseEnvelopeUsage(lastResult) };
+}
+
 interface SubprocessResult {
   /** Parsed result envelope from stream-json (or a single JSON object in tests). */
   envelope: Record<string, unknown>;
   /** The schema-validated structured output, or null if unavailable. */
   structured: unknown;
   elapsedMs: number;
+  reach?: AttemptReach;
 }
 
 interface SubprocessFailure {
@@ -158,6 +195,7 @@ interface SubprocessFailure {
   watchdog?: "idle" | "hard";
   /** Non-zero exit because this `claude` does not know `--effort` (full stderr, not the slice). */
   effortRejected?: boolean;
+  reach?: AttemptReach;
 }
 
 /** Commander's rejection of a flag it does not know. */
@@ -314,21 +352,35 @@ async function invokeClaude(
     let resolved = false;
     const started = Date.now();
     let child: import("node:child_process").ChildProcess | undefined;
+    let stdout = "";
+    let stderr = "";
+    let aborted = false;
+    let abortJoin: ReturnType<typeof setTimeout> | undefined;
+    // Abort, like a timeout, settles only once the child has closed (bounded
+    // by the join): a result line already in the pipe is read first, so its
+    // usage is recorded rather than lost.
     const onAbort = () => {
+      if (resolved || aborted) return;
+      aborted = true;
       try {
         child?.kill("SIGKILL");
       } catch {
         /* ignore */
       }
-      finish({ error: "aborted" });
+      abortJoin = setTimeout(() => {
+        clearWatchdogs();
+        finish({ error: "aborted" });
+      }, CLI_TIMEOUT_JOIN_MS);
     };
     const finish = (value: SubprocessResult | SubprocessFailure) => {
       if (resolved) return;
       resolved = true;
+      if (abortJoin) clearTimeout(abortJoin);
       opts.abort?.removeEventListener("abort", onAbort);
       if (typeof value.elapsedMs !== "number") {
         (value as SubprocessFailure).elapsedMs = Date.now() - started;
       }
+      value.reach = readAttemptReach(stdout);
       resolve(value);
     };
 
@@ -354,8 +406,6 @@ async function invokeClaude(
     }
     opts.abort?.addEventListener("abort", onAbort, { once: true });
 
-    let stdout = "";
-    let stderr = "";
     let timedOut = false;
     let timeoutWatchdog: "idle" | "hard" | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -370,7 +420,7 @@ async function invokeClaude(
       // resolving. SIGTERM-and-return used to let the retry spawn overlap
       // a live child. Idle and hard share this path; the second must not
       // arm another join.
-      if (timedOut || resolved) return;
+      if (timedOut || resolved || aborted) return;
       timedOut = true;
       timeoutWatchdog = watchdog;
       if (idleTimer) clearTimeout(idleTimer);
@@ -417,6 +467,7 @@ async function invokeClaude(
     });
     child.on("error", (err) => {
       clearWatchdogs();
+      if (aborted) return finish({ error: "aborted" });
       if (timedOut) {
         return finish({
           error: "timeout",
@@ -428,6 +479,7 @@ async function invokeClaude(
     });
     child.on("close", (code) => {
       clearWatchdogs();
+      if (aborted) return finish({ error: "aborted" });
       if (timedOut) {
         return finish({
           error: "timeout",
@@ -848,10 +900,16 @@ export function createCliProvider(
     result: SubprocessResult | SubprocessFailure,
     effort: CliEffort | undefined,
   ): void {
-    const tokens =
-      "envelope" in result ? parseEnvelopeUsage(result.envelope) : {};
+    // A process that never started a session (spawn error, a wrapper that
+    // cannot load) reached no model: not a billed call.
+    const reach = result.reach;
+    if (!reach?.started) return;
+    const tokens = reach.tokens;
+    const counted = tokens.input_tokens != null || tokens.output_tokens != null;
     usageAcc.record(stageName, {
       ...tokens,
+      // No result line, an unparsable one, or one without usage: billed, uncounted.
+      ...(counted ? {} : { uncounted: true }),
       elapsed_ms: result.elapsedMs ?? 0,
       provider: "cli",
       model: opts.model,

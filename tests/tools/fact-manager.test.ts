@@ -390,6 +390,35 @@ describe("mcpConsolidatePayload", () => {
       resets_at: "2028-01-15T00:00:00.000Z",
       events_unexamined: 4,
     });
+    expect(body.steps_skipped).toEqual([]);
+  });
+
+  it("lists the steps the budget refused, with skip_reason null on a partial run", () => {
+    const body = mcpConsolidatePayload({
+      consolidationId: "c1",
+      factsIn: 1,
+      factsIntegrated: 0,
+      factsRejected: 0,
+      entitiesCreated: 0,
+      entitiesLinked: 0,
+      supersessions: 0,
+      keptAlongside: 0,
+      corroborations: 0,
+      relations: [],
+      eventsCopied: 0,
+      eventsRemaining: 0,
+      summary: null,
+      openThreads: [],
+      skipped: false,
+      examinedThrough: 2,
+      budgetSkipped: [
+        { step: "integrate", provider: "cli", reason: "Billed CLI calls are at the token budget.", resetsAt: "2028-01-15T00:00:00.000Z" },
+      ],
+    } as never);
+    expect(body.skip_reason).toBeNull();
+    expect(body.steps_skipped).toEqual([
+      { step: "integrate", provider: "cli", reason: "Billed CLI calls are at the token budget.", resets_at: "2028-01-15T00:00:00.000Z" },
+    ]);
   });
 });
 

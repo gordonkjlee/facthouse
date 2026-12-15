@@ -27,6 +27,14 @@ export interface StageUsage {
   input_tokens?: number;
   output_tokens?: number;
   elapsed_ms: number;
+  /**
+   * CLI calls of this stage that started a session but reported no token
+   * count (no result line, an unparsable one, or one without `usage`). Written
+   * only by `UsageAccumulator.record`, only on `cli` stages, only when at
+   * least 1. Its presence tells a new row from one an older engine wrote: the
+   * token budget judges a stage without the key by the legacy rule.
+   */
+  uncounted?: number;
 }
 
 export interface IntelligenceUsage {
@@ -113,6 +121,8 @@ export function sumStageUsage(a: StageUsage, b: StageUsage): StageUsage {
   const output = addOptional(a.output_tokens, b.output_tokens);
   if (input != null) next.input_tokens = input;
   if (output != null) next.output_tokens = output;
+  const uncounted = (a.uncounted ?? 0) + (b.uncounted ?? 0);
+  if (uncounted >= 1) next.uncounted = uncounted;
   return next;
 }
 
@@ -190,6 +200,8 @@ export class UsageAccumulator {
       input_tokens?: number;
       output_tokens?: number;
       elapsed_ms: number;
+      /** The call started a session but reported no token count (CLI only). */
+      uncounted?: boolean;
     },
   ): void {
     const stage = canonicalStage(stageName);
@@ -210,6 +222,11 @@ export class UsageAccumulator {
     const output = addOptional(prev?.output_tokens, call.output_tokens);
     if (input != null) next.input_tokens = input;
     if (output != null) next.output_tokens = output;
+    // Only a CLI stage carries the key, and only from 1: a stage without it is
+    // judged by the legacy rule (sampling, which never reports tokens, stays
+    // fail-closed that way).
+    const uncounted = (prev?.uncounted ?? 0) + (call.uncounted ? 1 : 0);
+    if (provider === "cli" && uncounted >= 1) next.uncounted = uncounted;
     this.stages.set(stage, next);
   }
 
@@ -362,6 +379,7 @@ export function parseStoredUsage(raw: string): IntelligenceUsage | null {
     if (typeof s.effort === "string") stage.effort = s.effort;
     if (typeof s.input_tokens === "number") stage.input_tokens = s.input_tokens;
     if (typeof s.output_tokens === "number") stage.output_tokens = s.output_tokens;
+    if (typeof s.uncounted === "number" && s.uncounted >= 1) stage.uncounted = s.uncounted;
     stages[name] = stage;
   }
   const usage: IntelligenceUsage = {

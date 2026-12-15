@@ -30,6 +30,8 @@ import {
   TOKEN_BUDGET_HOW_TO,
   billedCapName,
   billedProviderName,
+  breachForProvider,
+  budgetSkipLine,
   formatBudgetStopLine,
   formatResetAt,
   formatTokenCount,
@@ -204,10 +206,12 @@ export function formatConsolidate(
   elapsedMs?: number,
 ): string {
   const lines: string[] = ["", "Facthouse consolidate", ""];
+  const stepSkips = (r.budgetSkipped ?? []).map(budgetSkipLine);
   if (r.skipped) {
     // Copy runs before the lock, so a skipped run may still have copied.
     lines.push(`  Lines copied       ${r.eventsCopied}`);
-    lines.push(`  Skipped            ${r.skipReason ?? "nothing to do"}`);
+    const why = stepSkips.length > 0 ? stepSkips.join(" ") : (r.skipReason ?? "nothing to do");
+    lines.push(`  Skipped            ${why}`);
     lines.push(`  Lines remaining    ${r.eventsRemaining}`);
     return lines.join("\n");
   }
@@ -229,6 +233,8 @@ export function formatConsolidate(
   if (r.budgetStop?.stopped) {
     lines.push(`  ${formatBudgetStopLine(r.budgetStop)}`);
   }
+  // A step the budget refused while another ran: say which, and why.
+  for (const line of stepSkips) lines.push(`  ${line}`);
   if (r.extractStop) {
     lines.push(
       `  Extraction         stopped: ${EXTRACT_STOP_WORDS[r.extractStop.kind] ?? "the model stopped"}` +
@@ -491,9 +497,11 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
       for (const line of budget.how_to.split("\n")) lines.push(`    ${line}`);
     } else {
       for (const [provider, slice] of providers) {
-        if (slice.unmetered) {
+        const breach = slice.unmetered ? breachForProvider(budget, provider) : null;
+        if (breach?.resets_at) {
           lines.push(
-            `    ${billedProviderName(provider).padEnd(22)}  tokens were not reported`,
+            `    ${billedProviderName(provider).padEnd(22)}  tokens were not reported · ` +
+              `refused until ${formatResetAt(breach.resets_at)}`,
           );
         }
         for (const w of slice.windows) {

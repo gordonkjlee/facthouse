@@ -169,16 +169,20 @@ import {
   type StoredIntelligenceRun,
 } from "./usage.js";
 import {
-  INTEGRATE_STAGE_NAMES,
+  integrateProviderStages,
   resolveStageOnFail,
   resolveStageProviderType,
   stageModelLabel,
 } from "./stage-router.js";
-import type { DomainDef, IntelligenceConfig, IntelligenceStageName } from "../types/config.js";
+import type { DomainDef, IntelligenceConfig } from "../types/config.js";
 import {
   billedCapName,
   breachForProvider,
+  budgetSkipLine,
+  budgetStepSkip,
   evaluateTokenBudget,
+  latestClearingRefusal,
+  type BudgetStepSkip,
   getBoundTokenBudget,
   isBilledProvider,
   loadRunsForBudget,
@@ -314,6 +318,12 @@ export interface ConsolidationResult {
    */
   budgetStop?: ConsolidationBudgetStop;
   /**
+   * Steps the token budget refused in this run (at the start, or integrate at
+   * the check before it), once per step, with the provider that clears last.
+   * Absent when none was refused.
+   */
+  budgetSkipped?: BudgetStepSkip[];
+  /**
    * Billed intelligence for this run. Absent when nothing was billed (heuristic,
    * skip-if-busy, or a provider that does not report). Token keys are omitted
    * rather than zero when the provider did not send usage.
@@ -394,6 +404,8 @@ export interface ConsolidationBudgetStop {
   eventsUnexamined: number;
   /** A billed call in the window did not report tokens. */
   unmetered?: boolean;
+  /** Unmetered by a row without the `uncounted` key (the sentence's wording). */
+  legacy?: boolean;
 }
 
 /** Same predicate as `formatConsolidate` / MCP consolidate JSON. */
@@ -496,6 +508,10 @@ export async function consolidate(
   let extractFit: { splits: number; cuts: number } | undefined;
   let extractPaused: ExtractPaused | undefined;
   let recoveredClaims = 0;
+  // One clock for the whole run so a long extract does not slide the window.
+  // The run's usage row is stored at this instant too, so the in-run check,
+  // the stop line and stats read the same row at the same time.
+  const budgetNow = new Date();
   const finish = async (result: ConsolidationResult) => {
     // A skipped run integrated nothing; its recovered facts are simply pending.
     if (recoveredClaims > 0 && !result.skipped) result.recoveredClaims = recoveredClaims;
@@ -520,6 +536,7 @@ export async function consolidate(
       intelligence,
       consolidationId,
       caller,
+      budgetNow,
     );
     if (usage) result.usage = usage;
     return result;
@@ -531,7 +548,12 @@ export async function consolidate(
   };
   let skipExtract = false;
   let skipIntegrate = false;
-  let budgetReason: string | undefined;
+  // Steps the token budget refused this run, once per step (never per provider).
+  const budgetSkipped: BudgetStepSkip[] = [];
+  // The billed providers integrate calls: its own stages plus extract's route.
+  const integrateProviders = [
+    ...new Set(integrateProviderStages(intel).map((s) => s.provider)),
+  ].filter(isBilledProvider);
   // HTTP-primary extract may hand the rest of a run to the CLI after a
   // provider stop. Decided here, once; never per chunk.
   const extractFallback: ExtractFallback = {
@@ -542,8 +564,6 @@ export async function consolidate(
   };
   const parsedBudget =
     getBoundTokenBudget(db) ?? parseIntelligenceTokenBudget(intel);
-  // One clock for the whole run so a long extract does not slide the window.
-  const budgetNow = new Date();
   let budgetRuns: StoredIntelligenceRun[] = [];
   if (parsedBudget && (doExtract || doIntegrate)) {
     budgetRuns = await loadRunsForBudget(
@@ -554,12 +574,10 @@ export async function consolidate(
     const report = evaluateTokenBudget(budgetRuns, parsedBudget, budgetNow);
     if (doExtract) {
       const extractType = resolveStageProviderType(intel, "extract");
-      if (isBilledProvider(extractType)) {
-        const verdict = verdictForProvider(report, extractType);
-        if (verdict.skip) {
-          skipExtract = true;
-          budgetReason = verdict.reason;
-        }
+      const breach = breachForProvider(report, extractType);
+      if (breach) {
+        skipExtract = true;
+        budgetSkipped.push(budgetStepSkip("extract", breach));
       }
       if (extractFallback.allowed) {
         const cliVerdict = verdictForProvider(report, "cli");
@@ -570,18 +588,13 @@ export async function consolidate(
       }
     }
     if (doIntegrate) {
-      for (const stage of INTEGRATE_STAGE_NAMES) {
-        const stageType = resolveStageProviderType(
-          intel,
-          stage as IntelligenceStageName,
-        );
-        if (!isBilledProvider(stageType)) continue;
-        const verdict = verdictForProvider(report, stageType);
-        if (verdict.skip) {
-          skipIntegrate = true;
-          budgetReason = verdict.reason;
-          break;
-        }
+      // Every billed provider integrate calls, none skipped at the first.
+      const refusal = latestClearingRefusal(
+        integrateProviders.map((provider) => breachForProvider(report, provider)),
+      );
+      if (refusal) {
+        skipIntegrate = true;
+        budgetSkipped.push(budgetStepSkip("integrate", refusal));
       }
     }
     const extractWillRun = doExtract && !skipExtract;
@@ -602,7 +615,8 @@ export async function consolidate(
         summary: null,
         openThreads: [],
         skipped: true,
-        skipReason: budgetReason,
+        skipReason: budgetSkipped.map(budgetSkipLine).join(" "),
+        budgetSkipped,
         eventsCopied,
         eventsRemaining: await remainingEvents(),
         examinedThrough: prevWatermark,
@@ -650,6 +664,7 @@ export async function consolidate(
       resetsAt: breach.resets_at,
       eventsUnexamined,
       ...(breach.unmetered ? { unmetered: true } : {}),
+      ...(breach.unmetered && breach.legacy ? { legacy: true } : {}),
     };
   };
 
@@ -814,19 +829,13 @@ export async function consolidate(
     // cap leaves its session facts unclaimed. Once integrate begins it runs
     // to completion, even if that step itself crosses the cap.
     if (integrateNow && parsedBudget) {
-      for (const stage of INTEGRATE_STAGE_NAMES) {
-        const stageType = resolveStageProviderType(
-          intel,
-          stage as IntelligenceStageName,
-        );
-        if (!isBilledProvider(stageType)) continue;
-        const breach = liveBreach(stageType);
-        if (breach) {
-          integrateNow = false;
-          tokenBreach = tokenBreach ?? breach;
-          stoppedForBudget = true;
-          break;
-        }
+      // Same coverage as the start gate: every billed provider integrate calls.
+      const refusal = latestClearingRefusal(integrateProviders.map((p) => liveBreach(p)));
+      if (refusal) {
+        integrateNow = false;
+        tokenBreach = tokenBreach ?? refusal;
+        stoppedForBudget = true;
+        budgetSkipped.push(budgetStepSkip("integrate", refusal));
       }
     }
 
@@ -916,7 +925,7 @@ export async function consolidate(
         summary: null,
         openThreads: [],
         skipped: false,
-        ...(budgetReason ? { skipReason: budgetReason } : {}),
+        ...(budgetSkipped.length ? { budgetSkipped } : {}),
         examinedThrough: effectiveWatermark,
         prefixCommitted,
         ...(embedding ? { embedding } : {}),
@@ -2083,7 +2092,7 @@ export async function consolidate(
       summary: summaryText,
       openThreads: threads,
       skipped: false,
-      ...(budgetReason ? { skipReason: budgetReason } : {}),
+      ...(budgetSkipped.length ? { budgetSkipped } : {}),
       examinedThrough: effectiveWatermark,
       prefixCommitted,
       ...(budgetStop ? { budgetStop } : {}),
@@ -2106,7 +2115,7 @@ export async function consolidate(
     }
     // Release lock on error if not already released
     await releaseLock(db, consolidationId);
-    await persistIntelligenceUsage(db, intelligence, consolidationId, caller);
+    await persistIntelligenceUsage(db, intelligence, consolidationId, caller, budgetNow);
     throw err;
   }
 }
@@ -2117,6 +2126,8 @@ async function persistIntelligenceUsage(
   intelligence: IntelligenceProvider,
   consolidationId: string,
   caller: ConsolidateCaller = {},
+  /** The run's start: the row sits where the budget checks placed it in flight. */
+  startedAt?: Date,
 ): Promise<IntelligenceUsage | null> {
   const usage = takeProviderUsage(intelligence);
   if (!usage || usage.calls < 1) return usage;
@@ -2125,6 +2136,7 @@ async function persistIntelligenceUsage(
       kind: "consolidate",
       consolidationId,
       usage,
+      ...(startedAt ? { createdAt: startedAt.toISOString() } : {}),
       trigger: caller.trigger ?? null,
       sourceTool: caller.sourceTool ?? null,
       project: caller.project ?? null,
