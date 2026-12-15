@@ -6,6 +6,7 @@
  * `--web` serves a loopback page. Init `--yes` is not a settings flag.
  */
 
+import { displayUrl } from "../redact-url.js";
 import path from "node:path";
 import {
   CONFIG_FILENAME,
@@ -114,7 +115,7 @@ function moreDumpLines(shown: MoreShown): string[] {
         lines.push(`Local extract: ${shown.httpExtract ? "yes" : "no"}`);
         break;
       case "httpBaseUrl":
-        lines.push(`Host URL: ${shown.httpBaseUrl}`);
+        lines.push(`Host URL: ${displayUrl(shown.httpBaseUrl)}`);
         break;
       case "httpModel":
         lines.push(`Local chat model: ${shown.httpModel || "(unset)"}`);

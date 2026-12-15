@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   createHttpProvider,
   formatHttpModelHint,
@@ -24,6 +24,7 @@ import {
   usesStageRouter,
 } from "../../src/intelligence/stage-router.js";
 import { createHeuristicProvider } from "../../src/intelligence/heuristic.js";
+import { resetUrlCredentialWarning } from "../../src/redact-url.js";
 import { ConsolidateAbortError } from "../../src/intelligence/abort.js";
 import type { IntelligenceConfig } from "../../src/types/config.js";
 import type { SessionEvent } from "../../src/types/data.js";
@@ -207,6 +208,49 @@ describe("engine-default stage routing", () => {
 });
 
 describe("HTTP extract", () => {
+  it.each([
+    // [what, password, the parser reads it as credentials (so the request drops it)]
+    ["digits then /", "2024/hunter2", false],
+    ["an @ and a /", "Zm9v/Ym@Fy", false],
+    ["an @", "p@ss", true],
+    ["a space", "my pass", true],
+    ["a tab", "my\tpass", true],
+  ])("never logs or stores the password of a base URL (%s)", async (_what, SECRET, stripped) => {
+    const seen: string[] = [];
+    const refused = (async (url: string) => {
+      seen.push(url);
+      throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    }) as unknown as HttpFetcher;
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
+      errors.push(a.map(String).join(" "));
+    });
+    let detail = "";
+    try {
+      const provider = createHttpProvider({
+        baseUrl: `http://alice:${SECRET}@127.0.0.1:9/v1`,
+        model: "qwen2.5:7b",
+        sleep: async () => {},
+        fetch: refused,
+      });
+      const out = await provider.extractFactsFromEvents([event("Alex prefers tea.")], []);
+      expect(out.degraded).toBe(true);
+      detail = out.degradedDetail ?? "";
+    } finally {
+      spy.mockRestore();
+      resetUrlCredentialWarning();
+    }
+    expect(seen.length).toBeGreaterThan(0);
+    // Requests go where the URL parser sends them: credentials dropped only when it reads them as such.
+    expect(seen.every((u) => u.startsWith("http://127.0.0.1:9/"))).toBe(stripped);
+    expect(errors.some((l) => l.includes("unreachable"))).toBe(true);
+    expect(detail).toContain("http://127.0.0.1:9/v1");
+    for (const line of [...errors, detail]) {
+      expect(line).not.toContain(SECRET);
+      expect(line).not.toContain("alice");
+    }
+  });
+
   it("records source_quality http and usage on a valid JSON body", async () => {
     const provider = createHttpProvider({
       model: "qwen2.5:7b",

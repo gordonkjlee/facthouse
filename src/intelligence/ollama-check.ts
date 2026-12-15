@@ -15,8 +15,10 @@ import {
   HTTP_PROBE_TIMEOUT_MS,
   hostRoot,
   parseOllamaPs,
+  parseOllamaPsAll,
   type HttpFetcher,
   type OllamaLoadedRow,
+  type OllamaRunningRow,
 } from "./http.js";
 
 /** Loading a 7B model from disk can take a while on a laptop. */
@@ -139,6 +141,42 @@ export function ollamaCheck(fetchImpl: HttpFetcher = fetch): OllamaCheck {
       return rows.reduce((a, b) =>
         (b.window ?? Infinity) < (a.window ?? Infinity) ? b : a,
       );
+    },
+  };
+}
+
+/**
+ * What doctor may ask an Ollama host with `--online`: three GETs, nothing that
+ * loads, unloads or runs a model, nothing that changes the host.
+ */
+export interface OllamaHostRead {
+  /** GET /api/version: the version when the host answers like Ollama, else null. */
+  version(baseUrl: string): Promise<string | null>;
+  /** GET /api/tags: the names of the installed models; `"failed"` when unread. */
+  installed(baseUrl: string): Promise<string[] | "failed">;
+  /** GET /api/ps: every loaded model; `"failed"` when unread (never read as "none loaded"). */
+  running(baseUrl: string): Promise<OllamaRunningRow[] | "failed">;
+}
+
+export function ollamaHostRead(fetchImpl: HttpFetcher = fetch): OllamaHostRead {
+  return {
+    version: (baseUrl) => ollamaCheck(fetchImpl).version(baseUrl),
+    async installed(baseUrl) {
+      const body = parse(
+        await getJson(fetchImpl, `${hostRoot(baseUrl)}/api/tags`, OLLAMA_SHOW_TIMEOUT_MS),
+      );
+      if (body == null || !Array.isArray(body.models)) return "failed";
+      return (body.models as unknown[]).flatMap((m) => {
+        if (m == null || typeof m !== "object") return [];
+        const r = m as Record<string, unknown>;
+        const name = [r.name, r.model].find((v): v is string => typeof v === "string" && v.trim() !== "");
+        return name === undefined ? [] : [name];
+      });
+    },
+    async running(baseUrl) {
+      const text = await getJson(fetchImpl, `${hostRoot(baseUrl)}/api/ps`, HTTP_PROBE_TIMEOUT_MS);
+      if (text == null) return "failed";
+      return parseOllamaPsAll(text) ?? "failed";
     },
   };
 }
