@@ -233,6 +233,20 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
     expect(consolidate?.description ?? "").not.toMatch(/facthouse/);
   });
 
+  it("consolidate says where a budget stop happened and when skip_reason is set; get_stats says a refused fallback is not used", () => {
+    const consolidate = tools.find((t) => t.name === "consolidate")?.description ?? "";
+    expect(consolidate).toContain(
+      'budget_stop is present when the token budget stopped this run: step "extract" means extract stopped after the batch that reached the cap',
+    );
+    expect(consolidate).toContain('step "integrate" means integrate did not start, and steps_skipped carries the same refusal');
+    expect(consolidate).toContain("skip_reason is set only when the whole run was skipped");
+    const stats = tools.find((t) => t.name === "get_stats")?.description ?? "";
+    expect(stats).toContain("consolidate skips each step whose own provider is refused");
+    expect(stats).toContain("a refused provider that is only a fallback is simply not used");
+    // Neither names a command.
+    expect(`${consolidate}\n${stats}`).not.toMatch(/facthouse consolidate|--all|--limit/);
+  });
+
   it("no description leaks a real name into shipped text", () => {
     // The spec's get_context example used the owner's partner's real name. Tool
     // descriptions ship to every client — examples must be synthetic. The

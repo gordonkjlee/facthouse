@@ -310,8 +310,7 @@ function initDeps(provider: unknown, config: unknown, ran: { result?: Record<str
   };
 }
 
-// PR 2 of fix/run-honesty: single owner for what a person is told after a run. Unskip when that PR lands.
-describe.skip("PR 2: single after-run owner", () => {
+describe("PR 2: single after-run owner", () => {
   beforeEach(async () => {
     delete process.env.FACTHOUSE_PROVIDER;
     db = openDatabase(":memory:");
@@ -577,8 +576,13 @@ describe.skip("PR 2: single after-run owner", () => {
       const text = await interruptedInit("b23", "3");
       const dataDir = initDataDir("b23");
       // Design v4: a scoped init cannot be resumed truthfully by a printed command (the scope is not durable).
-      expect(continueCommands(text, dataDir), text).toEqual([]);
-      expect(text, text).not.toMatch(/Continue:[^\n]*consolidate/);
+      // No command may read lines again; finishing integration (facts already extracted) may be offered,
+      // since it never widens the choice.
+      for (const c of continueCommands(text, dataDir)) {
+        expect(c, text).not.toMatch(/(^|\s)(-e|--extract|--all|-a|-l|--limit)(\s|$)/);
+        expect(c, text).toMatch(/^consolidate --integrate(\s|$)/);
+      }
+      expect(text, text).not.toMatch(/Continue:[^\n]*consolidate(?![^\n]*--integrate)/);
       expect(text, text).toMatch(/choice|chose|selection|selected|oldest/i);
       expect(text, text).toMatch(/\b(not|n't)\b[^\n.]*\b(finish|complet)|unfinished|incomplete/i);
     }, 60_000);

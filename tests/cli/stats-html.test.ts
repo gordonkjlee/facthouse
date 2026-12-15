@@ -217,7 +217,7 @@ describe("renderSpendBoard", () => {
     expect(html).toContain('data-mode="cost" class="on"');
   });
 
-  it("warns when the cap is spent and says billed calls are paused until the reset", () => {
+  it("warns when the cap is spent and says billed calls are refused until the reset", () => {
     const html = renderSpendBoard(
       stats({
         facts: { active_latest: 1, total: 1 },
@@ -250,7 +250,7 @@ describe("renderSpendBoard", () => {
     );
     expect(html).toContain("10M used · 0 remaining");
     // Billed calls (extract, integrate, the CLI fallback), not extract alone, with the breach's date.
-    expect(html).toContain(`Billed CLI calls are paused until ${formatResetAt("2026-09-05T12:00:00.000Z")}, or you raise the cap.`);
+    expect(html).toContain(`Billed CLI calls are refused until ${formatResetAt("2026-09-05T12:00:00.000Z")}, or until you raise the cap.`);
     expect(html).not.toContain("Billed extract");
     expect(html).toContain("spend-hero-card warn");
     expect(html).toContain("is-full");

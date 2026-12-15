@@ -7,11 +7,12 @@
  */
 
 import { storeHasNamedSources } from "../tools/capture-fact-description.js";
-import { HISTORIC_CONFIRM_LINES } from "../intelligence/steps.js";
+import { ALL_STEPS, HISTORIC_CONFIRM_LINES } from "../intelligence/steps.js";
 import type { HistoricSelection } from "../intelligence/historic-selection.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
 import { yesNo, type InitIo } from "./init-wizard.js";
-import { isConsolidateAbort } from "../intelligence/abort.js";
+import { ConsolidateAbortError, isConsolidateAbort } from "../intelligence/abort.js";
+import { afterRunLines, type AfterRunResult, type RunScope } from "./after-run.js";
 
 export function shouldOfferInitBackfill(opts: {
   ttyWalk: boolean;
@@ -65,22 +66,24 @@ export interface InitBackfillConsolidateOpts {
   abort?: AbortSignal;
 }
 
-export interface InitBackfillConsolidateResult {
+/** What init reads from a run: the after-run owner's fields plus its own closing line. */
+export type InitBackfillConsolidateResult = AfterRunResult & {
+  factsIntegrated: number;
+  prefixCommitted?: boolean;
   /** Run time, for the closing line. */
   elapsedMs?: number;
-  factsIntegrated: number;
-  eventsRemaining: number;
-  skipped?: boolean;
-  skipReason?: string;
-  extractionDegraded?: boolean;
-  prefixCommitted?: boolean;
-  examinedThrough?: number;
-  /** Conversations paused at a failed chunk (see ConsolidationResult.extractPaused). */
-  extractPaused?: { conversations: number; kept: number; others: number; atRisk: number; parking: number };
-  /** The provider stopped; `switchedTo` null means nothing took over. */
-  extractStop?: { switchedTo: "cli" | null };
-  aborted?: boolean;
   embedding?: { error?: string };
+};
+
+/** The scope the person chose at init's extract question. */
+export function initRunScope(
+  extract: Exclude<HistoricExtractChoice, { kind: "skip" | "retry" }>,
+): RunScope {
+  if (extract.kind === "all") return { steps: { ...ALL_STEPS }, extractLimit: null, choice: "all-history" };
+  if (extract.kind === "limit") {
+    return { steps: { ...ALL_STEPS }, extractLimit: extract.n, choice: "scoped", label: `oldest ${extract.n} lines` };
+  }
+  return { steps: { ...ALL_STEPS }, extractLimit: null, choice: "scoped", label: `last ${extract.days} days` };
 }
 
 export interface InitBackfillResult {
@@ -124,6 +127,11 @@ export async function offerInitBackfill(
   deps: InitBackfillDeps,
 ): Promise<InitBackfillResult> {
   const ask = (prompt: string) => io.question(prompt, { signal: deps.abort });
+  const tell = (result: AfterRunResult | null, scope: RunScope) => {
+    for (const line of afterRunLines(result, scope, dataDir)) io.write(line.text);
+  };
+  // Hoisted: a stop at any point knows what the person chose.
+  let extract: HistoricExtractChoice = { kind: "skip" };
   try {
     let copyNow = yesNo(await ask(INIT_PROMPTS.historicCopy), "yes");
     while (copyNow === "retry") {
@@ -153,7 +161,7 @@ export async function offerInitBackfill(
     const prompt = INIT_PROMPTS.historicExtract(pending, dataDir, {
       hasCursor: deps.hasCursor,
     });
-    let extract = parseHistoricExtract(await ask(prompt));
+    extract = parseHistoricExtract(await ask(prompt));
     while (extract.kind === "retry") {
       extract = parseHistoricExtract(await ask(prompt));
     }
@@ -179,53 +187,37 @@ export async function offerInitBackfill(
       selection = await deps.selection(dataDir, extract);
     }
 
+    const chosen = extract;
+    const scope = initRunScope(chosen);
     io.write(INIT_PROMPTS.extractingNow(selection.chosenCount));
     try {
       const result = await deps.consolidate(
         dataDir,
-        consolidateOpts(extract, selection.chosenCount, deps.abort),
+        consolidateOpts(chosen, selection.chosenCount, deps.abort),
       );
-      if (result?.aborted) {
-        io.write(INIT_PROMPTS.extractInterrupted(result.eventsRemaining, dataDir));
-        return { aborted: true };
-      }
-      if (result?.skipped && result.skipReason) {
-        io.write(result.skipReason);
-        return { aborted: false };
-      }
-      if (result?.extractionDegraded) {
-        io.write(
-          result.extractPaused
-            ? INIT_PROMPTS.extractPaused(
-                result.extractPaused,
-                result.extractStop === undefined
-                  ? "none"
-                  : result.extractStop.switchedTo === "cli"
-                    ? "cli"
-                    : "stopped",
-                dataDir,
-              )
-            : INIT_PROMPTS.extractDegradedHeld(dataDir),
-        );
-        if (!result.prefixCommitted) return { aborted: false };
-      }
-      if (result) {
-        io.write(
-          INIT_PROMPTS.integrated(
-            result.factsIntegrated,
-            result.eventsRemaining,
-            dataDir,
-            result.elapsedMs,
-          ),
-        );
+      if (!result) return { aborted: false };
+      tell(result, scope);
+      if (result.aborted) return { aborted: true };
+      if (!result.skipped && (!result.extractionDegraded || result.prefixCommitted)) {
+        io.write(INIT_PROMPTS.integrated(result.factsIntegrated, result.elapsedMs));
         if (result.embedding?.error) {
           io.write(INIT_PROMPTS.embedFailed(result.embedding.error));
         }
       }
     } catch (err: unknown) {
       if (isConsolidateAbort(err)) {
-        const remaining = await deps.unextracted(dataDir);
-        io.write(INIT_PROMPTS.extractInterrupted(remaining, dataDir));
+        // The run's own partial result; else only what can be counted (never
+        // null: null means the run never started).
+        const partial = err instanceof ConsolidateAbortError ? err.partial : undefined;
+        tell(
+          partial ?? {
+            aborted: true,
+            skipped: false,
+            eventsRemaining: await deps.unextracted(dataDir).catch(() => 0),
+            eventsExamined: 0,
+          },
+          scope,
+        );
         return { aborted: true };
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -234,8 +226,10 @@ export async function offerInitBackfill(
     return { aborted: false };
   } catch (err: unknown) {
     if (isConsolidateAbort(err) || (err instanceof Error && err.name === "AbortError")) {
-      const remaining = await deps.unextracted(dataDir).catch(() => 0);
-      io.write(INIT_PROMPTS.extractInterrupted(remaining, dataDir));
+      // Stopped at a question: the run never started.
+      tell(null, extract.kind === "skip" || extract.kind === "retry"
+        ? { steps: { ...ALL_STEPS }, extractLimit: undefined, choice: "run" }
+        : initRunScope(extract));
       return { aborted: true };
     }
     throw err;

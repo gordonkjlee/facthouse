@@ -15,6 +15,7 @@ import {
   isNotifiableMoment,
   pipelineWhenMarkdown,
   stepsFromFlags,
+  consolidateFlags,
 } from "../../src/intelligence/steps.js";
 import { DEFAULT_CONFIG } from "../../src/types/config.js";
 import { THRESHOLD_MIN_INTERVAL_MS } from "../../src/scheduler.js";
@@ -138,5 +139,44 @@ describe("public when-table", () => {
     expect(THRESHOLD_MIN_INTERVAL_MS).toBe(120_000);
     expect(readme).toContain("two minutes");
     expect(readme).toContain("same three steps as `consolidate`");
+  });
+});
+
+describe("consolidateFlags", () => {
+  /** Parse printed flags the way `facthouse consolidate` does (long and short forms). */
+  function parse(flags: string) {
+    const words = flags.trim().split(/\s+/).filter(Boolean);
+    const named = {
+      copy: words.includes("--copy"),
+      extract: words.includes("--extract"),
+      integrate: words.includes("--integrate"),
+    };
+    const at = words.indexOf("--limit");
+    const limit = words.includes("--all") ? null : at >= 0 ? Number(words[at + 1]) : undefined;
+    return { steps: stepsFromFlags(named), limit };
+  }
+
+  it("is the inverse of stepsFromFlags for every step set and limit", () => {
+    for (const copy of [false, true]) {
+      for (const extract of [false, true]) {
+        for (const integrate of [false, true]) {
+          const named = { copy, extract, integrate };
+          const steps = stepsFromFlags(named);
+          for (const limit of [undefined, null, 300]) {
+            const back = parse(consolidateFlags(steps, limit));
+            expect(back.steps, `${JSON.stringify(named)} ${limit}`).toEqual(steps);
+            // A limit only means something with extract.
+            expect(back.limit).toBe(steps.extract ? limit : undefined);
+          }
+        }
+      }
+    }
+  });
+
+  it("all three steps print no step flags; others print in pipeline order", () => {
+    expect(consolidateFlags({ ...ALL_STEPS }, undefined)).toBe("");
+    expect(consolidateFlags({ ...ALL_STEPS }, null)).toBe(" --all");
+    expect(consolidateFlags({ copy: true, extract: false, integrate: true }, null)).toBe(" --copy --integrate");
+    expect(consolidateFlags({ copy: false, extract: true, integrate: true }, 50)).toBe(" --extract --integrate --limit 50");
   });
 });

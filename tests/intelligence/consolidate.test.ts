@@ -2337,6 +2337,7 @@ describe("token budget gate", () => {
     expect(first.factsIntegrated).toBe(0);
     expect(first.budgetStop).toMatchObject({
       stopped: true,
+      step: "extract",
       provider: "cli",
       scale: "week",
       used: 120,
@@ -2390,6 +2391,9 @@ describe("token budget gate", () => {
     expect(result.skipped).toBe(false);
     expect(result.factsIntegrated).toBe(0);
     expect(result.budgetStop?.stopped).toBe(true);
+    // Extract finished its last conversation; the stop is at integrate.
+    expect(result.budgetStop?.step).toBe("integrate");
+    expect(result.budgetSkipped?.map((s) => s.step)).toEqual(["integrate"]);
     expect(result.budgetStop?.eventsUnexamined).toBe(0);
     const pending = (await db
       .prepare(
@@ -2467,3 +2471,167 @@ describe("token budget gate", () => {
   });
 });
 
+
+describe("a stopped run carries what it did (after-run lines)", () => {
+  /** Extract that reads every line as one preference fact; the `hangAt`-th call stops the run. */
+  function stoppingExtract(abort: AbortController, hangAt: number) {
+    let calls = 0;
+    return {
+      provider: {
+        ...createHeuristicProvider(PERSONAL_VOCABULARY),
+        async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+          calls += 1;
+          if (calls >= hangAt) {
+            abort.abort();
+            return { facts: [], degraded: false, aborted: true };
+          }
+          return {
+            facts: events.map(() => ({ content: "The user prefers oat milk", domain_hint: "preferences" })),
+            degraded: false,
+          };
+        },
+      },
+      calls: () => calls,
+    };
+  }
+
+  async function seedConversations(n: number): Promise<void> {
+    for (let c = 0; c < n; c++) {
+      await insertEvent(db, {
+        client_session_id: `conv-alex-${c + 1}`,
+        event_type: "message",
+        role: "user",
+        content: `${c + 1} The user prefers oat milk at Acme`,
+      });
+    }
+  }
+
+  async function stopped(run: Promise<unknown>): Promise<InstanceType<typeof ConsolidateAbortError>> {
+    const err = await run.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ConsolidateAbortError);
+    return err as InstanceType<typeof ConsolidateAbortError>;
+  }
+
+  it("a stop during extract still rejects; the partial counts only committed conversations", async () => {
+    await seedConversations(3);
+    const abort = new AbortController();
+    const spy = stoppingExtract(abort, 2);
+    const err = await stopped(
+      consolidate(
+        db,
+        spy.provider as never,
+        { extraction: { enabled: true, batch_size: 1 } } as never,
+        null,
+        { copy: false, extract: true, integrate: true },
+        { abort: abort.signal, extractLimit: null },
+      ),
+    );
+    expect(spy.calls()).toBe(2);
+    expect(err.partial).toBeDefined();
+    expect(err.partial!.aborted).toBe(true);
+    expect(err.partial!.skipped).toBe(false);
+    // The first conversation was committed; the second was walked and dropped.
+    expect(err.partial!.eventsExamined).toBe(1);
+    expect(err.partial!.eventsRemaining).toBe(2);
+    expect(err.partial!.pendingFacts).toBe(1);
+    expect(err.partial!.factsIntegrated).toBe(0);
+  });
+
+  it("a stop during integrate (after extract returned) reads extract's count, and pending facts after the unclaim", async () => {
+    await seedConversations(2);
+    const provider = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+        return {
+          facts: events.map(() => ({ content: "The user prefers oat milk", domain_hint: "preferences" })),
+          degraded: false,
+        };
+      },
+      async extractEntities() {
+        throw new ConsolidateAbortError();
+      },
+    };
+    const err = await stopped(
+      consolidate(
+        db,
+        provider as never,
+        { extraction: { enabled: true, batch_size: 1 } } as never,
+        null,
+        { copy: false, extract: true, integrate: true },
+        { extractLimit: null },
+      ),
+    );
+    expect(err.partial!.aborted).toBe(true);
+    expect(err.partial!.eventsExamined).toBe(2);
+    expect(err.partial!.eventsRemaining).toBe(0);
+    // Claimed by integrate, then released by the stop: pending again.
+    expect(err.partial!.pendingFacts).toBeGreaterThan(0);
+    const unclaimed = (await db
+      .prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`)
+      .get()) as { n: number };
+    expect(err.partial!.pendingFacts).toBe(Number(unclaimed.n));
+    expect(err.partial!.factsIntegrated).toBe(0);
+  });
+
+  it("a stop carries the steps the budget refused at the start", async () => {
+    await seedConversations(3);
+    await insertIntelligenceRun(db, {
+      kind: "consolidate",
+      usage: {
+        calls: 1,
+        elapsed_ms: 10,
+        input_tokens: 100,
+        output_tokens: 0,
+        stages: { reconcile: { provider: "cli", model: "sonnet", calls: 1, elapsed_ms: 10, input_tokens: 100, output_tokens: 0 } },
+      } as never,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+    const abort = new AbortController();
+    const spy = stoppingExtract(abort, 2);
+    const err = await stopped(
+      consolidate(
+        db,
+        spy.provider as never,
+        {
+          extraction: { enabled: true, batch_size: 1 },
+          intelligence: {
+            provider: "cli",
+            api_key: null,
+            // Extract on the local host (not billed); integrate on the capped CLI.
+            http: { model: "qwen2.5:7b" },
+            token_budget: { cli: { week: "100" } },
+          },
+        } as never,
+        null,
+        { copy: false, extract: true, integrate: true },
+        { abort: abort.signal, extractLimit: null },
+      ),
+    );
+    // Precondition: extract ran (it is local) while integrate was refused.
+    expect(spy.calls()).toBe(2);
+    expect(err.partial!.budgetSkipped?.map((s) => s.step)).toEqual(["integrate"]);
+    expect(err.partial!.eventsExamined).toBe(1);
+  });
+
+  it("a stop before extract committed anything reports zero examined, never the walked lines", async () => {
+    await seedConversations(2);
+    const abort = new AbortController();
+    const spy = stoppingExtract(abort, 1);
+    const err = await stopped(
+      consolidate(
+        db,
+        spy.provider as never,
+        { extraction: { enabled: true, batch_size: 1 } } as never,
+        null,
+        { copy: false, extract: true, integrate: true },
+        { abort: abort.signal, extractLimit: null },
+      ),
+    );
+    expect(err.partial!.eventsExamined).toBe(0);
+    expect(err.partial!.eventsRemaining).toBe(2);
+    expect(err.partial!.pendingFacts).toBe(0);
+  });
+});

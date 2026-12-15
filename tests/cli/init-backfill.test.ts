@@ -6,6 +6,7 @@ import {
   stdinCanAskHistoric,
 } from "../../src/cli/init-backfill.js";
 import { INIT_PROMPTS, INIT_SYNTHETIC } from "../../src/cli/init-knobs.js";
+import { AFTER_RUN_PROMPTS } from "../../src/cli/after-run.js";
 import { HISTORIC_CONFIRM_LINES } from "../../src/intelligence/steps.js";
 import type { InitIo } from "../../src/cli/init-wizard.js";
 
@@ -399,7 +400,9 @@ describe("offerInitBackfill", () => {
         prefixCommitted: false,
       }),
     });
-    expect(io.writes).toContain(INIT_PROMPTS.extractDegradedHeld("/tmp/store"));
+    expect(io.writes).toContain(AFTER_RUN_PROMPTS.degraded);
+    // Nothing took over: the next step waits for the cause to be fixed.
+    expect(io.writes).toContain("Once the cause above is fixed, continue: facthouse consolidate --all --data /tmp/store");
     expect(io.writes.some((w) => w.startsWith("Integrated "))).toBe(false);
   });
 
@@ -412,8 +415,11 @@ describe("offerInitBackfill", () => {
       unextracted: async () => 60,
       consolidate: async () => ({ factsIntegrated: 4, eventsRemaining: 10 }),
     });
-    expect(io.writes).toContain(INIT_PROMPTS.integrated(4, 10, "/tmp/store"));
-    expect(io.writes.at(-1)).toMatch(/10 line\(s\) remain/);
+    // What remains is the after-run owner's line; init's own line is the count.
+    expect(io.writes).toContain(
+      "10 line(s) still waiting to be extracted. Run facthouse consolidate --all --data /tmp/store to take them all now, or --limit N for the oldest N.",
+    );
+    expect(io.writes.at(-1)).toBe(INIT_PROMPTS.integrated(4));
   });
 
   it("a stopped import names the store it was working on", async () => {
@@ -425,8 +431,7 @@ describe("offerInitBackfill", () => {
       unextracted: async () => 60,
       consolidate: async () => ({ aborted: true, factsIntegrated: 0, eventsRemaining: 57 }),
     });
-    expect(io.writes).toContain(
-      'Stopped. 57 line(s) still waiting.\nContinue: facthouse consolidate --all --data "C:/Users/alex/.facthouse trial"',
-    );
+    expect(io.writes).toContain("Stopped. 57 line(s) still waiting.");
+    expect(io.writes).toContain('Continue: facthouse consolidate --all --data "C:/Users/alex/.facthouse trial"');
   });
 });

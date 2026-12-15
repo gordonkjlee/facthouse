@@ -1,0 +1,226 @@
+/**
+ * What a person is told after a run: the one owner.
+ *
+ * Every exit of `facthouse consolidate`, init's historic offer and the
+ * server's moment runs (normal, stopped, refused, paused, never started)
+ * builds its after-run lines here, from the run's own result and the scope
+ * the person chose. Callers print the lines; they never decide what remains
+ * or what to type.
+ *
+ * refused = a provider's state under the token budget; paused = a
+ * conversation stopped at a failed chunk; stopped = the run ending.
+ */
+
+import { storeCommand } from "../identity.js";
+import type { ConsolidationResult } from "../intelligence/consolidate.js";
+import {
+  consolidateFlags,
+  EXTRACT_CAP_EVENTS,
+  type ConsolidateSteps,
+} from "../intelligence/steps.js";
+import { budgetSkipLines, formatBudgetStopLine } from "../intelligence/token-budget.js";
+import { INIT_PROMPTS } from "./init-knobs.js";
+import { retryQuarantineCommand } from "./query.js";
+
+/** What the person asked this run to do. */
+export interface RunScope {
+  steps: ConsolidateSteps;
+  /** undefined = the default cap, null = --all, n = --limit n. */
+  extractLimit: number | null | undefined;
+  /**
+   * `run`: a consolidate run or a server moment. `all-history`: init's `all`.
+   * `scoped`: init's oldest n or last N days, which no printed command can
+   * repeat (the window is not kept), so it is never offered as a command.
+   */
+  choice: "run" | "all-history" | "scoped";
+  /** Scoped only: "oldest 3 lines", "last 7 days". */
+  label?: string;
+}
+
+/** The fields of a run's result the after-run lines are told from. */
+export type AfterRunResult = Pick<
+  ConsolidationResult,
+  | "aborted"
+  | "skipped"
+  | "skipReason"
+  | "eventsRemaining"
+  | "eventsExamined"
+  | "pendingFacts"
+  | "budgetSkipped"
+  | "budgetStop"
+  | "extractionDegraded"
+  | "extractPaused"
+  | "extractStop"
+  | "quarantine"
+>;
+
+export interface AfterRunLine {
+  kind:
+    | "stopped"
+    | "busy"
+    | "refused"
+    | "budget-stop"
+    | "paused"
+    | "degraded"
+    | "next"
+    | "waiting"
+    | "scoped"
+    | "quarantine";
+  text: string;
+}
+
+/** The owner's wording (British English). Commands come from storeCommand. */
+export const AFTER_RUN_PROMPTS = {
+  stoppedBeforeRun: "Stopped before the run started.",
+  stopped: (lines: number, facts: number): string => {
+    const parts = [
+      ...(lines > 0 ? [`${lines} line(s) still waiting`] : []),
+      ...(facts > 0 ? [`${facts} fact(s) still pending integration`] : []),
+    ];
+    return parts.length ? `Stopped. ${parts.join(" and ")}.` : "Stopped.";
+  },
+  continueWith: (cmd: string) => `Continue: ${cmd}`,
+  continueOnceFixed: (cmd: string) => `Once the cause above is fixed, continue: ${cmd}`,
+  linesWaiting: (n: number, cmd: string) =>
+    `${n} line(s) still waiting to be extracted. Run ${cmd} to take them all now, or --limit N for the oldest N.`,
+  scopedUnfinished: (label: string) =>
+    `Your choice (${label}) was not finished. Later runs read the oldest waiting lines first, which may go beyond it.`,
+  scopedLeft: (n: number) =>
+    `${n} line(s) were not read. Later runs read the oldest waiting lines first, ${EXTRACT_CAP_EVENTS} at a time.`,
+  retryQuarantine: (cmd: string) => `Re-read quarantined chunks: ${cmd}`,
+  degraded:
+    "Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract.",
+} as const;
+
+/**
+ * The lines to print after a run, in order. `result` null means the run
+ * never started (stopped at a question before it). At most one next step,
+ * never a command for a refused step, never an extract command for a scoped
+ * choice.
+ */
+export function afterRunLines(
+  result: AfterRunResult | null,
+  scope: RunScope,
+  dataDir: string,
+): AfterRunLine[] {
+  if (result === null) return [{ kind: "stopped", text: AFTER_RUN_PROMPTS.stoppedBeforeRun }];
+  const lines: AfterRunLine[] = [];
+  const skips = result.budgetSkipped ?? [];
+  const stop = result.budgetStop;
+  const refused = new Set<"extract" | "integrate">(skips.map((s) => s.step));
+  if (stop?.step === "extract") refused.add("extract");
+  const extractRefused = refused.has("extract");
+  const aborted = result.aborted === true;
+  const degraded = result.extractionDegraded === true;
+  const pendingFacts = result.pendingFacts ?? 0;
+
+  // 1. The run ended early.
+  if (aborted) {
+    const waiting = scope.steps.extract && !extractRefused ? result.eventsRemaining : 0;
+    const pending = scope.steps.integrate && !refused.has("integrate") ? pendingFacts : 0;
+    lines.push({ kind: "stopped", text: AFTER_RUN_PROMPTS.stopped(waiting, pending) });
+  }
+
+  // 2. Another run held the store (a budget skip says its own reason below).
+  if (result.skipped && skips.length === 0 && result.skipReason) {
+    lines.push({ kind: "busy", text: result.skipReason });
+  }
+
+  // 3. The token budget: the stop, then each refusal once.
+  if (stop?.step === "extract") {
+    lines.push({ kind: "budget-stop", text: formatBudgetStopLine(stop) });
+  }
+  if (skips.length > 0) {
+    const stopProvider = stop?.step === "extract" ? stop.provider : undefined;
+    for (const text of budgetSkipLines(skips, stopProvider)) lines.push({ kind: "refused", text });
+  }
+
+  // 4. Conversations paused at a failed chunk, or extract that could not run.
+  if (degraded) {
+    if (result.extractPaused) {
+      const p = result.extractPaused;
+      const how =
+        result.extractStop === undefined ? "none" : result.extractStop.switchedTo === "cli" ? "cli" : "stopped";
+      const again = extractRefused
+        ? "budget"
+        : result.extractStop !== undefined && result.extractStop.switchedTo === null
+          ? "fixed"
+          : "next";
+      lines.push({ kind: "paused", text: INIT_PROMPTS.extractPaused(p, how, again) });
+    } else {
+      lines.push({ kind: "degraded", text: AFTER_RUN_PROMPTS.degraded });
+    }
+  }
+
+  // 5. At most one next step.
+  const cmdSteps: ConsolidateSteps = {
+    copy: scope.steps.copy,
+    extract: scope.steps.extract && !extractRefused,
+    integrate: scope.steps.integrate && !refused.has("integrate"),
+  };
+  const examined = result.eventsExamined ?? 0;
+  const left = typeof scope.extractLimit === "number" ? scope.extractLimit - examined : Number.POSITIVE_INFINITY;
+  const extractUnfinished =
+    cmdSteps.extract && !result.skipped && (aborted || degraded) && result.eventsRemaining > 0 && left > 0;
+  const integrateUnfinished = cmdSteps.integrate && aborted && pendingFacts > 0;
+  const extractWaiting =
+    cmdSteps.extract && !result.skipped && !aborted && !degraded && !stop && result.eventsRemaining > 0;
+  const integrateCommand = () =>
+    AFTER_RUN_PROMPTS.continueWith(storeCommand("consolidate --integrate", dataDir));
+
+  if (scope.choice === "scoped") {
+    const label = scope.label ?? "your selection";
+    if (extractUnfinished || (scope.steps.extract && extractRefused) || stop) {
+      lines.push({ kind: "scoped", text: AFTER_RUN_PROMPTS.scopedUnfinished(label) });
+    } else if (extractWaiting) {
+      lines.push({ kind: "scoped", text: AFTER_RUN_PROMPTS.scopedLeft(result.eventsRemaining) });
+    }
+    // Finishing integration never widens the history choice.
+    if (integrateUnfinished) lines.push({ kind: "next", text: integrateCommand() });
+  } else if (extractUnfinished) {
+    const limit = typeof scope.extractLimit === "number" ? left : scope.extractLimit;
+    const cmd = storeCommand(`consolidate${consolidateFlags(cmdSteps, limit)}`, dataDir);
+    const noTakeover =
+      degraded &&
+      !aborted &&
+      (result.extractStop !== undefined ? result.extractStop.switchedTo === null : !result.extractPaused);
+    lines.push({
+      kind: "next",
+      text: noTakeover ? AFTER_RUN_PROMPTS.continueOnceFixed(cmd) : AFTER_RUN_PROMPTS.continueWith(cmd),
+    });
+  } else if (integrateUnfinished) {
+    lines.push({ kind: "next", text: integrateCommand() });
+  } else if (extractWaiting) {
+    const cmd = storeCommand(`consolidate${consolidateFlags(cmdSteps, null)}`, dataDir);
+    lines.push({ kind: "waiting", text: AFTER_RUN_PROMPTS.linesWaiting(result.eventsRemaining, cmd) });
+  }
+
+  // 6. Chunks held in quarantine: re-reading them is the person's choice.
+  const q = result.quarantine;
+  if (q && q.chunks > 0 && !q.retryRequested && scope.steps.extract && !extractRefused) {
+    lines.push({ kind: "quarantine", text: AFTER_RUN_PROMPTS.retryQuarantine(retryQuarantineCommand(dataDir)) });
+  }
+  return lines;
+}
+
+/**
+ * The server's moment log: the owner's lines, each set written once. A
+ * repeat is not written again; `waiting` and `next` lines are keyed by kind
+ * only, so a count that changes run to run is not logged again. A run with
+ * no lines resets the key.
+ */
+export function createMomentLog(write: (text: string) => void): (lines: AfterRunLine[]) => void {
+  let last: string | null = null;
+  return (lines) => {
+    if (lines.length === 0) {
+      last = null;
+      return;
+    }
+    const key = lines
+      .map((l) => (l.kind === "waiting" || l.kind === "next" ? `\u0000${l.kind}` : l.text))
+      .join("\n");
+    if (key === last) return;
+    last = key;
+    for (const line of lines) write(line.text);
+  };
+}
