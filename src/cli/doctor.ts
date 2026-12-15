@@ -1721,11 +1721,12 @@ async function checkLocalModels(
   // `host` is printed (`displayUrl`); `request` is where the GETs go (`requestUrl`).
   const hosts = new Map<string, { host: string; request: string; other: string | null; ollamaOnly: boolean; wanted: Map<string, LocalModelHost["wanted"][number]> }>();
   const want = (base: string, request: string, model: string | null, uses: string[], ollamaOnly: boolean) => {
-    const root = hostRoot(base);
-    const key = root.toLowerCase();
+    // Grouped by where the GETs go, never by the printed form: two request
+    // hosts can print the same once their user information is hidden.
+    const key = hostRoot(request);
     let h = hosts.get(key);
     if (!h) {
-      h = { host: root, request: hostRoot(request), other: knownOtherHost(base), ollamaOnly, wanted: new Map() };
+      h = { host: hostRoot(base), request: key, other: knownOtherHost(base), ollamaOnly, wanted: new Map() };
       hosts.set(key, h);
     }
     if (ollamaOnly) h.ollamaOnly = true;

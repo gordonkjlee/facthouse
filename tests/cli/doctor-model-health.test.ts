@@ -512,6 +512,55 @@ describe("credentials in a model-host URL: requests follow the parser, print hid
     expect(formatDoctor(report)).toContain("gpu-box:11434");
   });
 
+  it("asks each request host itself, even when two print the same", async () => {
+    // Two Ollama hosts; only the real one at localhost has the embedding model.
+    const seen: Array<{ url: string; method: string }> = [];
+    const f = (async (url: string, init: { method: string }) => {
+      seen.push({ url, method: init.method });
+      const mine = url.startsWith("http://localhost:11434/");
+      const body = url.endsWith("/api/version")
+        ? { version: "0.40.0" }
+        : url.endsWith("/api/tags")
+          ? { models: mine ? [{ name: "nomic-embed-text:latest" }] : [] }
+          : { models: [] };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    }) as unknown as HttpFetcher & { seen: typeof seen };
+    f.seen = seen;
+    const q = quiet();
+    let report;
+    try {
+      const models = storeModelsOf(
+        {
+          intelligence: { http: { base_url: "http://127.0.0.9:9/p@localhost:11434/v1", model: "qwen2.5:7b" } },
+          embedding: { provider: "ollama", host: "http://localhost:11434" },
+        },
+        {},
+      );
+      report = await runDoctor(ctxFor({ ...healthyProbe(), models }, { ollama: ollamaHostRead(f) }), {
+        online: true,
+      });
+    } finally {
+      q.restore();
+    }
+    const asked = f.seen.map((x) => x.url);
+    // Each entry's three GETs go to its own request host.
+    for (const root of ["http://127.0.0.9:9/p@localhost:11434", "http://localhost:11434"]) {
+      expect(asked.filter((u) => u.startsWith(`${root}/api/`)).map((u) => u.slice(root.length))).toEqual([
+        "/api/version",
+        "/api/tags",
+        "/api/ps",
+      ]);
+    }
+    expect(report.local_models).toHaveLength(2);
+    // The embedding model is judged on the host that has it.
+    const embed = report.local_models!.find((h) => h.wanted.some((w) => w.uses.includes("embedding")));
+    expect(embed).toBeDefined();
+    expect(embed!.wanted.find((w) => w.uses.includes("embedding"))!.installed).toBe(true);
+    // Both print in display form only.
+    for (const h of report.local_models!) expect(h.host).toBe("http://localhost:11434");
+    expect(JSON.stringify(report)).not.toContain("127.0.0.9");
+  });
+
   it("builds stored extract details from the clean URL (the real router path)", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
