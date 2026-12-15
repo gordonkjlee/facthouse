@@ -21,7 +21,7 @@
 import type { EmbeddingProvider, EmbeddingResult, InputType } from "./types.js";
 
 const ENDPOINT = "https://api.voyageai.com/v1/embeddings";
-const DEFAULT_MODEL = "voyage-4-lite";
+export const DEFAULT_MODEL = "voyage-4-lite";
 
 export interface VoyageOpts {
   apiKey: string;

@@ -16,7 +16,7 @@ Needs Node 22.16 or 24+. Your AI client starts the server itself — init prints
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.57.0
+npm install -g @facthouse/mcp@0.58.0
 facthouse init
 ```
 <!-- x-release-please-end -->
@@ -217,17 +217,17 @@ These CLI commands work in bash, zsh, and PowerShell. Quote @facthouse/mcp in Po
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.57.0
+npm install -g @facthouse/mcp@0.58.0
 facthouse init --yes
 ```
 
 If npm install -g fails because a command named mcp already exists, remove that leftover command and retry.
 
 ```bash
-npx -y -p "@facthouse/mcp@0.57.0" -- facthouse init --yes
-npx -y -p "@facthouse/mcp@0.57.0" -- facthouse settings --json
-npx -y -p "@facthouse/mcp@0.57.0" -- facthouse stats
-npx -y -p "@facthouse/mcp@0.57.0" -- facthouse inspect
+npx -y -p "@facthouse/mcp@0.58.0" -- facthouse init --yes
+npx -y -p "@facthouse/mcp@0.58.0" -- facthouse settings --json
+npx -y -p "@facthouse/mcp@0.58.0" -- facthouse stats
+npx -y -p "@facthouse/mcp@0.58.0" -- facthouse inspect
 ```
 <!-- x-release-please-end -->
 
@@ -387,8 +387,10 @@ Lists every tool on this machine that launches Facthouse, the version each one p
 ```bash
 facthouse doctor
 facthouse doctor --json
-facthouse doctor --online    # also asks npm for the latest version
+facthouse doctor --online    # also asks npm for the latest version, and your local model host
 ```
+
+For each store it also shows how extract is doing: the models the store's settings name (resolved with this shell's environment, as `FACTHOUSE_DATA` is, so a variable such as `FACTHOUSE_PROVIDER` set only where a tool starts the server is not seen), how many lines are waiting, chunks set aside after failing twice (and the command that reads them again), whether extract has failed run after run, and the last run that called a model (lines, time, calls, and the context the host gave it). With `--online`, for a local model on Ollama it asks the host whether it is running, whether the extract and embedding models are installed, and what it has loaded now, with the GPU and CPU share `ollama ps` shows: another model loaded beside yours can push it onto the CPU, which makes extract slow. It only reads: it never loads, unloads or runs a model, and never changes the host's settings; it names the fix instead. A user name and password in a model host's address are not supported: Facthouse drops them before any request (and says so once), and never prints them.
 
 It checks Claude Code (all-projects, local and approved project entries, plugins turned on in the profile, and hooks), Cursor (global, this folder, local plugins and `~/.cursor/hooks.json`), Claude Desktop, VS Code, Copilot and Windsurf, and names the clients it does not check. For Claude Code it reads this shell's profile (`CLAUDE_CONFIG_DIR`, else `~/.claude`) and every Claude home a store copies, and lists the profiles it read. A tool whose command is the installed `mcp-server-facthouse` (or, for a hook, `facthouse`) follows the install: doctor reports it at the version npm installed globally, and warns when a pinned tool sits beside such tools on one store, because the next `npm install -g` leaves the pinned one behind. Entries it cannot tell are running (a project server not yet approved, a plugin whose on/off state it cannot read) are listed separately and not counted. Problems include two versions on one store (move every pin on that store together), a pin older than the store it uses, and an old package name. It also warns when a project or local entry silently replaces your all-projects one, when a server is unpinned or asks for a range instead of an exact version, and when two stores copy the same conversations. A server with no store of its own uses `FACTHOUSE_DATA` from the environment it starts in; doctor assumes yours. From the client config files it prints only the Facthouse entries; other servers and their settings are never shown.
 
@@ -410,12 +412,12 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
   "mcpServers": {
     "facthouse-personal": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.57.0"],
+      "args": ["-y", "@facthouse/mcp@0.58.0"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-personal" }
     },
     "facthouse-work": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.57.0"],
+      "args": ["-y", "@facthouse/mcp@0.58.0"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work" }
     }
   }
@@ -491,7 +493,7 @@ Example — placeholders only; do not put a real password in a committed file:
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.57.0"],
+      "args": ["-y", "@facthouse/mcp@0.58.0"],
       "env": {
         "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work",
         "FACTHOUSE_STORAGE": "postgres",
@@ -539,7 +541,7 @@ To skip the wizard (record only — no transcript copy), paste this. The server 
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.57.0"]
+      "args": ["-y", "@facthouse/mcp@0.58.0"]
     }
   }
 }
@@ -576,7 +578,7 @@ Without a global install, the command is pinned:
 
 <!-- x-release-please-start-version -->
 ```json
-"command": "npx -y -p @facthouse/mcp@0.57.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
+"command": "npx -y -p @facthouse/mcp@0.58.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
 ```
 <!-- x-release-please-end -->
 
@@ -661,7 +663,7 @@ Throwaway store, not the capture path for a real Claude Code or Cursor home. The
 <!-- x-release-please-start-version -->
 ```bash
 export FACTHOUSE_DATA=/tmp/facthouse-demo
-om() { npx -y -p "@facthouse/mcp@0.57.0" -- facthouse "$@"; }
+om() { npx -y -p "@facthouse/mcp@0.58.0" -- facthouse "$@"; }
 
 om init --yes
 
@@ -676,7 +678,7 @@ om stats
 
 ```powershell
 $env:FACTHOUSE_DATA = Join-Path $env:TEMP "facthouse-demo"
-function om { npx -y -p "@facthouse/mcp@0.57.0" -- facthouse @args }
+function om { npx -y -p "@facthouse/mcp@0.58.0" -- facthouse @args }
 om init --yes
 om record --role user --content "I prefer dark mode in every editor, and I never want telemetry enabled."
 om record --role user --content "I am allergic to shellfish, so avoid seafood restaurants when booking anything."

@@ -13,6 +13,7 @@
  */
 
 import type { Db } from "./connection.js";
+import { withoutCredentials } from "../redact-url.js";
 
 /** The `store_meta` key. */
 export const META_EXTRACT_HEALTH = "extract_health";
@@ -96,6 +97,11 @@ export async function readExtractHealth(db: Db): Promise<ExtractHealth | null> {
     // A store from before `store_meta` records no streak.
     return null;
   }
+  return parseExtractHealth(raw);
+}
+
+/** The streak from its stored text (doctor reads it without a `Db`). Unreadable: null. */
+export function parseExtractHealth(raw: string | null | undefined): ExtractHealth | null {
   if (!raw) return null;
   try {
     const h = JSON.parse(raw) as Partial<ExtractHealth>;
@@ -104,7 +110,12 @@ export async function readExtractHealth(db: Db): Promise<ExtractHealth | null> {
       since: h.since,
       runs: h.runs,
       kind: typeof h.kind === "string" ? h.kind : "other",
-      detail: typeof h.detail === "string" && h.detail.trim() !== "" ? h.detail : chunksFailedDetail(),
+      // Redacted on read: an older Facthouse stored host URLs with part of a
+      // password left in (it cut at the first "@", or not at all without a scheme).
+      detail:
+        typeof h.detail === "string" && h.detail.trim() !== ""
+          ? withoutCredentials(h.detail)
+          : chunksFailedDetail(),
       switched_to: h.switched_to === "cli" ? "cli" : null,
       updated_at: typeof h.updated_at === "string" ? h.updated_at : h.since,
     };
@@ -219,8 +230,18 @@ export async function readExtractLastRun(db: Db): Promise<ExtractLastRun | null>
     const row = (await db
       .prepare(`SELECT value FROM store_meta WHERE key = ?`)
       .get(META_EXTRACT_LAST_RUN)) as { value?: string } | undefined;
-    if (!row?.value) return null;
-    const r = JSON.parse(row.value) as Partial<ExtractLastRun>;
+    return parseExtractLastRun(row?.value);
+  } catch {
+    return null;
+  }
+}
+
+/** The last extract run from its stored text (doctor reads it without a `Db`). Unreadable: null. */
+export function parseExtractLastRun(raw: string | null | undefined): ExtractLastRun | null {
+  if (!raw) return null;
+  try {
+    const r = JSON.parse(raw) as Partial<ExtractLastRun>;
+    if (r == null || typeof r !== "object") return null;
     if (typeof r.model !== "string" || typeof r.lines !== "number" || typeof r.ms !== "number") return null;
     return {
       model: r.model,

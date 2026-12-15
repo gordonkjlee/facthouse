@@ -1,6 +1,6 @@
 import { EXTRACT_CAP_EVENTS, HISTORIC_CONFIRM_LINES } from "../../src/intelligence/steps.js";
 import { readFileSync } from "node:fs";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
@@ -761,5 +761,30 @@ describe("legacy intelligence.cli.graduate_model on a settings write", () => {
     const cli = intel?.cli as Record<string, unknown>;
     expect(cli.integrate_model).toBe("new");
     expect(cli).not.toHaveProperty("graduate_model");
+  });
+});
+
+describe("a model-host URL typed with a user name and password", () => {
+  const save = (url: string): Record<string, unknown> => {
+    const { intel } = applyMoreOverlayToIntelligence(
+      {},
+      { httpExtract: true, httpBaseUrl: url, httpModel: "qwen2.5:7b" },
+      "patch",
+    );
+    return intel?.http as Record<string, unknown>;
+  };
+
+  it("is written to config.json without the credentials the URL parser reads, and nothing else changes", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(save("http://admin:pw@gpu-box:11434/v1").base_url).toBe("http://gpu-box:11434/v1");
+      // Not credentials to the parser, or none at all: saved as typed.
+      expect(save("http://admin:2024/hunter2@gpu-box:11434/v1").base_url).toBe(
+        "http://admin:2024/hunter2@gpu-box:11434/v1",
+      );
+      expect(save("https://gw.example.com/@org/v1").base_url).toBe("https://gw.example.com/@org/v1");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

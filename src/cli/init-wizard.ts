@@ -5,6 +5,7 @@
  * never constructs readline and never calls question().
  */
 
+import { displayUrl, requestUrl } from "../redact-url.js";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { CONFIG_FILENAME } from "../config.js";
@@ -516,9 +517,10 @@ export async function askMoreSettings(
       case "httpBaseUrl": {
         if (!overlay.httpExtract) break;
         const raw = (
-          await io.question(INIT_PROMPTS.moreHttpBaseUrl(shown.httpBaseUrl))
+          await io.question(INIT_PROMPTS.moreHttpBaseUrl(displayUrl(shown.httpBaseUrl)))
         ).trim();
-        if (raw !== "") overlay.httpBaseUrl = raw;
+        // Credentials are not supported in a model-host URL: dropped as typed.
+        if (raw !== "") overlay.httpBaseUrl = requestUrl(raw);
         else if (initEmpty) overlay.httpBaseUrl = shown.httpBaseUrl;
         break;
       }
