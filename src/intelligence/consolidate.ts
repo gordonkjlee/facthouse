@@ -78,6 +78,7 @@ import { attachBackingSources } from "./backing.js";
 import {
   claimForConsolidation,
   countClaimedFacts,
+  countPendingFacts,
   getClaimedFacts,
   insertSessionFact,
   linkFactSource,
@@ -178,7 +179,7 @@ import type { DomainDef, IntelligenceConfig } from "../types/config.js";
 import {
   billedCapName,
   breachForProvider,
-  budgetSkipLine,
+  budgetSkipLines,
   budgetStepSkip,
   evaluateTokenBudget,
   latestClearingRefusal,
@@ -284,6 +285,14 @@ export interface ConsolidationResult {
   eventsCopied: number;
   /** Unexamined events left in D after this run. Non-zero after a capped extract. */
   eventsRemaining: number;
+  /**
+   * Lines of conversations extract committed this run (on a stop, too). The
+   * resume limit after `--limit n` is n minus this. Absent when extract did
+   * not run.
+   */
+  eventsExamined?: number;
+  /** Session facts still waiting for integrate after this run (`countPendingFacts`). */
+  pendingFacts?: number;
   summary: string | null;
   openThreads: string[];
   skipped: boolean;
@@ -394,6 +403,11 @@ export interface EmbedRunReport {
  */
 export interface ConsolidationBudgetStop {
   stopped: true;
+  /**
+   * Where the budget stopped the run: `extract` stopped after the batch that
+   * reached the cap; `integrate` did not start (and is in `budgetSkipped`).
+   */
+  step: "extract" | "integrate";
   provider: string;
   scale: TokenWindow;
   used: number;
@@ -503,6 +517,25 @@ export async function consolidate(
   let prefixCommitted = false;
 
   let phaseDCommitted = false;
+  // Counts the committed consolidations row holds; a stop after the commit reports them.
+  let committedCounts: Pick<
+    ConsolidationResult,
+    | "factsIn"
+    | "factsIntegrated"
+    | "factsRejected"
+    | "entitiesCreated"
+    | "entitiesLinked"
+    | "supersessions"
+    | "keptAlongside"
+    | "corroborations"
+    | "relations"
+  > | null = null;
+  // Extract's result, once it has returned (a stop during integrate reads it).
+  let extractReturned: ExtractResult | undefined;
+  // Set when the token budget stopped the run part-way, and where.
+  let tokenBreach: TokenBudgetBreach | null = null;
+  let stoppedForBudget = false;
+  let budgetStopStep: ConsolidationBudgetStop["step"] = "extract";
   let quarantineRun: Omit<ExtractQuarantineReport, "chunks" | "lines"> | null = null;
   let extractProviderStop: ExtractProviderStop | undefined;
   let extractFit: { splits: number; cuts: number } | undefined;
@@ -512,7 +545,9 @@ export async function consolidate(
   // The run's usage row is stored at this instant too, so the in-run check,
   // the stop line and stats read the same row at the same time.
   const budgetNow = new Date();
-  const finish = async (result: ConsolidationResult) => {
+  const finish = async (result: ConsolidationResult, persist = true) => {
+    if (extractReturned) result.eventsExamined = extractReturned.committed ?? 0;
+    result.pendingFacts = await countPendingFacts(db);
     // A skipped run integrated nothing; its recovered facts are simply pending.
     if (recoveredClaims > 0 && !result.skipped) result.recoveredClaims = recoveredClaims;
     if (extractProviderStop) result.extractStop = extractProviderStop;
@@ -531,6 +566,8 @@ export async function consolidate(
         result.quarantine = { ...quarantineRun, chunks: held.chunks, lines: held.lines };
       }
     }
+    // A stopped run has already persisted its usage (before any read that can throw).
+    if (!persist) return result;
     const usage = await persistIntelligenceUsage(
       db,
       intelligence,
@@ -615,7 +652,8 @@ export async function consolidate(
         summary: null,
         openThreads: [],
         skipped: true,
-        skipReason: budgetSkipped.map(budgetSkipLine).join(" "),
+        // A shared reason appears once.
+        skipReason: budgetSkipLines(budgetSkipped).join(" "),
         budgetSkipped,
         eventsCopied,
         eventsRemaining: await remainingEvents(),
@@ -656,6 +694,7 @@ export async function consolidate(
     if (!stopped || !breach) return undefined;
     return {
       stopped: true,
+      step: budgetStopStep,
       provider: breach.provider,
       scale: breach.scale,
       used: breach.used,
@@ -704,8 +743,6 @@ export async function consolidate(
     // Phase B: D→I event extraction (if this run examines events).
     // Session facts land unclaimed so a later run that includes integrate
     // can claim them; which moments run which steps is MOMENT_POLICY.
-    let tokenBreach: TokenBudgetBreach | null = null;
-    let stoppedForBudget = false;
     if (extractNow && extractionEnabled) {
       const extractStartedAt = Date.now();
       const extracted = await extractFactsFromEvents(
@@ -748,6 +785,7 @@ export async function consolidate(
             resolveStageProviderType(intel, "extract") === "http",
         },
       );
+      extractReturned = extracted;
       extractProviderStop = extracted.providerStop;
       extractFit = extracted.fit;
       extractPaused = extracted.paused;
@@ -833,6 +871,8 @@ export async function consolidate(
       const refusal = latestClearingRefusal(integrateProviders.map((p) => liveBreach(p)));
       if (refusal) {
         integrateNow = false;
+        // An extract stop already named the stop; otherwise integrate is where it stopped.
+        if (!stoppedForBudget) budgetStopStep = "integrate";
         tokenBreach = tokenBreach ?? refusal;
         stoppedForBudget = true;
         budgetSkipped.push(budgetStepSkip("integrate", refusal));
@@ -1945,6 +1985,18 @@ export async function consolidate(
       return { entitiesCreated, entitiesLinked, relations };
     });
     phaseDCommitted = true;
+    // What the consolidations row now holds: a stop after this point reports it.
+    committedCounts = {
+      factsIn: sessionFacts.length,
+      factsIntegrated: toIntegrate.length,
+      factsRejected: rejected,
+      entitiesCreated: writeResults.entitiesCreated,
+      entitiesLinked: writeResults.entitiesLinked,
+      supersessions: supersessionCount,
+      keptAlongside,
+      corroborations: writeResults.relations.filter((row) => row.kind === "corroborated_by").length,
+      relations: writeResults.relations,
+    };
 
     // Phase E: embed the facts that just integrated, if semantic search is on.
     //
@@ -2115,7 +2167,48 @@ export async function consolidate(
     }
     // Release lock on error if not already released
     await releaseLock(db, consolidationId);
+    // Usage first and unconditionally: a read below may throw.
     await persistIntelligenceUsage(db, intelligence, consolidationId, caller, budgetNow);
+    if (err instanceof ConsolidateAbortError) {
+      // A stop keeps the throw and carries what the run had done, so the
+      // after-run lines are told from the run itself. If this cannot be
+      // built, the original stop is rethrown without it.
+      try {
+        const eventsRemaining = await remainingEvents();
+        const budgetStop = budgetStopFor(eventsRemaining, tokenBreach, stoppedForBudget);
+        err.partial = await finish(
+          {
+            consolidationId,
+            factsIn: 0,
+            factsIntegrated: 0,
+            factsRejected: 0,
+            entitiesCreated: 0,
+            entitiesLinked: 0,
+            supersessions: 0,
+            keptAlongside: 0,
+            corroborations: 0,
+            relations: [],
+            ...(phaseDCommitted && committedCounts ? committedCounts : {}),
+            eventsCopied,
+            eventsRemaining,
+            summary: null,
+            openThreads: [],
+            skipped: false,
+            aborted: true,
+            ...(budgetSkipped.length ? { budgetSkipped } : {}),
+            ...(budgetStop ? { budgetStop } : {}),
+            extractionDegraded,
+            prefixCommitted,
+            examinedThrough: await extractWatermark(db),
+          },
+          false,
+        );
+        // Extract stopped before it returned: only conversations it committed count.
+        if (!extractReturned) err.partial.eventsExamined = err.examined ?? 0;
+      } catch {
+        delete err.partial;
+      }
+    }
     throw err;
   }
 }
@@ -2520,6 +2613,12 @@ type ExtractResult = {
   paused?: ExtractPaused;
   /** Lines this run examined (read, or passed as ineligible). */
   examined?: number;
+  /**
+   * Lines of conversations this run committed (read and kept, or passed as
+   * ineligible). A conversation walked but not kept is not counted: its
+   * lines are read again.
+   */
+  committed?: number;
   /** The run's provider session: window, its source and counted events (display only). */
   session?: ExtractSession;
 };
@@ -3016,6 +3115,13 @@ async function extractFactsFromEvents(
     progressTotal ??
     (limit == null ? counted : Math.min(limit, counted));
   let examinedLines = 0;
+  // Lines of committed conversations only: what a stopped run truly read.
+  let committedLines = 0;
+  /** A stop carries the committed count, so the resume limit is exact. */
+  const stopWith = (err: ConsolidateAbortError): ConsolidateAbortError => {
+    err.examined = committedLines;
+    return err;
+  };
   onProgress?.(0, total);
 
   const vocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
@@ -3526,6 +3632,7 @@ async function extractFactsFromEvents(
     if (plan.kind === "unkeyed") {
       await setConversationExtractThrough(db, plan.conv, plan.conv.minSequence);
       advanced = true;
+      committedLines += 1;
       examinedLines += 1;
       onProgress?.(examinedLines, total);
       return;
@@ -3536,6 +3643,7 @@ async function extractFactsFromEvents(
         advanced = true;
       }
       if (plan.chosen > 0) {
+        committedLines += plan.chosen;
         examinedLines += plan.chosen;
         onProgress?.(examinedLines, total);
       }
@@ -3549,6 +3657,8 @@ async function extractFactsFromEvents(
     if (!walk.degraded && !walk.budgetCut) conversationsRead += 1;
     if (walk.keep) {
       await persistPending(db, walk.thisPending);
+      committedLines +=
+        walk.thisPending.reduce((n, p) => n + p.group.events.length, 0) + walk.remainder;
       if (walk.mark != null) {
         await setConversationExtractThrough(db, plan.ref, walk.mark);
         if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
@@ -3646,13 +3756,13 @@ async function extractFactsFromEvents(
           await commitOne(index, done.plan, done.walk);
         }
       }
-      if (firstError instanceof ConsolidateAbortError) throw firstError;
+      if (firstError instanceof ConsolidateAbortError) throw stopWith(firstError);
       // A sibling failed before the stop arrived. The run still ends as a
       // stop, but that failure is reported, not swallowed.
       console.error(`${LOG_PREFIX} extract failed before the stop:`, firstError);
       const stop = new ConsolidateAbortError();
       (stop as Error & { cause?: unknown }).cause = firstError;
-      throw stop;
+      throw stopWith(stop);
     }
     throw firstError;
   }
@@ -3707,8 +3817,7 @@ async function extractFactsFromEvents(
           route: "primary",
         },
       );
-      throwIfAborted(abort);
-      if (probe.aborted) throw new ConsolidateAbortError();
+      if (abort?.aborted || probe.aborted) throw stopWith(new ConsolidateAbortError());
       if (!probe.degraded) {
         confirmed.push(...trailing);
         // The provider answered the check: these failures are the chunks',
@@ -3757,6 +3866,7 @@ async function extractFactsFromEvents(
     calls: { made: calls, clean: cleanCalls, providerAnswered },
     paused,
     examined: examinedLines,
+    committed: committedLines,
     session,
   };
 }
