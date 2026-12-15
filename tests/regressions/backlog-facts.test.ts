@@ -242,7 +242,7 @@ describe("briefing line for an old backlog (spec decision 4)", () => {
     await measuredBacklog(db, [25 * DAY, 20 * DAY, DAY]);
     const text = await buildBriefing(db);
     expect(text).toMatch(/2 lines? (are |were )?waiting/i);
-    expect(text).toMatch(/waiting since/i);
+    expect(text).toMatch(/oldest waiting line was said on/i);
     // Tool text names no CLI command.
     expect(text).not.toMatch(/facthouse consolidate|--since|--all|--skipped/);
   });
@@ -264,24 +264,28 @@ describe("briefing line for an old backlog (spec decision 4)", () => {
     cache.at = new Date(Date.now() - 20 * DAY).toISOString();
     await db.prepare(`UPDATE store_meta SET value = ? WHERE key = 'extract_backlog'`).run(JSON.stringify(cache));
     const text = await buildBriefing(db);
-    expect(text).toMatch(/waiting since/i);
+    expect(text).toMatch(/oldest waiting line was said on/i);
     expect(text).not.toMatch(/\d+ days old/);
   });
 
   it("9 the line is not shown once the cached oldest line has been read", async () => {
     await measuredBacklog(db, [25 * DAY, 20 * DAY, DAY]);
     // Precondition: the line shows while the oldest waiting line waits.
-    expect(await buildBriefing(db)).toMatch(/waiting since/i);
-    // Another process reads it (its mark passes it) without rewriting the cache.
-    const max = ((await db.prepare(`SELECT MAX(sequence) AS m FROM session_events`).get()) as { m: number }).m;
-    await db.prepare(`UPDATE extract_watermarks SET last_event_sequence = ? WHERE conversation_id = 'conv-alex'`).run(max);
-    expect(await buildBriefing(db)).not.toMatch(/waiting since/i);
+    expect(await buildBriefing(db)).toMatch(/oldest waiting line was said on/i);
+    // Another process reads only that line (its mark passes it) without rewriting the cache;
+    // the newer line still waits, so a live "anything waiting?" gate would still show the line.
+    const seqs = ((await db.prepare(`SELECT sequence FROM session_events WHERE client_session_id = 'conv-alex' ORDER BY sequence`).all()) as Array<{ sequence: number }>).map((r) => r.sequence);
+    expect(seqs).toHaveLength(3);
+    await db.prepare(`UPDATE extract_watermarks SET last_event_sequence = ? WHERE conversation_id = 'conv-alex'`).run(seqs[1]);
+    const waiting = ((await db.prepare(`SELECT COUNT(*) AS n FROM session_events WHERE client_session_id = 'conv-alex' AND sequence > ?`).get(seqs[1])) as { n: number }).n;
+    expect(waiting, "precondition: one line still waits").toBe(1);
+    expect(await buildBriefing(db)).not.toMatch(/oldest waiting line was said on/i);
   });
 
   it("stays quiet when the oldest waiting line is newer than 14 days", async () => {
     await measuredBacklog(db, [15 * DAY, 13 * DAY, DAY]);
     const text = await buildBriefing(db);
     // The empty-store next step may still say lines are waiting; the old-backlog line names a date.
-    expect(text).not.toMatch(/waiting since/i);
+    expect(text).not.toMatch(/oldest waiting line was said on/i);
   });
 });
