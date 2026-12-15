@@ -198,6 +198,13 @@ describe("mapGrokLine", () => {
     expect(map({ type: "tool_result", tool_call_id: "c1", content: "" })).toEqual([]);
   });
 
+  it("stores the result's tool_call_id in metadata only", () => {
+    const [res] = map({ type: "tool_result", tool_call_id: "c1", content: "listing" });
+    expect(res!.metadata).toMatchObject({ source: "grok", tool_call_id: "c1" });
+    const [bare] = map({ type: "tool_result", content: "listing" });
+    expect(bare!.metadata?.tool_call_id).toBeUndefined();
+  });
+
   it("skips reasoning, system, backend tool calls, unknown types and junk", () => {
     expect(map({ type: "reasoning", summary: [], encrypted_content: CIPHERTEXT })).toEqual([]);
     expect(map({ type: "system", content: "You are Grok." })).toEqual([]);

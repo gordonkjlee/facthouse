@@ -286,7 +286,7 @@ export function mapTranscriptLine(
         role: "tool",
         content,
         content_type: looksLikeJson(content) ? "json" : "text",
-        metadata: provenance,
+        metadata: withResultId(provenance, row.tool_use_id),
         occurred_at: occurredAt,
         speaker,
       }),
@@ -388,7 +388,8 @@ function mapUserOrToolResult(
           role: "tool",
           content: result,
           content_type: looksLikeJson(result) ? "json" : "text",
-          metadata: provenance,
+          // Its own copy: results of one message must not share an id.
+          metadata: withResultId(provenance, item.tool_use_id),
           occurred_at: occurredAt,
           speaker,
         }),
@@ -501,6 +502,18 @@ function blockText(item: Record<string, unknown>): string | null {
     return item.text;
   }
   return null;
+}
+
+/**
+ * The line's metadata plus the call id it answers, when the transcript names
+ * one (extract pairs a result with its call by it). Metadata only: the copy
+ * identity hashes the raw line, so storing it re-copies nothing.
+ */
+function withResultId(
+  provenance: Record<string, unknown>,
+  id: unknown,
+): Record<string, unknown> {
+  return typeof id === "string" && id ? { ...provenance, tool_use_id: id } : provenance;
 }
 
 function formatToolUse(item: Record<string, unknown>): string | null {
