@@ -242,7 +242,7 @@ describe("briefing line for an old backlog (spec decision 4)", () => {
     await measuredBacklog(db, [25 * DAY, 20 * DAY, DAY]);
     const text = await buildBriefing(db);
     expect(text).toMatch(/2 lines? (are |were )?waiting/i);
-    expect(text).toMatch(/20 days/);
+    expect(text).toMatch(/waiting since/i);
     // Tool text names no CLI command.
     expect(text).not.toMatch(/facthouse consolidate|--since|--all|--skipped/);
   });
@@ -281,7 +281,7 @@ describe("briefing line for an old backlog (spec decision 4)", () => {
   it("stays quiet when the oldest waiting line is newer than 14 days", async () => {
     await measuredBacklog(db, [15 * DAY, 13 * DAY, DAY]);
     const text = await buildBriefing(db);
-    // The empty-store next step may still say lines are waiting; the old-backlog line names an age.
-    expect(text).not.toMatch(/\d+ days/);
+    // The empty-store next step may still say lines are waiting; the old-backlog line names a date.
+    expect(text).not.toMatch(/waiting since/i);
   });
 });
