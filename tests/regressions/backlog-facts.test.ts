@@ -255,6 +255,29 @@ describe("briefing line for an old backlog (spec decision 4)", () => {
     expect(text).toMatch(/as of/i);
   });
 
+  it("9 the threshold is the oldest line's own time against now: a cache from 20 days ago still shows it", async () => {
+    await measuredBacklog(db, [25 * DAY, 21 * DAY, DAY]);
+    // The cache was written 20 days ago; the oldest waiting line was then 1 day old.
+    const row = (await db.prepare(`SELECT value FROM store_meta WHERE key = 'extract_backlog'`).get()) as { value: string } | undefined;
+    expect(row, "precondition: the run wrote the backlog cache").toBeDefined();
+    const cache = JSON.parse(row!.value) as Record<string, unknown>;
+    cache.at = new Date(Date.now() - 20 * DAY).toISOString();
+    await db.prepare(`UPDATE store_meta SET value = ? WHERE key = 'extract_backlog'`).run(JSON.stringify(cache));
+    const text = await buildBriefing(db);
+    expect(text).toMatch(/waiting since/i);
+    expect(text).not.toMatch(/\d+ days old/);
+  });
+
+  it("9 the line is not shown once the cached oldest line has been read", async () => {
+    await measuredBacklog(db, [25 * DAY, 20 * DAY, DAY]);
+    // Precondition: the line shows while the oldest waiting line waits.
+    expect(await buildBriefing(db)).toMatch(/waiting since/i);
+    // Another process reads it (its mark passes it) without rewriting the cache.
+    const max = ((await db.prepare(`SELECT MAX(sequence) AS m FROM session_events`).get()) as { m: number }).m;
+    await db.prepare(`UPDATE extract_watermarks SET last_event_sequence = ? WHERE conversation_id = 'conv-alex'`).run(max);
+    expect(await buildBriefing(db)).not.toMatch(/waiting since/i);
+  });
+
   it("stays quiet when the oldest waiting line is newer than 14 days", async () => {
     await measuredBacklog(db, [15 * DAY, 13 * DAY, DAY]);
     const text = await buildBriefing(db);
