@@ -44,6 +44,7 @@ import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import {
   DEFAULT_READ_SCOPE,
   READ_SCOPES,
+  isReadScope,
   readScopeOf,
   type ReadScope,
 } from "../intelligence/read-scope.js";
@@ -143,6 +144,11 @@ export interface MoreShown {
   httpBaseUrl: string;
   httpModel: string;
   extractRead: ReadScope;
+  /**
+   * `extraction.read` as written, only when it is not a read scope (it reads
+   * as the default). Any explicit choice rewrites it, the shown default too.
+   */
+  extractReadUnknown?: string;
   httpExtractOnFail: StageOnFail;
 }
 
@@ -391,10 +397,10 @@ export function applyMoreOverlayToIntelligence(
 
 /**
  * The one write for `extraction.read`, shared by settings (patch) and init
- * (defaults). Omit-if-unchanged: patch writes only a value that differs from
- * what the file already means (absent or unknown reads as the default);
- * defaults writes nothing for the default. A wider scope applies to lines not
- * yet extracted.
+ * (defaults). Omit-if-unchanged against the literal value in the file: absent
+ * means the default, so choosing the default writes nothing; an unknown value
+ * is rewritten by any choice, the default included. Defaults mode writes
+ * nothing for the default. A wider scope applies to lines not yet extracted.
  */
 export function applyExtractReadOverlay(
   extraction: Record<string, unknown> | undefined,
@@ -402,8 +408,9 @@ export function applyExtractReadOverlay(
   mode: OverlayWriteMode,
 ): { extraction: Record<string, unknown> | undefined; written: OverlayWrittenPath[] } {
   if (value === undefined) return { extraction, written: [] };
-  const current = mode === "patch" ? readScopeOf({ extraction }) : DEFAULT_READ_SCOPE;
-  if (value === current) return { extraction, written: [] };
+  const stored = mode === "patch" ? extraction?.read : undefined;
+  const unchanged = stored === undefined ? value === DEFAULT_READ_SCOPE : value === stored;
+  if (unchanged) return { extraction, written: [] };
   return { extraction: { ...(extraction ?? {}), read: value }, written: ["extraction.read"] };
 }
 
@@ -502,6 +509,8 @@ export function moreShownFromConfig(
     extractRead: readScopeOf(config),
     httpExtractOnFail: resolveStageOnFail(config.intelligence, "extract", env),
   };
+  const storedRead = (config.extraction as { read?: unknown } | undefined)?.read;
+  if (storedRead !== undefined && !isReadScope(storedRead)) shown.extractReadUnknown = String(storedRead);
   return shown;
 }
 
@@ -748,6 +757,9 @@ export const INIT_PROMPTS = {
     "  applies to lines not yet extracted\n" +
     `  [${shown}]: `,
   moreExtractReadInvalid: `Use ${READ_SCOPES.join(", ")}.`,
+  moreExtractReadUnknown: (stored: string, shown: string) =>
+    `config.json has extraction.read "${stored}", which is not ${READ_SCOPES.join(", ")}; ` +
+    `extract reads ${shown}. Enter writes ${shown}.`,
   mixCopyRecord:
     "Do not install record hooks on this store — both write the same rows.",
   forceHelp:

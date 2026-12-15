@@ -299,6 +299,7 @@ describe("init knobs — one definition", () => {
         "moreHttpOnFailInvalid",
         "moreExtractRead",
         "moreExtractReadInvalid",
+        "moreExtractReadUnknown",
         "modelCheckLoad",
         "modelCheckNoHost",
         "modelCheckPsUnread",

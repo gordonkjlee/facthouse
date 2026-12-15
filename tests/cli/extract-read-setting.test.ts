@@ -48,8 +48,8 @@ describe("one sibling write for extraction.read", () => {
   it("patch: omits a value the file already means; writes a different one beside other keys", () => {
     expect(applyExtractReadOverlay(undefined, DEFAULT_READ_SCOPE, "patch").written).toEqual([]);
     expect(applyExtractReadOverlay({ read: "excerpts" }, "excerpts", "patch").written).toEqual([]);
-    // An unknown value reads as the default, so the default is no change.
-    expect(applyExtractReadOverlay({ read: "bogus" }, DEFAULT_READ_SCOPE, "patch").written).toEqual([]);
+    // An unknown value is rewritten by any choice, the default included.
+    expect(applyExtractReadOverlay({ read: "bogus" }, DEFAULT_READ_SCOPE, "patch").written).toEqual(["extraction.read"]);
     const next = applyExtractReadOverlay({ batch_size: 20 }, "conversation", "patch");
     expect(next).toEqual({ extraction: { batch_size: 20, read: "conversation" }, written: ["extraction.read"] });
   });
@@ -167,5 +167,46 @@ describe("settings --web", () => {
     expect(changed).toEqual({ ok: true, overlay: { extractRead: "conversation" } });
     const bogus = parseSettingsWebPost(new URLSearchParams({ extractRead: "bogus" }), shown);
     expect(bogus).toEqual({ ok: true, overlay: {} });
+  });
+});
+
+describe("an unknown stored value is rewritten by an explicit choice", () => {
+  it("patch writes the default over an unknown value", () => {
+    const doc = { extraction: { read: "excerpt" } };
+    const { next, written } = patchConfigDocument(doc, { extractRead: DEFAULT_READ_SCOPE });
+    expect(written).toEqual(["extraction.read"]);
+    expect(next).toEqual({ extraction: { read: DEFAULT_READ_SCOPE } });
+    // Absent still means the default: choosing it writes nothing.
+    expect(patchConfigDocument({ extraction: {} }, { extractRead: DEFAULT_READ_SCOPE }).written).toEqual([]);
+  });
+
+  it("settings TTY: Enter on the shown default rewrites an unknown value, and says so first", async () => {
+    const doc = { extraction: { read: "excerpt" }, sources: [] };
+    let written: Record<string, unknown> | null = null;
+    const io = fakeIo(["", "", "", "", "n", ""]);
+    await runSettings({
+      dataDir: "/tmp/s",
+      json: false,
+      stdinIsTTY: true,
+      io,
+      stdout: sink(),
+      stderr: sink(),
+      readDocument: () => structuredClone(doc),
+      writeDocument: (_d, next) => {
+        written = next;
+      },
+    });
+    expect(io.writes).toContain(INIT_PROMPTS.moreExtractReadUnknown("excerpt", DEFAULT_READ_SCOPE));
+    expect(written).toEqual({ extraction: { read: DEFAULT_READ_SCOPE }, sources: [] });
+  });
+
+  it("settings --web: posting the shown default rewrites an unknown value", () => {
+    const shown = moreShownFromConfig({
+      ...defaultServerConfig(),
+      extraction: { ...defaultServerConfig().extraction, read: "excerpt" },
+    } as ServerConfig);
+    expect(shown.extractReadUnknown).toBe("excerpt");
+    const posted = parseSettingsWebPost(new URLSearchParams({ extractRead: DEFAULT_READ_SCOPE }), shown);
+    expect(posted).toEqual({ ok: true, overlay: { extractRead: DEFAULT_READ_SCOPE } });
   });
 });

@@ -549,12 +549,20 @@ export async function askMoreSettings(
         break;
       }
       case "extractRead": {
+        // A value the file holds that is not a scope: say so; Enter rewrites it.
+        if (shown.extractReadUnknown !== undefined) {
+          io.write(INIT_PROMPTS.moreExtractReadUnknown(shown.extractReadUnknown, shown.extractRead));
+        }
         for (;;) {
           const raw = (await io.question(INIT_PROMPTS.moreExtractRead(shown.extractRead)))
             .trim()
             .toLowerCase();
-          // Enter keeps it; the write omits a value the file already means.
-          if (raw === "") break;
+          // Enter keeps it (the write omits a value the file already holds),
+          // except an unknown value, which Enter replaces with the shown one.
+          if (raw === "") {
+            if (shown.extractReadUnknown !== undefined) overlay.extractRead = shown.extractRead;
+            break;
+          }
           if (isReadScope(raw)) {
             overlay.extractRead = raw;
             break;

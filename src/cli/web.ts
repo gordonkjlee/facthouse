@@ -751,7 +751,9 @@ function applyMoreFromParams(
       }
       case "extractRead": {
         const raw = (params.get("extractRead") ?? "").trim().toLowerCase();
-        if (!isReadScope(raw) || (shown && raw === shown.extractRead)) break;
+        // An unknown value in the file is rewritten by any posted choice.
+        if (!isReadScope(raw)) break;
+        if (shown && raw === shown.extractRead && shown.extractReadUnknown === undefined) break;
         overlay.extractRead = raw;
         break;
       }
