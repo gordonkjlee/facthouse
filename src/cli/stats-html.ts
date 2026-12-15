@@ -20,8 +20,10 @@ import {
   TOKEN_BUDGET_HOW_TO,
   billedCapName,
   billedProviderName,
+  breachForProvider,
   formatResetAt,
   formatTokenCount,
+  latestClearingRefusal,
   tokenBudgetUsageLead,
 } from "../intelligence/token-budget.js";
 import { LEDGER, LEDGER_MARK_SVG, ledgerFaviconHref, ledgerSpendCss } from "./inspect-theme.js";
@@ -351,17 +353,34 @@ function hero(data: SpendDashboard): string {
     : calls === 0
       ? "No billed consolidation in the last 24 hours."
       : `The model did not report tokens. ${fmtInt(calls)} uses in the last 24 hours.`;
-  if (unmetered) {
-    costLeadBudget = "Tokens were not reported, so billed extract is paused.";
-    costBody = "";
+  // The paused text reads the same breach as the refusal (not `tightest`):
+  // of the refused providers, the one that clears last, and its date.
+  const breach = budget
+    ? latestClearingRefusal(
+        Object.keys(budget.providers).map((p) => breachForProvider(budget, p)),
+      )
+    : null;
+  if (breach) {
+    const name = billedProviderName(breach.provider);
+    const until = breach.resets_at ? formatResetAt(breach.resets_at) : "the window has room again";
+    if (breach.unmetered) {
+      costLeadBudget = `Tokens were not reported, so billed ${name} calls are paused until ${until}.`;
+      costBody = "";
+    } else {
+      costLeadBudget = tokenBudgetUsageLead({
+        provider: breach.provider,
+        scale: breach.scale,
+        used: breach.used,
+        remaining: Math.max(0, breach.cap - breach.used),
+        cap: breach.cap,
+        resets_at: breach.resets_at,
+      }).lead;
+      costBody = `Billed ${name} calls are paused until ${until}, or you raise the cap.`;
+    }
   } else if (tight) {
     const lines = tokenBudgetUsageLead(tight);
     costLeadBudget = lines.lead;
-    costBody = capSpent
-      ? `Billed extract is paused until it ${
-          tight.resets_at ? `resets ${formatResetAt(tight.resets_at)}` : "ages"
-        }, or you raise the cap.`
-      : lines.detail;
+    costBody = lines.detail;
   }
   const howTo = budget?.how_to ?? TOKEN_BUDGET_HOW_TO;
   const reclaim = data.reclaimable_events > 0

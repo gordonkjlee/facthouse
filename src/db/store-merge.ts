@@ -17,6 +17,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import type { Db, SqlParam } from "./connection.js";
 import { foldEntityToken } from "./entities.js";
 import { normaliseForDedup } from "../intelligence/heuristic.js";
@@ -153,6 +154,62 @@ export async function detachSource(db: Db): Promise<void> {
     await db.exec(`DETACH DATABASE ${SRC}`);
   } catch {
     // Not attached.
+  }
+}
+
+/**
+ * SHA-256 of everything a store file holds, for "did this merge change
+ * anything": the one verdict, read from the rows themselves rather than from
+ * a list of counters that a new write site could miss.
+ *
+ * Every base table of `main` (from `pragma_table_list`, so FTS virtual and
+ * shadow tables, which are derived from hashed rows, are left out; `sqlite_*`
+ * too), in name order; each table's rows in primary-key order (rowid where
+ * none is declared); each value with its storage type. Read through its own
+ * read-only connection with 64-bit integers as bigints (`source_line_ids`
+ * holds signed 64-bit hashes a JS number cannot represent), streamed row by
+ * row so memory stays flat on a large store.
+ */
+export function storeDigest(file: string): string {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const hash = createHash("sha256");
+    const put = (tag: string, payload: string | Uint8Array) => {
+      const bytes = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
+      hash.update(`${tag}${bytes.length}:`);
+      hash.update(bytes);
+    };
+    const quote = (id: string) => `"${id.replace(/"/g, '""')}"`;
+    const tables = db
+      .prepare(
+        `SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name`,
+      )
+      .all() as Array<{ name: string }>;
+    const real = Buffer.alloc(8);
+    for (const { name } of tables) {
+      const cols = db.prepare(`SELECT name, pk FROM pragma_table_info(?) ORDER BY cid`).all(name) as Array<{ name: string; pk: number }>;
+      const keys = cols.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => quote(c.name));
+      put("T", name);
+      put("C", cols.map((c) => c.name).join("\u0000"));
+      const stmt = db.prepare(`SELECT * FROM main.${quote(name)} ORDER BY ${keys.length > 0 ? keys.join(", ") : "rowid"}`);
+      stmt.setReadBigInts(true);
+      for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
+        hash.update("R");
+        for (const v of Object.values(row)) {
+          if (v === null) hash.update("n");
+          else if (typeof v === "bigint") put("i", v.toString());
+          else if (typeof v === "number") {
+            real.writeDoubleBE(v);
+            put("r", real);
+          } else if (typeof v === "string") put("t", v);
+          else if (v instanceof Uint8Array) put("b", v);
+          else throw new Error(`storeDigest: unexpected ${typeof v} in ${name}`);
+        }
+      }
+    }
+    return hash.digest("hex");
+  } finally {
+    db.close();
   }
 }
 

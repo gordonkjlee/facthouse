@@ -790,19 +790,56 @@ export function wrapRunLines(lines: string[], columns: number | undefined, prefi
       out.push(indent + line);
       return;
     }
+    // Whole clauses (split after ", ", "; ", ": ") are packed onto lines, so a
+    // count never sits on one line and its clause on the next.
+    const cont = `${indent}  `;
     let current = indent;
-    for (const word of line.split(" ")) {
-      const next = current.trim() === "" ? `${current}${word}` : `${current} ${word}`;
-      if (next.length > max && current.trim() !== "") {
-        out.push(current);
-        current = `${indent}  ${word}`;
-      } else {
-        current = next;
+    const flush = () => {
+      if (current.trim() !== "") out.push(current.trimEnd());
+      current = cont;
+    };
+    const fits = (text: string) => text.trimEnd().length <= max;
+    for (const clause of line.split(/(?<=, |; |: )/)) {
+      if (fits(current + clause)) {
+        current += clause;
+        continue;
       }
+      if (current.trim() !== "") flush();
+      if (fits(current + clause)) {
+        current += clause;
+        continue;
+      }
+      // A clause longer than a line: word-wrap it, a number kept with the word after it.
+      for (const unit of wrapUnits(clause.trimEnd())) {
+        const next = current.trim() === "" ? `${current}${unit}` : `${current.trimEnd()} ${unit}`;
+        if (next.length > max && current.trim() !== "") {
+          flush();
+          current = `${cont}${unit}`;
+        } else {
+          current = next;
+        }
+      }
+      if (clause.endsWith(" ")) current += " ";
     }
-    if (current.trim() !== "") out.push(current);
+    if (current.trim() !== "") out.push(current.trimEnd());
   });
   return out;
+}
+
+/** Words of a clause, a numeric word joined to the word after it ("2 got"). */
+function wrapUnits(clause: string): string[] {
+  const words = clause.split(" ").filter((w) => w.length > 0);
+  const units: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]!;
+    if (/^\d[\d,.]*%?$/.test(word) && i + 1 < words.length) {
+      units.push(`${word} ${words[i + 1]}`);
+      i++;
+    } else {
+      units.push(word);
+    }
+  }
+  return units;
 }
 
 const formatTokens = (n: number): string => n.toLocaleString("en-GB");

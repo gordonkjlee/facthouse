@@ -380,8 +380,13 @@ export function registerReadTools(
       `\`token_budget\` is remaining room under optional ` +
       `intelligence.token_budget caps (per billed provider, rolling hour / day / ` +
       `week / month). Unset means unlimited. Over the cap at the start of a run, ` +
-      `consolidate skips extract, holds the watermark, and does not fall back ` +
-      `to the heuristic. A run already underway stops after the current extract ` +
+      `consolidate skips each step whose billed calls are over it (extract holds ` +
+      `the watermark; integrate leaves facts pending) and does not fall back to ` +
+      `the heuristic. resets_at is when a window at its cap is under it again ` +
+      `(null while it has room). unmetered means a billed call reported no token ` +
+      `count; that provider is refused until the later of unmetered_until and ` +
+      `each refusing window's resets_at. A Claude CLI attempt that never started ` +
+      `a session is not recorded. A run already underway stops after the current extract ` +
       `batch and does not start integrate. Local HTTP extract is not billed and ` +
       `does not trip that stop.`,
     {},

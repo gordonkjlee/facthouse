@@ -276,6 +276,21 @@ describe("the per-run summary", () => {
     expect(wrapRunLines(lines, undefined)).toEqual(["first line.", "  " + lines[1]]);
   });
 
+  it("packs whole clauses, and word-wraps an over-long clause with each number kept on its word", () => {
+    const lines = ["first line.", "Cut: 12 had their prompt cut by the host, 3 got only half the window; done."];
+    // max = 60 - 1 - 12 = 47: the second line does not fit, its clauses do.
+    expect(wrapRunLines(lines, 60)).toEqual([
+      "first line.",
+      "  Cut: 12 had their prompt cut by the host,",
+      "    3 got only half the window; done.",
+    ]);
+    // A clause longer than the line (max 30 at the floor): words wrap, "7 lines" stays together.
+    const long = ["x", "aaaa bbbb cccc dddd eeee 7 lines gggg"];
+    const out = wrapRunLines(long, 20);
+    expect(out.some((l) => l.includes("7 lines")), out.join("\n")).toBe(true);
+    for (const l of out) expect(l.length).toBeLessThanOrEqual(30);
+  });
+
   it("tells R1 (prompt cut) from an answer that ran into the window", () => {
     expect(cutRule(12_000, 900)).toBe("prompt");
     expect(cutRule(12_000, 3_500)).toBe("answer");

@@ -18,6 +18,7 @@ import {
 import {
   createStageRouter,
   httpIsConfigured,
+  integrateProviderStages,
   resolveStageOnFail,
   resolveStageProviderType,
   usesStageRouter,
@@ -161,6 +162,15 @@ describe("engine-default stage routing", () => {
     expect(resolveStageOnFail(httpOn, "summarise")).toBe("cli");
     expect(resolveStageOnFail(httpOn, "reconcile")).toBe("none");
     expect(resolveStageOnFail(httpOn, "supersede")).toBe("none");
+  });
+
+  it("integrate's providers are its own stages plus extract's route (classify, entities)", () => {
+    expect(integrateProviderStages(httpOn, {})).toEqual([
+      { stage: "reconcile", provider: "cli" },
+      { stage: "supersede", provider: "cli" },
+      { stage: "summarise", provider: "http" },
+      { stage: "extract", provider: "http" },
+    ]);
   });
 
   it("lets an explicit stages map win", () => {

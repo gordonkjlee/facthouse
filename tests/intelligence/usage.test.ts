@@ -7,6 +7,7 @@ import {
   parseEnvelopeUsage,
   parseStoredUsage,
   rollupRuns,
+  sumStageUsage,
   type StoredIntelligenceRun,
 } from "../../src/intelligence/usage.js";
 
@@ -214,5 +215,34 @@ describe("parseStoredUsage", () => {
     );
     expect(parsed!.stages.extract.effort).toBe("low");
     expect(parsed!.stages.supersede).not.toHaveProperty("effort");
+  });
+});
+
+describe("uncounted CLI calls", () => {
+  it("record writes the key only on a cli stage, only from 1", () => {
+    const acc = new UsageAccumulator({ provider: "cli", model: "haiku" });
+    acc.record("stage-1-extract", { input_tokens: 10, output_tokens: 2, elapsed_ms: 1 });
+    expect(acc.peek()!.stages.extract).not.toHaveProperty("uncounted");
+    acc.record("stage-1-extract", { uncounted: true, elapsed_ms: 1 });
+    acc.record("stage-1-extract", { uncounted: true, elapsed_ms: 1 });
+    // One counted call does not mask the later uncounted ones.
+    expect(acc.peek()!.stages.extract).toMatchObject({ calls: 3, input_tokens: 10, uncounted: 2 });
+
+    const sampling = new UsageAccumulator({ provider: "sampling" });
+    sampling.record("extract", { uncounted: true, elapsed_ms: 1 });
+    expect(sampling.peek()!.stages.extract).not.toHaveProperty("uncounted");
+  });
+
+  it("sumStageUsage carries it, and never writes 0", () => {
+    const a = { provider: "cli", calls: 1, elapsed_ms: 1, input_tokens: 5 };
+    expect(sumStageUsage(a, { provider: "cli", calls: 1, elapsed_ms: 1, uncounted: 1 })).toMatchObject({ calls: 2, uncounted: 1 });
+    expect(sumStageUsage(a, a)).not.toHaveProperty("uncounted");
+  });
+
+  it("parseStoredUsage carries it", () => {
+    const parsed = parseStoredUsage(
+      JSON.stringify({ calls: 1, elapsed_ms: 1, stages: { extract: { provider: "cli", calls: 1, elapsed_ms: 1, uncounted: 1 } } }),
+    );
+    expect(parsed!.stages.extract.uncounted).toBe(1);
   });
 });

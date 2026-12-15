@@ -1947,7 +1947,8 @@ describe("token budget gate", () => {
       cliConfig({ cli: { week: "10M" } }),
     );
     expect(result.skipped).toBe(true);
-    expect(result.skipReason).toMatch(/without reporting tokens/);
+    // A row without the `uncounted` key (as older engines wrote it): the legacy wording.
+    expect(result.skipReason).toMatch(/recorded a billed CLI call without a token count/);
     expect(spy.calls).toBe(0);
   });
 
@@ -2154,13 +2155,80 @@ describe("token budget gate", () => {
     });
     expect(result.skipped).toBe(false);
     expect(spy.calls).toBe(1);
-    expect(result.skipReason).toMatch(/CLI/);
+    // A partial run: no skip reason; the refused step is named on its own.
+    expect(result.skipReason).toBeUndefined();
+    expect(result.budgetSkipped).toHaveLength(1);
+    expect(result.budgetSkipped![0]).toMatchObject({ step: "integrate", provider: "cli" });
+    expect(result.budgetSkipped![0]!.reason).toMatch(/^Billed CLI calls are at the token budget/);
     const pending = (await db
       .prepare(
         `SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`,
       )
       .get()) as { n: number };
     expect(pending.n).toBeGreaterThan(0);
+  });
+
+  it("integrate with two refused billed providers names the one that clears last, once", async () => {
+    const sessionId = await setupSession();
+    await insertSessionFact(db, { session_id: sessionId, content: "The user prefers oat milk", domain_hint: "preferences" });
+    const day = 24 * 60 * 60 * 1000;
+    // The API (reconcile, listed first) clears in 2 days; the CLI in 5. Both are at their caps.
+    await seedCliRun({ tokens: 100, provider: "api", createdAt: new Date(Date.now() - 5 * day).toISOString() });
+    await seedCliRun({ tokens: 100, createdAt: new Date(Date.now() - 2 * day).toISOString() });
+    const result = await consolidate(
+      db,
+      extractingSpy().provider as never,
+      {
+        extraction: { enabled: true } as never,
+        intelligence: {
+          provider: "cli",
+          api_key: null,
+          // A different integrate model turns the stage router on, so listed stages apply.
+          cli: { model: "haiku", integrate_model: "sonnet" },
+          stages: { extract: { provider: "cli" }, reconcile: { provider: "api" } },
+          token_budget: { cli: { week: "100" }, api: { week: "100" } },
+        },
+      } as never,
+      null,
+      { copy: false, extract: false, integrate: true },
+    );
+    expect(result.skipped).toBe(true);
+    expect(result.budgetSkipped).toHaveLength(1);
+    const skip = result.budgetSkipped![0]!;
+    expect(skip).toMatchObject({ step: "integrate", provider: "cli" });
+    const resets = Date.parse(skip.resetsAt!);
+    expect(Math.abs(resets - (Date.now() + 5 * day))).toBeLessThan(60_000);
+    expect(skip.reason).toMatch(/^Billed CLI calls/);
+  });
+
+  it("integrate is refused when only extract's route (classify, entities) is over its cap", async () => {
+    const sessionId = await setupSession();
+    await insertSessionFact(db, { session_id: sessionId, content: "The user prefers oat milk", domain_hint: "preferences" });
+    await seedCliRun({ tokens: 100 });
+    const result = await consolidate(
+      db,
+      extractingSpy().provider as never,
+      {
+        extraction: { enabled: true } as never,
+        intelligence: {
+          provider: "cli",
+          api_key: null,
+          cli: { model: "haiku", integrate_model: "sonnet" },
+          stages: {
+            extract: { provider: "cli" },
+            reconcile: { provider: "heuristic" },
+            supersede: { provider: "heuristic" },
+            summarise: { provider: "heuristic" },
+          },
+          token_budget: { cli: { week: "100" } },
+        },
+      } as never,
+      null,
+      { copy: false, extract: false, integrate: true },
+    );
+    expect(result.skipped).toBe(true);
+    expect(result.factsIntegrated).toBe(0);
+    expect(result.budgetSkipped).toEqual([expect.objectContaining({ step: "integrate", provider: "cli" })]);
   });
 
   function meteredExtract(opts: {

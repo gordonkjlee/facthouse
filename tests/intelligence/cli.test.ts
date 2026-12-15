@@ -73,6 +73,7 @@ const {
   CLI_HARD_TIMEOUT_MS,
   CLI_SUPERSEDE_BATCH,
   parseClaudeCliStdout,
+  readAttemptReach,
 } = await import("../../src/intelligence/cli.js");
 const {
   STAGE1_STDIN_CEILING,
@@ -100,10 +101,19 @@ afterEach(() => {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/** The stream-json result line `claude -p` ends a session with (its `type` is what usage is read from). */
 function respondWith(envelope: Record<string, unknown>) {
   return (child: MockChild) => {
-    child.stdout.emit("data", Buffer.from(JSON.stringify(envelope)));
+    child.stdout.emit("data", Buffer.from(JSON.stringify({ type: "result", ...envelope })));
     child.emit("close", 0);
+  };
+}
+
+/** A child that opened a session (stream-json init line) and then exited with `code`, no result line. */
+function startedThenExit(code: number) {
+  return (child: MockChild) => {
+    child.stdout.emit("data", Buffer.from('{"type":"system","subtype":"init"}\n'));
+    child.emit("close", code);
   };
 }
 
@@ -1163,7 +1173,8 @@ describe("createCliProvider — billed usage", () => {
   });
 
   it("counts a retried extract as two calls", async () => {
-    behaviourQueue.push((child) => child.emit("close", 1));
+    // The first attempt started a session (its init line), then failed with no count.
+    behaviourQueue.push(startedThenExit(1));
     behaviourQueue.push(
       respondWith({
         is_error: false,
@@ -1182,10 +1193,33 @@ describe("createCliProvider — billed usage", () => {
     const usage = provider.takeUsage?.();
     expect(usage!.stages.extract.calls).toBe(2);
     expect(usage!.input_tokens).toBe(10);
+    expect(usage!.stages.extract.uncounted).toBe(1);
+  });
+
+  it("does not count an attempt that printed nothing (it never started a session)", async () => {
+    behaviourQueue.push((child) => child.emit("close", 1));
+    behaviourQueue.push(
+      respondWith({
+        is_error: false,
+        result: "ok",
+        usage: { input_tokens: 10, output_tokens: 2 },
+        structured_output: { facts: [] },
+      }),
+    );
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const provider = createCliProvider({}, stubFallback);
+    await provider.extractFactsFromEvents(
+      [{ id: "e1", role: "user", content: "The user prefers oat milk", sequence: 1 } as any],
+      [],
+    );
+    err.mockRestore();
+    const usage = provider.takeUsage?.();
+    expect(usage!.stages.extract.calls).toBe(1);
+    expect(usage!.stages.extract).not.toHaveProperty("uncounted");
   });
 
   it("counts two extract calls plus a retry as three", async () => {
-    behaviourQueue.push((child) => child.emit("close", 1));
+    behaviourQueue.push(startedThenExit(1));
     behaviourQueue.push(
       respondWith({
         is_error: false,
@@ -1339,6 +1373,8 @@ describe("createCliProvider — pinned effort", () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     behaviourQueue.push((child, args) => {
       seen.push(args);
+      // A session started (init line), then the model refused: a billed call.
+      child.stdout.emit("data", Buffer.from('{"type":"system","subtype":"init"}\n'));
       child.stderr.emit("data", Buffer.from("error: rate limited\n"));
       child.emit("close", 1);
     });
@@ -1429,6 +1465,32 @@ describe("createCliProvider — pinned effort", () => {
     const { CLI_INTEGRATE_EFFORT_STAGES } = await import("../../src/types/config.js");
     const { INTEGRATE_STAGE_NAMES } = await import("../../src/intelligence/stage-router.js");
     expect([...CLI_INTEGRATE_EFFORT_STAGES].sort()).toEqual([...INTEGRATE_STAGE_NAMES].sort());
+  });
+});
+
+describe("readAttemptReach", () => {
+  it("nothing on stdout: no session started, so not a billed call", () => {
+    expect(readAttemptReach("")).toEqual({ started: false, tokens: {} });
+    expect(readAttemptReach("\n  \n")).toEqual({ started: false, tokens: {} });
+  });
+
+  it("an init line and no result: started, no count", () => {
+    expect(readAttemptReach('{"type":"system","subtype":"init"}\n')).toEqual({ started: true, tokens: {} });
+  });
+
+  it("reads the last result line's usage, whatever the outcome", () => {
+    const stdout = [
+      '{"type":"system","subtype":"init"}',
+      '{"type":"result","is_error":true,"usage":{"input_tokens":1,"output_tokens":1}}',
+      '{"type":"result","is_error":true,"usage":{"input_tokens":500,"output_tokens":7}}',
+    ].join("\n");
+    expect(readAttemptReach(stdout)).toEqual({ started: true, tokens: { input_tokens: 500, output_tokens: 7 } });
+  });
+
+  it("a result line without usage (a rate limit), or an unparsable one: started, no count", () => {
+    expect(readAttemptReach('{"type":"result","is_error":true,"result":"rate limit"}').tokens).toEqual({});
+    expect(readAttemptReach('{"type":"result","usage":').started).toBe(true);
+    expect(readAttemptReach('{"type":"result","usage":').tokens).toEqual({});
   });
 });
 
