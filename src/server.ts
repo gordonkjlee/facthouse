@@ -11,7 +11,6 @@ import { mkdirSync } from "node:fs";
 import {
   DEFAULT_MCP_SERVER_NAME,
   envValue,
-  storeCommand,
 } from "./identity.js";
 import { dataDirFromEnvOrDefault, resolveUserPath } from "./paths.js";
 import { clientProjectKey, sessionProject } from "./sources/resolve.js";
@@ -51,7 +50,8 @@ import { startScheduler, type Scheduler } from "./scheduler.js";
 import { loadShippedStoreConfig, ensureBitemporalSince } from "./config.js";
 import { startNotifyListener, type NotifyListener } from "./ipc/scheduler-ipc.js";
 import { createCopyHeartbeat } from "./sources/copy.js";
-import { formatBudgetStopLine } from "./intelligence/token-budget.js";
+import { MOMENT_POLICY } from "./intelligence/steps.js";
+import { afterRunLines, createMomentLog } from "./cli/after-run.js";
 
 // ---------------------------------------------------------------------------
 // Parse arguments
@@ -307,16 +307,29 @@ async function main() {
     briefingTokens,
   );
 
+  // What a person is told after each moment's run: the after-run owner, once
+  // per distinct message (a changing count is not logged again).
+  const momentLog = createMomentLog((text) => console.error(`[facthouse] ${text}`));
   const sched = startScheduler({
     db: database,
-    runConsolidate: async (steps) => {
+    // The only place a scheduler run happens, so every moment logs here (not
+    // after sched.run, which hands an overlapping moment the first one's result).
+    runConsolidate: async (steps, moment) => {
       // The scheduler treats a throw as "no run".
       if (gate.mode !== "write") throw new Error(gate.message ?? "store not writable");
       try {
-        return await factManager.runConsolidate(steps, {
+        const result = await factManager.runConsolidate(steps, {
           trigger: "scheduler",
           project: envValue("PROJECT") ?? null,
         });
+        momentLog(
+          afterRunLines(
+            result,
+            { steps: MOMENT_POLICY[moment].steps, extractLimit: undefined, choice: "run" },
+            dataDir,
+          ),
+        );
+        return result;
       } catch (err) {
         onWriteError(err);
         throw err;
@@ -437,26 +450,8 @@ async function main() {
     // not extracted on the lot: the cap bounds the run and the remainder is
     // reported once.
     if (triggerSet.has("session_start")) {
-      void sched.run("session_start").then((result) => {
-        // Only the cap earns this line: a skipped or degraded run has its own
-        // reason, and pointing at --all there would spawn the model on the lot.
-        if (result?.budgetStop?.stopped) {
-          console.error(
-            `[facthouse] ${formatBudgetStopLine(result.budgetStop)}`,
-          );
-        } else if (
-          result &&
-          !result.skipped &&
-          !result.extractionDegraded &&
-          result.eventsRemaining > 0
-        ) {
-          console.error(
-            `[facthouse] ${result.eventsRemaining} line(s) still waiting to be extracted ` +
-              `after this run's cap. Run ${storeCommand("consolidate --all", dataDir)}, or let the ` +
-              `next session start take the next batch.`,
-          );
-        }
-      });
+      // The run logs its own after-run lines (runConsolidate above).
+      void sched.run("session_start");
     } else {
       // No session_start trigger: still keep D current for the first read.
       await heartbeat.copyIfGrown();
