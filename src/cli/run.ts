@@ -112,6 +112,7 @@ import {
 import { reapCliChildren } from "../intelligence/cli.js";
 import { ConsolidateAbortError } from "../intelligence/abort.js";
 import { measureHistoricSelection } from "../intelligence/historic-selection.js";
+import { readScopeOf } from "../intelligence/read-scope.js";
 import {
   createTtyProgress,
   progressCallbacks,
@@ -583,6 +584,7 @@ async function runInit() {
               db,
               choice,
               loadConfig(dir).extraction?.max_content_length,
+              readScopeOf(loadConfig(dir)),
             ),
           ),
         consolidate: async (dir, opts) => {
@@ -941,6 +943,7 @@ async function runStatsCmd() {
       db,
       semanticIntentOf(config.embedding),
       resolveBriefingTokens(config.briefing?.max_tokens),
+      readScopeOf(config),
     ),
     "read",
   );

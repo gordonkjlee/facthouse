@@ -297,6 +297,9 @@ describe("init knobs — one definition", () => {
         "moreHttpModel",
         "moreHttpOnFail",
         "moreHttpOnFailInvalid",
+        "moreExtractRead",
+        "moreExtractReadInvalid",
+        "moreExtractReadUnknown",
         "modelCheckLoad",
         "modelCheckNoHost",
         "modelCheckPsUnread",
@@ -394,6 +397,7 @@ describe("init knobs — one definition", () => {
       "httpExtract",
       "httpBaseUrl",
       "httpModel",
+      "extractRead",
       "httpExtractOnFail",
     ]);
     expect(INIT_PROMPTS.intro).toContain(INIT_PROMPTS.storeDir);
@@ -470,7 +474,15 @@ describe("init knobs — one definition", () => {
       cliIntegrateModel: "sonnet",
     });
     expect(same.intelligence.cli?.model).toBe("sonnet");
-    expect(same.intelligence.cli?.integrate_model).toBeUndefined();
+    expect(same.intelligence.cli?.integrate_model).toBe("sonnet");
+    // Equal to extract and to the shipped extract default: still written, so
+    // it does not fall back to CLI_DEFAULT_INTEGRATE_MODEL on load.
+    const bothHaiku = applyInitOverlay(defaultServerConfig(), {
+      cliModel: "haiku",
+      cliIntegrateModel: "haiku",
+    });
+    expect(bothHaiku.intelligence.cli?.model).toBe("haiku");
+    expect(bothHaiku.intelligence.cli?.integrate_model).toBe("haiku");
     const withHttp = applyInitOverlay(defaultServerConfig(), {
       httpExtract: true,
       httpBaseUrl: "http://localhost:1234/v1",

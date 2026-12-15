@@ -20,6 +20,7 @@
 import type { Db } from "../db/connection.js";
 import { isAboutTheUser } from "./subject.js";
 import { normaliseForDedup } from "./heuristic.js";
+import { isToolLine, TOOL_RUN_LOOK_BACK } from "./read-scope.js";
 import { withTransaction } from "../db/connection.js";
 import type { AssertAs } from "../types/data.js";
 
@@ -219,11 +220,11 @@ async function isLocalReadResult(db: Db, row: BackingRow): Promise<boolean> {
   let calls = 0;
   let ended = prior.length < LOOK_BACK;
   for (const e of prior) {
-    if (e.event_type === "tool_result") continue;
-    if (e.event_type !== "tool_call") {
+    if (!isToolLine(e)) {
       ended = true;
       break;
     }
+    if (e.event_type === "tool_result") continue;
     const m = (e.content ?? "").match(/"name"\s*:\s*"([^"]+)"/);
     if (!m || !LOCAL_READ_TOOLS.has(m[1]!)) return false;
     calls += 1;
@@ -232,8 +233,8 @@ async function isLocalReadResult(db: Db, row: BackingRow): Promise<boolean> {
   return ended && calls > 0;
 }
 
-/** Lines read back when pairing a tool result with its calls. */
-const LOOK_BACK = 16;
+/** Lines read back when pairing a tool result with its calls (one definition). */
+const LOOK_BACK = TOOL_RUN_LOOK_BACK;
 
 function isHuman(role: string | null): boolean {
   return role === "user";

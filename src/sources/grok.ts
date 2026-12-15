@@ -140,9 +140,15 @@ export function mapGrokLine(
     case "tool_result": {
       const content = contentText(row.content);
       if (!content) return [];
+      // The call id it answers, in metadata only (extract pairs by it).
+      const metadata =
+        typeof row.tool_call_id === "string" && row.tool_call_id
+          ? { ...base.metadata, tool_call_id: row.tool_call_id }
+          : base.metadata;
       return [
         event({
           ...base,
+          metadata,
           event_type: "tool_result",
           role: "tool",
           content,

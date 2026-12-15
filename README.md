@@ -16,7 +16,7 @@ Needs Node 22.16 or 24+. Your AI client starts the server itself — init prints
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.58.0
+npm install -g @facthouse/mcp@0.59.0
 facthouse init
 ```
 <!-- x-release-please-end -->
@@ -217,17 +217,17 @@ These CLI commands work in bash, zsh, and PowerShell. Quote @facthouse/mcp in Po
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.58.0
+npm install -g @facthouse/mcp@0.59.0
 facthouse init --yes
 ```
 
 If npm install -g fails because a command named mcp already exists, remove that leftover command and retry.
 
 ```bash
-npx -y -p "@facthouse/mcp@0.58.0" -- facthouse init --yes
-npx -y -p "@facthouse/mcp@0.58.0" -- facthouse settings --json
-npx -y -p "@facthouse/mcp@0.58.0" -- facthouse stats
-npx -y -p "@facthouse/mcp@0.58.0" -- facthouse inspect
+npx -y -p "@facthouse/mcp@0.59.0" -- facthouse init --yes
+npx -y -p "@facthouse/mcp@0.59.0" -- facthouse settings --json
+npx -y -p "@facthouse/mcp@0.59.0" -- facthouse stats
+npx -y -p "@facthouse/mcp@0.59.0" -- facthouse inspect
 ```
 <!-- x-release-please-end -->
 
@@ -412,12 +412,12 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
   "mcpServers": {
     "facthouse-personal": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.58.0"],
+      "args": ["-y", "@facthouse/mcp@0.59.0"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-personal" }
     },
     "facthouse-work": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.58.0"],
+      "args": ["-y", "@facthouse/mcp@0.59.0"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work" }
     }
   }
@@ -493,7 +493,7 @@ Example — placeholders only; do not put a real password in a committed file:
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.58.0"],
+      "args": ["-y", "@facthouse/mcp@0.59.0"],
       "env": {
         "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work",
         "FACTHOUSE_STORAGE": "postgres",
@@ -541,7 +541,7 @@ To skip the wizard (record only — no transcript copy), paste this. The server 
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.58.0"]
+      "args": ["-y", "@facthouse/mcp@0.59.0"]
     }
   }
 }
@@ -578,7 +578,7 @@ Without a global install, the command is pinned:
 
 <!-- x-release-please-start-version -->
 ```json
-"command": "npx -y -p @facthouse/mcp@0.58.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
+"command": "npx -y -p @facthouse/mcp@0.59.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
 ```
 <!-- x-release-please-end -->
 
@@ -663,7 +663,7 @@ Throwaway store, not the capture path for a real Claude Code or Cursor home. The
 <!-- x-release-please-start-version -->
 ```bash
 export FACTHOUSE_DATA=/tmp/facthouse-demo
-om() { npx -y -p "@facthouse/mcp@0.58.0" -- facthouse "$@"; }
+om() { npx -y -p "@facthouse/mcp@0.59.0" -- facthouse "$@"; }
 
 om init --yes
 
@@ -678,7 +678,7 @@ om stats
 
 ```powershell
 $env:FACTHOUSE_DATA = Join-Path $env:TEMP "facthouse-demo"
-function om { npx -y -p "@facthouse/mcp@0.58.0" -- facthouse @args }
+function om { npx -y -p "@facthouse/mcp@0.59.0" -- facthouse @args }
 om init --yes
 om record --role user --content "I prefer dark mode in every editor, and I never want telemetry enabled."
 om record --role user --content "I am allergic to shellfish, so avoid seafood restaurants when booking anything."
@@ -774,7 +774,7 @@ facthouse prune --apply --vacuum   # delete, then rebuild the file
 
 Set `retention.disk_budget` in `config.json` to a size such as `"2GB"` to cap `memory.db`. Unset is unlimited; init does not write a cap. When a cap is set and the file is full, unreachable raw events are pruned automatically so new logs can reuse that space; if nothing unused remains, more raw events are refused. Facts are never deleted to meet the number. Compacting (`--vacuum`) is still a human step — it copies the whole file so the operating system sees the smaller size.
 
-If most of that volume is tool output you judge to be noise, `extraction.event_types` and `extraction.roles` restrict what is examined, and `extraction.min_content_length` skips trivial events. Measure before you do. Volume and value are not the same axis.
+Extract does not have to read all of that tool output. `extraction.read` in `config.json` sets what it reads of tool lines: `all` (each line up to `extraction.max_content_length`), `excerpts` (the default: each tool line cut to the start of a file read or search, the start and end of command output with up to three error lines from the middle, or the new text of an edit; text in the middle of a long output is not sent), or `conversation` (only what was said; tool lines are skipped). An excerpt is cut from the line as it was copied, never rewritten, and each gap is marked in the text extract reads. In every setting, a tool result already sent once in the same conversation during a run is not sent again. Tool lines stay in the store whatever you choose: provenance and confidence still read them. The setting applies to lines not yet extracted. `facthouse settings` asks it, and `facthouse stats` shows it. `extraction.event_types` and `extraction.roles` still restrict what is examined at all, and `extraction.min_content_length` skips trivial lines.
 
 **The rule is reachability, not age.** An event is removed only when all three hold:
 

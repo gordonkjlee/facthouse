@@ -80,6 +80,9 @@ function moreDumpJson(shown: MoreShown): Record<string, unknown> {
       case "httpModel":
         out.httpModel = shown.httpModel === "" ? null : shown.httpModel;
         break;
+      case "extractRead":
+        out.extractRead = shown.extractRead;
+        break;
       case "httpExtractOnFail":
         out.httpExtractOnFail = shown.httpExtractOnFail;
         break;
@@ -119,6 +122,9 @@ function moreDumpLines(shown: MoreShown): string[] {
         break;
       case "httpModel":
         lines.push(`Local chat model: ${shown.httpModel || "(unset)"}`);
+        break;
+      case "extractRead":
+        lines.push(`${promptLabel(INIT_PROMPTS.moreExtractRead(""))}: ${shown.extractRead}`);
         break;
       case "httpExtractOnFail":
         lines.push(`Extract on-fail: ${shown.httpExtractOnFail}`);

@@ -47,6 +47,18 @@ describe("measureHistoricSelection", () => {
     expect(sel.truncatedChars).toBe(2000);
   });
 
+  it("costs each line per read scope (tool lines bounded in excerpts, none in conversation)", async () => {
+    await insertEvent(db, { client_session_id: "s", event_type: "message", role: "user", content: "m".repeat(3000) });
+    await insertEvent(db, { client_session_id: "s", event_type: "tool_result", role: "tool", content: "t".repeat(5000) });
+    await insertEvent(db, { client_session_id: "s", event_type: "tool_call", role: "assistant", content: "c".repeat(700) });
+    const chars = async (scope: "all" | "excerpts" | "conversation") =>
+      (await measureHistoricSelection(db, { kind: "all" }, 2000, scope)).truncatedChars;
+    expect(await chars("all")).toBe(2000 + 2000 + 700);
+    expect(await chars("excerpts")).toBe(2000 + 1200 + 700);
+    expect(await chars("conversation")).toBe(2000);
+    expect((await measureHistoricSelection(db, { kind: "all" }, 2000, "conversation")).chosenCount).toBe(3);
+  });
+
   it("7d skips older said-at and uses Cursor file mtime", async () => {
     const now = Date.now();
     await insertEvent(db, {

@@ -5,7 +5,8 @@
  * with FACTHOUSE_HTTP_MODEL set (and FACTHOUSE_HTTP_BASE_URL for a host other
  * than Ollama's default). Fail-closed: a missing host or model fails.
  *
- * Synthetic conversations only: varied prose, code-like tool output and test
+ * Run once per read scope (`extraction.read`). Synthetic conversations only:
+ * varied prose, code-like tool output and test
  * logs, with facts planted mid-line. It asserts what must always hold (the
  * host never stops extract for a run, nothing is read from a cut prompt) and
  * prints calls, host cuts and recall. Recall is printed, never a gate: it is
@@ -21,6 +22,7 @@ import { createStageRouter } from "../../src/intelligence/stage-router.js";
 import type { HttpFetcher } from "../../src/intelligence/http.js";
 import { HTTP_DEFAULT_BASE_URL } from "../../src/types/config.js";
 import { envValue } from "../../src/identity.js";
+import { READ_SCOPES } from "../../src/intelligence/read-scope.js";
 
 const required = process.env.FACTHOUSE_REQUIRE_HTTP_EXTRACT_EVAL === "1";
 const model = envValue("HTTP_MODEL") ?? "";
@@ -96,9 +98,10 @@ describe.skipIf(!required)("live HTTP extract over whole conversations", () => {
     expect(unavailable).toBeNull();
   });
 
+  for (const scope of READ_SCOPES) {
   for (const long of [false, true]) {
     for (const seed of [7, 11]) {
-      it(`reads a ${long ? "long" : "short"} conversation (seed ${seed}) without a provider stop`, async () => {
+      it(`reads a ${long ? "long" : "short"} conversation (seed ${seed}, read ${scope}) without a provider stop`, async () => {
         expect(unavailable).toBeNull();
         const db = openDatabase(":memory:");
         await applySchema(db);
@@ -123,7 +126,7 @@ describe.skipIf(!required)("live HTTP extract over whole conversations", () => {
           const result = await consolidate(
             db,
             router,
-            { extraction: { enabled: true, batch_size: 50, max_content_length: 2000 }, intelligence } as never,
+            { extraction: { enabled: true, batch_size: 50, max_content_length: 2000, read: scope }, intelligence } as never,
             null,
             { copy: false, extract: true, integrate: false },
             { all: true },
@@ -135,6 +138,7 @@ describe.skipIf(!required)("live HTTP extract over whole conversations", () => {
           console.log(
             JSON.stringify({
               model,
+              read: scope,
               long,
               seed,
               seconds: Math.round((Date.now() - started) / 1000),
@@ -153,5 +157,6 @@ describe.skipIf(!required)("live HTTP extract over whole conversations", () => {
         }
       }, 900_000);
     }
+  }
   }
 });

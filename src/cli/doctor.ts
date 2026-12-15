@@ -14,6 +14,7 @@
  * scope, pin and resolved store, and never a parser error (which can quote
  * neighbouring text).
  */
+import { DEFAULT_READ_SCOPE, READ_SCOPES, isReadScope } from "../intelligence/read-scope.js";
 import { displayUrl } from "../redact-url.js";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -33,7 +34,7 @@ import {
   envName,
   storeCommand,
 } from "../identity.js";
-import { CONFIG_FILENAME, defaultServerConfig, mergeConfig } from "../config.js";
+import { CONFIG_FILENAME, defaultServerConfig, mergeConfig, storeConfigPath } from "../config.js";
 import {
   CLI_FALLBACK_SENTENCE,
   EXTRACT_FAILING_RUNS,
@@ -244,6 +245,8 @@ export interface StoreModels {
   chat: { base_url: string; model: string | null; stages: string[] }[];
   /** The embedding model, when semantic search is on. `host` for Ollama only. */
   embedding?: { provider: string; model: string; host?: string };
+  /** `extraction.read` as written, only when it is not a read scope (it reads as the default). */
+  extract_read_unknown?: string;
 }
 
 /** Extract facts from the store itself. Absent fields: nothing to report, or an older store. */
@@ -1204,10 +1207,12 @@ export function storeModelsOf(doc: unknown, env: Record<string, string | undefin
     };
     if (request !== undefined) REQUEST_URL.set(embedding, request);
   }
+  const read = (config.extraction as { read?: unknown } | undefined)?.read;
   return {
     extract: stageModelLabel(intel, "extract", penv),
     chat,
     ...(embedding ? { embedding } : {}),
+    ...(read !== undefined && !isReadScope(read) ? { extract_read_unknown: String(read) } : {}),
   };
 }
 
@@ -1671,6 +1676,14 @@ function extractFindings(
   platform: NodeJS.Platform,
 ): Finding[] {
   const out: Finding[] = [];
+  const unknownRead = s.models?.extract_read_unknown;
+  if (unknownRead !== undefined) {
+    out.push({
+      severity: "warn",
+      text: `${s.dir}: extraction.read is "${unknownRead}", which is not ${READ_SCOPES.join(", ")}; extract reads ${DEFAULT_READ_SCOPE}.`,
+      fix: `Set extraction.read to one of ${READ_SCOPES.join(", ")} in ${storeConfigPath(s.dir)}, or run ${storeCommand("settings", s.dir)}.`,
+    });
+  }
   const x = s.extract;
   if (!x) return out;
   if (x.failing) {

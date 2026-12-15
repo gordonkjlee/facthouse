@@ -90,6 +90,7 @@ export async function extractWatermark(db: Db): Promise<number> {
 
 export interface UnexaminedEventRow {
   sequence: number;
+  event_type: string;
   content: string | null;
   occurred_at: string | null;
   created_at: string;
@@ -100,7 +101,7 @@ export interface UnexaminedEventRow {
 export async function listUnexaminedEventRows(db: Db): Promise<UnexaminedEventRow[]> {
   return (await db
     .prepare(
-      `SELECT e.sequence, e.content, e.occurred_at, e.created_at, e.metadata
+      `SELECT e.sequence, e.event_type, e.content, e.occurred_at, e.created_at, e.metadata
          FROM session_events e
          ${EXTRACT_WATERMARK_JOIN}
         WHERE ${UNEXAMINED_EVENT_PREDICATE}

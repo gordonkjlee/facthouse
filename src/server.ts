@@ -5,6 +5,7 @@
  * Structured knowledge with server-side intelligence. Any AI tool can query it via MCP.
  */
 
+import { readScopeOf } from "./intelligence/read-scope.js";
 import { packageVersion } from "./package-version.js";
 import { parseArgs } from "node:util";
 import { mkdirSync } from "node:fs";
@@ -305,6 +306,7 @@ async function main() {
     beforeRead,
     semanticIntent,
     briefingTokens,
+    readScopeOf(config),
   );
 
   // What a person is told after each moment's run: the after-run owner, once
