@@ -21,11 +21,16 @@ import { resolveUserPath } from "../../src/paths.js";
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
 describe("originAllowed", () => {
-  it("accepts loopback origins for the bound port only", () => {
+  it("accepts exactly the bound loopback origin; null and absent are refused", () => {
     expect(originAllowed("http://127.0.0.1:8765", 8765)).toBe(true);
     expect(originAllowed("http://localhost:8765", 8765)).toBe(true);
     expect(originAllowed("http://127.0.0.1:80", 8765)).toBe(false);
     expect(originAllowed("http://0.0.0.0:8765", 8765)).toBe(false);
+    expect(originAllowed("http://rebind.example:8765", 8765)).toBe(false);
+    expect(originAllowed("http://127.0.0.1:8765/", 8765)).toBe(false);
+    expect(originAllowed("https://127.0.0.1:8765", 8765)).toBe(false);
+    expect(originAllowed("null", 8765)).toBe(false);
+    expect(originAllowed("", 8765)).toBe(false);
     expect(originAllowed(undefined, 8765)).toBe(false);
   });
 });
@@ -263,6 +268,14 @@ describe("parseSettingsWebPost", () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.overlay).toEqual({});
+    // Integrate equal to extract, re-posted unchanged: still nothing to write.
+    const same = parseSettingsWebPost(
+      new URLSearchParams({ cliModel: "haiku", cliIntegrateModel: "haiku", cliTimeoutMs: "45000" }),
+      { ...shown, cliIntegrateModel: "haiku" },
+    );
+    expect(same.ok).toBe(true);
+    if (!same.ok) return;
+    expect(same.overlay).toEqual({});
   });
 
   it("refuses a non-numeric timeout instead of saving", () => {

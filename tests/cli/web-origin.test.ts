@@ -27,10 +27,29 @@ import { loadConfig } from "../../src/config.js";
 
 const TOKEN = "test-token";
 
-/** The page's referrer policy as a browser reads it (meta wins over the default). */
+/** Attributes of one start tag, in any order, double-, single- or unquoted. */
+function attributesOf(tag: string): Map<string, string> {
+  const attrs = new Map<string, string>();
+  const re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (const m of tag.replace(/^<meta\b/i, "").matchAll(re)) {
+    attrs.set(m[1]!.toLowerCase(), m[2] ?? m[3] ?? m[4] ?? "");
+  }
+  return attrs;
+}
+
+/**
+ * The page's referrer policy as a browser reads it: every
+ * `<meta name="referrer">`, in any attribute order or quoting; the last one
+ * wins. The served page must carry exactly one, so a second meta added
+ * later cannot silently override the first.
+ */
 function referrerPolicyOf(html: string): string {
-  const m = html.match(/<meta\s+name="referrer"\s+content="([^"]*)"/i);
-  return m ? m[1]!.trim().toLowerCase() : "strict-origin-when-cross-origin";
+  const policies = [...html.matchAll(/<meta\b[^>]*>/gi)]
+    .map((m) => attributesOf(m[0]))
+    .filter((a) => a.get("name")?.trim().toLowerCase() === "referrer")
+    .map((a) => (a.get("content") ?? "").trim().toLowerCase());
+  expect(policies).toHaveLength(1);
+  return policies[policies.length - 1]!;
 }
 
 /** Fetch spec "serialising a request origin" for a same-origin form POST (navigate, no CORS). */
@@ -116,22 +135,29 @@ describe("--web form POST from a real browser", () => {
     });
   }
 
-  it("a POST with no Origin header, the right token and a loopback Host is accepted", async () => {
+  // Guards: these hold before and after the fix.
+  it("a POST with no Origin header is refused even with the token and a loopback Host", async () => {
     await withPage(initHtml(), INIT_WEB_TITLE, async (port) => {
-      expect(await rawPost(port, { host: `127.0.0.1:${port}` })).toBe(200);
+      expect(await rawPost(port, { host: `127.0.0.1:${port}` })).toBe(403);
     });
   });
 
-  // Guards: these hold before and after the fix.
   it("a literal Origin: null is still refused (sandboxed frames, file:// pages)", async () => {
     await withPage(initHtml(), INIT_WEB_TITLE, async (port) => {
       expect(await rawPost(port, { origin: "null", host: `127.0.0.1:${port}` })).toBe(403);
     });
   });
 
-  it("no Origin with a non-loopback Host (DNS rebinding) is refused", async () => {
+  it("a DNS-rebound name is refused: its Origin and Host are the rebound name", async () => {
+    // A page on rebind.example whose name now resolves to 127.0.0.1 posts
+    // same-origin from the browser's view: Origin and Host both name it.
     await withPage(initHtml(), INIT_WEB_TITLE, async (port) => {
-      expect(await rawPost(port, { host: `rebind.example:${port}` })).toBe(403);
+      expect(
+        await rawPost(port, {
+          origin: `http://rebind.example:${port}`,
+          host: `rebind.example:${port}`,
+        }),
+      ).toBe(403);
     });
   });
 
