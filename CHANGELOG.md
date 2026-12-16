@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.60.0](https://github.com/gordonkjlee/facthouse/compare/v0.59.0...v0.60.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* **store:** the store format moves to 37 (lines skipped by a history window are recorded in a new table). A Facthouse before 0.60.0 can still read a format-37 store but cannot change it, and it counts lines skipped by choice as waiting, so its stats and session briefing over-report the backlog (it reads none of them, because it cannot write).
+
+### Bug Fixes
+
+* **store:** a history window you choose stays chosen — skipped lines kept, never read ([#440](https://github.com/gordonkjlee/facthouse/issues/440)) ([71c2ab2](https://github.com/gordonkjlee/facthouse/commit/71c2ab283ba341b467049883be3f5a8ac12864d1))
+
 ## [0.59.0](https://github.com/gordonkjlee/facthouse/compare/v0.58.0...v0.59.0) (2026-12-15)
 
 
