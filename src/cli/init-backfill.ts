@@ -13,6 +13,7 @@ import { INIT_PROMPTS } from "./init-knobs.js";
 import { yesNo, type InitIo } from "./init-wizard.js";
 import { ConsolidateAbortError, isConsolidateAbort } from "../intelligence/abort.js";
 import { afterRunLines, type AfterRunResult, type RunScope } from "./after-run.js";
+import { parseDays } from "./history-days.js";
 
 export function shouldOfferInitBackfill(opts: {
   ttyWalk: boolean;
@@ -44,8 +45,9 @@ export function parseHistoricExtract(raw: string): HistoricExtractChoice {
   const token = raw.trim().toLowerCase();
   if (token === "" || token === "all") return { kind: "all" };
   if (token === "n" || token === "no") return { kind: "skip" };
-  const days = /^([1-9]\d*)d$/.exec(token);
-  if (days) return { kind: "days", days: Number(days[1]) };
+  const days = parseDays(token);
+  if (days === "too-many") return { kind: "retry" };
+  if (days !== null) return { kind: "days", days };
   if (/^[1-9]\d*$/.test(token)) return { kind: "limit", n: Number.parseInt(token, 10) };
   return { kind: "retry" };
 }
@@ -60,7 +62,10 @@ export function historicChoiceToken(choice: HistoricExtractChoice): string | nul
 export interface InitBackfillConsolidateOpts {
   /** null = every remaining line; a number = oldest n. */
   extractLimit: number | null;
-  /** When set, older lines are marked examined without a model call. */
+  /**
+   * A days choice: lines said before this instant are recorded as skipped by
+   * choice before the run starts (kept in the store, never read).
+   */
   extractSince?: Date;
   progressTotal?: number;
   abort?: AbortSignal;
@@ -83,7 +88,9 @@ export function initRunScope(
   if (extract.kind === "limit") {
     return { steps: { ...ALL_STEPS }, extractLimit: extract.n, choice: "scoped", label: `oldest ${extract.n} lines` };
   }
-  return { steps: { ...ALL_STEPS }, extractLimit: null, choice: "scoped", label: `last ${extract.days} days` };
+  // A days choice is recorded before the run, so continuing reads every
+  // remaining waiting line and nothing older (`--all`).
+  return { steps: { ...ALL_STEPS }, extractLimit: null, choice: "all-history" };
 }
 
 export interface InitBackfillResult {
@@ -161,9 +168,14 @@ export async function offerInitBackfill(
     const prompt = INIT_PROMPTS.historicExtract(pending, dataDir, {
       hasCursor: deps.hasCursor,
     });
-    extract = parseHistoricExtract(await ask(prompt));
+    const askWindow = async (): Promise<HistoricExtractChoice> => {
+      const raw = await ask(prompt);
+      if (parseDays(raw) === "too-many") io.write(INIT_PROMPTS.daysTooMany);
+      return parseHistoricExtract(raw);
+    };
+    extract = await askWindow();
     while (extract.kind === "retry") {
-      extract = parseHistoricExtract(await ask(prompt));
+      extract = await askWindow();
     }
     if (extract.kind === "skip") return { aborted: false };
 
@@ -178,6 +190,7 @@ export async function offerInitBackfill(
         ),
       );
       if (raw.trim() === "") continue;
+      if (parseDays(raw) === "too-many") io.write(INIT_PROMPTS.daysTooMany);
       const next = parseHistoricExtract(raw);
       if (next.kind === "retry") continue;
       if (next.kind === "skip") return { aborted: false };
@@ -208,13 +221,15 @@ export async function offerInitBackfill(
       if (isConsolidateAbort(err)) {
         // The run's own partial result; else only what can be counted (never
         // null: null means the run never started).
-        const partial = err instanceof ConsolidateAbortError ? err.partial : undefined;
+        const stop = err instanceof ConsolidateAbortError ? err : undefined;
         tell(
-          partial ?? {
+          stop?.partial ?? {
             aborted: true,
             skipped: false,
             eventsRemaining: await deps.unextracted(dataDir).catch(() => 0),
             eventsExamined: 0,
+            // The stop carries the recorded choice even when its partial is gone.
+            ...(stop?.skippedByChoice ? { skippedByChoice: stop.skippedByChoice } : {}),
           },
           scope,
         );

@@ -21,6 +21,8 @@ import {
 import { budgetSkipLines, formatBudgetStopLine } from "../intelligence/token-budget.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
 import { retryQuarantineCommand } from "./query.js";
+import { count } from "./plural.js";
+import { formatDayTime } from "../when.js";
 
 /** What the person asked this run to do. */
 export interface RunScope {
@@ -28,12 +30,13 @@ export interface RunScope {
   /** undefined = the default cap, null = --all, n = --limit n. */
   extractLimit: number | null | undefined;
   /**
-   * `run`: a consolidate run or a server moment. `all-history`: init's `all`.
-   * `scoped`: init's oldest n or last N days, which no printed command can
-   * repeat (the window is not kept), so it is never offered as a command.
+   * `run`: a consolidate run or a server moment. `all-history`: init's `all`
+   * or its last N days (a days choice is recorded before the run, so the
+   * normal continue command reads nothing older). `scoped`: init's oldest n,
+   * which no printed command can repeat, so it is never offered as a command.
    */
   choice: "run" | "all-history" | "scoped";
-  /** Scoped only: "oldest 3 lines", "last 7 days". */
+  /** Scoped only: "oldest 3 lines". */
   label?: string;
 }
 
@@ -52,6 +55,7 @@ export type AfterRunResult = Pick<
   | "extractPaused"
   | "extractStop"
   | "quarantine"
+  | "skippedByChoice"
 >;
 
 export interface AfterRunLine {
@@ -65,7 +69,8 @@ export interface AfterRunLine {
     | "next"
     | "waiting"
     | "scoped"
-    | "quarantine";
+    | "quarantine"
+    | "skipped";
   text: string;
 }
 
@@ -88,6 +93,9 @@ export const AFTER_RUN_PROMPTS = {
   scopedLeft: (n: number) =>
     `${n} line(s) were not read. Later runs read the oldest waiting lines first, ${EXTRACT_CAP_EVENTS} at a time.`,
   retryQuarantine: (cmd: string) => `Re-read quarantined chunks: ${cmd}`,
+  /** A statement, never a command: the choice is already recorded. */
+  skippedByChoice: (n: number, before: string) =>
+    `${count(n, "line")} skipped by choice (said before ${formatDayTime(Date.parse(before))}); kept in the store, not read.`,
   degraded:
     "Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract.",
 } as const;
@@ -124,6 +132,12 @@ export function afterRunLines(
   // 2. Another run held the store (a budget skip says its own reason below).
   if (result.skipped && skips.length === 0 && result.skipReason) {
     lines.push({ kind: "busy", text: result.skipReason });
+  }
+
+  // 2a. Lines this run's history window skipped: kept, not read.
+  const chosen = result.skippedByChoice;
+  if (chosen && chosen.lines > 0) {
+    lines.push({ kind: "skipped", text: AFTER_RUN_PROMPTS.skippedByChoice(chosen.lines, chosen.before) });
   }
 
   // 3. The token budget: the stop, then each refusal once.

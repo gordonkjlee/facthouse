@@ -55,6 +55,8 @@ import { QUARANTINE_AFTER_RUNS } from "../db/extract-quarantine.js";
 import { formatDiskBudget } from "../db/disk-budget.js";
 import { formatEta } from "./eta.js";
 import { formatDuration } from "./progress-screen.js";
+import { count } from "./plural.js";
+import { parseDays } from "./history-days.js";
 import { defaultServerConfig, mergeConfig } from "../config.js";
 import { httpBaseUrlOf, httpIsOptedIn, httpModelOf } from "../intelligence/http.js";
 import {
@@ -773,29 +775,29 @@ export const INIT_PROMPTS = {
     `Turn ${n} copied line(s) into knowledge now?  [all]\n` +
     "  Extract reads transcripts. Integrate writes facts.\n" +
     "  all    every remaining line (model calls; can take hours)\n" +
-    "  7d     last 7 days; older lines are skipped as this run reaches them (later runs may still read some)\n" +
-    "  30d    last 30 days; older lines are skipped as this run reaches them (later runs may still read some)\n" +
+    "  7d     last 7 days; older lines are skipped (kept in the store, not read)\n" +
+    "  30d    last 30 days; older lines are skipped (kept in the store, not read)\n" +
     "  <n>    oldest n lines (any whole number)\n" +
     `  N      not now — later: ${storeCommand("consolidate --all", dataDir)}\n` +
     (opts?.hasCursor
       ? "  Cursor has no said-at; 7d/30d there is last file activity, whole conversation.\n"
       : "") +
     "  [all]: ",
+  daysTooMany: "More than 36,500 days (100 years). Pick all, fewer days, a number of lines, or N.",
   historicExtractConfirm: (
     choice: string,
     chosenCount: number,
     truncatedChars: number,
   ) => {
+    const days = parseDays(choice);
     const label =
       choice === "all"
         ? "Every remaining line"
-        : choice === "7d"
-          ? "Last 7 days"
-          : choice === "30d"
-            ? "Last 30 days"
-            : `Oldest ${choice} line(s)`;
+        : typeof days === "number"
+          ? `Last ${count(days, "day")}`
+          : `Oldest ${count(Number(choice), "line")}`;
     return (
-      `${label} is ${chosenCount} line(s), ${formatDiskBudget(truncatedChars)} sent to extract (model calls; can take hours).\n` +
+      `${label} is ${count(chosenCount, "line")}, ${formatDiskBudget(truncatedChars)} sent to extract (model calls; can take hours).\n` +
       `Type ${choice} again to proceed, or pick another option / N.\n`
     );
   },
@@ -822,6 +824,8 @@ export const INIT_PROMPTS = {
    */
   progressStopHint:
     "Ctrl+C stops the run. Finished conversations are kept; integrating starts over.",
+  /** Terminal only: Ctrl+C while a history window is being recorded (about a second). */
+  progressRecordingChoice: "Recording your choice; stopping after it (about a second).",
   /** Terminal only. In some terminals Ctrl+C copies a selection; in others it stops. */
   progressCopyHint:
     "To copy text, use your terminal's copy command: Ctrl+C may stop the run instead.",

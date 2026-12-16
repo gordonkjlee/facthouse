@@ -68,12 +68,20 @@ import {
   formatSearch,
   formatStats,
   formatPrune,
+  formatPruneSkipped,
   formatConsolidate,
   getStats,
 } from "./query.js";
 import { packageVersion } from "../package-version.js";
 import { runInspect } from "./inspect.js";
-import { prunableEvents, pruneEvents, vacuum } from "../db/prune.js";
+import {
+  prunableEvents,
+  pruneEvents,
+  pruneSkippedEvents,
+  skippedKept,
+  skippedPrunable,
+  vacuum,
+} from "../db/prune.js";
 import { applySqliteDiskBudget, getBoundDiskBudget } from "../db/disk-budget.js";
 import { closeDatabase, type Db } from "../db/connection.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
@@ -113,6 +121,9 @@ import { reapCliChildren } from "../intelligence/cli.js";
 import { ConsolidateAbortError } from "../intelligence/abort.js";
 import { measureHistoricSelection } from "../intelligence/historic-selection.js";
 import { readScopeOf } from "../intelligence/read-scope.js";
+import { stageModelLabel } from "../intelligence/stage-router.js";
+import { parseSinceInstant, SINCE_PROMPTS } from "./history-days.js";
+import type { SkipOrigin } from "../db/extract-skips.js";
 import {
   createTtyProgress,
   progressCallbacks,
@@ -253,7 +264,8 @@ function usageText(): string {
     `  consolidate     Copy, extract, and integrate (spends model calls)`,
     `                  -c --copy  -e --extract  -i --integrate   run only these steps`,
     `                  -a --all   extract every remaining line   -l --limit N  oldest N`,
-    `                  --retry-quarantine  re-read chunks skipped after failing twice`,
+    `                  --retry-quarantine  re-read chunks set aside after failing twice`,
+    `                  --since <Nd|YYYY-MM-DD>  skip older lines not yet read (kept)`,
     ``,
     `Read`,
     `  search <q>      Search integrated knowledge (--domain, --limit, --json)`,
@@ -264,7 +276,9 @@ function usageText(): string {
     `                  (read-only; --json, --online)`,
     ``,
     `Housekeeping`,
-    `  prune           Reclaim raw lines nothing can reach (dry run by default)`,
+    `  prune           Reclaim raw lines nothing can reach (dry run by default;`,
+    `                  keeps lines skipped by choice; --skipped shows them,`,
+    `                  --skipped --apply deletes them)`,
     `  upgrade         Upgrade the store to this version's format, after a backup`,
     `                  (--no-backup: skip the copy, so there is no way back)`,
     ``,
@@ -541,11 +555,14 @@ async function runInit() {
     rl.removeListener("SIGINT", onSigint);
     const abort = new AbortController();
     let abortedAt = 0;
+    // A days choice is recorded in one step a stop cannot cut short.
+    let initRecordingChoice = false;
     const onUserAbort = () => {
       if (!abort.signal.aborted) {
         abortedAt = Date.now();
         abort.abort();
         reapCliChildren();
+        if (initRecordingChoice) progress.log(INIT_PROMPTS.progressRecordingChoice);
         return;
       }
       if (Date.now() - abortedAt > ABORT_SECOND_KEYPRESS_MS) {
@@ -604,6 +621,10 @@ async function runInit() {
               abort: opts.abort,
               extractLimit: opts.extractLimit,
               extractSince: opts.extractSince,
+              skipOrigin: "init",
+              onRecordingChoice: (on) => {
+                initRecordingChoice = on;
+              },
               progressTotal: opts.progressTotal,
               timeoutMs: CLI_HISTORIC_TIMEOUT_MS,
               ...progressCallbacks(progress),
@@ -943,7 +964,10 @@ async function runStatsCmd() {
       db,
       semanticIntentOf(config.embedding),
       resolveBriefingTokens(config.briefing?.max_tokens),
-      readScopeOf(config),
+      {
+        readScope: readScopeOf(config),
+        extractModel: stageModelLabel(config.intelligence, "extract"),
+      },
     ),
     "read",
   );
@@ -1103,6 +1127,7 @@ async function runPruneCmd() {
       data: { type: "string", default: cliStoreDir() },
       apply: { type: "boolean", default: false },
       vacuum: { type: "boolean", default: false },
+      skipped: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     strict: true,
@@ -1110,6 +1135,10 @@ async function runPruneCmd() {
 
   const dataDir = resolveUserPath(values.data as string);
   const config = loadConfig(dataDir);
+  if (values.skipped) {
+    await runPruneSkipped(dataDir, values.apply as boolean, values.vacuum as boolean, values.json as boolean);
+    return;
+  }
   // Defers to the setting it protects rather than repeating its default, unless
   // a store has deliberately overridden it.
   const keep =
@@ -1120,6 +1149,7 @@ async function runPruneCmd() {
 
   const result = await withDb(dataDir, async (db) => {
     const stats = apply ? await pruneEvents(db, keep) : await prunableEvents(db, keep);
+    const kept = await skippedKept(db);
     // Only after a successful delete — vacuuming a database nothing was removed
     // from is a long rewrite for no reason.
     if (apply && (values.vacuum as boolean) && stats.events > 0) {
@@ -1129,14 +1159,38 @@ async function runPruneCmd() {
         await applySqliteDiskBudget(db, cap.bytes);
       }
     }
-    return stats;
+    return { stats, kept };
   }, apply ? "write" : "read");
 
   if (values.json) {
-    console.log(JSON.stringify({ ...result, applied: apply }, null, 2));
+    console.log(JSON.stringify({ ...result.stats, applied: apply }, null, 2));
     return;
   }
-  console.log(formatPrune(result, apply, keep, values.vacuum as boolean, dataDir));
+  console.log(formatPrune(result.stats, apply, keep, values.vacuum as boolean, dataDir, result.kept));
+}
+
+/**
+ * `prune --skipped`: only lines skipped by a history window, never the
+ * ordinary unreachable set. Dry run unless `--apply`; `--vacuum` with
+ * `--apply` behaves as for plain prune. No model call.
+ */
+async function runPruneSkipped(dataDir: string, apply: boolean, vacuumToo: boolean, json: boolean) {
+  const stats = await withDb(dataDir, async (db) => {
+    const s = apply ? await pruneSkippedEvents(db) : await skippedPrunable(db);
+    if (apply && vacuumToo && s.events > 0) {
+      await vacuum(db);
+      const cap = getBoundDiskBudget(db);
+      if (cap && db.dialect === "sqlite") {
+        await applySqliteDiskBudget(db, cap.bytes);
+      }
+    }
+    return s;
+  }, apply ? "write" : "read");
+  if (json) {
+    console.log(JSON.stringify({ ...stats, applied: apply, skipped: true }, null, 2));
+    return;
+  }
+  console.log(formatPruneSkipped(stats, apply, dataDir));
 }
 
 // ---------------------------------------------------------------------------
@@ -1154,6 +1208,7 @@ async function runConsolidate() {
       all: { type: "boolean", default: false, short: "a" },
       limit: { type: "string", short: "l" },
       "retry-quarantine": { type: "boolean", default: false },
+      since: { type: "string" },
       json: { type: "boolean", default: false },
     },
     strict: true,
@@ -1164,6 +1219,24 @@ async function runConsolidate() {
   if (retryQuarantine && !steps.extract) {
     console.error("--retry-quarantine re-extracts held lines, so it needs the extract step (drop -c / -i, or add -e).");
     process.exit(1);
+  }
+  // A history window: refused before anything else is printed.
+  let extractSince: Date | undefined;
+  if (values.since !== undefined) {
+    if (retryQuarantine) {
+      console.error(SINCE_PROMPTS.withRetry);
+      process.exit(1);
+    }
+    const parsed = parseSinceInstant(values.since as string);
+    if (!parsed.ok) {
+      console.error(parsed.message);
+      process.exit(1);
+    }
+    if (!steps.extract) {
+      console.error(SINCE_PROMPTS.needsExtract);
+      process.exit(1);
+    }
+    extractSince = parsed.since;
   }
 
   // undefined → the default cap; null → no cap; a number → that many.
@@ -1181,11 +1254,14 @@ async function runConsolidate() {
   const json = Boolean(values.json);
   const abort = new AbortController();
   let abortedAt = 0;
+  // A history choice is recorded in one step a stop cannot cut short.
+  let recordingChoice = false;
   const onUserAbort = () => {
     if (!abort.signal.aborted) {
       abortedAt = Date.now();
       abort.abort();
       reapCliChildren();
+      if (recordingChoice) progress.log(INIT_PROMPTS.progressRecordingChoice);
       return;
     }
     if (Date.now() - abortedAt > ABORT_SECOND_KEYPRESS_MS) {
@@ -1205,6 +1281,11 @@ async function runConsolidate() {
     }
     const result = await consolidateStore(dataDir, steps, {
       extractLimit,
+      extractSince,
+      skipOrigin: "consolidate",
+      onRecordingChoice: (on) => {
+        recordingChoice = on;
+      },
       retryQuarantine,
       json,
       abort: abort.signal,
@@ -1225,8 +1306,12 @@ async function runConsolidate() {
 interface ConsolidateStoreOpts {
   /** undefined: default cap; null: no cap; number: that many oldest lines. */
   extractLimit?: number | null;
-  /** Init historic window. See ConsolidateCaller.extractSince. */
+  /** A history window. See ConsolidateCaller.extractSince. */
   extractSince?: Date;
+  /** Who chose the window. See ConsolidateCaller.skipOrigin. */
+  skipOrigin?: SkipOrigin;
+  /** Recording the window started (true) or ended (false). */
+  onRecordingChoice?: (recording: boolean) => void;
   /** Re-extract quarantined chunks first. See ConsolidateCaller.retryQuarantine. */
   retryQuarantine?: boolean;
   progressTotal?: number;
@@ -1322,10 +1407,12 @@ function printAfterRun(result: ConsolidationResult, scope: RunScope, dataDir: st
 
 /**
  * A stop whose partial result could not be built: only what can be counted
- * now. Nothing examined is claimed, so a resume limit is never cut short.
+ * now. Nothing examined is claimed, so a resume limit is never cut short. The
+ * choice the run recorded is read from the stop itself.
  */
-function abortFallback(eventsRemaining: number): ConsolidationResult {
+function abortFallback(eventsRemaining: number, err?: ConsolidateAbortError): ConsolidationResult {
   return {
+    ...(err?.skippedByChoice ? { skippedByChoice: err.skippedByChoice } : {}),
     consolidationId: "",
     factsIn: 0,
     factsIntegrated: 0,
@@ -1372,6 +1459,8 @@ export async function consolidateInProcess(
       copy: () => copySources(db, config.sources),
       extractLimit: opts.extractLimit,
       extractSince: opts.extractSince,
+      skipOrigin: opts.skipOrigin,
+      onRecordingChoice: opts.onRecordingChoice,
       retryQuarantine: opts.retryQuarantine,
       abort: opts.abort,
       progressTotal: opts.progressTotal,
@@ -1402,7 +1491,7 @@ export async function consolidateInProcess(
       // What the run did, from the run; else only what can be counted. Never
       // null here: null means the run never started.
       const stopped: ConsolidationResult =
-        err.partial ?? abortFallback(await unexaminedEventCount(db).catch(() => 0));
+        err.partial ?? abortFallback(await unexaminedEventCount(db).catch(() => 0), err);
       if (opts.print !== false) {
         printAfterRun(stopped, scope, dataDir);
         if (opts.json) console.log(JSON.stringify(stopped));
