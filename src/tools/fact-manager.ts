@@ -575,7 +575,7 @@ export function createFactManager(
             `domains, entities, duplicates, contradictions, the knowledge graph.\n\n` +
             `Call this after capturing several facts, at a topic change, or ` +
             `before the conversation ends.\n\n` +
-            `Extract is capped at ${EXTRACT_CAP_EVENTS} of the oldest unexamined ` +
+            `Extract is capped at ${EXTRACT_CAP_EVENTS} of the oldest waiting ` +
             `lines per call; events_remaining in the result says how many wait. ` +
             `Pass all: true to take the whole backlog in one call, or limit: N ` +
             `for the oldest N.\n\n` +
@@ -590,9 +590,8 @@ export function createFactManager(
             `count chunks re-read this run (a retry the user ran, or the one ` +
             `automatic re-read a local model gives each held chunk); chunks and ` +
             `lines are what is still held. ` +
-            `When chunks is above 0, tell the user those lines are not in memory ` +
-            `yet and that re-reading them is their choice on the command line; ` +
-            `do not call consolidate again for them.\n\n` +
+            `When chunks is above 0, tell the user those lines are kept but not in ` +
+            `memory yet; do not call consolidate again for them.\n\n` +
             `extract_stop is present when the model that extracts stopped for the ` +
             `rest of this run (host down or not answering in time, its context ` +
             `window too small, it could not follow the extract format, or it does ` +
@@ -623,7 +622,7 @@ export function createFactManager(
               .int()
               .min(1)
               .optional()
-              .describe("Extract at most this many of the oldest unexamined lines"),
+              .describe("Extract at most this many of the oldest waiting lines"),
           },
           async ({ all, limit }) => {
             try {

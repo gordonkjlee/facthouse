@@ -3210,8 +3210,12 @@ async function extractFactsFromEvents(
         retriedRows += 1;
         if (ok) {
           if (await quarantineLeaseLost()) return partial();
-          await persistPending(db, got);
-          await deleteQuarantineRow(db, row);
+          // One write transaction, as a walk's commit: skips cleared, facts
+          // linked and the row gone together.
+          await withTransaction(db, async () => {
+            await persistPending(db, got);
+            await deleteQuarantineRow(db, row);
+          });
           retried.push(...got);
           cleared += 1;
         } else if (!retryQuarantine && !providerStop) {
@@ -3857,14 +3861,21 @@ async function extractFactsFromEvents(
     if ((walk.refund ?? 0) > 0) budget += walk.refund!;
     if (!walk.degraded && !walk.budgetCut) conversationsRead += 1;
     if (walk.keep) {
-      await persistPending(db, walk.thisPending);
+      // One write transaction per conversation: its lines' skips cleared, its
+      // facts and their links written, and its mark moved together, so a
+      // history choice recorded by another run sees either none of it or all
+      // of it (never a sent line that is still waiting). Store writes only:
+      // no model or embedding call, no await on anything but the store.
+      await withTransaction(db, async () => {
+        await persistPending(db, walk.thisPending);
+        if (walk.mark != null) {
+          await setConversationExtractThrough(db, plan.ref, walk.mark);
+          if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
+        }
+      });
       committedLines +=
         walk.thisPending.reduce((n, p) => n + p.group.events.length, 0) + walk.remainder;
-      if (walk.mark != null) {
-        await setConversationExtractThrough(db, plan.ref, walk.mark);
-        if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
-        advanced = true;
-      }
+      if (walk.mark != null) advanced = true;
       if (walk.remainder > 0) {
         examinedLines += walk.remainder;
         onProgress?.(examinedLines, total);

@@ -7,6 +7,7 @@
 import type { Db } from "../db/connection.js";
 import { EXTRACT_WATERMARK_JOIN } from "../db/extract-watermarks.js";
 import { QUARANTINED_EVENT_SQL } from "../db/extract-quarantine.js";
+import { SKIPPED_SQL } from "../db/extract-skips.js";
 import { getStats, type KnowledgeStats } from "../db/stats.js";
 import { listIntelligenceRuns } from "../db/intelligence-runs.js";
 import {
@@ -239,11 +240,10 @@ export async function loadSpendDashboard(
     .prepare(
       `SELECT e.created_at AS created_at, e.occurred_at AS occurred_at, e.sequence AS sequence,
               w.last_event_sequence AS mark,
-              CASE WHEN k.event_id IS NOT NULL THEN 1 ELSE 0 END AS skipped,
+              CASE WHEN ${SKIPPED_SQL("e")} THEN 1 ELSE 0 END AS skipped,
               CASE WHEN ${QUARANTINED_EVENT_SQL} THEN 1 ELSE 0 END AS set_aside
          FROM session_events e
          ${EXTRACT_WATERMARK_JOIN}
-         LEFT JOIN extract_skips k ON k.event_id = e.id
         WHERE COALESCE(e.created_at, '') >= ?`,
     )
     .all(cutoff)) as Array<{

@@ -229,6 +229,92 @@ describe("(a) clear first: a line sent by a walk planned before a choice keeps n
   });
 });
 
+describe("(a2) an extract commit is one transaction: a choice from another connection never splits it", () => {
+  /**
+   * Connection A commits extracted facts; connection B records a 7-day choice
+   * the moment A's commit has cleared the skips. B gives up fast instead of
+   * waiting out the busy timeout, and retries once A is done.
+   */
+  async function race(setup: (a: Db) => Promise<{ id: string }>, caller: Record<string, unknown>) {
+    const dir = mkdtempSync(path.join(scratch, "race-"));
+    const file = path.join(dir, "memory.db");
+    const a = openDatabase(file);
+    await applySchema(a);
+    const b = openDatabase(file);
+    await b.exec("PRAGMA busy_timeout = 100");
+    try {
+      const l = await setup(a);
+      let fired = false;
+      let bRefused = false;
+      const recordB = async () => {
+        try {
+          await recordSkippedByChoice(b, sevenDays(), "consolidate");
+        } catch {
+          bRefused = true;
+        }
+      };
+      const raceA = new Proxy(a, {
+        get(target, prop, receiver) {
+          const value = Reflect.get(target, prop, receiver) as unknown;
+          if (prop === "prepare") {
+            return (sql: string) => {
+              const st = (value as (q: string) => { run: (...p: unknown[]) => Promise<unknown> }).call(target, sql);
+              if (fired || !/DELETE FROM extract_skips WHERE event_id IN/.test(sql)) return st;
+              return new Proxy(st, {
+                get(t, k, r) {
+                  const v = Reflect.get(t, k, r) as unknown;
+                  if (k !== "run") return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
+                  return async (...params: unknown[]) => {
+                    const out = await (v as (...x: unknown[]) => Promise<unknown>).apply(t, params);
+                    fired = true;
+                    await recordB();
+                    return out;
+                  };
+                },
+              });
+            };
+          }
+          return typeof value === "function" ? (value as (...x: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+      const provider = {
+        ...createHeuristicProvider(PERSONAL_VOCABULARY),
+        async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+          return { facts: events.map((e) => ({ content: String(e.content), domain_hint: "preferences" })), degraded: false };
+        },
+      };
+      await consolidate(raceA as Db, provider as never, config(10), null, EXTRACT_ONLY, caller as never);
+      expect(fired, "precondition: B ran right after A's clear").toBe(true);
+      if (bRefused) await recordB();
+      expect(((await a.prepare(`SELECT COUNT(*) AS n FROM extract_skips WHERE event_id = ?`).get(l.id)) as { n: number }).n, "the sent line keeps no skip").toBe(0);
+      expect(Number(((await a.prepare(`SELECT COUNT(*) AS n FROM session_fact_sources WHERE event_id = ?`).get(l.id)) as { n: number }).n), "the fact is linked to the line").toBeGreaterThan(0);
+      await pruneSkippedEvents(a);
+      expect(((await a.prepare(`SELECT COUNT(*) AS n FROM session_events WHERE id = ?`).get(l.id)) as { n: number }).n, "prune --skipped keeps the fact's source").toBe(1);
+    } finally {
+      await closeDatabase(b);
+      await closeDatabase(a);
+    }
+  }
+
+  it("the walk's commit: the choice waits, then finds the line read", async () => {
+    await race((a) => line("conv-alex", "old 1 from Alex at Acme", OLD(1), a), { extractLimit: null });
+  });
+
+  it("the quarantine retry's commit: the choice waits, then finds the chunk read", async () => {
+    await race(async (a) => {
+      const l = await line("conv-alex", "old 1 from Alex at Acme", OLD(1), a);
+      await a
+        .prepare(
+          `INSERT INTO extract_quarantine (kind, conversation_id, start_sequence, end_sequence, consecutive_runs, last_kind, first_failed_at, last_failed_at, quarantined_at)
+           VALUES ('client', 'conv-alex', ?, ?, 2, 'other', 'x', 'x', 'x')`,
+        )
+        .run(l.sequence, l.sequence);
+      await setConversationExtractThrough(a, { kind: "client", id: "conv-alex" }, l.sequence);
+      return l;
+    }, { retryQuarantine: true });
+  });
+});
+
 describe("(b) recording re-checks each line inside its transaction", () => {
   it("a line a walk committed between the scan and the insert is not recorded", async () => {
     const l = await line("conv-alex", "old 1 from Alex at Acme", OLD(1));
@@ -567,6 +653,28 @@ describe("(l) the get_stats description", () => {
     );
     expect(text).toContain("`extract.quarantined` (chunks, lines) is present only when extract has set chunks aside");
     expect(text).not.toMatch(/re-reading them is their choice/);
+  });
+
+  it("the consolidate tool says waiting and set aside, and names no command-line choice", async () => {
+    const { createFactManager } = await import("../../src/tools/fact-manager.js");
+    const { createSessionManager } = await import("../../src/tools/session-manager.js");
+    const texts: string[] = [];
+    const fake = {
+      tool: (name: string, description: string, schema?: Record<string, { description?: string }>) => {
+        if (name === "consolidate") {
+          texts.push(description);
+          for (const v of Object.values(schema ?? {})) if (v?.description) texts.push(v.description);
+        }
+      },
+      registerTool: () => undefined,
+      registerResource: () => undefined,
+    };
+    createFactManager(db, createSessionManager(db) as never, { intelligence: createHeuristicProvider(PERSONAL_VOCABULARY) } as never).registerTools(fake as never);
+    const all = texts.join("\n");
+    expect(all).toContain("of the oldest waiting lines per call");
+    expect(all).toContain("Extract at most this many of the oldest waiting lines");
+    expect(all).toContain("quarantine is present when extract has set chunks aside");
+    expect(all).not.toMatch(/unexamined lines|their choice on the command line|chunks it skipped/);
   });
 });
 
