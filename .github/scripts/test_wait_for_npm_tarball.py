@@ -224,10 +224,53 @@ def test_npm10_object_is_the_url_curl_requests(tmp_path: Path):
     assert "resolved=true" in recorded
 
 
-def test_empty_npm_view_falls_back_to_the_canonical_url(tmp_path: Path):
-    completed, curled, _, _ = run_wait(tmp_path, meta="", codes="200")
+def test_unparsed_npm_view_falls_back_to_the_canonical_url(tmp_path: Path):
+    # npm view resolved the version (it printed it) but no tarball URL could
+    # be read from its output: curl the canonical path instead.
+    completed, curled, _, _ = run_wait(tmp_path, meta='"0.32.0"', codes="200")
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert curled.strip() == TARBALL
+
+
+def test_tarball_200_is_not_ready_while_npm_view_cannot_resolve(tmp_path: Path):
+    # 0.60.0 (2026-12-16): the canonical tarball answered 200 after 304s while
+    # `npm view` still printed nothing, the wait passed, and `npm install`
+    # failed with notarget seconds later. Install resolves through the same
+    # metadata npm view reads, so both must answer before the wait passes.
+    completed, _, _, recorded = run_wait(
+        tmp_path,
+        meta="",
+        codes="200",
+        fake_sleep=True,
+        max_wait="1",
+        timeout=15,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "resolved=false" in recorded
+    assert "npm view does not resolve 0.32.0 yet" in completed.stdout
+
+
+def test_npm_view_naming_another_version_is_not_ready(tmp_path: Path):
+    completed, _, _, _ = run_wait(
+        tmp_path,
+        meta='"0.31.0"',
+        codes="200",
+        fake_sleep=True,
+        max_wait="1",
+        timeout=15,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+
+
+def test_smoke_install_cannot_hide_its_failure():
+    # `npm install ... | tail -3` took tail's exit status, so a notarget
+    # install looked green and `npx facthouse` then asked the registry for an
+    # unrelated package called `facthouse`.
+    text = WORKFLOW.read_text(encoding="utf-8")
+    smoke = text.split("name: Install it clean and run it, as a user would", 1)[1]
+    smoke = smoke.split("\n      - ", 1)[0]
+    assert "set -o pipefail" in smoke
+    assert "npx --no-install facthouse init ./data" in smoke
 
 
 def test_retries_then_succeeds_without_waiting_out_the_budget(tmp_path: Path):
