@@ -1,0 +1,358 @@
+/**
+ * The disk-space limit end to end (roadmap: "Bug: disk-space limit end to end
+ * (2026-12-16)"). A store at its `retention.disk_budget` must say so, once,
+ * on every surface, with one next step a person can follow — and none in MCP
+ * tool output.
+ *
+ * - 5a-1: copy at the budget raised "database table is locked" (a WAL
+ *   checkpoint inside the copy transaction), never the budget refusal.
+ * - 5a-2: `consolidate` opens the store twice, so a held-line refusal prints
+ *   twice.
+ * - 5a-3: the server's notify path drops a held-line refusal in silence.
+ * - 5a-6: `prune --vacuum` sends VACUUM to Postgres, which gives nothing back.
+ * - 4a-F3: the refusal names a bare CLI command (no `--data`) in MCP output
+ *   and on the CLI, says "events", says nothing reclaimable remains when
+ *   skipped lines hold the space, and `record` at the budget loses the line.
+ * - N-1: a line too big for the pages left below the ceiling fails as a raw
+ *   SQLITE_FULL; the guard only refuses when the file is exactly at its cap.
+ * - 4a-F2 lives in skip-read-paths.test.ts.
+ *
+ * Synthetic stores only (temp `--data`, HOME at temp, store env stripped); no
+ * model calls (a fake `claude` that exits 3). Alex / Acme only.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Db } from "../../src/db/connection.js";
+import { withoutStoreEnv } from "../helpers/cli-env.js";
+
+const { closeDatabase } = await import("../../src/db/connection.js");
+const { openStore } = await import("../../src/db/store.js");
+const { loadShippedStoreConfig } = await import("../../src/config.js");
+const { createSession, insertEvent } = await import("../../src/db/sessions.js");
+const { DiskBudgetError } = await import("../../src/db/disk-budget.js");
+const { holdEvent } = await import("../../src/db/held-events.js");
+const { copySources } = await import("../../src/sources/copy.js");
+const { recordSkippedByChoice } = await import("../../src/db/extract-skips.js");
+const { vacuum } = await import("../../src/db/prune.js");
+const { attachPostgres } = await import("../../src/db/index.js");
+const { createSessionManager } = await import("../../src/tools/session-manager.js");
+const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+
+const CLI = path.resolve(fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url)));
+const SERVER = path.resolve(fileURLToPath(new URL("../../dist/index.js", import.meta.url)));
+const BIG = "z".repeat(6000);
+
+let scratch: string;
+
+beforeEach(() => {
+  scratch = mkdtempSync(path.join(tmpdir(), "fh-disk-e2e-"));
+});
+
+afterEach(() => {
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+interface Store {
+  dir: string;
+  env: NodeJS.ProcessEnv;
+  claudeHome: string;
+}
+
+/** A store made by `init`, with a 1 MB budget, a fake `claude`, and the given sources. */
+function initStore(opts: { sources?: boolean } = {}): Store {
+  const dir = path.join(scratch, "store");
+  const env = { ...withoutStoreEnv(), HOME: scratch, USERPROFILE: scratch } as NodeJS.ProcessEnv;
+  const init = spawnSync(process.execPath, [CLI, "init", dir, "--yes"], { encoding: "utf-8", env });
+  expect(init.status, init.stderr).toBe(0);
+  const claude = path.join(scratch, "claude.cjs");
+  writeFileSync(claude, "process.stdin.resume();\nprocess.stdin.on('end', () => process.exit(3));\n");
+  const claudeHome = path.join(scratch, "claude-home");
+  const configPath = path.join(dir, "config.json");
+  const doc = JSON.parse(readFileSync(configPath, "utf-8"));
+  doc.sources = opts.sources ? [{ kind: "claude-code", home: claudeHome }] : [];
+  doc.retention = { ...(doc.retention ?? {}), disk_budget: "1MB" };
+  doc.extraction = { ...doc.extraction, enabled: true, batch_size: 1 };
+  doc.consolidation = { ...doc.consolidation, triggers: ["threshold"] };
+  doc.intelligence = {
+    ...doc.intelligence,
+    provider: "cli",
+    cli: { ...(doc.intelligence?.cli ?? {}), command: [process.execPath, claude] },
+  };
+  writeFileSync(configPath, JSON.stringify(doc, null, 2));
+  return { dir, env, claudeHome };
+}
+
+async function openFor(s: Store): Promise<Db> {
+  return openStore(s.dir, loadShippedStoreConfig(s.dir, s.env), s.env);
+}
+
+/** Add unread lines until the budget refuses one; returns the refusal. */
+async function fill(db: Db, occurredAt?: string): Promise<Error> {
+  const session = await createSession(db, { source_tool: "test", project: null });
+  for (let i = 0; i < 10_000; i++) {
+    try {
+      await insertEvent(db, {
+        mcp_session_id: session.id,
+        event_type: "message",
+        role: "user",
+        content: `Alex note ${i} ${BIG}`,
+        ...(occurredAt ? { occurred_at: occurredAt } : {}),
+      });
+    } catch (err) {
+      return err as Error;
+    }
+  }
+  throw new Error("the budget never refused a line");
+}
+
+async function fullStore(opts: { sources?: boolean } = {}): Promise<Store> {
+  const s = initStore(opts);
+  const db = await openFor(s);
+  const refusal = await fill(db);
+  expect(refusal).toBeInstanceOf(DiskBudgetError);
+  await closeDatabase(db);
+  return s;
+}
+
+function hold(s: Store): void {
+  const now = new Date().toISOString();
+  holdEvent(s.dir, {
+    id: `held-${Math.random().toString(16).slice(2)}`,
+    role: "user",
+    event_type: "message",
+    content: "Alex said the Acme demo moved to Friday.",
+    content_type: "text",
+    session_id: "conv-alex",
+    speaker: null,
+    occurred_at: now,
+    project: null,
+    label_project: null,
+  });
+}
+
+function writeTranscript(s: Store, lines: number): void {
+  const file = path.join(s.claudeHome, "projects", "C--dev-acme", "sess-alex.jsonl");
+  mkdirSync(path.dirname(file), { recursive: true });
+  const body: string[] = [];
+  for (let i = 0; i < lines; i++) {
+    body.push(
+      JSON.stringify({ type: "user", sessionId: "sess-alex", uuid: `u-${i}`, message: { role: "user", content: `Alex transcript ${i} ${BIG}` } }),
+    );
+  }
+  writeFileSync(file, body.join("\n") + "\n");
+}
+
+const cli = (s: Store, args: string[]) =>
+  spawnSync(process.execPath, [CLI, ...args, "--data", s.dir], { encoding: "utf-8", env: s.env, timeout: 60_000 });
+
+/** Lines of output that print a facthouse command. */
+const commandLines = (text: string) => text.split("\n").filter((l) => /\bfacthouse [a-z]/.test(l));
+
+describe.runIf(existsSync(CLI))("disk budget end to end", () => {
+  it("5a-1 copy at the budget refuses with the disk budget, not a lock error (engine)", async () => {
+    const s = await fullStore({ sources: true });
+    writeTranscript(s, 20);
+    const db = await openFor(s);
+    try {
+      const err = await copySources(db, [{ kind: "claude-code", home: s.claudeHome }]).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(String((err as Error | null)?.message)).not.toMatch(/locked/i);
+      expect(err).toBeInstanceOf(DiskBudgetError);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 90_000);
+
+  it("5a-1 `consolidate --copy` at the budget says the store is at its disk budget", async () => {
+    const s = await fullStore({ sources: true });
+    writeTranscript(s, 20);
+    const r = cli(s, ["consolidate", "--copy"]);
+    expect(r.stderr).not.toMatch(/table is locked/i);
+    expect(r.stderr).toMatch(/disk budget/i);
+  }, 90_000);
+
+  it("5a-2 `consolidate` says once that a held line could not be added", async () => {
+    const s = await fullStore();
+    hold(s);
+    const r = cli(s, ["consolidate"]);
+    const said = r.stderr.match(/held line could not be added/gi) ?? [];
+    expect(said.length, r.stderr).toBe(1);
+  }, 90_000);
+
+  it("4a-F3 the CLI at the budget prints one next command, and it names the store", async () => {
+    const s = await fullStore();
+    hold(s);
+    const r = cli(s, ["consolidate", "--copy"]);
+    expect(r.stderr).toMatch(/disk budget/i);
+    const commands = commandLines(r.stderr);
+    expect(commands, r.stderr).toHaveLength(1);
+    expect(commands[0]).toContain(`--data ${s.dir.replace(/\\/g, "/")}`);
+  }, 90_000);
+
+  it("4a-F3 the refusal says lines, never events", async () => {
+    const s = await fullStore();
+    hold(s);
+    const r = cli(s, ["consolidate", "--copy"]);
+    expect(r.stderr).toMatch(/disk budget/i);
+    expect(r.stderr).not.toMatch(/\bevents?\b|raw notes/i);
+  }, 90_000);
+
+  it("4a-F3 `record` at the budget keeps the line for later and exits 0", async () => {
+    const s = await fullStore();
+    const r = cli(s, ["record", "--content", "Alex prefers the Acme report on Mondays."]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/"held":true/);
+    expect(readdirSync(path.join(s.dir, "held")).filter((n) => n.endsWith(".json"))).toHaveLength(1);
+  }, 90_000);
+
+  it("4a-F3 when skipped lines hold the space, the refusal says so instead of 'nothing reclaimable'", async () => {
+    const s = initStore();
+    const db = await openFor(s);
+    try {
+      // Old lines first, skipped by a history window while there is room.
+      const session = await createSession(db, { source_tool: "test", project: null });
+      for (let i = 0; i < 40; i++) {
+        await insertEvent(db, {
+          mcp_session_id: session.id,
+          event_type: "message",
+          role: "user",
+          content: `Alex old ${i} ${BIG}`,
+          occurred_at: new Date(Date.UTC(2020, 2, 1)).toISOString(),
+        });
+      }
+      await recordSkippedByChoice(db, new Date(Date.UTC(2021, 0, 1)), "consolidate");
+      const refusal = await fill(db, new Date().toISOString());
+      expect(refusal).toBeInstanceOf(DiskBudgetError);
+      expect(refusal.message).not.toMatch(/Nothing reclaimable remains/);
+      expect(refusal.message).toMatch(/skipped/i);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 90_000);
+
+  it("4a-F3 log_event at the budget: the tool output names no command and says lines", async () => {
+    const s = await fullStore();
+    const db = await openFor(s);
+    try {
+      const server = new McpServer({ name: "facthouse-test", version: "0.0.0" });
+      const manager = createSessionManager(db);
+      await manager.startSession("test", null);
+      manager.registerTools(server);
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await server.connect(a);
+      const client = new Client({ name: "t", version: "0" });
+      await client.connect(b);
+      const result = (await client.callTool({
+        name: "log_event",
+        arguments: { event_type: "message", role: "user", content: "Alex moved the Acme demo." },
+      })) as { isError?: boolean; content: Array<{ text: string }> };
+      const text = result.content.map((c) => c.text).join("");
+      expect(result.isError).toBe(true);
+      expect(text).toMatch(/disk budget/i);
+      expect(text).not.toMatch(/facthouse |prune|--[a-z]/);
+      expect(text).not.toMatch(/\bevents?\b|raw notes/i);
+      await client.close();
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 90_000);
+
+  it("5a-3 after a notify, the server says why a held line was not added", async () => {
+    const s = await fullStore();
+    const env = { ...s.env, FACTHOUSE_DATA: s.dir };
+    const srv = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    srv.stderr.on("data", (d) => (stderr += String(d)));
+    try {
+      srv.stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } }) + "\n",
+      );
+      srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      // Wait until the notify listener is up.
+      let delivered = false;
+      for (let i = 0; i < 40 && !delivered; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        const probe = spawnSync(process.execPath, [CLI, "notify", "threshold", "--data", s.dir], { encoding: "utf-8", env });
+        delivered = /"delivered":true/.test(probe.stdout);
+      }
+      expect(delivered).toBe(true);
+      const before = stderr.length;
+      hold(s);
+      const n = spawnSync(process.execPath, [CLI, "notify", "threshold", "--data", s.dir], { encoding: "utf-8", env });
+      expect(n.stdout).toMatch(/"delivered":true/);
+      for (let i = 0; i < 20 && !/held line/i.test(stderr.slice(before)); i++) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      expect(readdirSync(path.join(s.dir, "held")).filter((f) => f.endsWith(".json"))).toHaveLength(1);
+      const said = stderr.slice(before);
+      expect(said).toMatch(/held line/i);
+      expect(said).toMatch(/disk budget/i);
+    } finally {
+      const exited = new Promise((r) => srv.once("exit", r));
+      srv.kill();
+      await exited;
+    }
+  }, 90_000);
+});
+
+describe("N-1 a line that does not fit below the budget", () => {
+  it("is refused as the disk budget, not as a raw 'database or disk is full'", async () => {
+    const { openDatabase, pragmaRead } = await import("../../src/db/connection.js");
+    const { applySchema } = await import("../../src/db/schema.js");
+    const { applySqliteDiskBudget, bindDiskBudget } = await import("../../src/db/disk-budget.js");
+    const db = openDatabase(path.join(scratch, "memory.db"));
+    try {
+      await applySchema(db);
+      await applySqliteDiskBudget(db, 1024 * 1024);
+      bindDiskBudget(db, { bytes: 1024 * 1024, keepPerSession: 50 });
+      const session = await createSession(db, { source_tool: "test", project: null });
+      // A few short lines, half deleted: the free pages left over make the file
+      // stop a few pages short of its ceiling (measured: 252 of 256).
+      for (let i = 0; i < 40; i++) {
+        await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content: `Alex ${i}` });
+      }
+      await db.exec("DELETE FROM session_events WHERE rowid % 2 = 0");
+      let refusal: Error | null = null;
+      for (let i = 0; i < 10_000 && !refusal; i++) {
+        await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content: `Alex note ${i} ${BIG}` }).catch(
+          (e: unknown) => (refusal = e as Error),
+        );
+      }
+      // Precondition: the file stopped short of its ceiling (the guard saw room).
+      expect(await pragmaRead(db, "page_count")).toBeLessThan(await pragmaRead(db, "max_page_count"));
+      expect(String(refusal)).not.toMatch(/database or disk is full/i);
+      expect(refusal).toBeInstanceOf(DiskBudgetError);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+});
+
+describe("5a-6 prune on Postgres", () => {
+  it("never sends VACUUM to Postgres (measured: it gives no space back there)", async () => {
+    const sent: string[] = [];
+    // A Postgres handle whose every statement is recorded; nothing is run.
+    const db = attachPostgres({
+      async query(sql) {
+        sent.push(sql);
+        return { rows: [], rowCount: 0 };
+      },
+      async exec(sql) {
+        sent.push(sql);
+      },
+      async close() {},
+    });
+    expect(db.dialect).toBe("postgres");
+    await vacuum(db);
+    expect(sent.filter((q) => /\bVACUUM\b/i.test(q))).toEqual([]);
+  });
+});
