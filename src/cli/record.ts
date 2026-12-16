@@ -156,9 +156,14 @@ async function rememberSession(db: Db, ev: RecordedEvent): Promise<void> {
   }
 }
 
-/** Why a line was held when the store was busy. */
+/**
+ * Why a line could not go in when the store was busy. The caller adds what
+ * happened to the line ("held until then", or "not kept" when the held
+ * folder is full), so this sentence names only the cause and when held lines
+ * go in.
+ */
 export const RECORD_BUSY_REASON =
-  "The store was busy (another process was writing to it), so this line is held and added on the next run.";
+  "The store was busy (another process was writing to it); the next Facthouse run that can write to it adds the lines waiting for it.";
 
 /** What `record` did with one event. */
 export type RecordOutcome =

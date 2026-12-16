@@ -40,7 +40,20 @@
 import { withTransaction, type Db, type SqlParam } from "./connection.js";
 import { EXTRACT_WATERMARK_SQL } from "./extract-watermarks.js";
 import { QUARANTINED_EVENT_SQL } from "./extract-quarantine.js";
-import { SKIPPED_SQL } from "./extract-skips.js";
+import { lockExtractCommit, SKIPPED_SQL } from "./extract-skips.js";
+import { leaseHeld } from "./consolidation-lock.js";
+
+/**
+ * `prune --skipped` refused: a consolidate run holds the store's lease. A run
+ * in flight may already have sent a line that a choice has since skipped;
+ * deleting it would take the source of a fact the run is about to write.
+ */
+export class SkippedPruneBusyError extends Error {
+  constructor() {
+    super("A consolidate run is using this store");
+    this.name = "SkippedPruneBusyError";
+  }
+}
 
 export interface PruneStats {
   /** Number of events matching the rule. */
@@ -156,6 +169,10 @@ export async function skippedPrunable(db: Db): Promise<PruneStats> {
  */
 export async function pruneSkippedEvents(db: Db): Promise<PruneStats> {
   return withTransaction(db, async () => {
+    // Ordered with recording and extract commits on Postgres; checked inside
+    // the write transaction so a run cannot take the lease in between.
+    await lockExtractCommit(db);
+    if (await leaseHeld(db)) throw new SkippedPruneBusyError();
     const before = await skippedPrunable(db);
     await db
       .prepare(`DELETE FROM session_events WHERE id IN (SELECT e.id ${SKIPPED_REMOVABLE})`)

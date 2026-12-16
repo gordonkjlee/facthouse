@@ -30,6 +30,7 @@ import { formatDayTime } from "../when.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
 import { storeCommand } from "../identity.js";
 import { count } from "./plural.js";
+import { humanPath } from "../db/store-open.js";
 import {
   usageStageName,
   type IntelligenceRunSummary,
@@ -670,6 +671,11 @@ export function formatPrune(
  * `prune --skipped`: lines skipped by a history window. One next command, on
  * the dry run only.
  */
+/** `prune --skipped` while a consolidate run holds the store: the one refusal, no second step. */
+export const PRUNE_SKIPPED_BUSY = (dataDir: string) =>
+  `A consolidate run is using ${humanPath(dataDir)} now, and it may already have read some of these lines. ` +
+  "Run this again once it has finished.";
+
 export function formatPruneSkipped(
   stats: { events: number; bytes: number },
   applied: boolean,

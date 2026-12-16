@@ -344,6 +344,72 @@ describe("(a3) a commit loads each conversation once, however many facts it link
   });
 });
 
+describe("(F4) prune --skipped while a walk is in flight", () => {
+  it("refuses while the run holds the store; and a line deleted anyway is never named as a fact's source", async () => {
+    const dir = mkdtempSync(path.join(scratch, "f4-"));
+    const file = path.join(dir, "memory.db");
+    const a = openDatabase(file);
+    await applySchema(a);
+    const b = openDatabase(file);
+    try {
+      const l = await line("conv-alex", "old 1 from Alex at Acme", OLD(1), a);
+      const { SkippedPruneBusyError } = await import("../../src/db/prune.js");
+      let refused: unknown = null;
+      let deleted = 0;
+      const provider = {
+        ...createHeuristicProvider(PERSONAL_VOCABULARY),
+        async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+          // While the model reads L: another process chooses 7 days and prunes.
+          await recordSkippedByChoice(b, sevenDays(), "consolidate");
+          refused = await pruneSkippedEvents(b).then(() => null, (e: unknown) => e);
+          // Bypass the refusal (an older engine, or a hand delete): the line goes anyway.
+          deleted = Number((await b.prepare(`DELETE FROM session_events WHERE id = ?`).run(l.id)).changes);
+          return { facts: events.map((e) => ({ content: String(e.content), domain_hint: "preferences" })), degraded: false };
+        },
+      };
+      await consolidate(a, provider as never, config(), null, EXTRACT_ONLY, { extractLimit: null } as never);
+      expect(refused, "prune --skipped refuses while the lease is held").toBeInstanceOf(SkippedPruneBusyError);
+      void deleted;
+      expect(((await a.prepare(`SELECT COUNT(*) AS n FROM session_events WHERE id = ?`).get(l.id)) as { n: number }).n, "precondition: the line was deleted mid-walk").toBe(0);
+      const dangling = (await a
+        .prepare(`SELECT COUNT(*) AS n FROM session_fact_sources s WHERE NOT EXISTS (SELECT 1 FROM session_events e WHERE e.id = s.event_id)`)
+        .get()) as { n: number };
+      expect(Number(dangling.n), "no link points at a missing line").toBe(0);
+      // The fact the model read is kept, without that source.
+      expect(Number(((await a.prepare(`SELECT COUNT(*) AS n FROM session_facts`).get()) as { n: number }).n)).toBe(1);
+    } finally {
+      await closeDatabase(b);
+      await closeDatabase(a);
+    }
+  });
+
+  it.runIf(existsSync(fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url))))(
+    "the command line says why and stops, dry run and --apply alike",
+    async () => {
+      const store = path.join(scratch, "f4-cli");
+      const env = { ...withoutStoreEnv(), HOME: scratch, USERPROFILE: scratch } as NodeJS.ProcessEnv;
+      const cli = fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url));
+      expect(spawnSync(process.execPath, [cli, "init", store, "--yes"], { encoding: "utf-8", env }).status).toBe(0);
+      const held = openDatabase(path.join(store, "memory.db"));
+      try {
+        expect(await acquireLock(held, "a-running-consolidate")).toBe(true);
+        for (const args of [["prune", "--skipped"], ["prune", "--skipped", "--apply"]]) {
+          const r = spawnSync(process.execPath, [cli, ...args, "--data", store], { encoding: "utf-8", env });
+          expect(r.status, args.join(" ")).toBe(1);
+          expect(r.stderr.trim().split(/\r?\n/).filter((x) => !/ExperimentalWarning|trace-warnings/.test(x))).toEqual([
+            `A consolidate run is using ${store.replace(/\\/g, "/")} now, and it may already have read some of these lines. Run this again once it has finished.`,
+          ]);
+          expect(r.stdout).toBe("");
+        }
+      } finally {
+        await releaseLock(held, "a-running-consolidate");
+        await closeDatabase(held);
+      }
+    },
+    60_000,
+  );
+});
+
 describe("(b) recording re-checks each line inside its transaction", () => {
   it("a line a walk committed between the scan and the insert is not recorded", async () => {
     const l = await line("conv-alex", "old 1 from Alex at Acme", OLD(1));

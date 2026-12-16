@@ -69,6 +69,7 @@ import {
   formatStats,
   formatPrune,
   formatPruneSkipped,
+  PRUNE_SKIPPED_BUSY,
   formatConsolidate,
   getStats,
 } from "./query.js";
@@ -78,6 +79,7 @@ import {
   prunableEvents,
   pruneEvents,
   pruneSkippedEvents,
+  SkippedPruneBusyError,
   skippedKept,
   skippedPrunable,
   vacuum,
@@ -122,6 +124,7 @@ import { ConsolidateAbortError } from "../intelligence/abort.js";
 import { measureHistoricSelection } from "../intelligence/historic-selection.js";
 import { readScopeOf } from "../intelligence/read-scope.js";
 import { stageModelLabel } from "../intelligence/stage-router.js";
+import { leaseHeld } from "../db/consolidation-lock.js";
 import { parseSinceInstant, SINCE_PROMPTS } from "./history-days.js";
 import type { SkipOrigin } from "../db/extract-skips.js";
 import {
@@ -1176,7 +1179,16 @@ async function runPruneCmd() {
  */
 async function runPruneSkipped(dataDir: string, apply: boolean, vacuumToo: boolean, json: boolean) {
   const stats = await withDb(dataDir, async (db) => {
-    const s = apply ? await pruneSkippedEvents(db) : await skippedPrunable(db);
+    // While a run holds the store, a line it already sent may be skipped since:
+    // say so and stop (dry run too: its count would not be what --apply deletes).
+    if (await leaseHeld(db)) return null;
+    let s;
+    try {
+      s = apply ? await pruneSkippedEvents(db) : await skippedPrunable(db);
+    } catch (err) {
+      if (err instanceof SkippedPruneBusyError) return null;
+      throw err;
+    }
     if (apply && vacuumToo && s.events > 0) {
       await vacuum(db);
       const cap = getBoundDiskBudget(db);
@@ -1186,6 +1198,10 @@ async function runPruneSkipped(dataDir: string, apply: boolean, vacuumToo: boole
     }
     return s;
   }, apply ? "write" : "read");
+  if (stats === null) {
+    console.error(PRUNE_SKIPPED_BUSY(dataDir));
+    process.exit(1);
+  }
   if (json) {
     console.log(JSON.stringify({ ...stats, applied: apply, skipped: true }, null, 2));
     return;

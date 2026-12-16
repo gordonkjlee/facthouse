@@ -298,3 +298,54 @@ describe("a busy store holds the line", () => {
     });
   }, 30_000);
 });
+
+describe("what record says when the store is busy", () => {
+  const CLI = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "../../dist/cli/index.js");
+  /** Run `facthouse record` while another connection holds the write lock. */
+  async function recordWhileBusy(): Promise<{ status: number | null; stderr: string; stdout: string }> {
+    const { spawnSync } = await import("node:child_process");
+    const { withoutStoreEnv } = await import("../helpers/cli-env.js");
+    const writer = new DatabaseSync(file);
+    writer.function(STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
+    writer.exec("BEGIN IMMEDIATE");
+    try {
+      return spawnSync(process.execPath, [CLI, "record", "--data", dataDir, "--content", "Alex prefers green tea."], {
+        env: { ...withoutStoreEnv(process.env), HOME: dataDir, USERPROFILE: dataDir, FACTHOUSE_PROVIDER: "heuristic" },
+        encoding: "utf-8",
+        timeout: 30_000,
+      });
+    } finally {
+      writer.exec("ROLLBACK");
+      writer.close();
+    }
+  }
+
+  it.runIf(existsSync(CLI))("held: the cause once, then held until then (no second 'held')", async () => {
+    await withDb((db) => applySchema(db));
+    const r = await recordWhileBusy();
+    expect(r.status, r.stderr).toBe(0);
+    const said = r.stderr.split(/\r?\n/).filter((l) => /busy/.test(l));
+    expect(said).toEqual([
+      "The store was busy (another process was writing to it); the next Facthouse run that can write to it adds the lines waiting for it. This line is held until then.",
+    ]);
+    expect(JSON.parse(r.stdout)).toMatchObject({ held: true });
+  }, 60_000);
+
+  it.runIf(existsSync(CLI))("held folder full: the cause, then not kept (never 'held')", async () => {
+    await withDb((db) => applySchema(db));
+    const dir = held.heldEventsPath(dataDir);
+    mkdirSync(dir, { recursive: true });
+    // Set-aside files fill the folder without being lines waiting ahead of this one.
+    for (let i = 0; i < held.HELD_EVENTS_MAX_FILES; i += 1) {
+      writeFileSync(path.join(dir, `filler-${String(i).padStart(4, "0")}.json.bad`), "{}");
+    }
+    const r = await recordWhileBusy();
+    expect(r.status, r.stderr).toBe(0);
+    const said = r.stderr.split(/\r?\n/).filter((l) => /busy/.test(l));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatch(/^The store was busy \(another process was writing to it\); .* is full, so this line was not kept\.$/);
+    // The folder is named "held"; the sentence around it never says the line is held.
+    expect(said[0]!.replace(/\([^)]*\)/g, "")).not.toMatch(/\bheld\b/);
+    expect(JSON.parse(r.stdout)).toMatchObject({ held: false });
+  }, 60_000);
+});

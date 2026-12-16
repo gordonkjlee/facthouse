@@ -2931,13 +2931,10 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
       if (fact) {
         // Assent lines are shorter than min_content_length, so they are not
         // extract candidates. Backing still needs the whole conversation.
+        // Only lines the store holds now: a line deleted while the run was
+        // reading it is never named as a source (the fact is kept without it).
         const window = await conversationOf(group.ref);
-        await linkExtractedFactToEvents(
-          db,
-          fact.id,
-          item.content,
-          window.length > 0 ? window : group.events,
-        );
+        await linkExtractedFactToEvents(db, fact.id, item.content, window);
       }
     }
   }
