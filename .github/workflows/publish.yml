@@ -256,13 +256,25 @@ jobs:
           SMOKE="$(mktemp -d)"
           cd "$SMOKE"
           npm init -y >/dev/null 2>&1
-          npm install "@facthouse/mcp@${VERSION}" 2>&1 | tail -3
+          # GitHub runs this body as `bash -e` without pipefail, so a pipeline
+          # takes tail's status: 0.60.0's notarget install looked green and
+          # the next command then asked the registry for an unrelated package.
+          # pipefail makes the install's own status count; failed=install
+          # tells the issue step this is not the "installed but broken" case.
+          set -o pipefail
+          if ! npm install "@facthouse/mcp@${VERSION}" 2>&1 | tail -3; then
+            echo "failed=install" >> "$GITHUB_OUTPUT"
+            echo "::error::@facthouse/mcp@${VERSION} did not install from npm (see the npm error above)."
+            exit 1
+          fi
 
           # The CLI must actually create a database. This is the exact call that
           # crashed with "Could not locate the bindings file" when the package
           # shipped without a usable native binary — an error no amount of
-          # registry metadata would have revealed.
-          npx facthouse init ./data
+          # registry metadata would have revealed. Run the installed bin by path:
+          # npx (even with --no-install) still asks the registry for a package
+          # named `facthouse` when the local one is missing.
+          ./node_modules/.bin/facthouse init ./data
           test -f ./data/memory.db || {
             echo "::error::@facthouse/mcp@${VERSION} installed but 'facthouse init' produced no database. The published package is broken."
             exit 1
@@ -281,12 +293,22 @@ jobs:
           PROCESSING="${{ needs.publish.outputs.processing }}"
           WAITED="${{ steps.resolve.outputs.waited }}"
           MAX_WAIT="${{ steps.resolve.outputs.max_wait }}"
+          # Which half of the wait failed last (unresolved|tarball|unprobed),
+          # and whether the smoke step failed at npm install itself.
+          STATE="${{ steps.resolve.outputs.state }}"
+          FAILED="${{ steps.smoke.outputs.failed }}"
 
           BODY_FILE="${RUNNER_TEMP}/issue-body.md"
           if [ "$RESOLVE" != "success" ]; then
             TITLE="Release ${TAG} did not become installable from npm"
             {
-              echo "The GitHub release **${TAG}** exists, but the dist.tarball URL for @facthouse/mcp@${VERSION} was not HTTP 200 after waiting **${WAITED:-?}s** (budget ${MAX_WAIT:-?}s)."
+              if [ "$STATE" = "unprobed" ]; then
+                # The wait ran out between npm view resolving and the tarball
+                # probe: nothing showed the release is not installable.
+                echo "@facthouse/mcp@${VERSION} resolved on npm, but its tarball was not checked before the ${MAX_WAIT:-?}s wait ran out."
+              else
+                echo "The GitHub release **${TAG}** exists, but @facthouse/mcp@${VERSION} was not installable from npm (npm view resolving it and its tarball returning HTTP 200) after waiting **${WAITED:-?}s** (budget ${MAX_WAIT:-?}s)."
+              fi
               echo
               echo "Publish job result: ${PUBLISH_RESULT}. This run accepted a publish: ${ACCEPTED:-false}. Dist-tag showed an in-flight version: ${PROCESSING:-false}."
               echo
@@ -298,6 +320,18 @@ jobs:
               echo "1. Did the publish job run npm publish, or did it fail earlier (tests, install, auth)?"
               echo "2. Is npm view @facthouse/mcp@${VERSION} version empty *now*?"
               echo "3. If publish succeeded and the version is still empty after 20 minutes, npm may be holding the package for review."
+            } > "$BODY_FILE"
+          elif [ "$FAILED" = "install" ]; then
+            # npm install itself failed (for 0.60.0 it was notarget). That says
+            # nothing about whether the package runs, so this body must not
+            # claim the package is on the registry or rule out a delay.
+            TITLE="Release ${TAG} failed to install from npm"
+            {
+              echo "**${TAG}** passed the wait, but a clean npm install @facthouse/mcp@${VERSION} failed. npm's error is in the run log."
+              echo
+              echo "Publish job result: ${PUBLISH_RESULT}."
+              echo
+              echo "Run that failed: ${RUN_URL}"
             } > "$BODY_FILE"
           else
             TITLE="Release ${TAG} is on npm but failed the install smoke test"
@@ -317,7 +351,7 @@ jobs:
           # an already-filed release does not open a second issue.
           EXISTING=$(gh issue list --repo ${{ github.repository }} --state open \
             --search "${TAG} in:title" --json number,title \
-            --jq '[.[] | select(.title | test("not usable from npm|did not become installable|failed the install smoke test")) | .number] | .[0] // empty')
+            --jq '[.[] | select(.title | test("not usable from npm|did not become installable|failed the install smoke test|failed to install from npm")) | .number] | .[0] // empty')
           if [ -n "$EXISTING" ]; then
             echo "Issue #${EXISTING} already open for this release."
             exit 0
