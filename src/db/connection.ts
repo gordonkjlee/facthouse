@@ -147,6 +147,16 @@ export function openDatabase(dbPath: string): Db {
  */
 export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
+/**
+ * Another connection held the write lock past the busy timeout ("database is
+ * locked"). A refusal for now, not a fault: a caller that can wait keeps its
+ * work for the next try.
+ */
+export function isStoreBusyError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /database is locked|SQLITE_BUSY/i.test(message);
+}
+
 /** The oldest Node on the 22 line whose bundled SQLite has what the store needs. */
 export const NODE_FLOOR_MESSAGE = "Facthouse needs Node 22.16 or 24+";
 

@@ -105,6 +105,7 @@ import { type ConversationRef } from "../db/sessions.js";
 import { noteExtractRun, writeExtractBacklog, writeExtractLastRun } from "../db/extract-health.js";
 import {
   clearSkips,
+  lockExtractCommit,
   recordSkippedByChoice,
   scanOldestWaiting,
   SKIPPED_SQL,
@@ -2886,6 +2887,21 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
     db,
     pending.flatMap((p) => p.group.events.map((e) => e.id)),
   );
+  // Each conversation's lines are loaded once per commit (after the clear, so
+  // a sent line is there), not once per fact: the commit holds the write
+  // lock, and a conversation of thousands of lines with hundreds of facts
+  // held it for seconds. Writing facts and links adds no line, so the one
+  // load stays true for the whole commit.
+  const windows = new Map<string, SessionEvent[]>();
+  const conversationOf = async (ref: ConversationRef): Promise<SessionEvent[]> => {
+    const key = `${ref.kind}\u0000${ref.id}`;
+    let window = windows.get(key);
+    if (!window) {
+      window = await loadConversationEvents(db, ref);
+      windows.set(key, window);
+    }
+    return window;
+  };
   for (const { group, facts } of pending) {
     for (const item of facts) {
       const primary = primaryEventForFact(group.events, item.content);
@@ -2915,7 +2931,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
       if (fact) {
         // Assent lines are shorter than min_content_length, so they are not
         // extract candidates. Backing still needs the whole conversation.
-        const window = await loadConversationEvents(db, group.ref);
+        const window = await conversationOf(group.ref);
         await linkExtractedFactToEvents(
           db,
           fact.id,
@@ -3213,6 +3229,7 @@ async function extractFactsFromEvents(
           // One write transaction, as a walk's commit: skips cleared, facts
           // linked and the row gone together.
           await withTransaction(db, async () => {
+            await lockExtractCommit(db);
             await persistPending(db, got);
             await deleteQuarantineRow(db, row);
           });
@@ -3867,6 +3884,7 @@ async function extractFactsFromEvents(
       // of it (never a sent line that is still waiting). Store writes only:
       // no model or embedding call, no await on anything but the store.
       await withTransaction(db, async () => {
+        await lockExtractCommit(db);
         await persistPending(db, walk.thisPending);
         if (walk.mark != null) {
           await setConversationExtractThrough(db, plan.ref, walk.mark);

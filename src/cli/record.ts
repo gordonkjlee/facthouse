@@ -4,7 +4,7 @@
  */
 
 import { mkdirSync } from "node:fs";
-import { closeDatabase, type Db } from "../db/connection.js";
+import { closeDatabase, isStoreBusyError, type Db } from "../db/connection.js";
 import { getLatestSession } from "../db/sessions.js";
 import { packageVersion } from "../package-version.js";
 import { openStore } from "../db/store.js";
@@ -117,11 +117,19 @@ export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome>
       try {
         outcome = { kind: "inserted", event: await insertRecordedEvent(db, ev) };
       } catch (err) {
-        // Another engine raised the store's stamp since this one opened it.
-        if (!isStoreGuardError(err)) throw err;
-        const meta = await readStoreMeta(db);
-        await rememberSession(db, ev);
-        outcome = holdOrDrop(args.dataDir, ev, storeTooNewMessage(meta, packageVersion(), "read", "cli"));
+        if (isStoreBusyError(err)) {
+          // Another process held the write lock past the busy timeout (a long
+          // consolidate commit): the line is held, not lost, and the next
+          // opener that can write adds it.
+          await rememberSession(db, ev);
+          outcome = holdOrDrop(args.dataDir, ev, RECORD_BUSY_REASON);
+        } else {
+          // Another engine raised the store's stamp since this one opened it.
+          if (!isStoreGuardError(err)) throw err;
+          const meta = await readStoreMeta(db);
+          await rememberSession(db, ev);
+          outcome = holdOrDrop(args.dataDir, ev, storeTooNewMessage(meta, packageVersion(), "read", "cli"));
+        }
       }
     }
   } finally {
@@ -147,6 +155,10 @@ async function rememberSession(db: Db, ev: RecordedEvent): Promise<void> {
     // A store this version cannot read: the line joins the latest session later.
   }
 }
+
+/** Why a line was held when the store was busy. */
+export const RECORD_BUSY_REASON =
+  "The store was busy (another process was writing to it), so this line is held and added on the next run.";
 
 /** What `record` did with one event. */
 export type RecordOutcome =

@@ -58,6 +58,22 @@ function eligibleSql(): string {
   return `((${WAITING_SQL("e")}) OR ${QUARANTINED_EVENT_SQL})`;
 }
 
+/**
+ * Postgres transaction-scoped advisory lock taken first in every transaction
+ * that records skips or commits extracted lines (the walk's commit, the
+ * quarantine retry's commit, recording a choice). Under READ COMMITTED those
+ * writes do not conflict row by row, so without it a choice could skip a line
+ * a commit is sending. SQLite needs nothing: BEGIN IMMEDIATE already
+ * serialises every write transaction.
+ */
+export const EXTRACT_SKIPS_ADVISORY_KEY = 7_483_921_654_032_337;
+
+/** Serialise skip recording with extract commits (Postgres only). Call first inside the transaction. */
+export async function lockExtractCommit(db: Db): Promise<void> {
+  if (db.dialect !== "postgres") return;
+  await db.exec(`SELECT pg_advisory_xact_lock(${EXTRACT_SKIPS_ADVISORY_KEY})`);
+}
+
 /** Ids per insert statement inside the one recording transaction. */
 const RECORD_BATCH = 5_000;
 
@@ -157,6 +173,7 @@ export async function recordSkippedByChoice(
   let recorded = 0;
   const chosenAt = now.toISOString();
   await db.transaction(async () => {
+    await lockExtractCommit(db);
     for (let i = 0; i < ids.length; i += RECORD_BATCH) {
       const batch = ids.slice(i, i + RECORD_BATCH);
       const pg = db.dialect === "postgres";

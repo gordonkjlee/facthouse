@@ -31,7 +31,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import type { Db } from "./connection.js";
+import { isStoreBusyError, type Db } from "./connection.js";
 import {
   createSession,
   ensureSession,
@@ -233,8 +233,9 @@ export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestR
       // where it is and counts as waiting. Anything else is this file's fault.
       const transient =
         isStoreGuardError(err) ||
+        isStoreBusyError(err) ||
         err instanceof DiskBudgetError ||
-        /database is locked|SQLITE_BUSY|SQLITE_FULL|database or disk is full/i.test(reason);
+        /SQLITE_FULL|database or disk is full/i.test(reason);
       if (!transient) setAside(file);
       return { inserted, failed: 1, waiting: names.length - i - (transient ? 0 : 1), reason };
     }

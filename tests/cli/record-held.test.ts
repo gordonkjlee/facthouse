@@ -273,3 +273,28 @@ describe("adding held lines", () => {
     expect(rows.map((r) => r.content)).toEqual(["said first", "said second"]);
   });
 });
+
+describe("a busy store holds the line", () => {
+  it("another process holding the write lock past the busy timeout: held in pending/, not lost", async () => {
+    await withDb(async (db) => {
+      await applySchema(db);
+    });
+    const writer = new DatabaseSync(file);
+    writer.function(STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
+    writer.exec("BEGIN IMMEDIATE");
+    let out: Awaited<ReturnType<typeof recordEvent>>;
+    try {
+      out = await recordEvent({ ...line("said while busy"), sessionId: "conv-1" });
+    } finally {
+      writer.exec("ROLLBACK");
+      writer.close();
+    }
+    expect(out.kind).toBe("held");
+    expect(held.heldEventCounts(dataDir).files).toBe(1);
+    // The next opener that can write adds it.
+    await withDb(async (db) => {
+      await prepareStore(db, dataDir, { purpose: "write" });
+      expect((await events(db)).map((e) => e.content)).toEqual(["said while busy"]);
+    });
+  }, 30_000);
+});

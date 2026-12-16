@@ -315,6 +315,35 @@ describe("(a2) an extract commit is one transaction: a choice from another conne
   });
 });
 
+describe("(a3) a commit loads each conversation once, however many facts it links", () => {
+  it("five facts in one conversation: one load of its lines inside the commit", async () => {
+    for (let i = 1; i <= 5; i++) await line("conv-alex", `new ${i} from Alex at Acme`, RECENT(DAY));
+    let loads = 0;
+    const counting = new Proxy(db, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver) as unknown;
+        if (prop === "prepare") {
+          return (sql: string) => {
+            // The backing loader's statement: the whole conversation, skips left out.
+            if (/^SELECT \* FROM session_events WHERE client_session_id = \? AND NOT /.test(sql)) loads += 1;
+            return (value as (q: string) => unknown).call(target, sql);
+          };
+        }
+        return typeof value === "function" ? (value as (...x: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const provider = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+        return { facts: events.map((e) => ({ content: String(e.content), domain_hint: "preferences" })), degraded: false };
+      },
+    };
+    await consolidate(counting as Db, provider as never, config(1), null, EXTRACT_ONLY, { extractLimit: null } as never);
+    expect(((await db.prepare(`SELECT COUNT(*) AS n FROM session_facts`).get()) as { n: number }).n, "precondition: five facts").toBe(5);
+    expect(loads).toBe(1);
+  });
+});
+
 describe("(b) recording re-checks each line inside its transaction", () => {
   it("a line a walk committed between the scan and the insert is not recorded", async () => {
     const l = await line("conv-alex", "old 1 from Alex at Acme", OLD(1));
