@@ -110,13 +110,19 @@ describe("store format by release", () => {
     expect(formatForVersion("0.47.9", "0.51.0", 35)).toBe(31);
   });
 
+  it("records 0.60.0 as the first release writing format 37 (lines skipped by choice)", () => {
+    expect(formatForVersion("0.59.0", "0.60.0", 37)).toBe(36);
+    expect(formatForVersion("0.60.0", "0.61.0", 37)).toBe(37);
+    expect(STORE_FORMAT_BY_RELEASE.at(-1)).toEqual(["0.60.0", 37]);
+  });
+
   it("knows its own version, and nothing newer than itself", () => {
     expect(formatForVersion("0.53.0", "0.53.0", 37)).toBe(37);
     expect(formatForVersion("0.54.0", "0.53.0", 37)).toBeNull();
-    // Between the last recorded release (0.52.0, format 36) and itself, after an unrecorded change: unknown.
-    expect(formatForVersion("0.52.5", "0.53.0", 37)).toBeNull();
+    // Between the last recorded release (0.60.0, format 37) and itself, after an unrecorded change: unknown.
+    expect(formatForVersion("0.60.5", "0.61.0", 38)).toBeNull();
     // ... and known when nothing changed since the last recorded release.
-    expect(formatForVersion("0.52.5", "0.53.0", 36)).toBe(36);
+    expect(formatForVersion("0.60.5", "0.61.0", 37)).toBe(37);
     // A recorded release is known even below this command line's own version.
     expect(formatForVersion("0.51.5", "0.53.0", 37)).toBe(35);
     expect(formatForVersion("not-a-version", "0.53.0", 37)).toBeNull();
@@ -607,9 +613,9 @@ describe("doctor", () => {
   it("does not warn about upgrading a store the command line already matches", async () => {
     const report = await runDoctor(
       ctxFor({
-        cliVersion: "0.52.0",
+        cliVersion: "0.60.0",
         files: { [`${HOME}/.claude.json`]: json({ mcpServers: { facthouse: npx("0.49.2") } }) },
-        stores: { [STORE]: { provider: "sqlite", schema: 36 } },
+        stores: { [STORE]: { provider: "sqlite", schema: 37 } },
       }),
     );
     expect(report.findings.some((x) => /would upgrade it past/.test(x.text))).toBe(false);

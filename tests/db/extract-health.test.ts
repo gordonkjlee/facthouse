@@ -2,6 +2,7 @@
  * Extract health: the failing streak in store_meta and what reads it.
  * Synthetic data only.
  */
+import { formatDay } from "../../src/when.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { openDatabase, closeDatabase, type Db } from "../../src/db/connection.js";
 import { applySchema } from "../../src/db/schema.js";
@@ -37,6 +38,8 @@ const stop = {
   switchedTo: null,
 } as const;
 const day = (d: number) => new Date(Date.UTC(2026, 11, d, 9));
+/** Dates are printed in local time with fixed month names (`1 Dec 2026`). */
+const D1 = formatDay(day(1).getTime());
 
 describe("noteExtractRun", () => {
   it("reports failing only from the second failed run in a row", async () => {
@@ -50,7 +53,8 @@ describe("noteExtractRun", () => {
     expect(h).not.toBeNull();
     expect(h!.runs).toBe(2);
     // The streak keeps its start; the latest run names the cause.
-    expect(healthDate(h!.since)).toBe("2026-12-01");
+    expect(healthDate(h!.since)).toBe(D1);
+    expect(D1).toMatch(/^\d{1,2} Dec 2026$/);
     expect(h!.kind).toBe("context-too-small");
     expect(h!.detail).toBe(stop.detail);
   });
@@ -142,7 +146,7 @@ describe("where a failing streak shows", () => {
     expect(formatStats(await getStats(db), "/tmp/store")).not.toMatch(/failing/);
     await failTwice();
     const text = formatStats(await getStats(db), "/tmp/store");
-    expect(text).toMatch(/failing\s+since 2026-12-01, 2 runs in a row that tried to extract/);
+    expect(text).toMatch(new RegExp(`failing\\s+since ${D1}, 2 runs in a row that tried to extract`));
     expect(text).toContain(stop.detail);
   });
 
@@ -151,7 +155,7 @@ describe("where a failing streak shows", () => {
     await failTwice();
     for (const budget of [0, 50, 4000]) {
       const text = await buildBriefing(db, budget);
-      expect(text.startsWith("Extract has failed in 2 runs in a row that tried to extract (since 2026-12-01)")).toBe(true);
+      expect(text.startsWith(`Extract has failed in 2 runs in a row that tried to extract (since ${D1})`)).toBe(true);
       expect(text).toContain(LINES_KEPT_SENTENCE);
       expect(text).toContain(stop.detail);
       expect(text).toMatch(/Tell the user/);

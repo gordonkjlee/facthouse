@@ -530,4 +530,11 @@ CREATE TABLE IF NOT EXISTS copy_skips (
   checked_at TEXT NOT NULL,
   PRIMARY KEY (source_kind, conversation_key)
 );
+
+CREATE TABLE IF NOT EXISTS extract_skips (
+  event_id TEXT PRIMARY KEY,
+  before TEXT NOT NULL,
+  chosen_at TEXT NOT NULL,
+  origin TEXT NOT NULL CHECK (origin IN ('init', 'consolidate'))
+);
 `;

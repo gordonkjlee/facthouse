@@ -74,17 +74,18 @@ describe("getStats", () => {
     expect(s.engine).toEqual({
       version: packageVersion(),
       store_schema: SCHEMA_VERSION,
-      // Every store from format 36 records its write floor (the store guard).
-      min_write_schema: 36,
+      // Every store from format 36 records its write floor (the store guard);
+      // 37 (lines skipped by choice) raised it.
+      min_write_schema: 37,
     });
     expect(s.engine!.version).toMatch(/^\d+\.\d+\.\d+/);
   });
 
   it("reports the write floor the store records", async () => {
-    expect((await getStats(db)).engine!.min_write_schema).toBe(36);
+    expect((await getStats(db)).engine!.min_write_schema).toBe(37);
     const { formatStats } = await import("../../src/cli/query.js");
     expect(formatStats(await getStats(db), "C:/Users/alex/.facthouse")).toMatch(
-      /Engine {10}\d+\.\d+\.\d+.* · store format \d+ · changes need format 36\+ \(older versions can only read\)/,
+      /Engine {10}\d+\.\d+\.\d+.* · store format \d+ · changes need format 37\+ \(older versions can only read\)/,
     );
     // One line carries the floor: no second "Store guard" line.
     expect(formatStats(await getStats(db), "C:/Users/alex/.facthouse")).not.toContain("Store guard");

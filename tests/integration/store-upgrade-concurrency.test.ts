@@ -138,12 +138,12 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
 
     const db = openDatabase(file);
     try {
-      expect(await getSchemaVersion(db)).toBe(36);
+      expect(await getSchemaVersion(db)).toBe(37);
       expect(await unguardedTables(db)).toEqual([]);
       const meta = await readStoreMeta(db);
       // One upgrade recorded: the second process found the step already applied.
       expect(meta.upgradedBy).toHaveLength(1);
-      expect(meta.upgradedBy[0]).toMatchObject({ from: 35, to: 36 });
+      expect(meta.upgradedBy[0]).toMatchObject({ from: 35, to: 37 });
       const n = (await db.prepare(`SELECT COUNT(*) AS n FROM sessions`).get()) as { n: number };
       expect(Number(n.n)).toBe(202);
     } finally {

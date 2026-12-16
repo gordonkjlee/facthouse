@@ -24,6 +24,7 @@ import { normaliseForDedup } from "../intelligence/heuristic.js";
 import { projectRelation } from "../sources/resolve.js";
 import { deniedRepeatIds, sessionFactIdOf, recomputeConfidence } from "../intelligence/credence.js";
 import { refreshLock } from "./consolidation-lock.js";
+import { WAITING_SQL } from "./extract-skips.js";
 
 /** How long one write chunk may run before the merge commits and yields. */
 export const MERGE_CHUNK_MS = 1000;
@@ -538,6 +539,13 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
             content, content_ref, metadata, created_at, occurred_at, speaker
        FROM ${SRC}.session_events WHERE id = ?`,
   );
+  // A line the other store skipped by the person's choice stays skipped here,
+  // written with the line (never for a line already present: this store may
+  // have read it since).
+  const insertSkip = db.prepare(
+    `INSERT OR IGNORE INTO main.extract_skips (event_id, before, chosen_at, origin)
+     SELECT event_id, before, chosen_at, origin FROM ${SRC}.extract_skips WHERE event_id = ?`,
+  );
   const writeWatermark = async (conv: string) => {
     const kind = convKind.get(conv)!;
     const through = srcThrough.get(`${kind}\u0000${conv}`);
@@ -568,6 +576,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
           const l = missingLines[i]!;
           const seq = nextSeq++;
           await insertLine.run(seq, l.id);
+          await insertSkip.run(l.id);
           const m = convMaps.get(l.conv) ?? { src: [], tgt: [] };
           // Lines arrive in each conversation's source order, so both arrays stay ascending.
           m.src.push(l.src_seq);
@@ -1116,7 +1125,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
           LEFT JOIN main.extract_watermarks w
             ON w.kind = ${convKindSql("e")} AND w.conversation_id = ${convIdSql("e")}
          WHERE e.id IN (SELECT id FROM ${SRC}.session_events)
-           AND e.sequence > COALESCE(w.last_event_sequence, 0)`,
+           AND ${WAITING_SQL("e")}`,
       )
       .get()) as { n: number }
   ).n;

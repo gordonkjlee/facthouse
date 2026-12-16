@@ -105,6 +105,9 @@ export const MIGRATIONS: readonly Migration[] = [
   // The guard itself: from here an engine without the guard function cannot
   // change the store, and every later entry says whom it breaks.
   { to: 36, apply: (db) => applyV36(db) },
+  // Lines skipped by a person's history window. An older engine would count
+  // them as waiting and read them, so it must not write this store.
+  { to: 37, apply: (db) => applyV37(db), breaks: "writers" },
 ];
 
 /**
@@ -1447,5 +1450,23 @@ async function applyV36(db: Db): Promise<void> {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+  `);
+}
+
+/**
+ * v37: extract_skips — lines a person chose not to have read (init's `7d` /
+ * `30d`, `consolidate --since`). One row per line (line ids survive import
+ * and merge). No extract path sends a line with a row to a model, and plain
+ * prune keeps it. Older engines would treat these lines as waiting, so the
+ * step breaks writers.
+ */
+async function applyV37(db: Db): Promise<void> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS extract_skips (
+      event_id TEXT PRIMARY KEY,
+      before TEXT NOT NULL,
+      chosen_at TEXT NOT NULL,
+      origin TEXT NOT NULL CHECK (origin IN ('init', 'consolidate'))
+    ) WITHOUT ROWID;
   `);
 }

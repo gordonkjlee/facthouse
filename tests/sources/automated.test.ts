@@ -517,7 +517,7 @@ describe("schema v35", () => {
     await legacy.exec(`DROP TABLE copy_skips`);
     await legacy.exec(`PRAGMA user_version = 34`);
     await applySchema(legacy);
-    expect(await getSchemaVersion(legacy)).toBe(36);
+    expect(await getSchemaVersion(legacy)).toBe(37);
     const insert = `INSERT INTO copy_skips (source_kind, conversation_key, path, reason, marker, checked_at)
                     VALUES (?, ?, ?, ?, ?, ?)`;
     await legacy.prepare(insert).run("claude-code", "c1", "/a/c1.jsonl", "entrypoint", "sdk-cli", "2026-12-11T00:00:00Z");

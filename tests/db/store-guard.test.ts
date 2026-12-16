@@ -101,6 +101,8 @@ describe("MIGRATIONS", () => {
   it("stamps the guard at 36, and a later writers step raises it", () => {
     expect(stampsAt(35)).toEqual({ minWrite: 0, minRead: 0 });
     expect(stampsAt(36)).toEqual({ minWrite: 36, minRead: 0 });
+    // 37 (lines skipped by choice) breaks writers: an older engine would read them.
+    expect(stampsAt(37)).toEqual({ minWrite: 37, minRead: 0 });
   });
 });
 
@@ -121,14 +123,14 @@ describe("guard triggers", () => {
     await addSession(old, "kept");
     expect(await getSchemaVersion(old)).toBe(35);
     await applySchema(old);
-    expect(await getSchemaVersion(old)).toBe(36);
+    expect(await getSchemaVersion(old)).toBe(SCHEMA_VERSION);
     expect(await guard.unguardedTables(old)).toEqual([]);
     expect(await sessionCount(old)).toBe(1);
     const meta = await guard.readStoreMeta(old);
-    expect(meta.minWrite).toBe(36);
-    expect(meta.upgradedBy.at(-1)).toMatchObject({ from: 35, to: 36 });
+    expect(meta.minWrite).toBe(SCHEMA_VERSION);
+    expect(meta.upgradedBy.at(-1)).toMatchObject({ from: 35, to: SCHEMA_VERSION });
     // An existing store stopped older writers: the briefing has a line to say.
-    expect(meta.transition?.min_write).toBe(36);
+    expect(meta.transition?.min_write).toBe(SCHEMA_VERSION);
     expect(guard.transitionNotice(meta)).toContain("can no longer save");
   });
 
@@ -185,7 +187,7 @@ describe("guard triggers", () => {
     const older = new DatabaseSync(dbPath);
     older.function(guard.STORE_GUARD_FUNCTION, () => 35);
     const same = new DatabaseSync(dbPath);
-    same.function(guard.STORE_GUARD_FUNCTION, () => 36);
+    same.function(guard.STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
     try {
       // Precondition: an engine at the stamp can write.
       same.exec(`INSERT INTO sessions (id, started_at, last_activity_at) VALUES ('ok', 'x', 'x')`);
@@ -209,9 +211,9 @@ describe("guard triggers", () => {
     await applySchema(running);
     await addSession(running, "before");
     const newer = new DatabaseSync(dbPath);
-    newer.function(guard.STORE_GUARD_FUNCTION, () => 37);
+    newer.function(guard.STORE_GUARD_FUNCTION, () => SCHEMA_VERSION + 1);
     try {
-      newer.exec(`UPDATE store_meta SET value = '37' WHERE key = 'min_write_schema'`);
+      newer.exec(`UPDATE store_meta SET value = '${SCHEMA_VERSION + 1}' WHERE key = 'min_write_schema'`);
     } finally {
       newer.close();
     }
@@ -231,7 +233,7 @@ describe("guard triggers", () => {
     } finally {
       older.close();
     }
-    expect((await guard.readStoreMeta(db)).minWrite).toBe(36);
+    expect((await guard.readStoreMeta(db)).minWrite).toBe(SCHEMA_VERSION);
   });
 });
 
@@ -332,7 +334,7 @@ describe("prepareStore", () => {
   it("leaves the store at the last whole step when a step fails", async () => {
     const old = await storeAt(dbPath, 35);
     await addSession(old, "kept");
-    const step = MIGRATIONS[MIGRATIONS.length - 1] as { apply: (db: Db, from: number) => Promise<void> };
+    const step = MIGRATIONS.find((m) => m.to === guard.GUARD_SINCE) as { apply: (db: Db, from: number) => Promise<void> };
     const original = step.apply;
     step.apply = async (db) => {
       await db.exec(`CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
@@ -490,7 +492,7 @@ function existsSyncSafe(p: string): boolean {
 describe("polish: one copy per process, stale copies, wording", () => {
   it("reuses this process's copy when an upgrade is retried after a busy lock", async () => {
     const old = await storeAt(dbPath, 35);
-    const step = MIGRATIONS[MIGRATIONS.length - 1] as { apply: (db: Db, from: number) => Promise<void> };
+    const step = MIGRATIONS.find((m) => m.to === guard.GUARD_SINCE) as { apply: (db: Db, from: number) => Promise<void> };
     const original = step.apply;
     let calls = 0;
     step.apply = async (db, from) => {

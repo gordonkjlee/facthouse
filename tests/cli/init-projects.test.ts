@@ -5,7 +5,6 @@ import path from "node:path";
 import {
   PROJECT_CWD_MAX_BYTES,
   PROJECT_LIST_MAX_ROWS,
-  formatProjectDay,
   formatProjectList,
   isTempPath,
   listClaudeCodeProjects,
@@ -15,6 +14,7 @@ import {
   readCwdFromFile,
   type ProjectListing,
 } from "../../src/cli/init-projects.js";
+import { formatDay } from "../../src/when.js";
 import {
   MAX_INIT_QUESTIONS,
   collectInitAnswers,
@@ -192,7 +192,7 @@ describe("listClaudeCodeProjects", () => {
     const app = listClaudeCodeProjects(home, opts).rows[0]!;
     expect(app.cwds).toEqual(["/c/dev/app", "C:\\dev\\app"]);
     expect(app.conversations).toBe(3);
-    expect(formatProjectDay(app.lastActive)).toBe("10 Dec 2026");
+    expect(formatDay(app.lastActive)).toBe("10 Dec 2026");
   });
 
   it("leaves out folders with only automated runs, and counts the runs", () => {
@@ -208,7 +208,7 @@ describe("listClaudeCodeProjects", () => {
     const site = listClaudeCodeProjects(home, opts).rows.find((r) => r.label === "C:\\dev\\site")!;
     expect(site.conversations).toBe(1);
     // The newer script run does not make the folder look newer.
-    expect(formatProjectDay(site.lastActive)).toBe("2 Dec 2026");
+    expect(formatDay(site.lastActive)).toBe("2 Dec 2026");
   });
 
   it("lists a person's conversation in a temp folder when its log says so", () => {

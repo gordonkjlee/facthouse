@@ -11,6 +11,7 @@
 
 import type { Db } from "./connection.js";
 import type { ExtractConversationRef } from "./extract-watermarks.js";
+import { SKIPPED_SQL } from "./extract-skips.js";
 
 /** Consecutive failing runs before a chunk is skipped. A constant, not a knob. */
 export const QUARANTINE_AFTER_RUNS = 2;
@@ -211,15 +212,40 @@ export async function listQuarantined(db: Db): Promise<QuarantineRow[]> {
   return rows.map(toRow);
 }
 
-/** Quarantined chunks and the lines they hold (lines still in D). */
+/**
+ * A set-aside line (event alias `e`): inside a quarantined chunk of its own
+ * conversation and not skipped by the person's choice. A line is never
+ * counted both set aside and skipped. One definition: stats, after-run and
+ * doctor count with it.
+ */
+export function SET_ASIDE_LINE_SQL(): string {
+  return `${QUARANTINED_EVENT_SQL} AND NOT ${SKIPPED_SQL("e")}`;
+}
+
+/** Set-aside chunks: quarantine rows holding at least one set-aside line. */
+export function SET_ASIDE_CHUNKS_COUNT_SQL(): string {
+  return `SELECT COUNT(*) AS n FROM extract_quarantine q2
+        WHERE q2.quarantined_at IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM session_events e
+             WHERE ${EVENT_KIND} = q2.kind
+               AND ${EVENT_CONVERSATION} = q2.conversation_id
+               AND e.sequence BETWEEN q2.start_sequence AND q2.end_sequence
+               AND NOT ${SKIPPED_SQL("e")})`;
+}
+
+/**
+ * Quarantined chunks and the lines they hold (lines still in D), counting
+ * only lines not skipped by choice.
+ */
 export async function quarantineCounts(
   db: Db,
 ): Promise<{ chunks: number; lines: number }> {
-  const chunks = (await db
-    .prepare(`SELECT COUNT(*) AS n FROM extract_quarantine WHERE quarantined_at IS NOT NULL`)
-    .get()) as { n: number | string } | undefined;
+  const chunks = (await db.prepare(SET_ASIDE_CHUNKS_COUNT_SQL()).get()) as
+    | { n: number | string }
+    | undefined;
   const lines = (await db
-    .prepare(`SELECT COUNT(*) AS n FROM session_events e WHERE ${QUARANTINED_EVENT_SQL}`)
+    .prepare(`SELECT COUNT(*) AS n FROM session_events e WHERE ${SET_ASIDE_LINE_SQL()}`)
     .get()) as { n: number | string } | undefined;
   return { chunks: Number(chunks?.n ?? 0), lines: Number(lines?.n ?? 0) };
 }

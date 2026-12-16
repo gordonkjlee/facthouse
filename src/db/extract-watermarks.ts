@@ -9,6 +9,7 @@
  */
 
 import type { Db } from "./connection.js";
+import { WAITING_SQL } from "./extract-skips.js";
 
 export type ExtractConversationRef = {
   kind: "client" | "mcp" | "unkeyed";
@@ -32,12 +33,16 @@ export const EXTRACT_WATERMARK_JOIN = `
          ELSE e.id
        END`;
 
-export const UNEXAMINED_EVENT_PREDICATE =
-  "e.sequence > COALESCE(w.last_event_sequence, 0)";
+/**
+ * Waiting for extract (event alias `e`, with `EXTRACT_WATERMARK_JOIN`): above
+ * the conversation's mark and not skipped by the person's choice. One
+ * definition: `WAITING_SQL` in extract-skips.ts.
+ */
+const UNEXAMINED_EVENT_PREDICATE = WAITING_SQL("e");
 
 /**
  * Largest N such that every `session_events.sequence <= N` has been
- * examined or declined for its conversation. Scalar subquery, one definition,
+ * examined, declined or skipped by choice for its conversation. Scalar subquery, one definition,
  * used by prune as well as `extractWatermark()`.
  */
 export const EXTRACT_WATERMARK_SQL = `COALESCE(

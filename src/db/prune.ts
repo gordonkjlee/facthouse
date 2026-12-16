@@ -28,6 +28,10 @@
  *      of this conversation. Without this spare, prune would delete the notes
  *      extract glances at when now/referents are not enough.
  *
+ * Lines skipped by the person's choice of history window are never
+ * unreachable: they were kept on purpose, unread. `prune --skipped` deletes
+ * them, and only on that request (`pruneSkippedEvents`).
+ *
  * The CLI is dry-run by default and never automatic. A store that set
  * `retention.disk_budget` may apply this same rule before more D copy,
  * then refuse if the file is still at the ceiling. That path does not VACUUM.
@@ -36,6 +40,7 @@
 import { withTransaction, type Db, type SqlParam } from "./connection.js";
 import { EXTRACT_WATERMARK_SQL } from "./extract-watermarks.js";
 import { QUARANTINED_EVENT_SQL } from "./extract-quarantine.js";
+import { SKIPPED_SQL } from "./extract-skips.js";
 
 export interface PruneStats {
   /** Number of events matching the rule. */
@@ -57,7 +62,8 @@ const UNREACHABLE = `
   AND NOT EXISTS (SELECT 1 FROM session_fact_sources s WHERE s.event_id = r.id)
   AND NOT EXISTS (
     SELECT 1 FROM session_events e
-     WHERE e.id = r.id AND ${QUARANTINED_EVENT_SQL})`;
+     WHERE e.id = r.id AND ${QUARANTINED_EVENT_SQL})
+  AND NOT ${SKIPPED_SQL("r")}`;
 
 /**
  * Rank each event within its own session, newest first.
@@ -120,6 +126,59 @@ export async function pruneEvents(db: Db, keepPerSession: number): Promise<Prune
       .run(keep);
     return before;
   });
+}
+
+/**
+ * Lines skipped by choice that `prune --skipped` may delete: every one no
+ * fact's provenance names (none should; the guard stays). No working-memory
+ * spare: these lines were never read.
+ */
+const SKIPPED_REMOVABLE = `
+  FROM session_events e
+  JOIN extract_skips k ON k.event_id = e.id
+ WHERE NOT EXISTS (SELECT 1 FROM session_fact_sources s WHERE s.event_id = e.id)`;
+
+/** What `pruneSkippedEvents` would remove, without removing it. */
+export async function skippedPrunable(db: Db): Promise<PruneStats> {
+  const row = (await db
+    .prepare(
+      `SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(COALESCE(e.content, ''))), 0) AS bytes
+       ${SKIPPED_REMOVABLE}`,
+    )
+    .get()) as { events: number | string; bytes: number | string } | undefined;
+  return { events: Number(row?.events ?? 0), bytes: Number(row?.bytes ?? 0) };
+}
+
+/**
+ * Delete the lines skipped by choice, and only those (`prune --skipped
+ * --apply`). One transaction: the lines, then their `extract_skips` rows.
+ * No model call. Returns what was removed.
+ */
+export async function pruneSkippedEvents(db: Db): Promise<PruneStats> {
+  return withTransaction(db, async () => {
+    const before = await skippedPrunable(db);
+    await db
+      .prepare(`DELETE FROM session_events WHERE id IN (SELECT e.id ${SKIPPED_REMOVABLE})`)
+      .run();
+    await db
+      .prepare(
+        `DELETE FROM extract_skips
+          WHERE NOT EXISTS (SELECT 1 FROM session_events e WHERE e.id = extract_skips.event_id)`,
+      )
+      .run();
+    return before;
+  });
+}
+
+/** Lines skipped by choice that plain prune keeps, and their size. */
+export async function skippedKept(db: Db): Promise<PruneStats> {
+  const row = (await db
+    .prepare(
+      `SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(COALESCE(e.content, ''))), 0) AS bytes
+         FROM session_events e JOIN extract_skips k ON k.event_id = e.id`,
+    )
+    .get()) as { events: number | string; bytes: number | string } | undefined;
+  return { events: Number(row?.events ?? 0), bytes: Number(row?.bytes ?? 0) };
 }
 
 /**
