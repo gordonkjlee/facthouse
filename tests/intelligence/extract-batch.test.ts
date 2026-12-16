@@ -18,7 +18,7 @@ const { insertEvent } = await import("../../src/db/sessions.js");
 const { consolidate, PROVIDER_CHECK_LINE } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { latestConversationSituation } = await import("../../src/db/consolidations.js");
-const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+const { conversationExtractThrough, unexaminedEventCount } = await import("../../src/db/extract-watermarks.js");
 
 let db: Db;
 
@@ -180,9 +180,12 @@ describe("progress total follows the run cap", () => {
     expect(ticks[0]).toEqual([0, 1]);
     expect(ticks.every(([, total]) => total === 1)).toBe(true);
     expect(ticks.at(-1)).toEqual([1, 1]);
+    // The old conversation is skipped by choice before the run: not walked
+    // (its mark stays), never waiting again.
     expect(
       await conversationExtractThrough(db, { kind: "client", id: "sess-old" }),
-    ).toBeGreaterThan(0);
+    ).toBe(0);
+    expect(await unexaminedEventCount(db)).toBe(0);
   });
 });
 

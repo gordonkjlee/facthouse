@@ -54,7 +54,7 @@ node --version
 | Copy all of them, including projects you start later? | Every project in that home, now and later; `pick` chooses projects | Y |
 | More settings? | Semantic search, models, optional local extract | Enter (N). Models and local extract can be changed later with `facthouse settings --data ~/.facthouse`; semantic search is `embedding.provider` in the store's `config.json` |
 | Copy existing logs now? | Read your past conversations into the store | Y |
-| Turn N copied line(s) into knowledge now? | Read them with a model and save the facts | `all` (the default) for everything. `7d` / `30d` keep only recent history: older lines are skipped for good. `N` decides later. A choice of 500 or more lines asks you to type it again |
+| Turn N copied line(s) into knowledge now? | Read them with a model and save the facts | `all` (the default) for everything. `7d` / `30d` keep only recent history: older lines are skipped — kept in the store, not read; `facthouse prune --skipped` shows them and `facthouse prune --skipped --apply` deletes them. `N` decides later. A choice of 500 or more lines asks you to type it again |
 
 Automated runs (`claude -p`, Agent SDK, GitHub action) are left out: their prompts were written by a program, not by you.
 
@@ -164,7 +164,7 @@ On a copy store, capture_fact is a correction for every MCP client, not only the
 facthouse init
 ```
 
-Pick copy, then what to copy. For Claude Code, init says how many conversations it found in how many projects, and asks whether to copy all of them, including projects you start later (Enter = yes: one source for the whole Claude home, no `cwd`). Every conversation in that home goes into this store, so keep work and personal in separate Claude homes. Type `pick` for the list of folders it has logs for (this folder first, then most recent) and take one or several by number (`1,3`, `1-3`) or a typed folder; `all` there is the whole home again, and `n` leaves copy off. Cursor and Grok Build ask for the folder. Init asks whether to copy existing logs, then whether to extract and integrate (Enter = all copied lines; a selection of 500 or more asks you to type the choice again). Decline extract to do that later with `facthouse consolidate` (`--all` takes remaining unexamined lines, not ones skipped as outside a 7-day or 30-day window). After that, the server copies new lines when it handles a Facthouse call. Extract and integrate follow the table in [How it works](#how-it-works).
+Pick copy, then what to copy. For Claude Code, init says how many conversations it found in how many projects, and asks whether to copy all of them, including projects you start later (Enter = yes: one source for the whole Claude home, no `cwd`). Every conversation in that home goes into this store, so keep work and personal in separate Claude homes. Type `pick` for the list of folders it has logs for (this folder first, then most recent) and take one or several by number (`1,3`, `1-3`) or a typed folder; `all` there is the whole home again, and `n` leaves copy off. Cursor and Grok Build ask for the folder. Init asks whether to copy existing logs, then whether to extract and integrate (Enter = all copied lines; a selection of 500 or more asks you to type the choice again). Decline extract to do that later with `facthouse consolidate` (`--all` takes the remaining waiting lines, never ones skipped as outside a 7-day or 30-day window; `facthouse consolidate --since 30d` makes the same choice later). After that, the server copies new lines when it handles a Facthouse call. Extract and integrate follow the table in [How it works](#how-it-works).
 
 Compact (recommended): `facthouse notify compaction` — we do not install the hook. Not a turn-end Stop hook.
 
@@ -314,6 +314,7 @@ facthouse consolidate --copy            # copy only; spends nothing
 facthouse consolidate --integrate       # pending facts to knowledge; no extract pass
 facthouse consolidate --all             # extract the whole backlog now
 facthouse consolidate --limit 200       # extract the oldest 200
+facthouse consolidate --since 30d    # skip older lines not yet read (said over 30 days ago)
 
 # Steps — named steps run, in order; none named means all three:
 #   -c, --copy       copy new transcript lines into the store
@@ -324,6 +325,8 @@ facthouse consolidate --limit 200       # extract the oldest 200
 #   --json           print the result object instead of the summary
 #   --data           Data directory (default: FACTHOUSE_DATA, a .facthouse store in this project, or ~/.facthouse)
 ```
+
+`--since 30d` (or a date such as `2026-11-01`) skips older lines not yet read — waiting lines and set-aside chunks said before then: they are kept in the store, not read, and later runs leave them alone.
 
 Honours the configured provider (by default `claude -p`). Empty `sources` makes the copy step a no-op. A source with no `cwd` copies every project in that home; set `cwd` to copy one project. Do not also run `record` hooks on a store with named sources.
 
@@ -586,7 +589,7 @@ Without a global install, the command is pinned:
 
 PreCompact `notify compaction` asks the running server to consolidate: copy the newest JSONL lines, extract, integrate. The hook returns at once; the server does the work. We do not install a turn-end Stop hook. On Windows the `--data` path is the same absolute directory you put in `FACTHOUSE_DATA` (for example `C:\\Users\\alex\\AppData\\Local\\Temp\\facthouse-try`).
 
-Frequent incremental copying interleaves conversations on the global sequence: a long chat kept open is sliced between other chats. Extract progress is per conversation, so a timeout in one chat does not discard another. Shrinking `extraction.batch_size` means more extract calls (more chances of a timeout), not a store-wide hold-all. `facthouse stats` reports unextracted lines against that extract watermark. A chunk that fails in two runs in a row, while other calls in those runs succeed, is skipped so its conversation carries on; its lines are kept, `stats` and `consolidate` report it, and `facthouse consolidate --retry-quarantine` reads it again. When extract itself keeps failing (two runs in a row that tried to extract, where the configured extract model stopped or read nothing cleanly), `facthouse stats`, `get_stats` and the start-of-session briefing say so and why, until one run reads cleanly with that model. The lines are kept meanwhile, unless the CLI fallback read them instead (billed).
+Frequent incremental copying interleaves conversations on the global sequence: a long chat kept open is sliced between other chats. Extract progress is per conversation, so a timeout in one chat does not discard another. Shrinking `extraction.batch_size` means more extract calls (more chances of a timeout), not a store-wide hold-all. `facthouse stats` reports unextracted lines against that extract watermark. A chunk that fails in two runs in a row, while other calls in those runs succeed, is set aside so its conversation carries on; its lines are kept, `stats` and `consolidate` report it, and `facthouse consolidate --retry-quarantine` reads it again. When extract itself keeps failing (two runs in a row that tried to extract, where the configured extract model stopped or read nothing cleanly), `facthouse stats`, `get_stats` and the start-of-session briefing say so and why, until one run reads cleanly with that model. The lines are kept meanwhile, unless the CLI fallback read them instead (billed).
 
 If the MCP server does not start, or lists no tools, check the package version the client actually spawned. A global `facthouse` on PATH can be years behind the pin in this README. `facthouse doctor` lists the version every tool pins. Diagnose with `facthouse stats --data <dir>` (the CLI prints whether the scheduler is listening) and by inspecting `serverInfo.version` from `initialize` plus `tools/list` over stdio. `0.2.x` answers `initialize` then throws on `tools/list`.
 
@@ -770,6 +773,8 @@ Facthouse logs raw conversation and tool output to `session_events`. On a store 
 ```bash
 facthouse prune                    # report only — nothing is deleted
 facthouse prune --apply --vacuum   # delete, then rebuild the file
+facthouse prune --skipped            # report lines skipped by a history window
+facthouse prune --skipped --apply    # delete them (they were never read)
 ```
 
 Set `retention.disk_budget` in `config.json` to a size such as `"2GB"` to cap `memory.db`. Unset is unlimited; init does not write a cap. When a cap is set and the file is full, unreachable raw events are pruned automatically so new logs can reuse that space; if nothing unused remains, more raw events are refused. Facts are never deleted to meet the number. Compacting (`--vacuum`) is still a human step — it copies the whole file so the operating system sees the smaller size.
@@ -781,6 +786,8 @@ Extract does not have to read all of that tool output. `extraction.read` in `con
 1. Extraction has already read it. Anything ahead of the consolidation watermark is still input.
 2. No fact's provenance cites it.
 3. It has fallen outside its own session's most recent `extraction.working_memory_size` events — a spare so consolidation can still glance at recent raw notes. That window is evidence of the current topic, not a pronoun dictionary.
+
+Lines skipped by choice (`7d`, `30d`, `--since`) are never pruned by plain `prune` or by the disk cap; `prune --skipped` deletes them on request.
 
 No fact, entity, embedding or search result is affected. Deleting rows does not shrink the file on its own — that is `--vacuum`. Without a cap, nothing prunes automatically.
 

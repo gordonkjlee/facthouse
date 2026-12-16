@@ -647,8 +647,10 @@ describe("PR 2: single after-run owner", () => {
     });
   });
 
-  describe("v5 a scoped (7d) init where a chunk failed after part of its conversation was kept", () => {
-    it("prints no command with --all, and says the choice was not finished", async () => {
+  // A days choice is recorded before the run (lines older than the window are
+  // skipped by choice), so continuing with --all reads no older line.
+  describe("v5 a days (7d) init where a chunk failed after part of its conversation was kept", () => {
+    it("continues with --all: the choice was recorded before the run", async () => {
       vi.spyOn(console, "error").mockImplementation(() => {});
       // One conversation, three recent lines, read one chunk at a time.
       for (let i = 0; i < 3; i++) {
@@ -681,9 +683,10 @@ describe("PR 2: single after-run owner", () => {
       // Precondition: the chunk failed after part was kept.
       expect(ran.result?.extractPaused, `${text}\n${JSON.stringify(ran.result)}`).toBeDefined();
       expect((ran.result?.extractPaused as { kept: number }).kept, text).toBeGreaterThan(0);
-      for (const c of continueCommands(text, dataDir)) expect(c, text).not.toMatch(/--all/);
-      expect(text, text).not.toMatch(/--all/);
-      expect(text, text).toMatch(/\b(not|n't)\b[^\n.]*\b(finish|complet)|unfinished|incomplete/i);
+      const commands = continueCommands(text, dataDir);
+      expect(commands, text).toHaveLength(1);
+      expect(commands[0], text).toMatch(/--all/);
+      expect(text, text).not.toMatch(/Your choice .* was not finished/);
     }, 60_000);
   });
 

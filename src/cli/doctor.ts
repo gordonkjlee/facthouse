@@ -40,14 +40,26 @@ import {
   EXTRACT_FAILING_RUNS,
   LINES_KEPT_SENTENCE,
   META_EXTRACT_HEALTH,
+  BACKLOG_NOT_MEASURED,
+  META_EXTRACT_BACKLOG,
   META_EXTRACT_LAST_RUN,
+  backlogEstimateHours,
+  estimateWords,
+  oldestWaitingWords,
   healthDate,
+  parseExtractBacklog,
   parseExtractHealth,
   parseExtractLastRun,
   type ExtractLastRun,
 } from "../db/extract-health.js";
-import { EXTRACT_WATERMARK_JOIN, UNEXAMINED_EVENT_PREDICATE } from "../db/extract-watermarks.js";
-import { QUARANTINED_EVENT_SQL } from "../db/extract-quarantine.js";
+import { EXTRACT_WATERMARK_JOIN } from "../db/extract-watermarks.js";
+import { ABOVE_MARK_SQL, WAITING_SQL } from "../db/extract-skips.js";
+import { count } from "./plural.js";
+import {
+  QUARANTINED_EVENT_SQL,
+  SET_ASIDE_CHUNKS_COUNT_SQL,
+  SET_ASIDE_LINE_SQL,
+} from "../db/extract-quarantine.js";
 import {
   hostRoot,
   httpBaseUrlOf,
@@ -110,6 +122,7 @@ export const STORE_FORMAT_BY_RELEASE: readonly (readonly [string, number])[] = [
   ["0.48.0", 33],
   ["0.51.0", 35],
   ["0.52.0", 36],
+  ["0.60.0", 37],
 ];
 
 const VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -259,6 +272,14 @@ export interface StoreExtractFacts {
   failing?: { since: string; runs: number; kind: string; detail: string; switched_to: "cli" | null };
   /** The last run that made extract calls (display only). */
   last_run?: ExtractLastRun;
+  /** Said time of the oldest waiting line, from the backlog cache; null when not measured yet. */
+  oldest_waiting_at?: string | null;
+  /** When the backlog cache was written; null when never. */
+  as_of?: string | null;
+  /** Hours to read the waiting lines at the last run's pace; null when there is no basis. */
+  estimate_hours?: number | null;
+  /** Lines skipped by the person's choice of history window (format 37 on). */
+  skipped_by_choice?: { lines: number; before: string };
 }
 
 export interface DoctorContext {
@@ -1227,21 +1248,51 @@ function countOrUndefined(db: DatabaseSync, sql: string): number | undefined {
   }
 }
 
-/** Extract facts from an open read-only store. Every read is optional: an older store has fewer. */
-function readExtractFacts(db: DatabaseSync, hasMeta: boolean): StoreExtractFacts {
+/**
+ * Extract facts from an open read-only store. Every read is optional: an
+ * older store has fewer. Table-aware: a store without `extract_skips`
+ * (format 36 or below) is read with the rules it was written under.
+ */
+function readExtractFacts(
+  db: DatabaseSync,
+  hasMeta: boolean,
+  extractLabel?: string,
+): StoreExtractFacts {
   const out: StoreExtractFacts = {};
+  let hasSkips = false;
+  try {
+    hasSkips = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'extract_skips'").get(),
+    );
+  } catch {
+    // Unreadable catalogue: the older rules.
+  }
   const waiting = countOrUndefined(
     db,
-    `SELECT COUNT(*) AS n FROM session_events e ${EXTRACT_WATERMARK_JOIN} WHERE ${UNEXAMINED_EVENT_PREDICATE}`,
+    `SELECT COUNT(*) AS n FROM session_events e ${EXTRACT_WATERMARK_JOIN} WHERE ${hasSkips ? WAITING_SQL("e") : ABOVE_MARK_SQL("e")}`,
   );
   if (waiting !== undefined) out.waiting = waiting;
+  const setAside = hasSkips ? SET_ASIDE_LINE_SQL() : QUARANTINED_EVENT_SQL;
   const chunks = countOrUndefined(
     db,
-    `SELECT COUNT(*) AS n FROM extract_quarantine WHERE quarantined_at IS NOT NULL`,
+    hasSkips
+      ? SET_ASIDE_CHUNKS_COUNT_SQL()
+      : `SELECT COUNT(*) AS n FROM extract_quarantine WHERE quarantined_at IS NOT NULL`,
   );
   if (chunks !== undefined && chunks > 0) {
-    const lines = countOrUndefined(db, `SELECT COUNT(*) AS n FROM session_events e WHERE ${QUARANTINED_EVENT_SQL}`);
+    const lines = countOrUndefined(db, `SELECT COUNT(*) AS n FROM session_events e WHERE ${setAside}`);
     out.quarantined = { chunks, lines: lines ?? 0 };
+  }
+  if (hasSkips) {
+    try {
+      const row = db.prepare("SELECT COUNT(*) AS n, MAX(before) AS b FROM extract_skips").get() as
+        | { n?: number | bigint; b?: string | null }
+        | undefined;
+      const lines = Number(row?.n ?? 0);
+      if (lines > 0 && typeof row?.b === "string") out.skipped_by_choice = { lines, before: row.b };
+    } catch {
+      // Informational.
+    }
   }
   if (hasMeta) {
     const meta = (key: string): string | undefined => {
@@ -1260,6 +1311,13 @@ function readExtractFacts(db: DatabaseSync, hasMeta: boolean): StoreExtractFacts
     }
     const last = parseExtractLastRun(meta(META_EXTRACT_LAST_RUN));
     if (last) out.last_run = last;
+    if (hasSkips && (out.waiting ?? 0) > 0) {
+      // Format 37 on: the count is live; the oldest line's date is the cache's.
+      const cache = parseExtractBacklog(meta(META_EXTRACT_BACKLOG));
+      out.oldest_waiting_at = cache?.oldest_waiting_at ?? null;
+      out.as_of = cache?.at ?? null;
+      out.estimate_hours = backlogEstimateHours(out.waiting!, last, extractLabel);
+    }
   }
   return out;
 }
@@ -1350,7 +1408,7 @@ export function probeStoreOnDisk(
       const n = Number(row?.value);
       if (Number.isFinite(n)) minWriteSchema = n;
     }
-    const extract = readExtractFacts(db, Boolean(meta));
+    const extract = readExtractFacts(db, Boolean(meta), models?.extract);
     return {
       provider,
       schema,
@@ -2196,8 +2254,20 @@ function modelLines(s: StoreReport): string[] {
   const x = s.extract;
   if (x) {
     const bits: string[] = [];
-    if (x.waiting !== undefined) bits.push(`${formatCount(x.waiting)} line${x.waiting === 1 ? "" : "s"} waiting`);
+    if (x.waiting !== undefined) {
+      let waiting = `${formatCount(x.waiting)} line${x.waiting === 1 ? "" : "s"} waiting`;
+      // A store from this format on carries the backlog facts (the count is live, the date cached).
+      if (x.waiting > 0 && x.oldest_waiting_at !== undefined) {
+        const words = oldestWaitingWords(x.oldest_waiting_at, x.as_of);
+        const estimate = x.estimate_hours == null ? "no estimate yet" : `${estimateWords(x.estimate_hours)} at the last run's pace`;
+        waiting = words
+          ? `${waiting} (${words.said}, ${words.asOf}; ${estimate})`
+          : `${waiting}; ${BACKLOG_NOT_MEASURED}`;
+      }
+      bits.push(waiting);
+    }
     if (x.quarantined) bits.push(`quarantined ${quarantineValue(x.quarantined.chunks, x.quarantined.lines)}`);
+    if (x.skipped_by_choice) bits.push(`${count(x.skipped_by_choice.lines, "line")} skipped by choice`);
     if (x.failing) bits.push(`failing in ${x.failing.runs} runs in a row`);
     if (bits.length > 0) out.push(`      extract: ${bits.join(" · ")}`);
     const r = x.last_run;

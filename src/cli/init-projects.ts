@@ -22,6 +22,7 @@ import { classifyClaudeCodeHead, type HeadVerdict } from "../sources/automated.j
 import { encodeProjectDir } from "../sources/resolve.js";
 import type { CaptureSourceKind } from "../types/config.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
+import { formatDay } from "../when.js";
 
 /** Newest files per project folder searched for a line that names the cwd. */
 export const PROJECT_CWD_FILES = 3;
@@ -309,17 +310,6 @@ export function parseProjectPick(raw: string, rowCount: number): ProjectPick {
   return { kind: "rows", rows: [...picked].sort((a, b) => a - b) };
 }
 
-const MONTHS = [
-  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/** `10 Dec 2026`, local time. Fixed month names: ICU spells September differently by version. */
-export function formatProjectDay(ms: number): string {
-  const d = new Date(ms);
-  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
-}
-
 /** The label a picked row is echoed with. */
 export function projectChosenLabel(row: ProjectRow): string {
   return row.cwds.length > 1
@@ -348,7 +338,7 @@ export function formatProjectPreview(listing: ProjectListing): string {
     const parts = [
       `  ${row.label.padEnd(labelWidth)}`,
       INIT_PROMPTS.projectsConversations(row.conversations).padEnd(convWidth),
-      INIT_PROMPTS.projectsLast(formatProjectDay(row.lastActive)),
+      INIT_PROMPTS.projectsLast(formatDay(row.lastActive)),
     ];
     if (row.isTerminal) parts.push(INIT_PROMPTS.projectsThisFolder);
     lines.push(parts.join("  "));
@@ -383,7 +373,7 @@ export function formatProjectList(
     ];
     if (anyTerminal) parts.push((row.isTerminal ? marker : "").padEnd(marker.length));
     parts.push(INIT_PROMPTS.projectsConversations(row.conversations).padEnd(convWidth));
-    parts.push(INIT_PROMPTS.projectsLast(formatProjectDay(row.lastActive)));
+    parts.push(INIT_PROMPTS.projectsLast(formatDay(row.lastActive)));
     lines.push(parts.join("  "));
   });
   const more = listing.rows.length - shown.length;

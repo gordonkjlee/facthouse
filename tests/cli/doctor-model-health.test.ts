@@ -4,6 +4,7 @@
  * waiting). `--online`: a scripted Ollama host answers three GETs; nothing is
  * loaded, unloaded or run. Synthetic homes and stores only; no real Ollama.
  */
+import { formatDay } from "../../src/when.js";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -161,6 +162,11 @@ describe("doctor model health, offline", () => {
 
     expect(probe.extract).toEqual({
       waiting: 3,
+      // No extract run finished on this store and no window was chosen: not measured.
+      oldest_waiting_at: null,
+      as_of: null,
+      // The last run predates read_by: no estimate.
+      estimate_hours: null,
       quarantined: { chunks: 1, lines: 1 },
       failing: {
         since: "2026-12-12T09:00:00.000Z",
@@ -238,7 +244,7 @@ describe("doctor model health, offline", () => {
     const texts = report.findings.map((f) => `${f.severity} ${f.text} | ${f.fix ?? ""}`);
     // The version verdict speaks for pins only: model warnings do not take it away.
     expect(report.findings[0]).toMatchObject({ severity: "ok", text: "Every tool found is on one exact version per store." });
-    expect(texts.some((t) => t.startsWith(`warn ${STORE}: extract has failed in 3 runs in a row that tried to extract (since 2026-12-12). Every chunk failed.`))).toBe(true);
+    expect(texts.some((t) => t.startsWith(`warn ${STORE}: extract has failed in 3 runs in a row that tried to extract (since ${formatDay(Date.parse("2026-12-12T09:00:00.000Z"))}). Every chunk failed.`))).toBe(true);
     const q = report.findings.find((f) => f.text.includes("set aside after failing twice"));
     expect(q).toBeDefined();
     expect(q!.severity).toBe("info");
@@ -255,7 +261,7 @@ describe("doctor model health, offline", () => {
     expect(out).toContain("models: extract http/qwen2.5:7b at http://localhost:11434/v1 · embedding ollama/nomic-embed-text");
     expect(out).toContain("extract: 86,900 lines waiting · quarantined 2 chunk(s), 30 line(s) kept · failing in 3 runs in a row");
     expect(out).toContain(
-      "last run 2026-12-13 · http/qwen2.5:7b · 490 lines in 49 min (≈10 lines/min) · 120 calls, 96 clean · " +
+      `last run ${formatDay(Date.parse(LAST_RUN.at))} · http/qwen2.5:7b · 490 lines in 49 min (≈10 lines/min) · 120 calls, 96 clean · ` +
         "24 answers not used, chunks read again · 3 lines read again after the answer looped · " +
         "window 4,096 tokens (listed by the host before the first call)",
     );

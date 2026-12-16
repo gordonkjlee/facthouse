@@ -101,9 +101,11 @@ describe("consolidation read helpers", () => {
 
 describe("memory://profile", () => {
   it("says so plainly when nothing is known", async () => {
-    expect(await buildProfile(db)).toContain("Nothing captured yet");
-    expect(await buildProfile(db)).toMatch(/`consolidate`/);
-    expect(await buildProfile(db)).toMatch(/`capture_fact`/);
+    // Measured facts only: nothing is waiting, so the one step is capture_fact.
+    expect(await buildProfile(db)).toContain(
+      "Nothing captured yet. Save facts with `capture_fact` as they come up.",
+    );
+    expect(await buildProfile(db)).not.toMatch(/`consolidate`/);
     // The reader is the assistant: tool output names no CLI command.
     expect(await buildProfile(db)).not.toMatch(/facthouse \w/);
   });
@@ -115,10 +117,11 @@ describe("memory://profile", () => {
       content: "The demo store prefers dark mode.",
     });
     const md = await buildProfile(db);
-    expect(md).toContain("Nothing captured yet");
-    expect(md).toMatch(/`consolidate`/);
+    expect(md).toContain(
+      "Nothing captured yet. 1 copied line is waiting to be extracted. Call the `consolidate` tool.",
+    );
     expect(md).not.toMatch(/facthouse \w/);
-    expect(md).toMatch(/session start will take/);
+    expect(md).not.toMatch(/all: true/);
   });
 
   it("names the cap and --all after a large backfill", async () => {
@@ -134,10 +137,10 @@ describe("memory://profile", () => {
     // A whole backlog spends model calls: the user is asked first.
     expect(md).toMatch(/ask the user first/);
     expect(md).not.toMatch(/facthouse \w/);
-    expect(md).not.toMatch(/session start will take/);
+    expect(md).toContain("51 copied lines are waiting to be extracted.");
   });
 
-  it("names heuristic no-op extraction when a run produced no facts", async () => {
+  it("states only what the store records when a run read lines and produced no facts", async () => {
     await insertEvent(db, {
       event_type: "message",
       role: "user",
@@ -152,12 +155,11 @@ describe("memory://profile", () => {
        VALUES ('c-empty', NULL, 0, 0, 0, 0, 0, 0, NULL, NULL, 1, ?)`,
     ).run(new Date().toISOString());
     const md = await buildProfile(db);
-    expect(md).toMatch(/heuristic/);
+    // No claim about why (heuristic extraction, a model that found nothing):
+    // the store cannot tell. Nothing waits, so the one step is capture_fact.
+    expect(md).toContain("Nothing captured yet. Save facts with `capture_fact` as they come up.");
+    expect(md).not.toMatch(/heuristic|examined|produced no facts/);
     expect(md).not.toMatch(/facthouse \w/);
-    // Examined lines are not read again: the copy must not promise that a
-    // later run recovers them.
-    expect(md).toContain("Lines already examined are not read again");
-    expect(md).not.toMatch(/runs again/);
   });
 
   it("renders key facts as markdown bullets", async () => {

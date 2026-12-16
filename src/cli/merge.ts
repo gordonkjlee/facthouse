@@ -19,6 +19,7 @@ import { parseDiskBudget } from "../db/disk-budget.js";
 import { configuredStorageProvider } from "../config.js";
 import { semanticIntentOf } from "../embedding/provider.js";
 import { storeCommand } from "../identity.js";
+import { count } from "./plural.js";
 import type { ServerConfig } from "../types/config.js";
 import {
   attachSource,
@@ -38,10 +39,6 @@ import {
 /** Where the dry run writes its suggested domain map when none is named. */
 export const DEFAULT_DOMAIN_MAP_FILE = "facthouse-domain-map.txt";
 
-function n(count: number, one: string, many: string): string {
-  return `${count.toLocaleString("en-GB")} ${count === 1 ? one : many}`;
-}
-
 /** Every string the merge prints. One definition; tests read these. */
 export const MERGE_PROMPTS = {
   usage: (cli: string) =>
@@ -53,8 +50,8 @@ export const MERGE_PROMPTS = {
   listening: (dir: string) =>
     `An app is using ${humanPath(dir)} (its Facthouse server is running). Close the apps that use this store, then run the merge again.`,
   shared: (conversations: number, paths: number) =>
-    `${n(conversations, "conversation has", "conversations have")} lines in both stores, and they differ` +
-    (paths > 0 ? ` (and ${n(paths, "copied file has", "copied files have")} different copy progress)` : "") +
+    `${count(conversations, "conversation has", "conversations have")} lines in both stores, and they differ` +
+    (paths > 0 ? ` (and ${count(paths, "copied file has", "copied files have")} different copy progress)` : "") +
     ". That cannot be merged line by line; nothing was changed.",
   noSpace: (needed: number, free: number) =>
     `Not enough disk space: the merge needs about ${mb(needed)} free (a copy, a backup and the result); ${mb(free)} is free.`,
@@ -77,14 +74,14 @@ export const MERGE_PROMPTS = {
     `Dry run: merging ${humanPath(from)} into ${humanPath(data)} would do this (nothing was changed):`,
   doneHead: (from: string, data: string) => `Merged ${humanPath(from)} into ${humanPath(data)}.`,
   mapWritten: (file: string, entries: number) =>
-    `Suggested domain map (${n(entries, "rename", "renames")}) written to ${humanPath(file)}. Edit it, then pass it with --domain-map.`,
+    `Suggested domain map (${count(entries, "rename", "renames")}) written to ${humanPath(file)}. Edit it, then pass it with --domain-map.`,
   mapKept: (file: string) => `${humanPath(file)} already exists; it was used as the domain map and not overwritten.`,
   wouldRefuse: (reason: string) => `The real merge would refuse now: ${reason}`,
   next: (lines: number, data: string) =>
-    `${n(lines, "line was", "lines were")} never turned into knowledge in the other store. ` +
+    `${count(lines, "line was", "lines were")} never turned into knowledge in the other store. ` +
     `To do that now (spends model calls): ${storeCommand("consolidate --all", data)}`,
-  stalePairsListed: (count: number) =>
-    `${n(count, "pair", "pairs")} where one store still holds what the other replaced could not be settled by date. ` +
+  stalePairsListed: (pairs: number) =>
+    `${count(pairs, "pair", "pairs")} where one store still holds what the other replaced could not be settled by date. ` +
     `More than ${STALE_PAIR_CAP}, so none were flagged; their fact ids are listed below.`,
 } as const;
 
@@ -96,16 +93,16 @@ function mb(bytes: number): string {
 export function formatMergeSummary(s: MergeSummary, opts: { backup: string | null }): string[] {
   const out: string[] = [];
   const facts = [
-    `${n(s.facts.added, "added", "added")}`,
+    `${count(s.facts.added, "added", "added")}`,
     `${s.facts.present.toLocaleString("en-GB")} already here`,
-    `${n(s.facts.absorbed, "folded into an identical fact already here", "folded into identical facts already here")}`,
+    `${count(s.facts.absorbed, "folded into an identical fact already here", "folded into identical facts already here")}`,
   ];
   if (s.facts.advanced > 0) facts.push(`${s.facts.advanced.toLocaleString("en-GB")} moved on to their later state`);
-  if (s.facts.conflicts > 0) facts.push(`${n(s.facts.conflicts, "skipped: same id, different content", "skipped: same id, different content")}`);
+  if (s.facts.conflicts > 0) facts.push(`${count(s.facts.conflicts, "skipped: same id, different content", "skipped: same id, different content")}`);
   out.push(`  Facts        ${facts.join(", ")}`);
   const stale: string[] = [];
-  if (s.stale.superseded > 0) stale.push(`${n(s.stale.superseded, "replaced by the other store's later statement", "replaced by the other store's later statements")}`);
-  if (s.stale.flagged > 0) stale.push(`${n(s.stale.flagged, "left for you to settle (open conflict)", "left for you to settle (open conflicts)")}`);
+  if (s.stale.superseded > 0) stale.push(`${count(s.stale.superseded, "replaced by the other store's later statement", "replaced by the other store's later statements")}`);
+  if (s.stale.flagged > 0) stale.push(`${count(s.stale.flagged, "left for you to settle (open conflict)", "left for you to settle (open conflicts)")}`);
   if (s.stale.listed.length > STALE_PAIR_CAP) stale.push(`${s.stale.listed.length.toLocaleString("en-GB")} listed, not flagged`);
   if (s.stale.rerouted > 0) stale.push(`${s.stale.rerouted.toLocaleString("en-GB")} re-checked against a later replacement`);
   if (s.stale.fromAbsorption > 0) stale.push(`${s.stale.fromAbsorption.toLocaleString("en-GB")} of them between two facts already here`);
@@ -114,18 +111,18 @@ export function formatMergeSummary(s: MergeSummary, opts: { backup: string | nul
     `  Entities     ${s.entities.matched.toLocaleString("en-GB")} matched` +
       (s.entities.respelled > 0 ? ` (${s.entities.respelled.toLocaleString("en-GB")} by a different spelling)` : "") +
       `, ${s.entities.created.toLocaleString("en-GB")} new` +
-      (s.entities.conflicts > 0 ? `, ${n(s.entities.conflicts, "skipped: same id, a different entity", "skipped: same id, a different entity")}` : ""),
+      (s.entities.conflicts > 0 ? `, ${count(s.entities.conflicts, "skipped: same id, a different entity", "skipped: same id, a different entity")}` : ""),
   );
-  if (s.domains.mapped.length > 0) out.push(`  Domains      ${n(s.domains.mapped.length, "renamed by the map", "renamed by the map")}`);
+  if (s.domains.mapped.length > 0) out.push(`  Domains      ${count(s.domains.mapped.length, "renamed by the map", "renamed by the map")}`);
   out.push(
-    `  Lines        ${n(s.lines.added, "added", "added")}` +
+    `  Lines        ${count(s.lines.added, "added", "added")}` +
       (s.lines.present > 0 ? `, ${s.lines.present.toLocaleString("en-GB")} already here` : "") +
       (s.lines.unextracted > 0 ? ` (${s.lines.unextracted.toLocaleString("en-GB")} not yet turned into knowledge)` : ""),
   );
   out.push(
-    `  History      ${n(s.consolidations, "conversation summary", "conversation summaries")}, ` +
-      `${n(s.spendRows, "spend record", "spend records")}, ${n(s.checks, "check", "checks")}, ` +
-      `${n(s.relations, "decision", "decisions")}`,
+    `  History      ${count(s.consolidations, "conversation summary", "conversation summaries")}, ` +
+      `${count(s.spendRows, "spend record", "spend records")}, ${count(s.checks, "check", "checks")}, ` +
+      `${count(s.relations, "decision", "decisions")}`,
   );
   if (s.embeddings.copied > 0 || s.embeddings.toEmbed > 0) {
     out.push(`  Vectors      ${s.embeddings.copied.toLocaleString("en-GB")} copied, ${s.embeddings.toEmbed.toLocaleString("en-GB")} to embed`);

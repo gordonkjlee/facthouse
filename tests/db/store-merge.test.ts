@@ -531,6 +531,33 @@ describe("review fixes", () => {
     expect(fileHash(path.join(b.dir, "memory.db"))).toBe(before);
   });
 
+  it("carries lines skipped by choice with their lines, and a re-run writes nothing", async () => {
+    const a = await newStore("a");
+    await session(a.db, "conv-alex");
+    await lineRow(a.db, "l1", "conv-alex", 1);
+    await lineRow(a.db, "l2", "conv-alex", 2);
+    await a.db
+      .prepare(`INSERT INTO extract_skips (event_id, before, chosen_at, origin) VALUES ('l1', ?, ?, 'init')`)
+      .run(T(5), T(6));
+    const b = await newStore("b");
+    await closeDatabase(b.db);
+    open.splice(open.indexOf(b.db), 1);
+    const base = { from: a.dir, dataDir: b.dir, dryRun: false, json: false, config: config(), openTarget, isListening: async () => false, tmpRoot: path.join(root, "tmp"), cwd: root };
+    expect(await runMerge({ ...base, io: io().io })).toBe(0);
+    const check = openDatabase(path.join(b.dir, "memory.db"));
+    open.push(check);
+    expect(await check.prepare(`SELECT event_id, origin FROM extract_skips`).all()).toEqual([{ event_id: "l1", origin: "init" }]);
+    // The skipped line is not waiting here either.
+    expect((await listUnexaminedEventRows(check)).length).toBe(1);
+    await closeDatabase(check);
+    open.splice(open.indexOf(check), 1);
+    const before = fileHash(path.join(b.dir, "memory.db"));
+    const o = io();
+    expect(await runMerge({ ...base, io: o.io })).toBe(0);
+    expect(o.out.join("")).toContain(MERGE_PROMPTS.nothingNew(a.dir));
+    expect(fileHash(path.join(b.dir, "memory.db"))).toBe(before);
+  });
+
   it("says when there is nothing new to merge", async () => {
     const a = await newStore("a");
     await seedSource(a.db);

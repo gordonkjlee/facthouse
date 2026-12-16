@@ -6,6 +6,7 @@
  */
 
 import { readScopeOf } from "./intelligence/read-scope.js";
+import { stageModelLabel } from "./intelligence/stage-router.js";
 import { packageVersion } from "./package-version.js";
 import { parseArgs } from "node:util";
 import { mkdirSync } from "node:fs";
@@ -45,7 +46,7 @@ import { createHeuristicProvider } from "./intelligence/heuristic.js";
 import { createIntelligenceProvider } from "./intelligence/provider.js";
 import { registerReadTools } from "./tools/read-tools.js";
 import { registerInferenceTools } from "./tools/inferences.js";
-import { registerResources, sessionInstructions } from "./tools/resources.js";
+import { briefingOptionsFor, registerResources, sessionInstructions } from "./tools/resources.js";
 import { resolveBriefingTokens } from "./tools/briefing.js";
 import { startScheduler, type Scheduler } from "./scheduler.js";
 import { loadShippedStoreConfig, ensureBitemporalSince } from "./config.js";
@@ -262,7 +263,13 @@ async function main() {
   // Resources are automatically-loaded context (memory://briefing, memory://profile).
   // Registered before connect(), because registering one registers the resources
   // capability and capabilities are frozen once the transport attaches.
-  const resources = registerResources(server, database, beforeRead, briefingTokens);
+  const resources = registerResources(
+    server,
+    database,
+    beforeRead,
+    briefingTokens,
+    briefingOptionsFor(config.intelligence),
+  );
 
   const factManager = createFactManager(database, sessionManager, {
     intelligence,
@@ -307,6 +314,7 @@ async function main() {
     semanticIntent,
     briefingTokens,
     readScopeOf(config),
+    stageModelLabel(config.intelligence, "extract"),
   );
 
   // What a person is told after each moment's run: the after-run owner, once

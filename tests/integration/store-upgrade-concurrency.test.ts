@@ -129,7 +129,9 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
     for (const copy of copies) {
       const raw = new DatabaseSync(copy, { readOnly: true });
       try {
-        expect((raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(35);
+        // From before that process's own step: 35, or 36 when it arrived
+        // between the two steps (each step is its own transaction).
+        expect([35, 36]).toContain((raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
         expect((raw.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number }).n).toBe(200);
       } finally {
         raw.close();
@@ -138,12 +140,16 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
 
     const db = openDatabase(file);
     try {
-      expect(await getSchemaVersion(db)).toBe(36);
+      expect(await getSchemaVersion(db)).toBe(37);
       expect(await unguardedTables(db)).toEqual([]);
       const meta = await readStoreMeta(db);
-      // One upgrade recorded: the second process found the step already applied.
-      expect(meta.upgradedBy).toHaveLength(1);
-      expect(meta.upgradedBy[0]).toMatchObject({ from: 35, to: 36 });
+      // Each step recorded once, contiguous from 35 to 37: one process may
+      // apply both steps, or each process one (the other found it applied).
+      const steps = meta.upgradedBy.flatMap((u) =>
+        Array.from({ length: u.to - u.from }, (_, i) => u.from + i + 1),
+      );
+      expect(meta.upgradedBy[0]!.from).toBe(35);
+      expect(steps).toEqual([36, 37]);
       const n = (await db.prepare(`SELECT COUNT(*) AS n FROM sessions`).get()) as { n: number };
       expect(Number(n.n)).toBe(202);
     } finally {

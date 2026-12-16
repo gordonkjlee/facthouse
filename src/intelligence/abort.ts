@@ -17,6 +17,12 @@ export class ConsolidateAbortError extends Error {
    * could not be built (the caller then says only what it can count).
    */
   partial?: ConsolidationResult;
+  /**
+   * Lines this run recorded as skipped by the person's choice of history
+   * window, set before the partial is built so a caller still has it when
+   * the partial could not be built.
+   */
+  skippedByChoice?: { lines: number; before: string };
   constructor() {
     super("consolidate aborted");
     this.name = "ConsolidateAbortError";

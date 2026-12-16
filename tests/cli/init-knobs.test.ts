@@ -232,6 +232,7 @@ describe("init knobs — one definition", () => {
         "historicCopy",
         "historicExtract",
         "historicExtractConfirm",
+        "daysTooMany",
         "extractPaused",
         "embedFailed",
         "semanticBackfill",
@@ -252,6 +253,7 @@ describe("init knobs — one definition", () => {
         "extractTimedOut",
         "extractingNow",
         "progressCopyHint",
+        "progressRecordingChoice",
         "progressEstimating",
         "progressLeft",
         "progressMilestone",
@@ -682,8 +684,11 @@ describe("init knobs — one definition", () => {
   it("init's copy recipe and the extract prompt name the cap once", () => {
     expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toContain(String(EXTRACT_CAP_EVENTS));
     expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/skipped/);
-    // The window is not durable: say what this run does, not that older lines are gone for good.
-    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(/skipped as this run reaches them/);
+    // The window is recorded before the run: older lines are kept, not read; never "gone for good".
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).toMatch(
+      /7d {5}last 7 days; older lines are skipped \(kept in the store, not read\)/,
+    );
+    expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toMatch(/as this run reaches them/);
     expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toMatch(/not extracted later/);
     expect(INIT_PROMPTS.historicExtract(3, "C:/dev/app/.facthouse")).not.toMatch(/\bdone\b/);
     expect(INIT_PROMPTS.historicExtract(1, "C:/dev/app/.facthouse")).toMatch(/line\(s\)/);

@@ -14,6 +14,8 @@
 
 import type { Db } from "./connection.js";
 import { withoutCredentials } from "../redact-url.js";
+import { formatDay, formatDayTime } from "../when.js";
+import { count } from "../cli/plural.js";
 
 /** The `store_meta` key. */
 export const META_EXTRACT_HEALTH = "extract_health";
@@ -167,9 +169,9 @@ export async function noteExtractRun(
     .run(JSON.stringify(next), META_EXTRACT_HEALTH);
 }
 
-/** `2026-12-13` from an ISO instant (UTC date). */
+/** `13 Dec 2026` from an ISO instant (local date, as every date this package prints). */
 export function healthDate(iso: string): string {
-  return iso.slice(0, 10);
+  return formatDay(Date.parse(iso));
 }
 
 /**
@@ -197,6 +199,12 @@ export const META_EXTRACT_LAST_RUN = "extract_last_run";
 export interface ExtractLastRun {
   /** `provider/model`, as stats prints it (`http/qwen2.5:7b`). */
   model: string;
+  /**
+   * Who read the lines: `model` when the run never switched, the CLI
+   * fallback's label when every line was read after the switch, `mixed` when
+   * both read lines. Absent on a row written before this was recorded.
+   */
+  read_by?: string;
   /** Tokens the host served; null when the host did not say. */
   window: number | null;
   /** Where `window` came from; null when unknown. */
@@ -253,6 +261,7 @@ export function parseExtractLastRun(raw: string | null | undefined): ExtractLast
     if (typeof r.model !== "string" || typeof r.lines !== "number" || typeof r.ms !== "number") return null;
     return {
       model: r.model,
+      ...(typeof r.read_by === "string" ? { read_by: r.read_by } : {}),
       window: typeof r.window === "number" ? r.window : null,
       window_source: typeof r.window_source === "string" ? r.window_source : null,
       lines: r.lines,
@@ -275,4 +284,112 @@ export function parseExtractLastRun(raw: string | null | undefined): ExtractLast
   } catch {
     return null;
   }
+}
+
+/** The `store_meta` key for the backlog as the last scan saw it. */
+export const META_EXTRACT_BACKLOG = "extract_backlog";
+
+/**
+ * The backlog as measured by the last finished extract run or the last
+ * history choice: never scanned on a read. Display only; nothing in the
+ * extract pipeline reads it.
+ */
+export interface ExtractBacklog {
+  /** Said time of the oldest waiting line (ISO), or null when none waited. */
+  oldest_waiting_at: string | null;
+  /** That line's id, so a reader can check it still waits. */
+  oldest_waiting_id: string | null;
+  /** Lines waiting at the scan. */
+  waiting_at_scan: number;
+  /** When the scan ran (ISO). */
+  at: string;
+}
+
+/** The briefing names an old backlog only past this many days (oldest waiting line's said time against now). */
+export const BACKLOG_BRIEFING_AGE_DAYS = 14;
+
+/** Record the backlog. Call inside the consolidation lease or a choice's transaction. */
+export async function writeExtractBacklog(db: Db, backlog: ExtractBacklog): Promise<void> {
+  await db
+    .prepare(`INSERT OR IGNORE INTO store_meta (key, value) VALUES (?, '')`)
+    .run(META_EXTRACT_BACKLOG);
+  await db
+    .prepare(`UPDATE store_meta SET value = ? WHERE key = ?`)
+    .run(JSON.stringify(backlog), META_EXTRACT_BACKLOG);
+}
+
+/** Read the backlog cache. Missing or unreadable: null. */
+export async function readExtractBacklog(db: Db): Promise<ExtractBacklog | null> {
+  try {
+    const row = (await db
+      .prepare(`SELECT value FROM store_meta WHERE key = ?`)
+      .get(META_EXTRACT_BACKLOG)) as { value?: string } | undefined;
+    return parseExtractBacklog(row?.value);
+  } catch {
+    return null;
+  }
+}
+
+/** The backlog cache from its stored text (doctor reads it without a `Db`). Unreadable: null. */
+export function parseExtractBacklog(raw: string | null | undefined): ExtractBacklog | null {
+  if (!raw) return null;
+  try {
+    const b = JSON.parse(raw) as Partial<ExtractBacklog>;
+    if (b == null || typeof b !== "object" || typeof b.at !== "string") return null;
+    const at = typeof b.oldest_waiting_at === "string" && Number.isFinite(Date.parse(b.oldest_waiting_at))
+      ? b.oldest_waiting_at
+      : null;
+    return {
+      oldest_waiting_at: at,
+      oldest_waiting_id: at && typeof b.oldest_waiting_id === "string" ? b.oldest_waiting_id : null,
+      waiting_at_scan: typeof b.waiting_at_scan === "number" ? b.waiting_at_scan : 0,
+      at: b.at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Hours to read `waiting` lines at the last run's pace, or null on each of
+ * these, in order: no last run (written only by a run that called the
+ * model); a row from before `read_by` was recorded; a run that read no line;
+ * a run that took no measurable time; a run whose lines were read by another
+ * model than extract uses now (or by two, `mixed`).
+ */
+export function backlogEstimateHours(
+  waiting: number,
+  lastRun: ExtractLastRun | null,
+  currentExtractLabel: string | undefined,
+): number | null {
+  if (!lastRun) return null;
+  if (lastRun.read_by === undefined) return null;
+  if (lastRun.lines < 1) return null;
+  if (lastRun.ms <= 0) return null;
+  if (lastRun.read_by !== currentExtractLabel) return null;
+  return waiting / (lastRun.lines / lastRun.ms) / 3.6e6;
+}
+
+/** One rounding rule for an estimate in hours. */
+export function estimateWords(hours: number): string {
+  return hours < 1 ? "less than an hour" : `about ${count(Math.round(hours), "hour")}`;
+}
+
+/** The one phrase for a backlog whose oldest line has not been measured. */
+export const BACKLOG_NOT_MEASURED =
+  "oldest not measured yet (measured when an extract run finishes or a history window is chosen)";
+
+/**
+ * "oldest waiting line said on 26 Nov 2026" and "as of 14 Dec 2026, 10:02",
+ * or null when the cache has no oldest line. A date, never an age.
+ */
+export function oldestWaitingWords(
+  oldestWaitingAt: string | null | undefined,
+  asOf: string | null | undefined,
+): { said: string; asOf: string } | null {
+  if (!oldestWaitingAt || !asOf) return null;
+  return {
+    said: `oldest waiting line said on ${formatDay(Date.parse(oldestWaitingAt))}`,
+    asOf: `as of ${formatDayTime(Date.parse(asOf))}`,
+  };
 }

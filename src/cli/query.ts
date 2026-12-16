@@ -18,9 +18,19 @@ import { searchWithProvider } from "../search/index.js";
 import type { VectorSearchOpts } from "../search/vector.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
 import { getStats, type KnowledgeStats } from "../db/stats.js";
-import { CLI_FALLBACK_SENTENCE, healthDate, LINES_KEPT_SENTENCE } from "../db/extract-health.js";
+import {
+  BACKLOG_NOT_MEASURED,
+  CLI_FALLBACK_SENTENCE,
+  estimateWords,
+  healthDate,
+  LINES_KEPT_SENTENCE,
+  oldestWaitingWords,
+} from "../db/extract-health.js";
+import { formatDayTime } from "../when.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
 import { storeCommand } from "../identity.js";
+import { count } from "./plural.js";
+import { humanPath } from "../db/store-open.js";
 import {
   usageStageName,
   type IntelligenceRunSummary,
@@ -454,6 +464,26 @@ export function formatStats(stats: KnowledgeStats, dataDir: string): string {
   }
   lines.push(`    watermark           ${stats.extract.watermark}`);
   lines.push(`    unextracted lines   ${stats.extract.unextracted_events}`);
+  const backlog = stats.extract.backlog;
+  if (backlog) {
+    // The count is live; the oldest line's date is as of the last measure.
+    const words = oldestWaitingWords(backlog.oldest_waiting_at, backlog.as_of);
+    const waiting = count(backlog.waiting, "line");
+    lines.push(
+      words
+        ? `    backlog             ${waiting} waiting · ${words.said} (${words.asOf})`
+        : `    backlog             ${waiting} waiting; ${BACKLOG_NOT_MEASURED}`,
+    );
+    lines.push(
+      `    estimate            ${backlog.estimate_hours === null ? "no estimate yet" : `${estimateWords(backlog.estimate_hours)} at the last run's pace`}`,
+    );
+  }
+  const chosen = stats.extract.skipped_by_choice;
+  if (chosen) {
+    lines.push(
+      `    skipped by choice   ${count(chosen.lines, "line")} (said before ${formatDayTime(Date.parse(chosen.before))}; kept, not read)`,
+    );
+  }
   if (stats.extract.read) lines.push(`    reads               ${stats.extract.read}`);
   if (stats.extract.quarantined) {
     const q = stats.extract.quarantined;
@@ -596,15 +626,22 @@ export function formatPrune(
   keepPerSession: number,
   vacuumed: boolean,
   dataDir: string,
+  /** Lines skipped by choice, which plain prune keeps. */
+  skippedKept: { events: number; bytes: number } = { events: 0, bytes: 0 },
 ): string {
   const mb = (stats.bytes / 1048576).toFixed(1);
   const lines: string[] = ["", applied ? "Pruned raw lines" : "Prune (dry run)", ""];
+  const kept = skippedKept.events;
+  const keptLine = (): string =>
+    `  ${count(kept, "line")} skipped by choice ${kept === 1 ? "is" : "are"} kept (${(skippedKept.bytes / 1048576).toFixed(1)} MB).`;
 
   if (stats.events === 0) {
     lines.push("  Nothing to reclaim.", "");
     lines.push("  A line is only removable once extraction has read it, no fact's");
     lines.push("  provenance points at it, and it has fallen out of its session's most");
     lines.push(`  recent ${keepPerSession} lines. Anything newer is still in use.`, "");
+    // The only next step in this branch: the way to see what a choice kept.
+    if (kept > 0) lines.push(`${keptLine()} To see them: ${storeCommand("prune --skipped", dataDir)}`, "");
     return lines.join("\n");
   }
 
@@ -616,6 +653,7 @@ export function formatPrune(
   lines.push(`  any fact, and are older than the last ${keepPerSession} lines of their session.`);
   lines.push("  No fact, entity or search result changes.");
   lines.push("");
+  if (kept > 0) lines.push(keptLine(), "");
 
   if (applied && !vacuumed) {
     lines.push("  The file will not shrink until the database is rebuilt:");
@@ -627,6 +665,43 @@ export function formatPrune(
   }
   lines.push("");
   return lines.join("\n");
+}
+
+/**
+ * `prune --skipped`: lines skipped by a history window. One next command, on
+ * the dry run only.
+ */
+/** `prune --skipped` while a consolidate run holds the store: the one refusal, no second step. */
+export const PRUNE_SKIPPED_BUSY = (dataDir: string) =>
+  `A consolidate run is using ${humanPath(dataDir)} now, and it may already have read some of these lines. ` +
+  "Run this again once it has finished.";
+
+export function formatPruneSkipped(
+  stats: { events: number; bytes: number },
+  applied: boolean,
+  dataDir: string,
+): string {
+  if (stats.events === 0) return ["", "  No lines are skipped by choice.", ""].join("\n");
+  const mb = (stats.bytes / 1048576).toFixed(1);
+  if (applied) {
+    return [
+      "",
+      "Pruned lines skipped by choice",
+      "",
+      `  Removed  ${count(stats.events, "line")} (${mb} MB of content)`,
+      "",
+    ].join("\n");
+  }
+  return [
+    "",
+    "Prune lines skipped by choice (dry run)",
+    "",
+    `  Removable  ${count(stats.events, "line")} (${mb} MB of content)`,
+    "",
+    "  These were skipped when a history window was chosen: never read, and no fact cites them. Deleting them is permanent.",
+    `  To delete them: ${storeCommand("prune --skipped --apply", dataDir)}`,
+    "",
+  ].join("\n");
 }
 
 export { getStats };

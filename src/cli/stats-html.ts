@@ -641,7 +641,7 @@ const SPEND_BOARD_JS = `(function(){
         var yE = t + ih - examH;
         if (unreadH > 0) svg += '<rect x="'+x+'" y="'+yU+'" width="'+bw+'" height="'+unreadH+'" fill="'+C.waiting+'" rx="2"/>';
         if (examH > 0) svg += '<rect x="'+x+'" y="'+yE+'" width="'+bw+'" height="'+examH+'" fill="'+C.lasting+'" rx="2"/>';
-        if (d.logged === 0) svg += '<rect x="'+x+'" y="'+(t+ih-2)+'" width="'+bw+'" height="2" fill="var(--line)"/>';
+        if (d.examined + d.unread === 0) svg += '<rect x="'+x+'" y="'+(t+ih-2)+'" width="'+bw+'" height="2" fill="var(--line)"/>';
       } else {
         var y = t + ih;
         var st = activeStages();
@@ -676,7 +676,7 @@ const SPEND_BOARD_JS = `(function(){
           html = "<strong>"+niceDay(d.day)+"</strong>"+fmt(d.staged)+" drafts · "+fmt(d.integrated)+" lasting facts";
         } else if (mode === "catchup"){
           html = "<strong>"+niceDay(d.day)+"</strong>"+fmt(d.logged)+" new lines<br>"+
-            fmt(d.examined)+" read · "+fmt(d.unread)+" waiting";
+            fmt(d.examined)+" read · "+fmt(d.unread)+" waiting"+(d.setAside ? " · "+fmt(d.setAside)+" set aside" : "")+(d.skipped ? " · "+fmt(d.skipped)+" skipped by choice" : "");
         } else if (metric === "tokens"){
           html = "<strong>"+niceDay(d.day)+"</strong>"+compact(dayValue(d))+" tokens in";
         } else if (metric === "time"){
@@ -785,7 +785,8 @@ const SPEND_BOARD_JS = `(function(){
           { title: "Already read", n: d.examined, colour: C.lasting, label: fmt(d.examined) },
           { title: "Still waiting", n: d.unread, colour: C.waiting, label: fmt(d.unread) }
         ], false);
-        if (dayNote) dayNote.textContent = "Click another bar to compare.";
+        var kept = [d.setAside ? fmt(d.setAside)+" set aside" : null, d.skipped ? fmt(d.skipped)+" skipped by choice" : null].filter(Boolean).join(" · ");
+        if (dayNote) dayNote.textContent = kept ? kept+". Click another bar to compare." : "Click another bar to compare.";
       }
     } else {
       var list = dayRuns(d.day);

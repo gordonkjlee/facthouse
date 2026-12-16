@@ -12,9 +12,10 @@ import type { CaptureSourceKind } from "../types/config.js";
 import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import { importDirectory, resolveImportTarget, type ImportTarget } from "../sources/import.js";
 import type { CopyWalkResult } from "../sources/copy.js";
-import { parseHistoricExtract } from "./init-backfill.js";
+import { parseDays } from "./history-days.js";
 import { INIT_PROMPTS, KIND_LABEL } from "./init-knobs.js";
 import { createLiveRegion, formatClock, renderProgressLine } from "./progress-screen.js";
+import { count } from "./plural.js";
 
 /** "Claude Code, Cursor or Grok Build", from the one label map. */
 function clientNames(
@@ -25,10 +26,6 @@ function clientNames(
   return names.length < 2
     ? names.join("")
     : `${names.slice(0, -1).join(", ")} ${joiner} ${names[names.length - 1]}`;
-}
-
-function plural(n: number, one: string, many: string): string {
-  return `${n.toLocaleString("en-GB")} ${n === 1 ? one : many}`;
 }
 
 /** Where each client keeps its conversations, under its own directory. */
@@ -44,7 +41,7 @@ function asides(r: CopyWalkResult, withNothingNew: boolean): string {
   if (withNothingNew && r.files_unchanged > 0) {
     parts.push(`${r.files_unchanged.toLocaleString("en-GB")} had nothing new`);
   }
-  if (r.automated_runs > 0) parts.push(`${plural(r.automated_runs, "automated run", "automated runs")} skipped`);
+  if (r.automated_runs > 0) parts.push(`${count(r.automated_runs, "automated run", "automated runs")} skipped`);
   return parts.length > 0 ? ` (${parts.join("; ")})` : "";
 }
 
@@ -70,9 +67,9 @@ export const IMPORT_PROMPTS = {
     "This copies them once. Nothing is saved in config.json, so this directory is not read again " +
     `unless you add it in ${storeCommand("settings", dataDir)}.`,
   since: "How much history? all, or the last days, e.g. 30d [all]: ",
-  sinceInvalid: "Type all, or a number of days such as 30d.",
+  sinceInvalid: "Type all, or a number of days up to 36,500 (100 years), such as 30d.",
   sinceFlagInvalid: (raw: string) =>
-    `--since takes all or a number of days such as 30d (got ${JSON.stringify(raw)}).`,
+    `--since takes all or a number of days up to 36,500 (100 years), such as 30d (got ${JSON.stringify(raw)}).`,
   label: "Copying conversations",
   missing: (from: string) => `No directory at ${from}.`,
   same: (dir: string) =>
@@ -90,13 +87,13 @@ export const IMPORT_PROMPTS = {
   ambiguous: (from: string, kinds: readonly CaptureSourceKind[]) =>
     `${from} has conversations from more than one client (${clientNames(kinds, "and")}). Pass --kind ${kinds.join(" or --kind ")}.`,
   nothingInWindow: (days: number) =>
-    `No conversation changed in the last ${plural(days, "day", "days")}. Nothing copied.`,
+    `No conversation changed in the last ${count(days, "day", "days")}. Nothing copied.`,
   done: (r: CopyWalkResult) =>
-    `Copied ${plural(r.events_inserted, "line", "lines")} from ` +
-    `${plural(conversationsWithNewLines(r), "conversation", "conversations")}${asides(r, true)}.` +
+    `Copied ${count(r.events_inserted, "line", "lines")} from ` +
+    `${count(conversationsWithNewLines(r), "conversation", "conversations")}${asides(r, true)}.` +
     unreadSentence(r.files_unread),
   nothingNew: (r: CopyWalkResult) =>
-    `Nothing new in ${plural(r.files_done - r.files_unread, "conversation", "conversations")} read${asides(r, false)}` +
+    `Nothing new in ${count(r.files_done - r.files_unread, "conversation", "conversations")} read${asides(r, false)}` +
     (r.files_unread > 0
       ? `; ${r.files_unread.toLocaleString("en-GB")} could not be read — run it again to retry.`
       : "."),
@@ -105,15 +102,15 @@ export const IMPORT_PROMPTS = {
     `Until then, Facthouse reads them up to ${EXTRACT_CAP_EVENTS} lines per run (on start, threshold and compaction), ` +
     "after lines already waiting and ahead of conversations copied later.",
   stopped: (done: number, total: number, unread = 0) =>
-    `Stopped after ${done.toLocaleString("en-GB")} of ${plural(total, "conversation", "conversations")}` +
+    `Stopped after ${done.toLocaleString("en-GB")} of ${count(total, "conversation", "conversations")}` +
     (unread > 0 ? ` (${unread.toLocaleString("en-GB")} could not be read)` : "") +
     ". What was copied is kept; run the same command again to continue.",
 } as const;
 
-/** `30d` → 30; anything else null. */
+/** `30d` → 30; anything else, including more than 100 years, null. */
 export function parseSinceDays(raw: string): number | null {
-  const choice = parseHistoricExtract(raw);
-  return choice.kind === "days" ? choice.days : null;
+  const days = parseDays(raw);
+  return typeof days === "number" ? days : null;
 }
 
 export interface ImportIo {

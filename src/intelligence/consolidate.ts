@@ -62,7 +62,7 @@ import {
   capReferents,
   packEventsForExtract,
 } from "./extract-prompt.js";
-import { lineTimeMs, saidAtFor } from "./line-time.js";
+import { saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
 import { LOG_PREFIX } from "../identity.js";
 import { extractRunLines, totalCuts, wrapRunLines } from "./http.js";
@@ -102,7 +102,16 @@ import {
   UTTERED_BY,
 } from "../db/session-facts.js";
 import { type ConversationRef } from "../db/sessions.js";
-import { noteExtractRun, writeExtractLastRun } from "../db/extract-health.js";
+import { noteExtractRun, writeExtractBacklog, writeExtractLastRun } from "../db/extract-health.js";
+import {
+  clearSkips,
+  lockExtractCommit,
+  recordSkippedByChoice,
+  scanOldestWaiting,
+  SKIPPED_SQL,
+  type SkipOrigin,
+  type SkippedByChoice,
+} from "../db/extract-skips.js";
 import {
   clearPassedStreaks,
   deleteQuarantineRow,
@@ -187,6 +196,7 @@ import {
   resolveStageOnFail,
   resolveStageProviderType,
   stageModelLabel,
+  extractFallbackLabel,
 } from "./stage-router.js";
 import type { DomainDef, IntelligenceConfig } from "../types/config.js";
 import {
@@ -230,11 +240,17 @@ export interface ConsolidateCaller {
    */
   extractLimit?: number | null;
   /**
-   * Init historic window. Lines before this instant (said-at, else Cursor
-   * file mtime, else copy time) are marked examined without a model call.
-   * Automatic consolidate does not set this.
+   * A history window the person chose (init's `7d` / `30d`, `consolidate
+   * --since`). Before the lock, every waiting or set-aside line said before
+   * this instant (said-at, else Cursor file time, else copy time) is recorded
+   * as skipped by choice: kept in the store, never read. Automatic runs do
+   * not set this.
    */
   extractSince?: Date;
+  /** Who chose the window (stored with each skip). Default `consolidate`. */
+  skipOrigin?: SkipOrigin;
+  /** Recording the window started (true) and ended (false): a stop waits for it. */
+  onRecordingChoice?: (recording: boolean) => void;
   /**
    * Re-extract quarantined chunks before the normal walk (`consolidate
    * --retry-quarantine`). A chunk that succeeds is written to I and its row
@@ -306,6 +322,11 @@ export interface ConsolidationResult {
   eventsExamined?: number;
   /** Session facts still waiting for integrate after this run (`countPendingFacts`). */
   pendingFacts?: number;
+  /**
+   * Lines this run recorded as skipped by the person's choice of history
+   * window (`extractSince`), and the cut-off. Absent when no window was given.
+   */
+  skippedByChoice?: SkippedByChoice;
   summary: string | null;
   openThreads: string[];
   skipped: boolean;
@@ -483,6 +504,61 @@ export async function consolidate(
   if (steps.copy && caller.copy) {
     eventsCopied = (await caller.copy()).events_inserted;
   }
+
+  // The person's history window, recorded before the lock in one step a stop
+  // cannot cut short: a busy lock, a budget refusal, a lost lease or a stop
+  // at any later moment all leave the whole choice in place.
+  let skipped: SkippedByChoice | undefined;
+  if (steps.extract && caller.extractSince) {
+    caller.onRecordingChoice?.(true);
+    let recorded: Awaited<ReturnType<typeof recordSkippedByChoice>>;
+    try {
+      recorded = await recordSkippedByChoice(
+        db,
+        caller.extractSince,
+        caller.skipOrigin ?? "consolidate",
+      );
+    } finally {
+      caller.onRecordingChoice?.(false);
+    }
+    skipped = { lines: recorded.lines, before: recorded.before };
+  }
+  // Every result this run returns carries the choice it recorded.
+  const withSkip = <T extends ConsolidationResult>(r: T): T =>
+    skipped ? { ...r, skippedByChoice: skipped } : r;
+  // The one stop before the lock: no lock was held, so none is released and
+  // no usage row is written. The partial is built in a try: a read that
+  // fails drops the partial, never the stop or the recorded choice.
+  if (caller.abort?.aborted) {
+    const err = new ConsolidateAbortError();
+    if (skipped) err.skippedByChoice = skipped;
+    try {
+      err.partial = withSkip({
+        consolidationId,
+        factsIn: 0,
+        factsIntegrated: 0,
+        factsRejected: 0,
+        entitiesCreated: 0,
+        entitiesLinked: 0,
+        supersessions: 0,
+        keptAlongside: 0,
+        corroborations: 0,
+        relations: [],
+        summary: null,
+        openThreads: [],
+        skipped: false,
+        aborted: true,
+        eventsCopied,
+        eventsRemaining: await remainingEvents(),
+        examinedThrough: await extractWatermark(db),
+        eventsExamined: 0,
+        pendingFacts: await countPendingFacts(db),
+      });
+    } catch {
+      delete err.partial;
+    }
+    throw err;
+  }
   const extractionEnabled = config?.extraction?.enabled ?? false;
   // Read from the vocabulary the user configured, not a separate map. Importance
   // is a property of a domain — a domain's calibration belongs with the domain,
@@ -496,7 +572,7 @@ export async function consolidate(
   // Phase A: Acquire lock
   const locked = await acquireLock(db, consolidationId);
   if (!locked) {
-    return {
+    return withSkip({
       consolidationId,
       factsIn: 0,
       factsIntegrated: 0,
@@ -514,7 +590,7 @@ export async function consolidate(
       eventsCopied,
       eventsRemaining: await remainingEvents(),
       examinedThrough: await extractWatermark(db),
-    };
+    });
   }
 
   // Live extract clock, not MAX(consolidations.last_event_sequence).
@@ -559,6 +635,7 @@ export async function consolidate(
   // the stop line and stats read the same row at the same time.
   const budgetNow = new Date();
   const finish = async (result: ConsolidationResult, persist = true) => {
+    if (skipped) result.skippedByChoice = skipped;
     if (extractReturned) result.eventsExamined = extractReturned.committed ?? 0;
     result.pendingFacts = await countPendingFacts(db);
     // A skipped run integrated nothing; its recovered facts are simply pending.
@@ -651,7 +728,7 @@ export async function consolidate(
     const integrateWillRun = doIntegrate && !skipIntegrate;
     if (!extractWillRun && !integrateWillRun && (skipExtract || skipIntegrate)) {
       await releaseLock(db, consolidationId);
-      return {
+      return withSkip({
         consolidationId,
         factsIn: 0,
         factsIntegrated: 0,
@@ -671,7 +748,7 @@ export async function consolidate(
         eventsCopied,
         eventsRemaining: await remainingEvents(),
         examinedThrough: prevWatermark,
-      };
+      });
     }
   }
 
@@ -726,7 +803,7 @@ export async function consolidate(
     const examinedThrough = await extractWatermark(db);
     const factsIn = extractPending.reduce((n, p) => n + p.facts.length, 0);
     await releaseLock(db, consolidationId);
-    return {
+    return withSkip({
       consolidationId,
       factsIn,
       factsIntegrated: 0,
@@ -746,7 +823,7 @@ export async function consolidate(
       examinedThrough,
       extractionDegraded,
       prefixCommitted,
-    };
+    });
   };
 
   try {
@@ -763,7 +840,6 @@ export async function consolidate(
         intelligence,
         config,
         extractLimit,
-        caller.extractSince,
         caller.onExtractProgress,
         caller.onExtractTimeout,
         caller.abort,
@@ -834,12 +910,30 @@ export async function consolidate(
       extractPending = extracted.pending;
       prefixCommitted = extracted.prefixCommitted;
       if (extracted.lockLost) return await skipLost();
+      // The backlog as this finished walk leaves it: how many lines wait and
+      // when the oldest was said. Display only; a read never scans for it.
+      const oldest = await scanOldestWaiting(db);
+      await writeExtractBacklog(db, {
+        oldest_waiting_at: oldest.oldestAt,
+        oldest_waiting_id: oldest.oldestId,
+        waiting_at_scan: oldest.waiting,
+        at: new Date().toISOString(),
+      });
       if (extracted.calls && extracted.calls.made > 0 && !extracted.lockLost) {
         // The last run's facts: display, estimates and doctor only — never
         // read by the fit (the window is the host's, each run).
         const ev = runSession?.events ?? newExtractEventCounts();
+        const readBy = extracted.readBy ?? { primary: false, fallback: false };
         await writeExtractLastRun(db, {
           model: stageModelLabel(intel, "extract"),
+          // Who read the lines: the extract model, the CLI fallback after a
+          // provider stop, or both ("mixed"). An estimate holds only for one.
+          read_by:
+            readBy.primary && readBy.fallback
+              ? "mixed"
+              : readBy.fallback
+                ? extractFallbackLabel(intel)
+                : stageModelLabel(intel, "extract"),
           window: runSession?.window ?? null,
           window_source: runSession?.windowSource ?? null,
           lines: extracted.examined ?? 0,
@@ -2192,6 +2286,8 @@ export async function consolidate(
     // Usage first and unconditionally: a read below may throw.
     await persistIntelligenceUsage(db, intelligence, consolidationId, caller, budgetNow);
     if (err instanceof ConsolidateAbortError) {
+      // First: the recorded choice survives any failure building the partial.
+      if (skipped) err.skippedByChoice = skipped;
       // A stop keeps the throw and carries what the run had done, so the
       // after-run lines are told from the run itself. If this cannot be
       // built, the original stop is rethrown without it.
@@ -2313,6 +2409,9 @@ async function latestSessionSummary(
 
 type EventGroup = { ref: ConversationRef; events: SessionEvent[] };
 
+/** A `session_events` row (unaliased) skipped by the person's choice. */
+const NOT_SKIPPED_ROW = SKIPPED_SQL("session_events");
+
 async function loadSessionWindow(
   db: Db,
   watermark: number,
@@ -2326,14 +2425,16 @@ async function loadSessionWindow(
   // column only; mcp-keyed groups match mcp-only rows (no client id).
   const fromClause =
     fromSequence != null ? " AND sequence >= ?" : "";
+  // A line skipped by the person's choice is never context: the window may
+  // hold fewer lines than its limit.
   const sql =
     ref.kind === "client"
       ? `SELECT * FROM session_events
-         WHERE sequence <= ? AND client_session_id = ?${fromClause}
+         WHERE sequence <= ? AND client_session_id = ?${fromClause} AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence DESC
          LIMIT ?`
       : `SELECT * FROM session_events
-         WHERE sequence <= ? AND client_session_id IS NULL AND mcp_session_id = ?${fromClause}
+         WHERE sequence <= ? AND client_session_id IS NULL AND mcp_session_id = ?${fromClause} AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence DESC
          LIMIT ?`;
   const params =
@@ -2344,16 +2445,20 @@ async function loadSessionWindow(
   return rows.map(parseEventRow).reverse();
 }
 
-/** All events in a conversation, including lines too short to extract. */
+/**
+ * All events in a conversation, including lines too short to extract, but
+ * never a line skipped by choice (a sent line loses its skip before its facts
+ * are linked, so backing still finds it).
+ */
 async function loadConversationEvents(
   db: Db,
   ref: ConversationRef,
 ): Promise<SessionEvent[]> {
   const sql =
     ref.kind === "client"
-      ? `SELECT * FROM session_events WHERE client_session_id = ? ORDER BY sequence ASC`
+      ? `SELECT * FROM session_events WHERE client_session_id = ? AND NOT ${NOT_SKIPPED_ROW} ORDER BY sequence ASC`
       : `SELECT * FROM session_events
-         WHERE client_session_id IS NULL AND mcp_session_id = ?
+         WHERE client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`;
   const rows = (await db.prepare(sql).all(ref.id)) as SessionEventRow[];
   return rows.map(parseEventRow);
@@ -2367,14 +2472,16 @@ async function loadConversationEventsAfter(
 ): Promise<SessionEvent[]> {
   // The cap is applied in SQL so a capped run over a long transcript does
   // not materialise and parse the whole conversation to examine 50 lines.
+  // Lines skipped by choice are left out in SQL, so the cap counts waiting
+  // lines only.
   const bounded = Number.isFinite(limit);
   const sql =
     (ref.kind === "client"
       ? `SELECT * FROM session_events
-         WHERE sequence > ? AND client_session_id = ?
+         WHERE sequence > ? AND client_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`
       : `SELECT * FROM session_events
-         WHERE sequence > ? AND client_session_id IS NULL AND mcp_session_id = ?
+         WHERE sequence > ? AND client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`) + (bounded ? ` LIMIT ?` : ``);
   const rows = (bounded
     ? await db.prepare(sql).all(afterSequence, ref.id, Math.max(0, Math.floor(limit)))
@@ -2382,7 +2489,7 @@ async function loadConversationEventsAfter(
   return rows.map(parseEventRow);
 }
 
-/** One conversation's lines in `[from, to]`, for a quarantine retry. */
+/** One conversation's lines in `[from, to]` not skipped by choice, for a quarantine retry. */
 async function loadConversationEventsBetween(
   db: Db,
   ref: ConversationRef,
@@ -2392,10 +2499,10 @@ async function loadConversationEventsBetween(
   const sql =
     ref.kind === "client"
       ? `SELECT * FROM session_events
-         WHERE sequence BETWEEN ? AND ? AND client_session_id = ?
+         WHERE sequence BETWEEN ? AND ? AND client_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`
       : `SELECT * FROM session_events
-         WHERE sequence BETWEEN ? AND ? AND client_session_id IS NULL AND mcp_session_id = ?
+         WHERE sequence BETWEEN ? AND ? AND client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`;
   const rows = (await db.prepare(sql).all(from, to, ref.id)) as SessionEventRow[];
   return rows.map(parseEventRow);
@@ -2645,6 +2752,8 @@ type ExtractResult = {
   session?: ExtractSession;
   /** What extract read of tool lines this run, and what it did not send (display only). */
   read?: ExtractReadCounts;
+  /** Which route read a real chunk cleanly this run (the last run's `read_by`). */
+  readBy?: { primary: boolean; fallback: boolean };
 };
 
 /** The read scope a run used, and the tool lines it did not send whole. */
@@ -2771,6 +2880,28 @@ function mergeChunk(pending: ExtractPending[], chunk: ExtractPending): void {
 }
 
 async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> {
+  // Clear first: a walk planned before a choice can send a line the choice
+  // then recorded. A sent line never keeps a skip, and the backing loader
+  // below must see it to link the facts read from it.
+  await clearSkips(
+    db,
+    pending.flatMap((p) => p.group.events.map((e) => e.id)),
+  );
+  // Each conversation's lines are loaded once per commit (after the clear, so
+  // a sent line is there), not once per fact: the commit holds the write
+  // lock, and a conversation of thousands of lines with hundreds of facts
+  // held it for seconds. Writing facts and links adds no line, so the one
+  // load stays true for the whole commit.
+  const windows = new Map<string, SessionEvent[]>();
+  const conversationOf = async (ref: ConversationRef): Promise<SessionEvent[]> => {
+    const key = `${ref.kind}\u0000${ref.id}`;
+    let window = windows.get(key);
+    if (!window) {
+      window = await loadConversationEvents(db, ref);
+      windows.set(key, window);
+    }
+    return window;
+  };
   for (const { group, facts } of pending) {
     for (const item of facts) {
       const primary = primaryEventForFact(group.events, item.content);
@@ -2800,13 +2931,10 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
       if (fact) {
         // Assent lines are shorter than min_content_length, so they are not
         // extract candidates. Backing still needs the whole conversation.
-        const window = await loadConversationEvents(db, group.ref);
-        await linkExtractedFactToEvents(
-          db,
-          fact.id,
-          item.content,
-          window.length > 0 ? window : group.events,
-        );
+        // Only lines the store holds now: a line deleted while the run was
+        // reading it is never named as a source (the fact is kept without it).
+        const window = await conversationOf(group.ref);
+        await linkExtractedFactToEvents(db, fact.id, item.content, window);
       }
     }
   }
@@ -2828,7 +2956,6 @@ async function extractFactsFromEvents(
   intelligence: IntelligenceProvider,
   config?: Partial<ServerConfig>,
   limit: number | null = null,
-  since?: Date,
   onProgress?: (examined: number, total: number) => void,
   onTimeout?: () => void,
   abort?: AbortSignal,
@@ -2850,6 +2977,8 @@ async function extractFactsFromEvents(
   const fit = { splits: 0, cuts: 0 };
   // Calls whose answer was a clean read of a real chunk.
   let cleanCalls = 0;
+  // Which route read those chunks: the run's `read_by` (display and estimates).
+  const readBy = { primary: false, fallback: false };
   // Failed automatic re-reads that may say more about the host than the
   // chunk: marked at the end of the run, and only if it read a real chunk
   // cleanly (as with the counted failures below).
@@ -2985,6 +3114,14 @@ async function extractFactsFromEvents(
         // The same owner over the held range; repeats are this range's own.
         const retryPairing = await pairingFor(ref, row.start_sequence - 1, lines);
         const prepared = prepareCandidates(lines, [], scope, maxContentLength, isCandidate, retryPairing);
+        if (prepared.send.length === 0) {
+          // No line left to read (skipped by choice since, or none eligible):
+          // the row goes, counted in neither retried nor cleared, so
+          // `cleared <= retried` always holds.
+          if (await quarantineLeaseLost()) return partial();
+          await deleteQuarantineRow(db, row);
+          continue;
+        }
         read.repeats += prepared.repeats;
         read.leftOut += prepared.leftOut;
         read.shortened += prepared.shortened;
@@ -3071,6 +3208,7 @@ async function extractFactsFromEvents(
           }
           lastCleanCall = calls;
           cleanCalls += 1;
+          readBy[extras.route] = true;
           if (!needsReread(outcome)) noteRunDomains(retryVocabulary, outcome.facts, runDomains);
           mergeChunk(got, {
             group: { ref, events: [...chunk] },
@@ -3085,8 +3223,13 @@ async function extractFactsFromEvents(
         retriedRows += 1;
         if (ok) {
           if (await quarantineLeaseLost()) return partial();
-          await persistPending(db, got);
-          await deleteQuarantineRow(db, row);
+          // One write transaction, as a walk's commit: skips cleared, facts
+          // linked and the row gone together.
+          await withTransaction(db, async () => {
+            await lockExtractCommit(db);
+            await persistPending(db, got);
+            await deleteQuarantineRow(db, row);
+          });
           retried.push(...got);
           cleared += 1;
         } else if (!retryQuarantine && !providerStop) {
@@ -3158,6 +3301,7 @@ async function extractFactsFromEvents(
       // re-reads says nothing about the provider unless it stopped.
       calls: { made: calls, clean: cleanCalls, onlyReReads: true },
       read,
+      readBy,
     };
   }
   const counted = await unexaminedEventCount(db);
@@ -3214,8 +3358,9 @@ async function extractFactsFromEvents(
   // integrate reads are the same at any concurrency. A conversation that
   // finishes before an earlier one waits for it, so a crash never leaves a
   // mark past work an earlier, unfinished conversation still had to do.
-  let budget = since ? Number.POSITIVE_INFINITY : (limit ?? Number.POSITIVE_INFINITY);
-  const sinceMs = since?.getTime();
+  // A history choice is recorded before the run (extract_skips), so the
+  // loaders never return a skipped line and the budget counts waiting lines.
+  let budget = limit ?? Number.POSITIVE_INFINITY;
 
   type ConversationPlan =
     | { kind: "unkeyed"; conv: (typeof conversations)[number] }
@@ -3230,7 +3375,6 @@ async function extractFactsFromEvents(
         ref: ConversationRef;
         through: number;
         loaded: SessionEvent[];
-        inWindow: SessionEvent[];
         chunks: CutLine[][];
         /** The conversation's one pairing (excerpts only), for candidates and windows. */
         pairing: ToolNames | undefined;
@@ -3286,7 +3430,7 @@ async function extractFactsFromEvents(
     plan: Extract<ConversationPlan, { kind: "walk" }>,
     index: number,
   ): Promise<ConversationWalk> {
-    const { ref, through, loaded, inWindow, chunks } = plan;
+    const { ref, through, loaded, chunks } = plan;
     const thisPending: ExtractPending[] = [];
     // The domains this walk names in its prompts: the store's, plus those
     // named by the conversations committed so far (always earlier ones:
@@ -3314,14 +3458,15 @@ async function extractFactsFromEvents(
     const dbEvidence = shapeWindow(dbEvidenceRaw, plan.pairing);
     const earlierThisRun: RawLine[] = [];
     const work = [...chunks];
-    // One definition of the lines a mark passes without sending: chosen (in
-    // the window), at or below the mark, and not sent. A clean finish passes
-    // them all; a walk that stops early passes those before its mark.
+    // One definition of the lines a mark passes without sending: loaded (a
+    // skipped line is never loaded), at or below the mark, and not sent. A
+    // clean finish passes them all; a walk that stops early passes those
+    // before its mark.
     const sentSequences = chunks.flat().map((e) => e.sequence);
     const unsentThrough = (mark: number | null): number =>
       mark == null
         ? 0
-        : inWindow.filter((e) => e.sequence <= mark).length -
+        : loaded.filter((e) => e.sequence <= mark).length -
           sentSequences.filter((seq) => seq <= mark).length;
     const lost: ConversationWalk = {
       thisPending,
@@ -3382,8 +3527,7 @@ async function extractFactsFromEvents(
       // so it goes to whichever is planned next — still oldest first, but
       // only approximately.
       const failedThrough = lastSeq(chunk) ?? Number.POSITIVE_INFINITY;
-      const charged = sinceMs === undefined ? loaded : inWindow;
-      const refund = charged.filter((e) => e.sequence > failedThrough).length;
+      const refund = loaded.filter((e) => e.sequence > failedThrough).length;
       const mark = honest ? lastSeq(examined) : null;
       return {
         thisPending,
@@ -3460,6 +3604,7 @@ async function extractFactsFromEvents(
       if (!outcome.degraded) {
         lastCleanCall = calls;
         cleanCalls += 1;
+        readBy[extras.route] = true;
       }
       if (outcome.providerStop) {
         noteProviderStop(outcome);
@@ -3529,6 +3674,7 @@ async function extractFactsFromEvents(
         if (!outcome.degraded) {
           lastCleanCall = calls;
           cleanCalls += 1;
+          readBy[extras.route] = true;
         }
         if (outcome.providerStop) {
           noteProviderStop(outcome);
@@ -3660,14 +3806,10 @@ async function extractFactsFromEvents(
         // Nothing to do here; committed as a no-op so the order holds.
         return { index, plan: { kind: "skip", ref, maxLoaded: null, chosen: 0 } };
       }
-      const inWindow = sinceMs === undefined
-        ? loaded
-        : loaded.filter((e) => lineTimeMs(e) >= sinceMs);
-      budget -= sinceMs === undefined ? loaded.length : inWindow.length;
+      budget -= loaded.length;
       // Every loaded line goes to the read-scope owner, so pairing sees each
       // tool run's boundaries; the eligibility rules apply to the raw line
       // first, as before. Serial, so repeats are the same at any concurrency.
-      const inWindowSet = sinceMs === undefined ? null : new Set(inWindow);
       const loadedRaw = asRawLines(loaded);
       const pairing = await pairingFor(ref, through, loadedRaw);
       const prepared = prepareCandidates(
@@ -3675,7 +3817,7 @@ async function extractFactsFromEvents(
         [],
         scope,
         maxContentLength,
-        (e) => (inWindowSet === null || inWindowSet.has(e)) && isCandidate(e),
+        isCandidate,
         pairing,
       );
       read.repeats += prepared.repeats;
@@ -3683,10 +3825,9 @@ async function extractFactsFromEvents(
       read.shortened += prepared.shortened;
       if (prepared.send.length === 0) {
         // Nothing to send (ineligible, left out or repeats): examined, no call.
-        // A wholly-old skip (inWindow empty) does not move the chosen-work counter.
         return {
           index,
-          plan: { kind: "skip", ref, maxLoaded: lastSeq(loaded), chosen: inWindow.length },
+          plan: { kind: "skip", ref, maxLoaded: lastSeq(loaded), chosen: loaded.length },
         };
       }
       const chunks = packEventsForExtract(prepared.send, batchSize, maxContentLength);
@@ -3697,7 +3838,6 @@ async function extractFactsFromEvents(
           ref,
           through,
           loaded,
-          inWindow,
           chunks,
           pairing,
         },
@@ -3735,14 +3875,22 @@ async function extractFactsFromEvents(
     if ((walk.refund ?? 0) > 0) budget += walk.refund!;
     if (!walk.degraded && !walk.budgetCut) conversationsRead += 1;
     if (walk.keep) {
-      await persistPending(db, walk.thisPending);
+      // One write transaction per conversation: its lines' skips cleared, its
+      // facts and their links written, and its mark moved together, so a
+      // history choice recorded by another run sees either none of it or all
+      // of it (never a sent line that is still waiting). Store writes only:
+      // no model or embedding call, no await on anything but the store.
+      await withTransaction(db, async () => {
+        await lockExtractCommit(db);
+        await persistPending(db, walk.thisPending);
+        if (walk.mark != null) {
+          await setConversationExtractThrough(db, plan.ref, walk.mark);
+          if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
+        }
+      });
       committedLines +=
         walk.thisPending.reduce((n, p) => n + p.group.events.length, 0) + walk.remainder;
-      if (walk.mark != null) {
-        await setConversationExtractThrough(db, plan.ref, walk.mark);
-        if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
-        advanced = true;
-      }
+      if (walk.mark != null) advanced = true;
       if (walk.remainder > 0) {
         examinedLines += walk.remainder;
         onProgress?.(examinedLines, total);
@@ -3948,6 +4096,7 @@ async function extractFactsFromEvents(
     committed: committedLines,
     session,
     read,
+    readBy,
   };
 }
 

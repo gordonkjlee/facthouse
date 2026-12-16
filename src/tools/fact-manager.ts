@@ -41,6 +41,7 @@ import {
 import { ALL_STEPS, EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import { captureFactDescription } from "./capture-fact-description.js";
 import {
+  briefingOptionsFor,
   buildBriefing,
   sessionContextDescription,
 } from "./resources.js";
@@ -541,7 +542,11 @@ export function createFactManager(
                     args.session_id ??
                     sessionManager.getActiveSession()?.id ??
                     null,
-                  briefing: await buildBriefing(db, opts?.briefingTokens),
+                  briefing: await buildBriefing(
+                    db,
+                    opts?.briefingTokens,
+                    briefingOptionsFor(opts?.serverConfig?.intelligence),
+                  ),
                   count: facts.length,
                   facts: facts.map((f) => ({
                     id: f.id,
@@ -570,7 +575,7 @@ export function createFactManager(
             `domains, entities, duplicates, contradictions, the knowledge graph.\n\n` +
             `Call this after capturing several facts, at a topic change, or ` +
             `before the conversation ends.\n\n` +
-            `Extract is capped at ${EXTRACT_CAP_EVENTS} of the oldest unexamined ` +
+            `Extract is capped at ${EXTRACT_CAP_EVENTS} of the oldest waiting ` +
             `lines per call; events_remaining in the result says how many wait. ` +
             `Pass all: true to take the whole backlog in one call, or limit: N ` +
             `for the oldest N.\n\n` +
@@ -578,16 +583,15 @@ export function createFactManager(
             `that have no vector for the working model. A result with ` +
             `facts_integrated: 0 can still have written vectors — read embedding ` +
             `(embedded, missing, error). Call get_stats for store-wide coverage.\n\n` +
-            `quarantine is present when extract holds chunks it skipped: a chunk ` +
+            `quarantine is present when extract has set chunks aside: a chunk ` +
             `that failed in two consecutive runs while the model was otherwise ` +
-            `answering is skipped so its conversation carries on, and its lines ` +
-            `are kept. newly_quarantined is skipped this run; retried and cleared ` +
+            `answering is set aside so its conversation carries on, and its lines ` +
+            `are kept. newly_quarantined is set aside this run; retried and cleared ` +
             `count chunks re-read this run (a retry the user ran, or the one ` +
             `automatic re-read a local model gives each held chunk); chunks and ` +
             `lines are what is still held. ` +
-            `When chunks is above 0, tell the user those lines are not in memory ` +
-            `yet and that re-reading them is their choice on the command line; ` +
-            `do not call consolidate again for them.\n\n` +
+            `When chunks is above 0, tell the user those lines are kept but not in ` +
+            `memory yet; do not call consolidate again for them.\n\n` +
             `extract_stop is present when the model that extracts stopped for the ` +
             `rest of this run (host down or not answering in time, its context ` +
             `window too small, it could not follow the extract format, or it does ` +
@@ -618,7 +622,7 @@ export function createFactManager(
               .int()
               .min(1)
               .optional()
-              .describe("Extract at most this many of the oldest unexamined lines"),
+              .describe("Extract at most this many of the oldest waiting lines"),
           },
           async ({ all, limit }) => {
             try {

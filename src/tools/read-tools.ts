@@ -44,6 +44,8 @@ export function registerReadTools(
   briefingTokens?: number,
   /** What extract reads of tool lines (`extraction.read`), reported by get_stats. */
   readScope?: ReadScope,
+  /** The model extract uses now, for get_stats' backlog estimate. */
+  extractModel?: string,
 ): void {
   const bitemporal = temporal?.mode === "bitemporal";
   // -----------------------------------------------------------------
@@ -351,14 +353,26 @@ export function registerReadTools(
       `searches, the start and end of command output, the new text of edits) or ` +
       `\`conversation\` (tool lines left out of the prompt; they still count as ` +
       `examined). ` +
-      `\`extract.unextracted_events\` is how many transcript lines extract has ` +
-      `not examined. \`pending_facts\` is I not yet integrated. ` +
+      `\`extract.unextracted_events\` is how many transcript lines are waiting ` +
+      `for extract; lines the user chose to skip are not counted. ` +
+      `\`pending_facts\` is I not yet integrated. ` +
       `A large unextracted count with a healthy fact count means capture is ` +
-      `writing D that extract has not examined. \`extract.quarantined\` ` +
-      `(chunks, lines) is present only when extract has set chunks aside — the ` +
+      `writing D that extract has not examined. \`extract.backlog\` (waiting, ` +
+      `oldest_waiting_at, as_of, estimate_hours): \`waiting\` is live; ` +
+      `\`oldest_waiting_at\` is when the oldest waiting line was said, measured ` +
+      `when an extract run finishes or a history window is chosen (\`as_of\`), ` +
+      `and is null when it has not been measured yet; \`estimate_hours\` is the ` +
+      `time to read the waiting lines at the last run's pace, and is null when ` +
+      `no extract run that called the model is recorded, when the last one was ` +
+      `recorded by an older version, read no lines or took no measurable time, ` +
+      `or when it read with a different model from the one extract uses now. ` +
+      `\`extract.skipped_by_choice\` (lines, before) is present only when the ` +
+      `user chose to skip older history: those lines are kept in the store but ` +
+      `not read. \`extract.quarantined\` (chunks, lines) is present only when ` +
+      `extract has set chunks aside — the ` +
       `same chunks consolidate's quarantine reports. Mention it to the user: ` +
-      `those lines are kept but not in memory yet, and re-reading them is ` +
-      `their choice on the command line. \`extract.failing\` is present only ` +
+      `those lines are kept but not in memory yet. \`extract.failing\` is ` +
+      `present only ` +
       `when extract has failed in ${EXTRACT_FAILING_RUNS} or more runs in a row ` +
       `that tried to extract; \`detail\` says why. Tell the user, so they can ` +
       `fix the cause: new conversation is kept but not turned into knowledge ` +
@@ -403,7 +417,7 @@ export function registerReadTools(
       // Shared with `facthouse stats` so the tool and the CLI can't disagree.
       return {
         content: [
-          { type: "text" as const, text: JSON.stringify(await getStats(db, semanticIntent ?? null, briefingTokens, readScope)) },
+          { type: "text" as const, text: JSON.stringify(await getStats(db, semanticIntent ?? null, briefingTokens, { readScope, extractModel })) },
         ],
       };
     },

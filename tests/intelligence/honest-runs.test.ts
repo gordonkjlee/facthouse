@@ -346,6 +346,8 @@ describe("the last run's facts", () => {
     for (const file of files) {
       const text = readFileSync(file, "utf8");
       expect(text, path.basename(file)).not.toMatch(/readExtractLastRun|extract_last_run|META_EXTRACT_LAST_RUN/);
+      // The backlog cache is display only too: written under the lease, never read by the pipeline.
+      expect(text, path.basename(file)).not.toMatch(/readExtractBacklog|parseExtractBacklog|extract_backlog|META_EXTRACT_BACKLOG/);
     }
     expect(META_EXTRACT_LAST_RUN).toBe("extract_last_run");
   });

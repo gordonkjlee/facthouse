@@ -18,7 +18,24 @@
  */
 
 import { readStoreMeta, storeTooNewMessage, transitionNotice } from "../db/store-guard.js";
-import { extractFailing, extractFailingBriefingLine } from "../db/extract-health.js";
+import {
+  BACKLOG_BRIEFING_AGE_DAYS,
+  backlogEstimateHours,
+  estimateWords,
+  extractFailing,
+  extractFailingBriefingLine,
+  readExtractBacklog,
+  readExtractLastRun,
+} from "../db/extract-health.js";
+import { skippedByChoice, WAITING_SQL } from "../db/extract-skips.js";
+import { quarantineCounts } from "../db/extract-quarantine.js";
+import { countPendingFacts } from "../db/session-facts.js";
+import { EXTRACT_WATERMARK_JOIN } from "../db/extract-watermarks.js";
+import { isBilledProvider } from "../intelligence/token-budget.js";
+import { resolveStageProviderType, stageModelLabel } from "../intelligence/stage-router.js";
+import type { IntelligenceConfig } from "../types/config.js";
+import { count } from "../cli/plural.js";
+import { formatDay, formatDayTime } from "../when.js";
 import { SCHEMA_VERSION } from "../db/schema-version.js";
 import { packageVersion } from "../package-version.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -89,43 +106,97 @@ async function pendingEventCount(db: Db): Promise<number> {
   return unexaminedEventCount(db);
 }
 
-async function consolidationRunCount(db: Db): Promise<number> {
-  return ((await db.prepare(`SELECT COUNT(*) AS n FROM consolidations`).get()) as { n: number }).n;
-}
-
 /**
  * Next step when the store has no integrated facts. The reader is the
  * assistant, through MCP, so this names MCP tools and their arguments, never
- * a CLI command (tool output names no CLI command). Pending count is since
- * the last watermark; extract is capped per run, so a large backfill is told
- * it takes several runs, or `consolidate` with `all: true`.
+ * a CLI command. Measured facts only: every clause renders a count the store
+ * records (it never says why there are no facts), in a fixed order, then at
+ * most one next step. `nextStep: false` when the briefing's backlog line is
+ * already the next step.
  */
-async function emptyStoreNextStep(db: Db): Promise<string> {
-  const pending = await pendingEventCount(db);
-  if (pending > 0) {
-    const capNote =
-      pending <= EXTRACT_CAP_EVENTS
-        ? " A later MCP session start will take this leftover."
-        : ` More than ${EXTRACT_CAP_EVENTS} lines wait; each run extracts that many oldest first. To take them all at once, ask the user first (it spends model calls), then call \`consolidate\` with \`all: true\`.`;
-    return "Nothing captured yet. Copied lines are waiting — call the `consolidate` tool." + capNote;
+async function emptyStoreNextStep(
+  db: Db,
+  opts: { nextStep?: boolean } = {},
+): Promise<string> {
+  const waiting = await pendingEventCount(db);
+  const facts = await countPendingFacts(db);
+  const setAside = (await quarantineCounts(db)).lines;
+  const skipped = (await skippedByChoice(db))?.lines ?? 0;
+  let text = "Nothing captured yet.";
+  if (waiting > 0) {
+    text += ` ${count(waiting, "copied line")} ${waiting === 1 ? "is" : "are"} waiting to be extracted.`;
   }
-  if ((await consolidationRunCount(db)) > 0) {
-    // Reached when examined lines produced nothing: the store chose heuristic
-    // extraction, or a model found nothing to keep. (A model that could not
-    // run holds the lines back instead, so they show as waiting above.)
-    // Examined lines are not read again: promise nothing for them.
-    return (
-      "Nothing captured yet. Lines were examined but produced no facts: " +
-      "either this store uses heuristic extraction, which does not read " +
-      "transcripts (a language-model provider, the claude CLI by default, " +
-      "can extract facts from lines copied after it is set), or the model " +
-      "found nothing worth keeping. Lines already examined are not read again."
-    );
+  if (facts > 0) {
+    text += ` ${count(facts, "extracted fact")} ${facts === 1 ? "is" : "are"} waiting to be integrated.`;
   }
-  return (
-    "Nothing captured yet. If this store copies conversations, call " +
-    "`consolidate`; otherwise save facts with `capture_fact` as they come up."
-  );
+  if (setAside > 0) {
+    text += ` ${count(setAside, "copied line")} ${setAside === 1 ? "is" : "are"} set aside after failing to extract; kept.`;
+  }
+  if (skipped > 0) {
+    text +=
+      ` ${count(skipped, "copied line")} ${skipped === 1 ? "was" : "were"} skipped by the user's ` +
+      "choice of history window; kept but not read.";
+  }
+  if (opts.nextStep === false) return text;
+  if (waiting > 0 || facts > 0) {
+    text += " Call the `consolidate` tool.";
+    if (waiting > EXTRACT_CAP_EVENTS) {
+      text +=
+        ` Each run extracts the oldest ${EXTRACT_CAP_EVENTS}; to take them all at once, ask the user ` +
+        "first (it spends model calls), then call `consolidate` with `all: true`.";
+    }
+  } else if (setAside === 0 && skipped === 0) {
+    text += " Save facts with `capture_fact` as they come up.";
+  }
+  return text;
+}
+
+/** What the briefing needs from config: the model and provider extract uses now. */
+export interface BriefingOptions {
+  extractModel?: string;
+  extractProvider?: string;
+}
+
+/** The briefing options for a store's intelligence config. */
+export function briefingOptionsFor(intel: IntelligenceConfig | undefined): BriefingOptions {
+  if (!intel) return {};
+  return {
+    extractModel: stageModelLabel(intel, "extract"),
+    extractProvider: resolveStageProviderType(intel, "extract"),
+  };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The briefing's old-backlog line, or null. Shown only when the cached oldest
+ * waiting line still waits now (a primary-key point check) and was said more
+ * than {@link BACKLOG_BRIEFING_AGE_DAYS} days ago. The count is the cache's,
+ * dated "as of"; no scan on a read.
+ */
+async function backlogBriefingLine(db: Db, opts: BriefingOptions): Promise<string | null> {
+  const cache = await readExtractBacklog(db);
+  if (!cache?.oldest_waiting_id || !cache.oldest_waiting_at) return null;
+  const said = Date.parse(cache.oldest_waiting_at);
+  if (!(Date.now() - said > BACKLOG_BRIEFING_AGE_DAYS * DAY_MS)) return null;
+  const still = await db
+    .prepare(
+      `SELECT 1 AS one FROM session_events e ${EXTRACT_WATERMARK_JOIN}
+        WHERE e.id = ? AND ${WAITING_SQL("e")}`,
+    )
+    .get(cache.oldest_waiting_id);
+  if (!still) return null;
+  const n = cache.waiting_at_scan;
+  let line =
+    `${count(n, "line")} ${n === 1 ? "was" : "were"} waiting to be turned into knowledge as of ` +
+    `${formatDayTime(Date.parse(cache.at))}; the oldest waiting line was said on ${formatDay(said)}.`;
+  if (opts.extractProvider === "http") {
+    const h = backlogEstimateHours(n, await readExtractLastRun(db), opts.extractModel);
+    if (h !== null) line += ` At the last run's pace that is ${estimateWords(h)} of local model time.`;
+  } else if (opts.extractProvider && isBilledProvider(opts.extractProvider)) {
+    line += " Reading them is billed; the user can choose to skip old history.";
+  }
+  return `${line} Tell the user, so they can decide.`;
 }
 
 /** `memory://profile` — the store's most important facts, under the budget. */
@@ -144,8 +215,16 @@ export async function buildProfile(
 export async function buildBriefing(
   db: Db,
   maxTokens: number = DEFAULT_BRIEFING_TOKENS,
+  opts: BriefingOptions = {},
 ): Promise<string> {
-  const text = (await composeBriefing(db, maxTokens, () => emptyStoreNextStep(db))).text;
+  // An old backlog, said once, as the briefing's one next step: the
+  // empty-store part then keeps its counts and drops its own step.
+  const backlog = await backlogBriefingLine(db, opts);
+  const text = (
+    await composeBriefing(db, maxTokens, () =>
+      emptyStoreNextStep(db, { nextStep: backlog === null }),
+    )
+  ).text;
   // For a while after an upgrade stopped older Facthouse versions changing
   // this store, say so: those tools can only show SQLite's own error text.
   // On a store this version may only read, the line says so instead.
@@ -158,7 +237,7 @@ export async function buildBriefing(
   // turned into knowledge, and only the user can fix the cause. Outside the
   // budget, like the store notices, so it is never dropped for room.
   const failing = await extractFailing(db);
-  const lead = [failing ? extractFailingBriefingLine(failing) : null, notice].filter(
+  const lead = [failing ? extractFailingBriefingLine(failing) : null, backlog, notice].filter(
     (l): l is string => l !== null,
   );
   return lead.length > 0 ? `${lead.join("\n\n")}\n\n${text}` : text;
@@ -193,6 +272,7 @@ export function registerResources(
   db: Db,
   beforeRead?: () => Promise<void>,
   briefingTokens: number = DEFAULT_BRIEFING_TOKENS,
+  briefingOpts: BriefingOptions = {},
 ): ResourceNotifier {
   const subscribed = new Set<string>();
 
@@ -232,7 +312,7 @@ export function registerResources(
       await beforeRead?.();
       return {
         contents: [
-          { uri: uri.href, mimeType: "text/markdown", text: await buildBriefing(db, briefingTokens) },
+          { uri: uri.href, mimeType: "text/markdown", text: await buildBriefing(db, briefingTokens, briefingOpts) },
         ],
       };
     },

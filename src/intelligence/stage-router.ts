@@ -153,6 +153,15 @@ export function stageModelLabel(
 }
 
 /**
+ * The model label of extract's CLI fallback (what reads the rest of a run
+ * after an HTTP provider stop): `cli/<intelligence.cli.model>`, as
+ * {@link stageModelLabel} writes a CLI stage.
+ */
+export function extractFallbackLabel(config: IntelligenceConfig): string {
+  return `cli/${(config.cli?.model ?? CLI_DEFAULT_MODEL).trim() || CLI_DEFAULT_MODEL}`;
+}
+
+/**
  * Engine defaults: HTTP extract/summarise retry CLI; contradiction does not
  * switch provider (`none`). Listed `stages.<name>.on_fail` always wins.
  */

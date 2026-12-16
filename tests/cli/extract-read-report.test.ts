@@ -34,7 +34,7 @@ describe("stats and get_stats", () => {
   it("report the configured read scope", async () => {
     db = openDatabase(":memory:");
     await applySchema(db);
-    const stats = await getStats(db, null, undefined, "excerpts");
+    const stats = await getStats(db, null, undefined, { readScope: "excerpts" });
     expect(stats.extract.read).toBe("excerpts");
     expect((await getStats(db)).extract.read).toBe(DEFAULT_READ_SCOPE);
     dir = mkdtempSync(path.join(tmpdir(), "read-stats-"));

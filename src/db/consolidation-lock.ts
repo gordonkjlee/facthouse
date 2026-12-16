@@ -314,6 +314,17 @@ export async function releaseLock(db: Db, holder: string): Promise<boolean> {
   }
 }
 
+/**
+ * True while a consolidate run holds a live lease on this store (a row whose
+ * heartbeat is younger than STALE_LOCK_MS). Read-only.
+ */
+export async function leaseHeld(db: Db, now: Date = new Date()): Promise<boolean> {
+  const row = await getLockState(db);
+  if (!row) return false;
+  const stamp = Date.parse(String(row.heartbeat_at ?? row.started_at));
+  return Number.isFinite(stamp) && now.getTime() - stamp <= STALE_LOCK_MS;
+}
+
 /** Check if a lock exists and return its state. */
 export async function getLockState(db: Db): Promise<LockState | null> {
   const row = (await db
