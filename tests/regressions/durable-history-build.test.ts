@@ -40,6 +40,7 @@ const { probeStoreOnDisk } = await import("../../src/cli/doctor.js");
 const guard = await import("../../src/db/store-guard.js");
 const { count } = await import("../../src/cli/plural.js");
 const { formatDayTime } = await import("../../src/when.js");
+const { measureHistoricSelection } = await import("../../src/intelligence/historic-selection.js");
 
 const DAY = 24 * 60 * 60 * 1000;
 const OLD = (d: number) => new Date(Date.UTC(2020, 2, d)).toISOString();
@@ -628,6 +629,79 @@ describe("(o2) a choice drops a set-aside chunk with no line left to read", () =
     const rows = (await db.prepare(`SELECT conversation_id FROM extract_quarantine ORDER BY conversation_id`).all()) as Array<{ conversation_id: string }>;
     expect(rows.map((r) => r.conversation_id)).toEqual(["conv-alex-part"]);
     expect(await quarantineCounts(db)).toEqual({ chunks: 1, lines: 1 });
+  });
+});
+
+describe("init's 7d answer on a scripted terminal", () => {
+  /** The init offer wired as run.ts wires it (origin `init`), over the in-memory store. */
+  function initDeps(provider: unknown, seen: { stop?: AbortController }) {
+    return {
+      providerIsHeuristic: false,
+      abort: seen.stop?.signal,
+      copy: async () => ({ events_inserted: 5 }),
+      unextracted: () => unexaminedEventCount(db),
+      selection: (_dir: string, sel: never) => measureHistoricSelection(db, sel),
+      consolidate: (_dir: string, opts: { extractLimit: number | null; extractSince?: Date; progressTotal?: number; abort?: AbortSignal }) =>
+        consolidate(db, provider as never, config(10), null, { copy: false, extract: true, integrate: true }, {
+          extractLimit: opts.extractLimit,
+          extractSince: opts.extractSince,
+          skipOrigin: "init",
+          progressTotal: opts.progressTotal,
+          abort: opts.abort,
+        } as never),
+    };
+  }
+  async function seedInit() {
+    for (let i = 1; i <= 3; i++) await line(`conv-alex-old-${i}`, `old ${i} from Alex at Acme`, OLD(i));
+    await line("conv-alex-new-1", "new 4 from Alex at Acme", RECENT(DAY));
+    await line("conv-alex-new-2", "new 5 from Alex at Acme", RECENT(2 * DAY));
+  }
+  const io = (answers: string[], writes: string[]) => ({
+    isTTY: true,
+    async question(prompt: string) {
+      if (answers.length === 0) throw new Error(`unexpected question: ${prompt}`);
+      return answers.shift()!;
+    },
+    write: (t: string) => writes.push(t),
+  });
+
+  it("copy Y, then 7d: the old lines are recorded as init's choice and no later run reads them", async () => {
+    await seedInit();
+    const writes: string[] = [];
+    const seen: Seen = { sent: [], context: [] };
+    await offerInitBackfill(io(["", "7d"], writes) as never, "C:/dev/app/.facthouse", initDeps(recordingExtract(seen), {}) as never);
+    expect(writes.some((w) => /^3 lines skipped by choice \(said before .*\); kept in the store, not read\.$/.test(w)), writes.join("\n")).toBe(true);
+    expect(writes.filter((w) => /consolidate/.test(w)), writes.join("\n")).toEqual([]);
+    expect(seen.sent.filter((c) => c.startsWith("old"))).toEqual([]);
+    const origins = (await db.prepare(`SELECT DISTINCT origin FROM extract_skips`).all()) as Array<{ origin: string }>;
+    expect(origins).toEqual([{ origin: "init" }]);
+    const later: Seen = { sent: [], context: [] };
+    await line("conv-alex-new-3", "new 6 from Alex at Acme", RECENT(60_000));
+    await consolidate(db, recordingExtract(later) as never, config(10), null, EXTRACT_ONLY, { extractLimit: null } as never);
+    expect(later.sent).toEqual(["new 6 from Alex at Acme"]);
+  });
+
+  it("copy Y, then 7d, then Ctrl+C in the first call: Stopped, the statement, Continue with --all, which reads nothing older", async () => {
+    await seedInit();
+    const writes: string[] = [];
+    const stop = new AbortController();
+    const provider = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents() {
+        stop.abort();
+        return { facts: [], degraded: false, aborted: true };
+      },
+    };
+    const r = await offerInitBackfill(io(["", "7d"], writes) as never, "C:/dev/app/.facthouse", initDeps(provider, { stop }) as never);
+    expect(r.aborted).toBe(true);
+    const text = writes.join("\n");
+    expect(text).toMatch(/^Stopped\./m);
+    expect(text).toMatch(/^3 lines skipped by choice/m);
+    expect(text).toMatch(/^Continue: facthouse consolidate --all --data C:\/dev\/app\/\.facthouse$/m);
+    const resumed: Seen = { sent: [], context: [] };
+    await consolidate(db, recordingExtract(resumed) as never, config(10), null, EXTRACT_ONLY, { extractLimit: null } as never);
+    expect(resumed.sent.length).toBeGreaterThan(0);
+    expect(resumed.sent.filter((c) => c.startsWith("old"))).toEqual([]);
   });
 });
 
