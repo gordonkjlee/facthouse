@@ -6,6 +6,7 @@
 
 import type { Db } from "../db/connection.js";
 import { EXTRACT_WATERMARK_JOIN } from "../db/extract-watermarks.js";
+import { QUARANTINED_EVENT_SQL } from "../db/extract-quarantine.js";
 import { getStats, type KnowledgeStats } from "../db/stats.js";
 import { listIntelligenceRuns } from "../db/intelligence-runs.js";
 import {
@@ -68,6 +69,10 @@ export interface SpendDay {
   logged: number;
   examined: number;
   unread: number;
+  /** Lines in a set-aside chunk (failed twice), not skipped by choice: kept, not read. */
+  setAside: number;
+  /** Lines skipped by the person's choice of history window: kept, not read. */
+  skipped: number;
   staged: number;
   integrated: number;
   calls: number;
@@ -126,6 +131,8 @@ export function rollSpendDays(days: SpendDay[], grain: SpendGrain): SpendDay[] {
         logged: 0,
         examined: 0,
         unread: 0,
+        setAside: 0,
+        skipped: 0,
         staged: 0,
         integrated: 0,
         calls: 0,
@@ -136,6 +143,8 @@ export function rollSpendDays(days: SpendDay[], grain: SpendGrain): SpendDay[] {
     row.logged += d.logged;
     row.examined += d.examined;
     row.unread += d.unread;
+    row.setAside += d.setAside;
+    row.skipped += d.skipped;
     row.staged += d.staged;
     row.integrated += d.integrated;
     row.calls += d.calls;
@@ -171,6 +180,8 @@ function emptyDay(day: string): SpendDay {
     logged: 0,
     examined: 0,
     unread: 0,
+    setAside: 0,
+    skipped: 0,
     staged: 0,
     integrated: 0,
     calls: 0,
@@ -186,7 +197,7 @@ function fillDays(from: string, to: string): SpendDay[] {
 function bump(
   map: Map<string, SpendDay>,
   day: string,
-  field: "logged" | "examined" | "unread" | "staged" | "integrated" | "calls",
+  field: "logged" | "examined" | "unread" | "setAside" | "skipped" | "staged" | "integrated" | "calls",
   n = 1,
 ): void {
   const row = map.get(day);
@@ -227,9 +238,12 @@ export async function loadSpendDashboard(
   const eventRows = (await db
     .prepare(
       `SELECT e.created_at AS created_at, e.occurred_at AS occurred_at, e.sequence AS sequence,
-              w.last_event_sequence AS mark
+              w.last_event_sequence AS mark,
+              CASE WHEN k.event_id IS NOT NULL THEN 1 ELSE 0 END AS skipped,
+              CASE WHEN ${QUARANTINED_EVENT_SQL} THEN 1 ELSE 0 END AS set_aside
          FROM session_events e
          ${EXTRACT_WATERMARK_JOIN}
+         LEFT JOIN extract_skips k ON k.event_id = e.id
         WHERE COALESCE(e.created_at, '') >= ?`,
     )
     .all(cutoff)) as Array<{
@@ -237,14 +251,21 @@ export async function loadSpendDashboard(
     occurred_at: unknown;
     sequence: number;
     mark: number | null;
+    skipped: number | boolean;
+    set_aside: number | boolean;
   }>;
 
+  // First match: skipped by choice, set aside, read, waiting. So every day
+  // examined + unread + setAside + skipped = logged, and a set-aside line is
+  // never counted as read.
   for (const row of eventRows) {
     const day = dayKey(row.created_at) ?? dayKey(row.occurred_at);
     if (!day) continue;
     bump(byDay, day, "logged");
     const mark = row.mark ?? 0;
-    if (row.sequence <= mark) bump(byDay, day, "examined");
+    if (Number(row.skipped) === 1) bump(byDay, day, "skipped");
+    else if (Number(row.set_aside) === 1) bump(byDay, day, "setAside");
+    else if (row.sequence <= mark) bump(byDay, day, "examined");
     else bump(byDay, day, "unread");
   }
 

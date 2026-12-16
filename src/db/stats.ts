@@ -18,7 +18,13 @@ import { getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.
 import { extractWatermark, unexaminedEventCount } from "./extract-watermarks.js";
 import { quarantineCounts } from "./extract-quarantine.js";
 import { countPendingFacts } from "./session-facts.js";
-import { extractFailing } from "./extract-health.js";
+import {
+  backlogEstimateHours,
+  extractFailing,
+  readExtractBacklog,
+  readExtractLastRun,
+} from "./extract-health.js";
+import { skippedByChoice } from "./extract-skips.js";
 
 import { currencyClause } from "./facts.js";
 import { listIntelligenceRuns, listIntelligenceRunsSince } from "./intelligence-runs.js";
@@ -141,6 +147,27 @@ export interface KnowledgeStats {
      */
     quarantined?: { chunks: number; lines: number };
     /**
+     * Present only when the person chose to skip older history (init's `7d`
+     * / `30d`, `consolidate --since`): lines kept in the store, never read,
+     * and the latest cut-off they were skipped by (every one was said before
+     * it). Not counted in `unextracted_events`.
+     */
+    skipped_by_choice?: { lines: number; before: string };
+    /**
+     * Present only while lines wait. `waiting` is live; `oldest_waiting_at`
+     * (the oldest waiting line's said time) is as of `as_of`, when an extract
+     * run last finished or a history window was last chosen, and null when
+     * not measured yet. `estimate_hours` is the time to read the waiting
+     * lines at the last run's pace, null without a basis.
+     */
+    backlog?: {
+      waiting: number;
+      oldest_waiting_at: string | null;
+      as_of: string | null;
+      estimate_hours: number | null;
+      basis: "last run";
+    };
+    /**
      * Present only while extract has failed in `EXTRACT_FAILING_RUNS` or more
      * runs in a row (a provider stop, or calls with no clean read). One clean
      * run clears it. `kind` is the stop's kind, or `chunks`.
@@ -227,13 +254,46 @@ async function copyField(db: Db): Promise<{ copy?: { automated_runs_skipped: num
   return n > 0 ? { copy: { automated_runs_skipped: n } } : {};
 }
 
+/** Options for {@link getStats}: what config says, which the store cannot. */
+export interface StatsOptions {
+  /** What extract reads of tool lines (`extraction.read`). */
+  readScope?: ReadScope;
+  /** The model extract uses now (`stageModelLabel(intel, "extract")`), for the estimate. */
+  extractModel?: string;
+}
+
+/** `extract.skipped_by_choice` and `extract.backlog`. The count is live; the date is the cache's. */
+async function backlogFields(
+  db: Db,
+  waiting: number,
+  extractModel: string | undefined,
+): Promise<Pick<KnowledgeStats["extract"], "skipped_by_choice" | "backlog">> {
+  const skipped = await skippedByChoice(db);
+  const out: Pick<KnowledgeStats["extract"], "skipped_by_choice" | "backlog"> = skipped
+    ? { skipped_by_choice: skipped }
+    : {};
+  if (waiting > 0) {
+    const cache = await readExtractBacklog(db);
+    out.backlog = {
+      waiting,
+      oldest_waiting_at: cache?.oldest_waiting_at ?? null,
+      as_of: cache?.at ?? null,
+      estimate_hours: backlogEstimateHours(waiting, await readExtractLastRun(db), extractModel),
+      basis: "last run",
+    };
+  }
+  return out;
+}
+
 /** Snapshot of what the knowledge base currently holds. */
 export async function getStats(
   db: Db,
   intent?: SemanticIntent | null,
   briefingTokens: number = DEFAULT_BRIEFING_TOKENS,
-  readScope: ReadScope = DEFAULT_READ_SCOPE,
+  opts: StatsOptions = {},
 ): Promise<KnowledgeStats> {
+  const readScope = opts.readScope ?? DEFAULT_READ_SCOPE;
+  const waiting = await unexaminedEventCount(db);
   const domainDistribution = (await db
     .prepare(
       `SELECT domain, COUNT(*) as count FROM facts
@@ -308,9 +368,10 @@ export async function getStats(
     engine: await engineField(db),
     extract: {
       watermark: await extractWatermark(db),
-      unextracted_events: await unexaminedEventCount(db),
+      unextracted_events: waiting,
       read: readScope,
       ...(await quarantineField(db)),
+      ...(await backlogFields(db, waiting, opts.extractModel)),
       ...(await failingField(db)),
     },
     pending_facts: await countPendingFacts(db),

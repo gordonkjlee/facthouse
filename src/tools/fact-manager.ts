@@ -41,6 +41,7 @@ import {
 import { ALL_STEPS, EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
 import { captureFactDescription } from "./capture-fact-description.js";
 import {
+  briefingOptionsFor,
   buildBriefing,
   sessionContextDescription,
 } from "./resources.js";
@@ -541,7 +542,11 @@ export function createFactManager(
                     args.session_id ??
                     sessionManager.getActiveSession()?.id ??
                     null,
-                  briefing: await buildBriefing(db, opts?.briefingTokens),
+                  briefing: await buildBriefing(
+                    db,
+                    opts?.briefingTokens,
+                    briefingOptionsFor(opts?.serverConfig?.intelligence),
+                  ),
                   count: facts.length,
                   facts: facts.map((f) => ({
                     id: f.id,
@@ -578,10 +583,10 @@ export function createFactManager(
             `that have no vector for the working model. A result with ` +
             `facts_integrated: 0 can still have written vectors — read embedding ` +
             `(embedded, missing, error). Call get_stats for store-wide coverage.\n\n` +
-            `quarantine is present when extract holds chunks it skipped: a chunk ` +
+            `quarantine is present when extract has set chunks aside: a chunk ` +
             `that failed in two consecutive runs while the model was otherwise ` +
-            `answering is skipped so its conversation carries on, and its lines ` +
-            `are kept. newly_quarantined is skipped this run; retried and cleared ` +
+            `answering is set aside so its conversation carries on, and its lines ` +
+            `are kept. newly_quarantined is set aside this run; retried and cleared ` +
             `count chunks re-read this run (a retry the user ran, or the one ` +
             `automatic re-read a local model gives each held chunk); chunks and ` +
             `lines are what is still held. ` +
