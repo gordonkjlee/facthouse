@@ -269,6 +269,56 @@ describe("the change-token cache", () => {
   }, 120_000);
 });
 
+describe("a refused walk after a clean-up that removed lines", () => {
+  it("reads no line rows: one clean-up pass already reached its fixed point", async () => {
+    const db = openDatabase(path.join(scratch, "memory.db"));
+    try {
+      await applySchema(db);
+      // Read conversations of 60 lines (10 removable each) to about half the budget, then
+      // unread lines well past it: the clean-up removes some lines and lines stay refused.
+      let session: string | null = null;
+      for (let n = 0; (await usedPages(db)) < Math.ceil(BUDGET / PAGE / 2); n++) {
+        if (n % 60 === 0) session = (await createSession(db, { source_tool: "test", project: null })).id;
+        await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: prose(20_000 + n, 1000) });
+      }
+      await advanceExtractMarksToCurrentMax(db);
+      const unread = (await createSession(db, { source_tool: "test", project: null })).id;
+      for (let n = 0; (await usedPages(db)) < Math.ceil(BUDGET / PAGE) + 100; n++) {
+        await insertEvent(db, { mcp_session_id: unread, event_type: "message", role: "user", content: prose(40_000 + n, 6000) });
+      }
+      await applySqliteDiskBudget(db, BUDGET);
+      bindDiskBudget(db, { bytes: BUDGET, keepPerSession: KEEP });
+      expect((await prunableEvents(db, KEEP)).events).toBeGreaterThan(0);
+      transcript("sess-alex-after-clean", 5);
+      const walk = () =>
+        copySources(db, [{ kind: "claude-code", home: claudeHome() }]).then(
+          () => null,
+          (e: unknown) => e,
+        );
+      expect(await walk()).toBeInstanceOf(DiskBudgetError);
+      // Precondition: that walk's clean-up removed lines, and lines are still refused.
+      expect((await prunableEvents(db, KEEP)).events).toBe(0);
+      const sql: string[] = [];
+      const own = db as unknown as { prepare: (s: string) => unknown };
+      const original = own.prepare;
+      own.prepare = function (this: unknown, s: string) {
+        sql.push(s);
+        return original.call(db, s);
+      };
+      let second: unknown;
+      try {
+        second = await walk();
+      } finally {
+        own.prepare = original;
+      }
+      expect(second).toBeInstanceOf(DiskBudgetError);
+      expect(sql.filter((s) => /\bsession_events\b/i.test(s))).toEqual([]);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+});
+
 describe("new knowledge at the budget plus the reserve", () => {
   it("capture_inference is refused before writing", async () => {
     const db = await budgetStore();

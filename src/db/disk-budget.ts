@@ -21,7 +21,7 @@
  * measured after any clean-up (`settle`).
  */
 
-import type { Db } from "./connection.js";
+import type { Db, Statement } from "./connection.js";
 import { deleteUnreachable, prunableEvents, type PruneStats } from "./prune.js";
 import { skippedLines } from "./extract-skips.js";
 import { unexaminedEventCount } from "./extract-watermarks.js";
@@ -169,20 +169,39 @@ export function resetPostgresSizeWarning(): void {
   postgresSizeWarned = false;
 }
 
-/** Pages in the file, pages in use, and the page size: one statement, one snapshot. */
-export async function sqlitePages(db: Db): Promise<{ pages: number; used: number; pageSize: number }> {
-  const row = (await db
-    .prepare(
-      `SELECT p.page_count AS pages, p.page_count - f.freelist_count AS used, s.page_size AS size
-         FROM pragma_page_count() p, pragma_freelist_count() f, pragma_page_size() s`,
-    )
-    .get()) as { pages: number; used: number; size: number } | undefined;
-  return { pages: Number(row?.pages ?? 0), used: Number(row?.used ?? 0), pageSize: Number(row?.size ?? 0) || 4096 };
+/**
+ * Statements read once per line copied or per check, prepared once per
+ * handle (preparing costs as much again as running them).
+ */
+const preparedPages = new WeakMap<object, Statement>();
+const preparedToken = new WeakMap<object, Statement>();
+
+function prepared(cache: WeakMap<object, Statement>, db: Db, sql: string): Statement {
+  let statement = cache.get(db);
+  if (!statement) {
+    statement = db.prepare(sql);
+    cache.set(db, statement);
+  }
+  return statement;
 }
 
-/** The file's size in bytes (all pages, free ones included). */
+/** Pages in the file, pages in use, and the page size: one statement, one snapshot. */
+const PAGES_SQL = `SELECT p.page_count AS pages, p.page_count - f.freelist_count AS used, s.page_size AS size
+       FROM pragma_page_count() p, pragma_freelist_count() f, pragma_page_size() s`;
+
+function pagesOf(row: unknown): { pages: number; used: number; pageSize: number } {
+  const r = row as { pages?: number; used?: number; size?: number } | undefined;
+  return { pages: Number(r?.pages ?? 0), used: Number(r?.used ?? 0), pageSize: Number(r?.size ?? 0) || 4096 };
+}
+
+/** Pages now (the checks' read, prepared once per handle). */
+export async function sqlitePages(db: Db): Promise<{ pages: number; used: number; pageSize: number }> {
+  return pagesOf(await prepared(preparedPages, db, PAGES_SQL).get());
+}
+
+/** The file's size in bytes (all pages, free ones included). Not a hot path: its own statement. */
 export async function sqliteStoreBytes(db: Db): Promise<number> {
-  const p = await sqlitePages(db);
+  const p = pagesOf(await db.prepare(PAGES_SQL).get());
   return p.pages * p.pageSize;
 }
 
@@ -453,16 +472,18 @@ interface CountCache {
   skipped?: PruneStats;
   waiting?: number;
   totalLines?: number;
-  /** The last clean-up at this token removed nothing. */
+  /** A clean-up ran at this token: running it again would remove nothing. */
   reclaimedToNothing: boolean;
 }
 
 const changeCache = new WeakMap<object, CountCache>();
 
 async function changeToken(db: Db): Promise<string> {
-  const row = (await db
-    .prepare(`SELECT d.data_version AS dv, total_changes() AS tc FROM pragma_data_version() d`)
-    .get()) as { dv: number; tc: number } | undefined;
+  const row = (await prepared(
+    preparedToken,
+    db,
+    `SELECT d.data_version AS dv, total_changes() AS tc FROM pragma_data_version() d`,
+  ).get()) as { dv: number; tc: number } | undefined;
   return `${row?.dv ?? 0}:${row?.tc ?? 0}`;
 }
 
@@ -533,7 +554,13 @@ export async function diskBudgetFacts(
  * The automatic clean-up when lines are refused (SQLite only): delete the
  * read lines nothing needs, in their own transaction. No VACUUM and no
  * checkpoint. Returns how many went; 0 without a query when this unchanged
- * store was already cleaned to nothing. Call only outside any transaction.
+ * store was already cleaned. Call only outside any transaction.
+ *
+ * One delete reaches its fixed point: it removes only lines ranked past the
+ * newest `keepPerSession` of their conversation, so every line left keeps
+ * its place on either side of that line, nothing it removes was waiting or
+ * skipped, and the extract mark can only fall. Run again on the same store it
+ * removes nothing, so the store is recorded as cleaned whatever it removed.
  */
 export async function reclaimForLines(db: Db): Promise<number> {
   const binding = getBoundDiskBudget(db);
@@ -542,7 +569,7 @@ export async function reclaimForLines(db: Db): Promise<number> {
   if (before.reclaimedToNothing) return 0;
   const removed = await deleteUnreachable(db, binding.keepPerSession);
   const after = await cacheAt(db);
-  after.reclaimedToNothing = removed === 0;
+  after.reclaimedToNothing = true;
   after.reclaimable = { events: 0, bytes: 0 };
   return removed;
 }
