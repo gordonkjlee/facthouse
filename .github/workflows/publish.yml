@@ -301,6 +301,11 @@ jobs:
           BODY_FILE="${RUNNER_TEMP}/issue-body.md"
           if [ "$RESOLVE" != "success" ]; then
             TITLE="Release ${TAG} did not become installable from npm"
+            # Unprobed: nothing showed the release is not installable, so the
+            # title must not say it.
+            if [ "$STATE" = "unprobed" ]; then
+              TITLE="Release ${TAG} could not be checked on npm in time"
+            fi
             {
               if [ "$STATE" = "unprobed" ]; then
                 # The wait ran out between npm view resolving and the tarball
@@ -351,7 +356,7 @@ jobs:
           # an already-filed release does not open a second issue.
           EXISTING=$(gh issue list --repo ${{ github.repository }} --state open \
             --search "${TAG} in:title" --json number,title \
-            --jq '[.[] | select(.title | test("not usable from npm|did not become installable|failed the install smoke test|failed to install from npm")) | .number] | .[0] // empty')
+            --jq '[.[] | select(.title | test("not usable from npm|did not become installable|failed the install smoke test|failed to install from npm|could not be checked on npm")) | .number] | .[0] // empty')
           if [ -n "$EXISTING" ]; then
             echo "Issue #${EXISTING} already open for this release."
             exit 0

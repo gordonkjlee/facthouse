@@ -97,6 +97,8 @@ def run_wait(
     version: str = "0.32.0",
     max_wait: str = "1200",
     meta: str = "",
+    meta_after: str | None = None,
+    npm_exit_after: int = 0,
     stderr: str = "",
     npm_exit: int = 0,
     npm_delay: str = "",
@@ -108,6 +110,12 @@ def run_wait(
     bin_dir.mkdir()
     meta_file = tmp_path / "meta.json"
     meta_file.write_text(meta, encoding="utf-8")
+    # From the second call on, npm prints meta_after instead (the registry
+    # can resolve a version on one probe and not on the next).
+    meta_after_file = tmp_path / "meta_after.json"
+    if meta_after is not None:
+        meta_after_file.write_text(meta_after, encoding="utf-8")
+    npm_calls = tmp_path / "npm_calls.log"
     curl_log = tmp_path / "curl.log"
     sleep_log = tmp_path / "sleep.log"
     output = tmp_path / "github_output.txt"
@@ -118,6 +126,12 @@ def run_wait(
         """#!/bin/sh
 if [ -n "${NPM_DELAY:-}" ]; then
   /bin/sleep "$NPM_DELAY"
+fi
+echo x >> "$NPM_CALLS"
+n=$(wc -l < "$NPM_CALLS" | tr -d ' ')
+if [ "$n" -gt 1 ] && [ -f "$NPM_META_AFTER_FILE" ]; then
+  cat "$NPM_META_AFTER_FILE"
+  exit "${NPM_EXIT_AFTER:-0}"
 fi
 cat "$NPM_META_FILE"
 if [ -n "${NPM_STDERR:-}" ]; then
@@ -153,6 +167,9 @@ exit 0
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
     env["NPM_META_FILE"] = str(meta_file)
+    env["NPM_META_AFTER_FILE"] = str(meta_after_file)
+    env["NPM_EXIT_AFTER"] = str(npm_exit_after)
+    env["NPM_CALLS"] = str(npm_calls)
     env["NPM_STDERR"] = stderr
     env["NPM_EXIT"] = str(npm_exit)
     env["NPM_DELAY"] = npm_delay
@@ -592,7 +609,7 @@ def test_smoke_install_success_runs_the_installed_bin(tmp_path: Path):
 def test_every_issue_title_matches_the_dedup_regex():
     body = run_body(ISSUE_STEP)
     titles = re.findall(r'TITLE="([^"]*)"', body)
-    assert len(titles) == 3, titles
+    assert len(titles) == 4, titles
     (pattern,) = re.findall(r'test\("([^"]*)"\)', body)
     for title in titles:
         assert re.search(pattern, title), (title, pattern)
@@ -688,7 +705,7 @@ def test_issue_for_an_unprobed_wait_does_not_claim_not_installable(tmp_path: Pat
     title, body = run_issue(
         tmp_path, issue_values(**{"steps.resolve.outputs.state": "unprobed"})
     )
-    assert title == "Release v0.32.0 did not become installable from npm"
+    assert title == "Release v0.32.0 could not be checked on npm in time"
     assert (
         "@facthouse/mcp@0.32.0 resolved on npm, but its tarball was not checked "
         "before the 1200s wait ran out." in body
@@ -734,3 +751,36 @@ def test_workflow_keeps_deadline_and_issue_wording():
     ) in text
     assert "Publish job result: ${PUBLISH_RESULT}. This run accepted a publish: ${ACCEPTED:-false}. Dist-tag showed an in-flight version: ${PROCESSING:-false}." in text
     assert "2. Is npm view @facthouse/mcp@${VERSION} version empty *now*?" in text
+
+
+E404 = '{"error":{"code":"E404","summary":"No match found for version 0.32.0"}}'
+
+
+def test_final_state_is_the_last_attempt_when_npm_view_stops_resolving(tmp_path: Path):
+    # npm view resolves on the first probe (tarball 404), then the registry
+    # serves a copy without the version: the release is not resolvable, and
+    # the issue must not blame the tarball.
+    completed, _, _, recorded = run_wait(
+        tmp_path,
+        meta='"0.32.0"',
+        meta_after=E404,
+        npm_exit_after=1,
+        codes="404",
+        fake_sleep=True,
+        max_wait="2",
+        timeout=15,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "state=unresolved" in recorded
+    assert "state=tarball" not in recorded
+    assert "not resolvable from npm" in completed.stdout
+
+
+def test_every_step_the_workflow_reads_has_that_id():
+    # The issue step reads steps.resolve / steps.smoke outputs; a lost `id:`
+    # renders them empty on GitHub and every failure gets the wrong issue.
+    text = WORKFLOW.read_text(encoding="utf-8")
+    read = set(re.findall(r"steps\.([a-z_]+)\.(?:outputs|outcome|conclusion)", text))
+    ids = set(re.findall(r"^\s+id:\s*([a-z_]+)\s*$", text, re.M))
+    assert read, "no step references found"
+    assert read <= ids, f"read but never defined: {sorted(read - ids)}"
