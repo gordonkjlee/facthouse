@@ -325,6 +325,39 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(await heldLineIn(s)).toBe(1);
   }, 120_000);
 
+  // 5b-F5. The open's held-line insert runs the automatic clean-up first, so by
+  // the time `prune --apply --vacuum` deletes, nothing is left to delete: on
+  // 6abc4c3 it prints "Nothing to reclaim" and skips VACUUM (it compacts only
+  // after a delete of its own), and the file keeps every freed page. With
+  // `--vacuum` it compacts whenever the file has free pages.
+  it("`prune --apply --vacuum` compacts the file after the automatic clean-up already removed the lines", async () => {
+    const s = await fullStore();
+    const { openDatabase, pragmaRead } = await import("../../src/db/connection.js");
+    const pages = async () => {
+      const db = openDatabase(path.join(s.dir, "memory.db"));
+      try {
+        return { pages: await pragmaRead(db, "page_count"), free: await pragmaRead(db, "freelist_count") };
+      } finally {
+        await closeDatabase(db);
+      }
+    };
+    {
+      const { advanceExtractMarksToCurrentMax } = await import("../../src/db/extract-watermarks.js");
+      const db = openDatabase(path.join(s.dir, "memory.db"));
+      await advanceExtractMarksToCurrentMax(db);
+      await closeDatabase(db);
+    }
+    hold(s);
+    const before = await pages();
+    const r = cli(s, ["prune", "--apply", "--vacuum"]);
+    expect(r.status, r.stderr).toBe(0);
+    // Precondition: the held line went in at open, after its own clean-up.
+    expect(heldFiles(s), r.stderr).toEqual([]);
+    const after = await pages();
+    expect(after.free, r.stdout).toBe(0);
+    expect(after.pages, r.stdout).toBeLessThan(before.pages);
+  }, 120_000);
+
   // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
   // the server telling a held-line refusal (its own notice key). PR 1 keeps the line held;
   // it does not say so on notify.
@@ -612,5 +645,33 @@ describe("clean-up at the budget", () => {
     } finally {
       await closeDatabase(db);
     }
+  });
+});
+
+// 5b-F5 / 5b-F8 and the reserve. On 6abc4c3 the README says a full store
+// prunes and then refuses "raw events", says nothing of the room kept above the
+// number, and is silent on Postgres, where removing lines does not make the
+// database smaller (measured: neither DELETE nor VACUUM lowers
+// pg_database_size), so it must not suggest that clean-up makes room there.
+// The paragraph is frozen to the design's text, and its "a tenth" and "4 MB"
+// to the reserve the code computes.
+describe("the README on the disk limit", () => {
+  it("says what the engine does, on SQLite and on Postgres", async () => {
+    const readme = readFileSync(path.resolve(fileURLToPath(new URL("../../README.md", import.meta.url))), "utf-8");
+    const paragraph = readme.split(/\r?\n/).find((l) => l.startsWith("Set `retention.disk_budget`"));
+    expect(paragraph).toBe(
+      "Set `retention.disk_budget` in `config.json` to a size such as `\"2GB\"`. Unset is unlimited; init does not write a cap. " +
+        "On SQLite (the default), when `memory.db` holds that much, new conversation lines stop being saved; lines already read that nothing needs are removed automatically first to make room. " +
+        "Reading waiting lines and saving facts go on until the store is a tenth larger (at least 4 MB more), so `memory.db` can be larger than the number you set; work already under way when that is reached finishes. " +
+        "A single line that would take more than that room is not saved until the number is raised. " +
+        "Facts are never deleted to meet it, and removing lines always works. " +
+        "On SQLite, compacting (`--vacuum`) copies the whole file so the operating system sees the smaller size; it is still a human step. " +
+        "On Postgres the number is the whole database's size, which removing lines does not make smaller: when it is reached, new lines stop being saved until the number is raised; nothing is removed automatically, and facts are not held back by it.",
+    );
+    const budget = (await import("../../src/db/disk-budget.js")) as Record<string, unknown>;
+    const reserveOf = budget.diskBudgetReserve as ((bytes: number) => number) | undefined;
+    expect(typeof reserveOf).toBe("function");
+    expect(reserveOf!(1024 * 1024)).toBe(4 * 1024 * 1024);
+    expect(reserveOf!(2 * 1024 * 1024 * 1024)).toBe((2 * 1024 * 1024 * 1024) / 10);
   });
 });

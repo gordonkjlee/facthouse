@@ -43,6 +43,11 @@ const { createSessionManager } = await import("../../src/tools/session-manager.j
 const { createFactManager } = await import("../../src/tools/fact-manager.js");
 const { afterRunLines, createMomentLog } = await import("../../src/cli/after-run.js");
 const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+const { holdEvent, ingestHeldEvents } = await import("../../src/db/held-events.js");
+const { insertFact } = await import("../../src/db/facts.js");
+const { insertInference, getInference, validateInference } = await import("../../src/db/inferences.js");
+const { insertSessionFact, countPendingFacts } = await import("../../src/db/session-facts.js");
+const { skippedPrunable, pruneSkippedEvents } = await import("../../src/db/prune.js");
 
 const MiB = 1024 * 1024;
 const BUDGET = 2 * MiB;
@@ -812,21 +817,23 @@ function facts(over: Facts = {}): Facts {
 
 describe("the sentence", () => {
   // On 6abc4c3 the sentence takes { budgetBytes, storeBytes, reclaimable },
-  // says "raw events" and names `facthouse prune --apply --vacuum`.
+  // says "raw events" and names `facthouse prune --apply --vacuum`. 5b-F6: the
+  // room above the budget is for reading and facts; clean-up needs none of it
+  // (nothing refuses clean-up), so the head no longer says "and clean-up".
   it("is built from the facts only, in one head and at most one clause", () => {
     const say = budget.diskBudgetRefusedMessage as unknown as (f: Facts) => string;
     const cases: Array<[Facts, string]> = [
       [
         facts({ reclaimable: { events: 12, bytes: 1 * MiB }, totalLines: 300, waiting: 40 }),
-        "The store is at its disk budget (2 MB used of 2 MB), so new lines are not being saved; 4 MB of the 4 MB kept above it for facts and clean-up is still free. 12 lines already read can be removed (1 MB of text).",
+        "The store is at its disk budget (2 MB used of 2 MB), so new lines are not being saved; 4 MB of the 4 MB kept above it for facts is still free. 12 lines already read can be removed (1 MB of text).",
       ],
       [
         facts({ skipped: { events: 30, bytes: 1 * MiB }, totalLines: 300, waiting: 40 }),
-        "The store is at its disk budget (2 MB used of 2 MB), so new lines are not being saved; 4 MB of the 4 MB kept above it for facts and clean-up is still free. 30 lines skipped by a history window take up 1 MB of text; they are kept until deleted on request.",
+        "The store is at its disk budget (2 MB used of 2 MB), so new lines are not being saved; 4 MB of the 4 MB kept above it for facts is still free. 30 lines skipped by a history window take up 1 MB of text; they are kept until deleted on request.",
       ],
       [
         facts({ totalLines: 300, waiting: 1 }),
-        "The store is at its disk budget (2 MB used of 2 MB), so new lines are not being saved; 4 MB of the 4 MB kept above it for facts and clean-up is still free. None of the 300 lines it holds can be removed automatically; 1 line is waiting to be read.",
+        "The store is at its disk budget (2 MB used of 2 MB), so new lines are not being saved; 4 MB of the 4 MB kept above it for facts is still free. None of the 300 lines it holds can be removed automatically; 1 line is waiting to be read.",
       ],
       [
         facts({ kind: "ceiling", usedBytes: 6 * MiB, roomBytes: 0, factsAllowed: false, totalLines: 300, waiting: 40 }),
@@ -969,6 +976,476 @@ describe("get_stats and the limit", () => {
       await advanceExtractMarksToCurrentMax(db);
       expect((await pruneEvents(db, KEEP)).events).toBeGreaterThan(0);
       expect(await pragmaRead(db, "max_page_count")).toBe(SQLITE_DEFAULT_MAX_PAGES);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// Round 5 (challenge-5a / 5b): one failing test per finding in PR 1
+// ---------------------------------------------------------------------------
+
+/** Wait (by event-loop turns, never by the clock) until `ready()` holds. */
+async function until(ready: () => boolean, turns = 20_000): Promise<void> {
+  for (let i = 0; i < turns && !ready(); i++) await new Promise((r) => setImmediate(r));
+  expect(ready()).toBe(true);
+}
+
+async function waitingIn(db: Db, session: string): Promise<number> {
+  const row = (await db
+    .prepare(`SELECT COUNT(*) AS n FROM session_events e ${EXTRACT_WATERMARK_JOIN} WHERE e.mcp_session_id = ? AND ${WAITING_SQL("e")}`)
+    .get(session)) as { n: number };
+  return row.n;
+}
+
+async function factCount(db: Db): Promise<number> {
+  return ((await db.prepare("SELECT COUNT(*) AS n FROM facts").get()) as { n: number }).n;
+}
+
+describe("round 5: what a line stores, and work under way", () => {
+  // 5a-F1 / 5b-F1. On 6abc4c3 the 20,000-result line meets SQLite's page limit
+  // and the file rolls back whole (0 lines kept). Under Design v5 a line was
+  // admitted by its raw transcript bytes: the pasted screenshot (2.1 MB raw,
+  // one line of 84 bytes stored) and the PNG read (2.1 MB raw, no line at all)
+  // were refused as too big and stopped the conversation for good, while the
+  // line of 20,000 tiny results (1.4 MB raw, 6.2 MB stored: probe
+  // c5a/multi2.mjs) was admitted and passed the room it was meant to leave.
+  it("admits a line by what it stores: a screenshot gets in, a line of thousands of tiny results is too big", async () => {
+    const db = await budgetStore();
+    try {
+      await fillTo(db, 30, 60, 31);
+      const name = "a-sess-alex-images";
+      const png = Buffer.alloc(1_600_000, 7).toString("base64");
+      const rows = [
+        { type: "user", sessionId: name, uuid: `${name}-0`, message: { role: "user", content: "Alex shared the Acme dashboard." } },
+        {
+          type: "user",
+          sessionId: name,
+          uuid: `${name}-1`,
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-png", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: png } }] }] },
+        },
+        {
+          type: "user",
+          sessionId: name,
+          uuid: `${name}-2`,
+          message: {
+            role: "user",
+            content: [
+              { type: "text", text: "What is wrong in this screenshot?" },
+              { type: "image", source: { type: "base64", media_type: "image/png", data: png } },
+            ],
+          },
+        },
+        {
+          type: "user",
+          sessionId: name,
+          uuid: `${name}-3`,
+          message: { role: "user", content: Array.from({ length: 20_000 }, (_, i) => ({ type: "tool_result", tool_use_id: `toolu_${i}`, content: `ok ${i}` })) },
+        },
+        { type: "user", sessionId: name, uuid: `${name}-4`, message: { role: "user", content: "Alex asked for the weekly report." } },
+      ];
+      const raw = rows.map((r) => Buffer.from(JSON.stringify(r)));
+      // Preconditions: the image lines are larger raw than one line may take here
+      // (1.5 MiB), and the many-results line is smaller raw than that.
+      expect(raw[1].length).toBeGreaterThan(1.5 * MiB);
+      expect(raw[2].length).toBeGreaterThan(1.5 * MiB);
+      expect(raw[3].length).toBeLessThan(1.5 * MiB);
+      transcript(name, rows.length, { raw: (i) => raw[i] });
+      const other = transcript("b-sess-alex-after", 5, { seed: 410_000 });
+      const before = await usedPages(db);
+      const err = (await copy(db)) as (Error & { kind?: string }) | null;
+      // Line 0 and the screenshot's sentence; the PNG read maps to no line.
+      expect(await linesOf(db, name)).toBe(2);
+      expect(await linesOf(db, other)).toBe(5);
+      expect(err).toBeInstanceOf(DiskBudgetError);
+      expect(err?.kind).toBe("oversized");
+      expect((await usedPages(db) - before) * PAGE).toBeLessThan(1 * MiB);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 180_000);
+
+  // 5a-F2. On 6abc4c3 nothing checks, so every conversation is walked. Under
+  // Design v5 the facts check ran before each walk started, which misses the
+  // walks planned ahead (up to concurrency × 16) and, by stopping the way the
+  // token check does, threw away walks that had finished and been paid for.
+  // The check halts planning only; every walk already finished commits.
+  it("halts extract planning at the budget plus the reserve, and commits every walk that finished", async () => {
+    const db = await budgetStore();
+    try {
+      const sessions: string[] = [];
+      for (let c = 0; c < 8; c++) {
+        const s = (await createSession(db, { source_tool: "test", project: null })).id;
+        sessions.push(s);
+        for (let i = 0; i < 5; i++) {
+          await insertEvent(db, { mcp_session_id: s, event_type: "message", role: "user", content: `Alex ${c}.${i} ${prose(c * 100 + i, 300)}` });
+        }
+      }
+      const releases: Array<() => void> = [];
+      let open = false;
+      let calls = 0;
+      const provider = {
+        ...createHeuristicProvider(PERSONAL_VOCABULARY),
+        extractConcurrency: 3,
+        async extractFactsFromEvents(_events: SessionEvent[]) {
+          calls++;
+          if (!open) await new Promise<void>((r) => releases.push(r));
+          return { facts: [], degraded: false };
+        },
+      };
+      const run = consolidate(db, provider as never, CONFIG, null, EXTRACT_ONLY, { extractLimit: null }).then(
+        (r) => r,
+        (e: unknown) => e,
+      );
+      // Three walks in flight; while they run, the store passes the budget plus the reserve.
+      await until(() => releases.length === 3);
+      // (On 6abc4c3 SQLite's page limit stops this at the budget; nothing checks either way.)
+      await padTo(db, CEILING_PAGES);
+      open = true;
+      for (const release of releases.splice(0)) release();
+      const result = (await run) as { diskBudget?: { kind?: string } };
+      expect(calls).toBe(3);
+      expect(result.diskBudget?.kind).toBe("ceiling");
+      for (const s of sessions.slice(0, 3)) expect(await waitingIn(db, s)).toBe(0);
+      for (const s of sessions.slice(3)) expect(await waitingIn(db, s)).toBe(5);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // 5a-F2 (integrate). On 6abc4c3 nothing checks. Under Design v5 the check ran
+  // "before each integrate batch", but integrate claims every pending fact in
+  // one transaction and is not split: the check belongs before that claim.
+  it("integrate claims nothing once the store is at the budget plus the reserve", async () => {
+    const db = await budgetStore();
+    try {
+      const session = (await createSession(db, { source_tool: "test", project: null })).id;
+      for (let i = 0; i < 5; i++) {
+        await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: `Alex line ${i}` });
+      }
+      for (let i = 0; i < 3; i++) {
+        await insertSessionFact(db, { session_id: session, content: `The user's Acme project ${i} ships on Friday.`, source_origin: "explicit" });
+      }
+      expect(await countPendingFacts(db)).toBe(3);
+      // The extract walk's own facts take the store to the budget plus the reserve.
+      const { provider, calls } = counting(async () => {
+        await padTo(db, CEILING_PAGES);
+      });
+      const result = (await consolidate(db, provider as never, CONFIG, null, { copy: false, extract: true, integrate: true }).then(
+        (r) => r,
+        (e: unknown) => e,
+      )) as { diskBudget?: { kind?: string } };
+      expect(calls()).toBeGreaterThan(0);
+      expect(await factCount(db)).toBe(0);
+      expect(await countPendingFacts(db)).toBe(3);
+      expect(result.diskBudget?.kind).toBe("ceiling");
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // 5a-F3 / 5b-F2. On 6abc4c3, and under Design v5, the embed step drains every
+  // fact missing a vector with no check (about 6 KB a fact at 1,536 dimensions).
+  // Each embed batch is checked before it is sent.
+  it("stops embedding at the batch that took the store to the budget plus the reserve", async () => {
+    const db = await budgetStore();
+    try {
+      for (let i = 0; i < 6; i++) {
+        await insertFact(db, { content: `The user's Acme project ${i} is ${prose(7000 + i, 200)}`, domain: "work", source_type: "conversation" } as never);
+      }
+      let factBatches = 0;
+      const vec = (n: number) => Array.from({ length: n }, () => new Float32Array(8).fill(0.5));
+      const embedder = {
+        model: "fake-embed",
+        dimensions: 8,
+        async embed(texts: string[]) {
+          if (texts.length === 1 && texts[0] === "dimension probe") return { vectors: vec(1), model: "fake-embed", dimensions: 8 };
+          factBatches++;
+          await padTo(db, CEILING_PAGES);
+          return { vectors: vec(texts.length), model: "fake-embed", dimensions: 8 };
+        },
+      };
+      await consolidate(
+        db,
+        createHeuristicProvider(PERSONAL_VOCABULARY) as never,
+        { ...CONFIG, embedding: { batch_size: 2 } as never },
+        embedder as never,
+        { copy: false, extract: false, integrate: true },
+      ).catch(() => undefined);
+      expect(factBatches).toBe(1);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // 5a-F4. On 6abc4c3 the oversized held line meets SQLite's page limit, counts
+  // as "store refused for now", and ingest stops there. Under Design v5 (held
+  // queue waits behind an oversized line) the same: every later hook line
+  // stays held, and once the folder holds 1,000 files or 50 MB new ones are
+  // dropped. An oversized held line is passed over and kept; the rest go in.
+  it("an oversized held line never blocks the held lines behind it, and is kept", async () => {
+    const db = await budgetStore();
+    try {
+      await fillTo(db, 30, 60, 33);
+      const base = { role: "user", event_type: "message", content_type: "text", session_id: "conv-alex", speaker: null, occurred_at: null, project: null, label_project: null } as const;
+      holdEvent(scratch, { ...base, id: "held-big", created_at: "2026-01-01T00:00:00.000Z", content: prose(3, 2 * MiB + 512 * 1024) } as never);
+      holdEvent(scratch, { ...base, id: "held-small", created_at: "2026-01-02T00:00:00.000Z", content: "Alex said the Acme demo moved to Friday." } as never);
+      const r = await ingestHeldEvents(db, scratch);
+      const inStore = async (id: string) => ((await db.prepare("SELECT COUNT(*) AS n FROM session_events WHERE id = ?").get(id)) as { n: number }).n;
+      expect(r.inserted).toBe(1);
+      expect(await inStore("held-small")).toBe(1);
+      expect(await inStore("held-big")).toBe(0);
+      const { readdirSync } = await import("node:fs");
+      const files = readdirSync(path.join(scratch, "held"));
+      expect(files.filter((n) => n.endsWith(".json"))).toHaveLength(1);
+      expect(files.filter((n) => n.endsWith(".bad"))).toEqual([]);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // 5a-F5. Under Design v5 `insertEvent` checked before its BEGIN IMMEDIATE, so
+  // two writers that both checked first each wrote (here: another process adds
+  // 300 KB between this writer's check and its write). On 6abc4c3 this handle's
+  // SQLite page limit fails the write raw ("database or disk is full"). The
+  // check is made again inside the write transaction.
+  it("a line is checked again inside its write transaction, after another writer's line landed", async () => {
+    const db = await budgetStore();
+    const other = openDatabase(path.join(scratch, "memory.db"));
+    try {
+      await fillTo(db, 40, 60, 34);
+      const session = (await createSession(db, { source_tool: "test", project: null })).id;
+      let injected = false;
+      const own = db as unknown as { exec: (s: string) => Promise<unknown> };
+      const exec = own.exec;
+      own.exec = async function (s: string) {
+        if (!injected && /^\s*BEGIN/i.test(s)) {
+          injected = true;
+          await insertEvent(other, { mcp_session_id: session, event_type: "message", role: "user", content: prose(35, 300 * 1024) });
+        }
+        return exec.call(db, s);
+      };
+      let err: (Error & { kind?: string }) | null;
+      try {
+        err = (await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: "Alex moved the Acme demo." }).then(
+          () => null,
+          (e: unknown) => e,
+        )) as (Error & { kind?: string }) | null;
+      } finally {
+        own.exec = exec;
+      }
+      expect(injected).toBe(true);
+      expect(await usedPages(db)).toBeGreaterThanOrEqual(Math.ceil(BUDGET / PAGE));
+      expect(String(err)).not.toMatch(/database or disk is full/i);
+      expect(err).toBeInstanceOf(DiskBudgetError);
+      expect(err?.kind).toBe("lines");
+      const row = (await db.prepare("SELECT COUNT(*) AS n FROM session_events WHERE content = 'Alex moved the Acme demo.'").get()) as { n: number };
+      expect(row.n).toBe(0);
+    } finally {
+      await closeDatabase(other);
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // 5a-F6. On 6abc4c3 (copy.ts) the server's heartbeat catches every copy error,
+  // prints it and returns zeros, so the consolidate step it serves never sees a
+  // disk-budget refusal or what the walk did copy. A forced walk (the
+  // consolidate step's) hands the refusal on, with its partial counts; a tool
+  // call's walk still never throws.
+  it("the server's copy step hands a disk-budget refusal, with what it copied, to consolidate", async () => {
+    const { createCopyHeartbeat } = await import("../../src/sources/copy.js");
+    const db = await budgetStore();
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const refusal = new (DiskBudgetError as unknown as new (k: string, at: { dialect: string; budgetBytes: number }) => Error & { partial?: unknown })(
+        "lines",
+        { dialect: "sqlite", budgetBytes: BUDGET },
+      );
+      refusal.partial = { sources: 1, files: 1, events_inserted: 7, events_skipped: 0 };
+      const said: string[] = [];
+      const hb = createCopyHeartbeat({
+        db,
+        sources: [{ kind: "claude-code", home: claudeHome() }],
+        copy: async () => {
+          await gate;
+          throw refusal;
+        },
+        onError: (e) => said.push(e.message),
+      });
+      // A tool call starts the walk; the consolidate step joins it.
+      const toolCall = hb.copyIfGrown().then(
+        (r) => r,
+        (e: unknown) => e,
+      );
+      const step = hb.copyIfGrown({ force: true }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      release();
+      expect(await toolCall).not.toBeInstanceOf(Error);
+      expect(await step).toBe(refusal);
+      expect(said).toHaveLength(1);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+
+  // 5b-F3. On 6abc4c3 "no fact source names this line" is a NOT EXISTS per
+  // line on `session_fact_sources`, which has no index on event_id: a scan of
+  // the sources per line (prunableEvents 58 s at 100,000 copied lines and
+  // 10,000 sources, c6/bench.mjs; 4.3 s with none). Every clean-up and count
+  // reads the sources once (`NOT IN (SELECT event_id …)`).
+  it("clean-up and its counts read the fact sources once, never once per line", async () => {
+    const db = await budgetStore();
+    try {
+      for (let c = 0; c < 4; c++) {
+        const s = (await createSession(db, { source_tool: "test", project: null })).id;
+        for (let i = 0; i < 60; i++) {
+          await insertEvent(db, { mcp_session_id: s, event_type: "message", role: "user", content: `Alex ${c}.${i} ${prose(c * 1000 + i, 1500)}` });
+        }
+      }
+      await advanceExtractMarksToCurrentMax(db);
+      const first = (await db.prepare("SELECT id FROM session_events ORDER BY sequence LIMIT 1").get()) as { id: string };
+      await db.prepare("INSERT INTO session_fact_sources (session_fact_id, event_id) VALUES ('sf-alex', ?)").run(first.id);
+      const { sql } = await recordStatements(db, async () => {
+        await prunableEvents(db, KEEP);
+        await skippedPrunable(db);
+        // The automatic clean-up, through a line refused at the budget.
+        await fillUntilRefused(db);
+        await pruneEvents(db, KEEP);
+        await pruneSkippedEvents(db);
+      });
+      const reading = [...new Set(sql.filter((s) => /\bsession_fact_sources\b/i.test(s) && !/^\s*INSERT\b/i.test(s)))];
+      expect(reading.length).toBeGreaterThan(0);
+      for (const s of reading) {
+        const plan = (await db.prepare(`EXPLAIN QUERY PLAN ${s}`).all()) as Array<{ id: number; parent: number; detail: string }>;
+        const byId = new Map(plan.map((p) => [p.id, p]));
+        const correlated = plan.filter((p) => {
+          if (!/^SCAN (s|session_fact_sources)\b/.test(p.detail)) return false;
+          for (let up = byId.get(p.parent); up; up = byId.get(up.parent)) {
+            if (/^CORRELATED/.test(up.detail)) return true;
+          }
+          return false;
+        });
+        expect(correlated.map((p) => p.detail), s).toEqual([]);
+      }
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 180_000);
+
+  // 5b-F4. Design v5 recounted what can be removed in the one conversation its
+  // retry wrote, but a pass goes on to other files after the retry: each line
+  // it adds to an already-read conversation makes that conversation's oldest
+  // kept line removable. On 6abc4c3 the refusal carries no facts at all.
+  it("a copy refusal counts what can be removed in every conversation the pass wrote after its clean-up", async () => {
+    const db = await budgetStore(64 * MiB);
+    try {
+      const convs = ["a-sess-alex-x", "b-sess-alex-y", "c-sess-alex-z"];
+      for (const [k, name] of convs.entries()) transcript(name, 80, { seed: 1_000_000 + k * 1000 });
+      expect(await copy(db)).toBeNull();
+      await applySqliteDiskBudget(db, BUDGET);
+      bindDiskBudget(db, { bytes: BUDGET, keepPerSession: KEEP });
+      // Read conversations of 100 lines (50 removable each) up to 8 pages under the budget:
+      // less room than the 30 new lines of the first conversation need, so the pass cleans up there.
+      await fillTo(db, 8, 100, 41);
+      await advanceExtractMarksToCurrentMax(db);
+      // Each read conversation grows by 30 lines; a fourth is larger than any room clean-up makes.
+      for (const [k, name] of convs.entries()) transcript(name, 110, { seed: 1_000_000 + k * 1000 });
+      const w = transcript("d-sess-alex-w", 3000, { seed: 1_100_000 });
+      const err = (await copy(db)) as (Error & { kind?: string; facts?: { reclaimable?: { events: number } } | null }) | null;
+      const lastLine = async (name: string) =>
+        ((await db
+          .prepare("SELECT COUNT(*) AS n FROM session_events WHERE client_session_id = ? AND json_extract(metadata, '$.line') = 110")
+          .get(name)) as { n: number }).n;
+      // Preconditions: every grown conversation got its new lines, and the refusal came in the fourth file.
+      for (const name of convs) expect(await lastLine(name), name).toBe(1);
+      expect(await linesOf(db, w)).toBeGreaterThan(0);
+      expect(err).toBeInstanceOf(DiskBudgetError);
+      expect(err?.kind).toBe("lines");
+      const after = await prunableEvents(db, KEEP);
+      expect(after.events).toBeGreaterThanOrEqual(60);
+      expect(err?.facts?.reclaimable?.events).toBe(after.events);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 240_000);
+
+  // 5b-F7 (and 4b-F7). Three definitions of "skipped by a history window":
+  // `get_stats` counted `extract_skips` rows, prune counted its own join, and
+  // the refusal's clause used prune's. A line is skipped when SKIPPED_SQL holds
+  // for it; every count of skipped lines is a count of lines. (A row whose line
+  // is gone stands in for any drift between the copies.)
+  it("counts lines skipped by a history window one way, on every surface", async () => {
+    const db = await budgetStore(64 * MiB);
+    try {
+      const session = (await createSession(db, { source_tool: "test", project: null })).id;
+      const ids: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        ids.push(
+          (await insertEvent(db, {
+            mcp_session_id: session,
+            event_type: "message",
+            role: "user",
+            content: `Alex old ${i} ${prose(8000 + i, 500)}`,
+            occurred_at: new Date(Date.UTC(2020, 2, 1)).toISOString(),
+          })).id,
+        );
+      }
+      await recordSkippedByChoice(db, new Date(Date.UTC(2021, 0, 1)), "consolidate");
+      await db.prepare("DELETE FROM session_events WHERE id = ?").run(ids[0]);
+      const lines = ((await db.prepare(`SELECT COUNT(*) AS n FROM session_events e WHERE ${SKIPPED_SQL("e")}`).get()) as { n: number }).n;
+      expect(lines).toBe(5);
+      const stats = (await getStats(db)) as { extract: { skipped_by_choice?: { lines: number } } };
+      expect(stats.extract.skipped_by_choice?.lines).toBe(lines);
+      expect((await skippedPrunable(db)).events).toBe(lines);
+      const measure = budget.diskBudgetFacts as unknown as (d: Db, kind: string) => Promise<{ skipped: { events: number } | null }>;
+      expect(typeof measure).toBe("function");
+      expect((await measure(db, "lines")).skipped?.events).toBe(lines);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // Minor (5a). On 6abc4c3, and under Design v5, confirming an inference is not
+  // checked, but it writes a source and a fact: new knowledge. Rejecting one is
+  // bookkeeping and is never refused.
+  it("confirming an inference at the budget plus the reserve is refused before writing; rejecting is not", async () => {
+    const db = await budgetStore();
+    try {
+      const a = await insertFact(db, { content: "The user's Acme team meets on Mondays.", domain: "work", source_type: "conversation" } as never);
+      const b = await insertFact(db, { content: "The user's Acme team works from home on Fridays.", domain: "work", source_type: "conversation" } as never);
+      const inf = await insertInference(db, { hypothesis: "The user's Acme team works a hybrid week.", evidence_fact_ids: [a.id, b.id] });
+      await fillUntilRefused(db);
+      await padTo(db, CEILING_PAGES);
+      const before = await factCount(db);
+      const err = (await validateInference(db, { id: inf.id, confirmed: true }).then(
+        () => null,
+        (e: unknown) => e,
+      )) as (Error & { kind?: string }) | null;
+      expect(err).toBeInstanceOf(DiskBudgetError);
+      expect(err?.kind).toBe("ceiling");
+      expect(await factCount(db)).toBe(before);
+      expect((await getInference(db, inf.id))?.status).toBe("pending");
+      expect(await validateInference(db, { id: inf.id, confirmed: false }).then(() => null, (e: unknown) => e)).toBeNull();
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // Minor (5a). On 6abc4c3 the store's size is `page_count` read alone; under
+  // Design v5 used pages were two pragma reads, which another connection's
+  // commit can fall between. Used pages are one statement over both.
+  it("reads used pages in one statement over both page counts", async () => {
+    const db = await budgetStore();
+    try {
+      await fillTo(db, 30, 60, 42);
+      const { sql } = await recordStatements(db, () => getStats(db));
+      const pageReads = sql.filter((s) => /page_count/i.test(s));
+      expect(pageReads.length).toBeGreaterThan(0);
+      for (const s of pageReads) expect(s).toMatch(/freelist_count/i);
     } finally {
       await closeDatabase(db);
     }
