@@ -80,15 +80,21 @@ import {
   pruneEvents,
   pruneSkippedEvents,
   SkippedPruneBusyError,
-  skippedKept,
   skippedPrunable,
   vacuum,
 } from "../db/prune.js";
-import { applySqliteDiskBudget, getBoundDiskBudget } from "../db/disk-budget.js";
-import { closeDatabase, type Db } from "../db/connection.js";
+import { skippedLines } from "../db/extract-skips.js";
+import { linesAllowed } from "../db/disk-budget.js";
+import { closeDatabase, pragmaRead, type Db } from "../db/connection.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
-import { humanPath, prepareStore, upgradeStartLine, type StoreState } from "../db/store-open.js";
-import { heldEventCounts } from "../db/held-events.js";
+import {
+  afterRunRoom,
+  humanPath,
+  prepareStore,
+  upgradeStartLine,
+  type StoreState,
+} from "../db/store-open.js";
+import { heldEventCounts, ingestHeldEvents } from "../db/held-events.js";
 import { ensureGuards, transitionLine, unguardedTables } from "../db/store-guard.js";
 import {
   consolidate,
@@ -1152,15 +1158,10 @@ async function runPruneCmd() {
 
   const result = await withDb(dataDir, async (db) => {
     const stats = apply ? await pruneEvents(db, keep) : await prunableEvents(db, keep);
-    const kept = await skippedKept(db);
-    // Only after a successful delete — vacuuming a database nothing was removed
-    // from is a long rewrite for no reason.
-    if (apply && (values.vacuum as boolean) && stats.events > 0) {
-      await vacuum(db);
-      const cap = getBoundDiskBudget(db);
-      if (cap && db.dialect === "sqlite") {
-        await applySqliteDiskBudget(db, cap.bytes);
-      }
+    const kept = await skippedLines(db);
+    if (apply) {
+      if ((values.vacuum as boolean) && (await vacuumWorthIt(db, stats.events))) await vacuum(db);
+      await ingestHeldAfterPrune(db, dataDir);
     }
     return { stats, kept };
   }, apply ? "write" : "read");
@@ -1189,12 +1190,9 @@ async function runPruneSkipped(dataDir: string, apply: boolean, vacuumToo: boole
       if (err instanceof SkippedPruneBusyError) return null;
       throw err;
     }
-    if (apply && vacuumToo && s.events > 0) {
-      await vacuum(db);
-      const cap = getBoundDiskBudget(db);
-      if (cap && db.dialect === "sqlite") {
-        await applySqliteDiskBudget(db, cap.bytes);
-      }
+    if (apply) {
+      if (vacuumToo && (await vacuumWorthIt(db, s.events))) await vacuum(db);
+      await ingestHeldAfterPrune(db, dataDir);
     }
     return s;
   }, apply ? "write" : "read");
@@ -1207,6 +1205,23 @@ async function runPruneSkipped(dataDir: string, apply: boolean, vacuumToo: boole
     return;
   }
   console.log(formatPruneSkipped(stats, apply, dataDir));
+}
+
+/**
+ * `--vacuum` compacts only when it gives something back: SQLite when this
+ * prune removed lines or the file has free pages (the automatic clean-up may
+ * already have removed them); Postgres after a delete.
+ */
+async function vacuumWorthIt(db: Db, removed: number): Promise<boolean> {
+  if (removed > 0) return true;
+  return db.dialect === "sqlite" && (await pragmaRead(db, "freelist_count")) > 0;
+}
+
+/** Lines held for later go in once prune has made room for them. */
+async function ingestHeldAfterPrune(db: Db, dataDir: string): Promise<void> {
+  if (heldEventCounts(dataDir).files > 0 && (await linesAllowed(db))) {
+    await ingestHeldEvents(db, dataDir);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1489,6 +1504,8 @@ export async function consolidateInProcess(
       onEmbedProgress: opts.onEmbedProgress,
       onEmbedEnd: opts.onEmbedEnd,
     });
+    // Room after the run: clean-up, held lines, and the limit as it now stands.
+    await afterRunRoom(db, dataDir, result);
     opts.beforeOutput?.();
     // One rule for both exits: the owner's lines on stderr whenever printing
     // (with or without --json), then the card or the JSON on stdout.
@@ -1639,7 +1656,11 @@ async function runRecord() {
     } else if (outcome.kind === "held") {
       // Exit 0: a failing hook can block the client. The line is saved; it
       // reaches the store when a Facthouse that can change it next opens it.
-      console.error(`${outcome.reason} This line is held until then.`);
+      console.error(
+        outcome.until === "limit-raised"
+          ? `${outcome.reason} It is held on disk and added once the disk budget is raised.`
+          : `${outcome.reason} This line is held until then.`,
+      );
       console.log(JSON.stringify({ event_id: outcome.id, held: true }));
     } else {
       console.error(outcome.reason);

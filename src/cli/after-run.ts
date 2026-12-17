@@ -23,6 +23,7 @@ import { INIT_PROMPTS } from "./init-knobs.js";
 import { retryQuarantineCommand } from "./query.js";
 import { count } from "./plural.js";
 import { formatDayTime } from "../when.js";
+import { diskBudgetRefusedMessage, diskBudgetStateKey } from "../db/disk-budget.js";
 
 /** What the person asked this run to do. */
 export interface RunScope {
@@ -56,6 +57,7 @@ export type AfterRunResult = Pick<
   | "extractStop"
   | "quarantine"
   | "skippedByChoice"
+  | "diskBudget"
 >;
 
 export interface AfterRunLine {
@@ -70,8 +72,14 @@ export interface AfterRunLine {
     | "waiting"
     | "scoped"
     | "quarantine"
-    | "skipped";
+    | "skipped"
+    | "disk-budget";
   text: string;
+  /**
+   * A line said once per state, not once per text (the disk budget's numbers
+   * move run to run): the moment log writes it only when its key changes.
+   */
+  key?: string;
 }
 
 /** The owner's wording (British English). Commands come from storeCommand. */
@@ -122,6 +130,16 @@ export function afterRunLines(
   const degraded = result.extractionDegraded === true;
   const pendingFacts = result.pendingFacts ?? 0;
 
+  // 0. The store's disk budget refused something: its sentence first. It
+  // names no command and adds or removes no next step.
+  if (result.diskBudget) {
+    lines.push({
+      kind: "disk-budget",
+      text: diskBudgetRefusedMessage(result.diskBudget),
+      key: diskBudgetStateKey(result.diskBudget),
+    });
+  }
+
   // 1. The run ended early.
   if (aborted) {
     const waiting = scope.steps.extract && !extractRefused ? result.eventsRemaining : 0;
@@ -130,7 +148,9 @@ export function afterRunLines(
   }
 
   // 2. Another run held the store (a budget skip says its own reason below).
-  if (result.skipped && skips.length === 0 && result.skipReason) {
+  // The disk budget's skip reason is its own line above.
+  const budgetSentence = result.diskBudget ? diskBudgetRefusedMessage(result.diskBudget) : null;
+  if (result.skipped && skips.length === 0 && result.skipReason && result.skipReason !== budgetSentence) {
     lines.push({ kind: "busy", text: result.skipReason });
   }
 
@@ -222,19 +242,34 @@ export function afterRunLines(
  * repeat is not written again; `waiting` and `next` lines are keyed by kind
  * only, so a count that changes run to run is not logged again. A run with
  * no lines resets the key.
+ *
+ * A line with its own `key` (the disk budget) is outside that comparison: it
+ * is written when its key differs from the last one written, and its key is
+ * forgotten when a run arrives without it.
  */
 export function createMomentLog(write: (text: string) => void): (lines: AfterRunLine[]) => void {
   let last: string | null = null;
+  let lastKeyed: string | null = null;
   return (lines) => {
-    if (lines.length === 0) {
+    const keyed = lines.find((l) => l.key !== undefined);
+    if (keyed) {
+      if (keyed.key !== lastKeyed) {
+        lastKeyed = keyed.key!;
+        write(keyed.text);
+      }
+    } else {
+      lastKeyed = null;
+    }
+    const others = lines.filter((l) => l.key === undefined);
+    if (others.length === 0) {
       last = null;
       return;
     }
-    const key = lines
+    const key = others
       .map((l) => (l.kind === "waiting" || l.kind === "next" ? `\u0000${l.kind}` : l.text))
       .join("\n");
     if (key === last) return;
     last = key;
-    for (const line of lines) write(line.text);
+    for (const line of others) write(line.text);
   };
 }

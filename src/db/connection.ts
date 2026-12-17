@@ -157,6 +157,17 @@ export function isStoreBusyError(err: unknown): boolean {
   return /database is locked|SQLITE_BUSY/i.test(message);
 }
 
+/**
+ * SQLite refused a write because the disk (or a page limit something else set
+ * on this connection) is full: result code SQLITE_FULL (13), extended codes
+ * included. Facthouse's own disk budget never sets a page limit, so this
+ * means the disk. A refusal for now, not a fault of the line being written.
+ */
+export function isSqliteFullError(err: unknown): boolean {
+  const code = (err as { errcode?: unknown } | null)?.errcode;
+  return typeof code === "number" && (code & 0xff) === 13;
+}
+
 /** The oldest Node on the 22 line whose bundled SQLite has what the store needs. */
 export const NODE_FLOOR_MESSAGE = "Facthouse needs Node 22.16 or 24+";
 

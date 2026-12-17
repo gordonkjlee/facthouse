@@ -21,6 +21,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { closeDatabase, type Db } from "./db/connection.js";
 import { openStore } from "./db/store.js";
 import {
+  afterRunRoom,
   humanPath,
   inspectStore,
   isBusyError,
@@ -287,6 +288,8 @@ async function main() {
     beforeRead,
     // The copy step of consolidate is this same heartbeat.
     copy: () => heartbeat.copyIfGrown({ force: true }),
+    // Room for new lines after every run, before anything is told.
+    afterRun: (result) => afterRunRoom(database, dataDir, result),
     // Consolidation is the only thing that changes integrated knowledge, so it's
     // the only thing that can change what these resources render.
     onConsolidated: () => resources.notifyUpdated(),

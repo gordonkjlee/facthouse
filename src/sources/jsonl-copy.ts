@@ -20,6 +20,13 @@ import path from "node:path";
 import { withTransaction } from "../db/connection.js";
 import type { Db } from "../db/connection.js";
 import { ensureSession, insertEvent } from "../db/sessions.js";
+import {
+  conversationKeyOf,
+  lineAdmission,
+  linesAllowed,
+  storedLineBytes,
+} from "../db/disk-budget.js";
+import { skipCopiedLine, skipWindowOf, type SkipWindow } from "../db/extract-skips.js";
 import type { NewSessionEvent } from "../db/sessions.js";
 import {
   claimLine,
@@ -40,6 +47,15 @@ export interface JsonlFileCopy {
   /** Lines already in the store from another copy of this conversation (or
    *  unchanged by a rewrite), so not inserted again. */
   duplicates: number;
+  /**
+   * Set when the disk budget stopped the copy: `lines` (the store is at its
+   * budget; nothing past the stop was read into the store) or `oversized`
+   * (the next line stores more than the store takes in one line). The lines
+   * before the stop are kept and the watermark resumes at the stop.
+   */
+  refused?: { kind: "lines" | "oversized"; lineBytes: number; conversation?: string; line?: number };
+  /** Conversations (partition keys, as prune ranks them) this copy inserted a line into. */
+  conversations?: string[];
 }
 
 export type MapTranscriptLine = (
@@ -66,6 +82,12 @@ export interface JsonlCopyOptions {
 /**
  * Tail one JSONL file into session_events from its watermark. Inserts and the
  * watermark update share a transaction so a crash cannot duplicate a line.
+ *
+ * On a store with a disk budget the unread remainder is not read while lines
+ * are refused, and each transcript line is admitted by what the lines it maps
+ * to store, inside the transaction, before it is claimed. A refusal stops the
+ * copy there: what was copied is committed with the watermark at the stop.
+ * A transcript line that maps to no line is never checked.
  */
 export async function copyJsonlFile(
   db: Db,
@@ -121,6 +143,10 @@ export async function copyJsonlFile(
     const startOffset = resume?.byte_offset ?? 0;
     const startLine = resume?.line_number ?? 0;
 
+    // Nothing is read that the store could not keep.
+    if (size > startOffset && !(await linesAllowed(db))) {
+      return { path: abs, inserted: 0, skipped: 0, duplicates: 0, refused: { kind: "lines", lineBytes: 0 } };
+    }
     const { lines, endOffset } = readCompleteLines(fd, startOffset, size);
     if (lines.length === 0 && resume) {
       // File unchanged, or only an incomplete last line past the watermark.
@@ -150,17 +176,32 @@ export async function copyJsonlFile(
     let skipped = 0;
     let duplicates = 0;
     let lineNumber = startLine;
+    let handledEnd = startOffset;
+    let refused: JsonlFileCopy["refused"];
+    const conversations = new Set<string>();
 
     await withTransaction(db, async () => {
       const seen = new Set<string>();
+      // A history-window choice on a conversation covers its lines copied later.
+      const windows = new Map<string, SkipWindow | null>();
       for (const line of lines) {
-        lineNumber += 1;
-        const mapped = opts.mapLine(line, sessionId, abs, lineNumber, opts.sourceTool);
+        const number = lineNumber + 1;
+        const mapped = opts.mapLine(line.text, sessionId, abs, number, opts.sourceTool);
+        if (mapped.length > 0) {
+          const lineBytes = storedLineBytes(mapped);
+          const admission = await lineAdmission(db, lineBytes);
+          if (admission !== "ok") {
+            refused = { kind: admission, lineBytes, conversation: sessionId, line: number };
+            break;
+          }
+        }
+        lineNumber = number;
+        handledEnd = line.end;
         if (mapped.length === 0) {
           skipped += 1;
           continue;
         }
-        if (!(await claimLine(db, lineIdentity(sourceKind, sessionId, line, lineNumber)))) {
+        if (!(await claimLine(db, lineIdentity(sourceKind, sessionId, line.text, lineNumber)))) {
           duplicates += 1;
           continue;
         }
@@ -174,13 +215,22 @@ export async function copyJsonlFile(
               project,
             });
           }
-          await insertEvent(db, event);
+          const written = await insertEvent(db, event, { lineAdmitted: true });
           inserted += 1;
+          conversations.add(conversationKeyOf(written));
+          const client = written.client_session_id;
+          if (client) {
+            if (!windows.has(client)) windows.set(client, await skipWindowOf(db, client));
+            const window = windows.get(client);
+            if (window) await skipCopiedLine(db, written, window);
+          }
         }
       }
+      // A stop before any line was handled leaves the watermark where it was.
+      if (refused && lineNumber === startLine) return;
       await upsertWatermark(db, {
         path: abs,
-        byte_offset: endOffset,
+        byte_offset: refused ? handledEnd : endOffset,
         line_number: lineNumber,
         fingerprint,
         source_kind: sourceKind,
@@ -188,7 +238,14 @@ export async function copyJsonlFile(
       });
     });
 
-    return { path: abs, inserted, skipped, duplicates };
+    return {
+      path: abs,
+      inserted,
+      skipped,
+      duplicates,
+      ...(refused ? { refused } : {}),
+      ...(conversations.size > 0 ? { conversations: [...conversations] } : {}),
+    };
   } finally {
     closeSync(fd);
   }
@@ -397,30 +454,43 @@ export function shouldResumeFromWatermark(
   return stillThere === prev.suffix;
 }
 
+/** One complete line: its decoded text, its length in bytes, and the absolute offset after its `\n`. */
+export interface CompleteLine {
+  text: string;
+  bytes: number;
+  end: number;
+}
+
 /**
  * Read from `startOffset` to EOF and return only complete lines (those
- * terminated by `\\n`). The returned `endOffset` is the byte position after
- * the last complete line, so a file still being written is not consumed past
- * a partial line.
+ * terminated by `\n`), found by scanning the raw bytes, so each line's `end`
+ * is exact whatever its text decodes to (an invalid UTF-8 sequence decodes to
+ * one replacement character but keeps its bytes). `endOffset` is the byte
+ * position after the last complete line, so a file still being written is
+ * not consumed past a partial line.
  */
-function readCompleteLines(
+export function readCompleteLines(
   fd: number,
   startOffset: number,
   size: number,
-): { lines: string[]; endOffset: number } {
+): { lines: CompleteLine[]; endOffset: number } {
   const remaining = size - startOffset;
   if (remaining <= 0) return { lines: [], endOffset: startOffset };
 
   const buf = Buffer.alloc(remaining);
   const bytesRead = readSync(fd, buf, 0, remaining, startOffset);
   const slice = buf.subarray(0, bytesRead);
-  const lastNl = slice.lastIndexOf(0x0a);
-  if (lastNl === -1) return { lines: [], endOffset: startOffset };
-
-  const complete = slice.subarray(0, lastNl + 1);
-  const text = complete.toString("utf8");
-  const lines = text.split("\n");
-  // split() after a trailing newline yields a final empty string — drop it.
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  return { lines, endOffset: startOffset + complete.length };
+  const lines: CompleteLine[] = [];
+  let from = 0;
+  for (;;) {
+    const nl = slice.indexOf(0x0a, from);
+    if (nl === -1) break;
+    lines.push({
+      text: slice.subarray(from, nl).toString("utf8"),
+      bytes: nl + 1 - from,
+      end: startOffset + nl + 1,
+    });
+    from = nl + 1;
+  }
+  return { lines, endOffset: startOffset + from };
 }

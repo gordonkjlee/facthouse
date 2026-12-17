@@ -11,8 +11,17 @@
 
 import type { CaptureSourceKind } from "../types/config.js";
 import type { Db } from "../db/connection.js";
+import {
+  DiskBudgetError,
+  diskBudgetStateKey,
+  getBoundDiskBudget,
+  linesAllowed,
+  reclaimForLines,
+  type OversizedStop,
+} from "../db/disk-budget.js";
 import { storeHasNamedSources } from "../tools/capture-fact-description.js";
 import { statSync } from "node:fs";
+import path from "node:path";
 import {
   discoverClaudeCodeFiles,
   copyClaudeCodeFile,
@@ -58,6 +67,12 @@ export interface CopyPassCache {
   relistedAt: number;
   /** The cache's clock; tests pass a fake one. */
   now: () => number;
+  /**
+   * Files stopped at a line too big for the store, by path: the stamp they
+   * were stopped under and where. A pass that skips such a file unread still
+   * reports its stop, so it is never left untold.
+   */
+  oversized: Map<string, { stamp: string; stop: OversizedStop }>;
 }
 
 /**
@@ -72,7 +87,7 @@ export const RELIST_EVERY_PASSES = 50;
 export const RELIST_EVERY_MS = 5 * 60 * 1000;
 
 export function createCopyPassCache(now: () => number = Date.now): CopyPassCache {
-  return { groups: new Map(), files: new Map(), passes: 0, relistedAt: now(), now };
+  return { groups: new Map(), files: new Map(), passes: 0, relistedAt: now(), now, oversized: new Map() };
 }
 
 export interface PassContext {
@@ -156,35 +171,66 @@ export function createCopyHeartbeat(opts: CopyHeartbeatOpts): CopyHeartbeat {
   // Lives as long as the server: an unchanged home is not re-read each call.
   const cache = createCopyPassCache();
   let lastWalkAt: number | null = null;
-  let inFlight: Promise<CopyResult> | null = null;
+  // One walk at a time; every caller that shares it sees the same outcome.
+  let inFlight: Promise<{ result: CopyResult; refusal: DiskBudgetError | null }> | null = null;
+  // The last disk-budget refusal said, by state.
+  let lastRefusalKey: string | null = null;
 
   return {
     async copyIfGrown(call: { force?: boolean } = {}): Promise<CopyResult> {
       if (!storeHasNamedSources(opts.sources)) {
         return { ...EMPTY_COPY };
       }
-      if (inFlight) return inFlight;
-      const t = now();
-      if (!call.force && lastWalkAt !== null && t - lastWalkAt < debounceMs) {
-        return { ...EMPTY_COPY };
-      }
-      inFlight = (async () => {
-        try {
-          const result = await copy(opts.db, opts.sources, cache);
-          if (result.events_inserted > 0) opts.onCopied?.(result);
-          return result;
-        } catch (err) {
-          const error = err instanceof Error ? err : new Error(String(err));
-          opts.onError?.(error);
+      if (!inFlight) {
+        const t = now();
+        if (!call.force && lastWalkAt !== null && t - lastWalkAt < debounceMs) {
           return { ...EMPTY_COPY };
-        } finally {
-          // Stamp after the walk so a slow copy does not expire the
-          // debounce before it has finished.
-          lastWalkAt = now();
-          inFlight = null;
         }
-      })();
-      return inFlight;
+        inFlight = (async () => {
+          try {
+            const result = await copy(opts.db, opts.sources, cache);
+            lastRefusalKey = null;
+            if (result.events_inserted > 0) opts.onCopied?.(result);
+            return { result, refusal: null };
+          } catch (err) {
+            const error = err instanceof Error ? err : new Error(String(err));
+            if (error instanceof DiskBudgetError) {
+              // Said once per state: a store that stays at its limit is walked
+              // on every tool call, and the same sentence each time is noise.
+              const key = error.facts ? diskBudgetStateKey(error.facts) : error.message;
+              if (key !== lastRefusalKey) opts.onError?.(error);
+              lastRefusalKey = key;
+            } else {
+              opts.onError?.(error);
+            }
+            if (error instanceof DiskBudgetError) {
+              // What the walk did copy before the limit stopped it.
+              const partial = error.partial;
+              const result: CopyResult = partial
+                ? {
+                    sources: partial.sources,
+                    files: partial.files,
+                    events_inserted: partial.events_inserted,
+                    events_skipped: partial.events_skipped,
+                    runs_skipped_automated: partial.runs_skipped_automated ?? 0,
+                  }
+                : { ...EMPTY_COPY };
+              return { result, refusal: error };
+            }
+            return { result: { ...EMPTY_COPY }, refusal: null };
+          } finally {
+            // Stamp after the walk so a slow copy does not expire the
+            // debounce before it has finished.
+            lastWalkAt = now();
+            inFlight = null;
+          }
+        })();
+      }
+      const outcome = await inFlight;
+      // The consolidate step (the only forced caller) is handed the limit's
+      // refusal, with what was copied; a tool call or resource read never throws.
+      if (call.force && outcome.refusal) throw outcome.refusal;
+      return { ...outcome.result };
     },
   };
 }
@@ -303,6 +349,22 @@ export async function copyResolvedSources(
   }
   result.files = work.length;
 
+  // The disk budget: lines refused store-wide stop the pass before the next
+  // file is opened (after one clean-up per pass); a line too big for the store
+  // stops only its own file.
+  const budget = getBoundDiskBudget(db);
+  let cleaned = false;
+  const writtenSince = new Set<string>();
+  let linesRefused = false;
+  // Every conversation this pass found (or the server's cache remembers)
+  // stopped at a line too big for the store, by file.
+  const stops = new Map<string, OversizedStop>();
+  /** The automatic clean-up, at most once per pass. Returns how many lines it removed. */
+  const cleanUp = async (): Promise<number> => {
+    cleaned = true;
+    return reclaimForLines(db);
+  };
+
   for (const { adapter, source, file } of work) {
     if (opts.stopped) {
       // Copy is synchronous I/O; without a turn of the event loop a Ctrl+C
@@ -314,39 +376,126 @@ export async function copyResolvedSources(
       }
     }
     const stamp = cache ? fileStamp(file) : null;
-    if (stamp !== null && cache!.files.get(file) === stamp) {
+    const remembered = stamp !== null ? cache!.files.get(file) : undefined;
+    if (
+      stamp !== null &&
+      (remembered === stamp || (budget && remembered === oversizedStamp(stamp, budget.bytes)))
+    ) {
       result.files_done += 1;
       result.files_unchanged += 1;
       opts.onFile?.(result.files_done, work.length, 0);
       continue;
     }
-    let fileResult: Awaited<ReturnType<SourceAdapter["copy"]>>;
-    try {
-      fileResult = await adapter.copy(db, file, source, ctx);
-    } catch (err) {
-      // Gone between listing and reading (a client rotated or deleted it):
-      // unread this pass, tried again on the next. Anything else is an error.
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-      fileResult = { path: file, inserted: 0, skipped: 0, duplicates: 0, retry: true };
+    // Checked before the file is opened: a store whose lines are refused reads nothing.
+    if (budget && !(await linesAllowed(db))) {
+      if (!cleaned) await cleanUp();
+      if (!(await linesAllowed(db))) {
+        linesRefused = true;
+        break;
+      }
     }
-    result.events_inserted += fileResult.inserted;
-    result.events_skipped += fileResult.skipped;
-    if (fileResult.skippedAutomated) result.runs_skipped_automated += 1;
+    let fileResult = await copyOne(adapter, db, file, source, ctx);
+    tally(result, fileResult, cleaned ? writtenSince : null);
+    let fileInserted = fileResult.inserted;
+    if (fileResult.refused?.kind === "lines" && !cleaned) {
+      // Retry the file once from its new watermark if the clean-up made room.
+      const removed = await cleanUp();
+      if (removed > 0 && (await linesAllowed(db))) {
+        fileResult = await copyOne(adapter, db, file, source, ctx);
+        tally(result, fileResult, writtenSince);
+        fileInserted += fileResult.inserted;
+      }
+    }
     if (fileResult.skippedAutomated || fileResult.skippedAutomatedBefore) {
       result.automated_runs += 1;
     } else if (fileResult.retry) {
       // Could not be read this pass: not "nothing new".
       result.files_unread += 1;
-    } else if (fileResult.inserted === 0) {
+    } else if (fileInserted === 0 && !fileResult.refused) {
       result.files_unchanged += 1;
     }
-    // A file that could not be read is asked about again, not remembered.
-    if (stamp !== null && !fileResult.retry) cache!.files.set(file, stamp);
+    // A file that could not be read, or stopped because lines are refused, is
+    // asked about again. One stopped at a line too big for the store waits
+    // until the limit changes.
+    const over = fileResult.refused?.kind === "oversized" ? fileResult.refused : null;
+    const stop: OversizedStop | null = over
+      ? { conversation: over.conversation ?? path.basename(file), line: over.line ?? 0, lineBytes: over.lineBytes }
+      : null;
+    if (stamp !== null && !fileResult.retry) {
+      if (!fileResult.refused) {
+        cache!.files.set(file, stamp);
+        cache!.oversized.delete(file);
+      } else if (stop) {
+        cache!.files.set(file, oversizedStamp(stamp, budget!.bytes));
+        cache!.oversized.set(file, { stamp: oversizedStamp(stamp, budget!.bytes), stop });
+      }
+    }
     result.files_done += 1;
-    opts.onFile?.(result.files_done, work.length, fileResult.inserted);
+    opts.onFile?.(result.files_done, work.length, fileInserted);
+    if (stop) stops.set(file, stop);
+    else if (fileResult.refused?.kind === "lines") {
+      linesRefused = true;
+      break;
+    }
   }
 
+  // Stops the server's cache remembers for files this pass did not read
+  // (passed over as unchanged, or not reached after lines were refused).
+  if (cache && budget) {
+    for (const { file } of work) {
+      const remembered = cache.oversized.get(file);
+      const stamp = remembered ? fileStamp(file) : null;
+      if (remembered && stamp !== null && remembered.stamp === oversizedStamp(stamp, budget.bytes) && !stops.has(file)) {
+        stops.set(file, remembered.stop);
+      }
+    }
+  }
+
+  if (linesRefused || stops.size > 0) {
+    // A lines refusal of the same pass carries every stop with it.
+    const stoppedAt = [...stops.values()];
+    const refused = new DiskBudgetError(linesRefused ? "lines" : "oversized", {
+      dialect: db.dialect,
+      budgetBytes: budget!.bytes,
+      lineBytes: stoppedAt.reduce((n, s) => Math.max(n, s.lineBytes), 0) || undefined,
+      stoppedAt,
+    });
+    refused.partial = result;
+    throw await refused.settle(db, cleaned ? { writtenSince } : {});
+  }
   return result;
+}
+
+type FileCopy = Awaited<ReturnType<SourceAdapter["copy"]>>;
+
+async function copyOne(
+  adapter: SourceAdapter,
+  db: Db,
+  file: string,
+  source: ResolvedCaptureSource,
+  ctx: PassContext,
+): Promise<FileCopy> {
+  try {
+    return await adapter.copy(db, file, source, ctx);
+  } catch (err) {
+    // Gone between listing and reading (a client rotated or deleted it):
+    // unread this pass, tried again on the next. Anything else is an error.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    return { path: file, inserted: 0, skipped: 0, duplicates: 0, retry: true };
+  }
+}
+
+/** Add one file's counts to the walk; after a clean-up, note the conversations it wrote. */
+function tally(result: CopyWalkResult, file: FileCopy, writtenSince: Set<string> | null): void {
+  result.events_inserted += file.inserted;
+  result.events_skipped += file.skipped;
+  if (file.skippedAutomated) result.runs_skipped_automated += 1;
+  if (writtenSince) for (const key of file.conversations ?? []) writtenSince.add(key);
+}
+
+/** A file stopped at a line too big for this budget: unchanged while the file and the budget are. */
+function oversizedStamp(stamp: string, budgetBytes: number): string {
+  return `${stamp}:oversized:${budgetBytes}`;
 }
 
 /** Size and modification time, or null when the file cannot be read. */

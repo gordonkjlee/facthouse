@@ -411,7 +411,12 @@ export function registerReadTools(
       `each refusing window's resets_at. A Claude CLI attempt that never started ` +
       `a session is not recorded. A run already underway stops after the current extract ` +
       `batch and does not start integrate. Local HTTP extract is not billed and ` +
-      `does not trip that stop.`,
+      `does not trip that stop.\n\n` +
+      `\`store.limit\` is present only when a disk budget is set ` +
+      `(retention.disk_budget). lines_refused true means new conversation lines ` +
+      `are not being saved; facts_refused true means facts are not being saved ` +
+      `either. When either is true, tell the user, and that raising the ` +
+      `retention.disk_budget setting makes room.`,
     {},
     async () => {
       // Shared with `facthouse stats` so the tool and the CLI can't disagree.

@@ -222,7 +222,9 @@ export function formatConsolidate(
     const why =
       (r.budgetSkipped ?? []).length > 0
         ? "token budget — see the message above"
-        : (r.skipReason ?? "nothing to do");
+        : r.diskBudget && r.skipReason
+          ? "disk budget — see the message above"
+          : (r.skipReason ?? "nothing to do");
     lines.push(`  Skipped            ${why}`);
     lines.push(`  Lines remaining    ${r.eventsRemaining}`);
     return lines.join("\n");

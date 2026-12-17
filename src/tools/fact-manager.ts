@@ -31,6 +31,7 @@ import {
   speakerRoleOf,
 } from "../db/session-facts.js";
 import { getEventById } from "../db/sessions.js";
+import { diskBudgetRefusedMessage, requireFactsAllowed } from "../db/disk-budget.js";
 import {
   consolidate,
   embedReportVisible,
@@ -113,6 +114,12 @@ export interface FactManagerOpts {
    * events landed so the run can report it. Absent on a record store.
    */
   copy?: () => Promise<{ events_inserted: number }>;
+  /**
+   * After every run (the tool and each moment), before anything is told:
+   * room for new lines (the server passes `afterRunRoom`). May change the
+   * result's `diskBudget`.
+   */
+  afterRun?: (result: ConsolidationResult) => Promise<void>;
 }
 
 /**
@@ -261,6 +268,10 @@ export function createFactManager(
 
       const importance = resolveImportance(input.importance);
 
+      // The store's disk budget: at the budget plus its reserve no new
+      // knowledge is written (checked before anything is).
+      await requireFactsAllowed(db);
+
       const sourceEvent = input.source_event_id
         ? await getEventById(db, input.source_event_id)
         : null;
@@ -350,6 +361,7 @@ export function createFactManager(
             null,
         },
       );
+      await opts?.afterRun?.(result);
 
       // Skipped runs (lock contention, nothing pending) changed no knowledge,
       // so there is nothing for subscribers to re-read.
@@ -611,7 +623,13 @@ export function createFactManager(
             `start, and steps_skipped carries the same refusal. Tell the user once, ` +
             `with resets_at. skip_reason is set only when the whole run was ` +
             `skipped; on a partial run it is null and steps_skipped says what did ` +
-            `not run.`,
+            `not run.\n\n` +
+            `disk_budget is present while the store is at its disk budget, or when ` +
+            `this run refused a line too big for the store. Tell the user what it ` +
+            `says, once; what was already saved is kept. When the whole run was ` +
+            `refused for the disk budget, skip_reason is that same text: do not ` +
+            `call consolidate again in this conversation. Tell the user, and that ` +
+            `raising the retention.disk_budget setting makes room.`,
           {
             all: z
               .boolean()
@@ -721,6 +739,8 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     fallback_blocked?: string;
   } | null;
   extract_fit: { splits: number; cuts: number } | null;
+  /** The store's disk budget refused something this run: the one sentence. */
+  disk_budget?: string;
 } {
   return {
     consolidation_id: result.consolidationId,
@@ -788,6 +808,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
         }
       : null,
     extract_fit: result.extractFit ?? null,
+    ...(result.diskBudget ? { disk_budget: diskBudgetRefusedMessage(result.diskBudget) } : {}),
   };
 }
 

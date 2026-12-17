@@ -53,7 +53,12 @@ import {
   type ExtractLastRun,
 } from "../db/extract-health.js";
 import { EXTRACT_WATERMARK_JOIN } from "../db/extract-watermarks.js";
-import { ABOVE_MARK_SQL, WAITING_SQL } from "../db/extract-skips.js";
+import {
+  ABOVE_MARK_SQL,
+  SKIPPED_BEFORE_SQL,
+  SKIPPED_LINES_SQL,
+  WAITING_SQL,
+} from "../db/extract-skips.js";
 import { count } from "./plural.js";
 import {
   QUARANTINED_EVENT_SQL,
@@ -1285,10 +1290,10 @@ function readExtractFacts(
   }
   if (hasSkips) {
     try {
-      const row = db.prepare("SELECT COUNT(*) AS n, MAX(before) AS b FROM extract_skips").get() as
-        | { n?: number | bigint; b?: string | null }
-        | undefined;
-      const lines = Number(row?.n ?? 0);
+      // The same lines `get_stats` counts (skippedLines' own SQL).
+      const counted = db.prepare(SKIPPED_LINES_SQL()).get() as { events?: number | bigint } | undefined;
+      const lines = Number(counted?.events ?? 0);
+      const row = lines > 0 ? (db.prepare(SKIPPED_BEFORE_SQL()).get() as { b?: string | null } | undefined) : undefined;
       if (lines > 0 && typeof row?.b === "string") out.skipped_by_choice = { lines, before: row.b };
     } catch {
       // Informational.

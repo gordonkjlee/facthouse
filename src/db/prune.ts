@@ -32,15 +32,23 @@
  * unreachable: they were kept on purpose, unread. `prune --skipped` deletes
  * them, and only on that request (`pruneSkippedEvents`).
  *
- * The CLI is dry-run by default and never automatic. A store that set
- * `retention.disk_budget` may apply this same rule before more D copy,
- * then refuse if the file is still at the ceiling. That path does not VACUUM.
+ * The CLI is dry-run by default. A store that set `retention.disk_budget`
+ * applies this same rule automatically when new lines are refused
+ * (`deleteUnreachable`, from the disk budget's clean-up). That path does not
+ * VACUUM.
+ *
+ * "No fact source names this line" has one definition per engine
+ * (`noFactSourceNames`): on SQLite an uncorrelated `NOT IN` over
+ * `session_fact_sources.event_id` (NOT NULL, so exact), read once into a list
+ * rather than scanned once per line (that table has no index on event_id); on
+ * Postgres `NOT EXISTS`, which it plans as an anti-join (it cannot do so for
+ * `NOT IN`, and past its hash memory that plan goes quadratic).
  */
 
 import { withTransaction, type Db, type SqlParam } from "./connection.js";
 import { EXTRACT_WATERMARK_SQL } from "./extract-watermarks.js";
 import { QUARANTINED_EVENT_SQL } from "./extract-quarantine.js";
-import { lockExtractCommit, SKIPPED_SQL } from "./extract-skips.js";
+import { lockExtractCommit, SKIPPED_LINES_FROM, SKIPPED_SQL } from "./extract-skips.js";
 import { leaseHeld } from "./consolidation-lock.js";
 
 /**
@@ -69,14 +77,26 @@ export interface PruneStats {
  * disagree about what would be removed — a dry run that reports a different set
  * from the one the apply deletes is worse than no dry run at all.
  */
-const UNREACHABLE = `
+function unreachableSql(db: Db): string {
+  return `
       r.sequence <= (${EXTRACT_WATERMARK_SQL})
   AND r.rn > ?
-  AND NOT EXISTS (SELECT 1 FROM session_fact_sources s WHERE s.event_id = r.id)
+  AND ${noFactSourceNames(db, "r")}
   AND NOT EXISTS (
     SELECT 1 FROM session_events e
      WHERE e.id = r.id AND ${QUARANTINED_EVENT_SQL})
   AND NOT ${SKIPPED_SQL("r")}`;
+}
+
+/**
+ * True for line alias `alias` when no fact's provenance names it: the one
+ * definition for each engine (see the module comment for why they differ).
+ */
+export function noFactSourceNames(db: Db, alias: string): string {
+  return db.dialect === "postgres"
+    ? `NOT EXISTS (SELECT 1 FROM session_fact_sources s WHERE s.event_id = ${alias}.id)`
+    : `${alias}.id NOT IN (SELECT event_id FROM session_fact_sources)`;
+}
 
 /**
  * Rank each event within its own session, newest first.
@@ -86,8 +106,21 @@ const UNREACHABLE = `
  * its own partition rather than being lumped in with every other orphan.
  * NULLIF matches JS truthiness (empty string is missing). Window functions
  * cannot call JS, so the expression is duplicated here on purpose.
+ *
+ * `partitions`: only the conversations whose key (the same expression) is in
+ * a JSON array bound three times — exactly membership of those partitions,
+ * written so the client and mcp indexes can serve it. SQLite only.
  */
-const RANKED = `
+function rankedSql(partitions = false): string {
+  const filter = partitions
+    ? `
+     WHERE e.client_session_id IN (SELECT value FROM json_each(?))
+        OR (NULLIF(e.client_session_id, '') IS NULL
+            AND (e.mcp_session_id IN (SELECT value FROM json_each(?))
+                 OR (NULLIF(e.mcp_session_id, '') IS NULL
+                     AND e.id IN (SELECT value FROM json_each(?)))))`
+    : "";
+  return `
   WITH ranked AS (
     SELECT e.id AS id,
            e.sequence AS sequence,
@@ -96,8 +129,11 @@ const RANKED = `
              PARTITION BY COALESCE(NULLIF(e.client_session_id, ''), NULLIF(e.mcp_session_id, ''), e.id)
              ORDER BY e.sequence DESC
            ) AS rn
-      FROM session_events e
+      FROM session_events e${filter}
   )`;
+}
+
+const RANKED = rankedSql();
 
 /**
  * What `pruneEvents` would remove, without removing it.
@@ -105,19 +141,51 @@ const RANKED = `
  * @param keepPerSession events per session to spare as working memory — pass
  *   `extraction.working_memory_size` so the guard tracks the setting it exists
  *   to protect rather than a second copy of the number.
+ * @param opts.conversations only these conversations (their partition keys,
+ *   as `conversationRef` orders them). SQLite only: the disk budget's recount
+ *   after its own clean-up, when only those conversations can have changed.
  */
-export async function prunableEvents(db: Db, keepPerSession: number): Promise<PruneStats> {
+export async function prunableEvents(
+  db: Db,
+  keepPerSession: number,
+  opts: { conversations?: ReadonlySet<string> } = {},
+): Promise<PruneStats> {
+  const keep = Math.max(0, keepPerSession) as SqlParam;
+  const keys = opts.conversations ? JSON.stringify([...opts.conversations]) : null;
+  if (keys !== null && db.dialect !== "sqlite") {
+    throw new Error("prunableEvents: a conversation filter is SQLite only");
+  }
   const row = (await db
     .prepare(
-      `${RANKED}
+      `${keys !== null ? rankedSql(true) : RANKED}
        SELECT COUNT(*) AS events, COALESCE(SUM(r.size), 0) AS bytes
          FROM ranked r
-        WHERE ${UNREACHABLE}`,
+        WHERE ${unreachableSql(db)}`,
     )
-    .get(Math.max(0, keepPerSession) as SqlParam)) as
-    | { events: number; bytes: number }
+    .get(...(keys !== null ? [keys, keys, keys, keep] : [keep]))) as
+    | { events: number | string; bytes: number | string }
     | undefined;
-  return { events: row?.events ?? 0, bytes: row?.bytes ?? 0 };
+  return { events: Number(row?.events ?? 0), bytes: Number(row?.bytes ?? 0) };
+}
+
+/** The one delete of unreachable events. Callers own the transaction. */
+async function deleteUnreachableRows(db: Db, keepPerSession: number): Promise<number> {
+  const result = await db
+    .prepare(
+      `DELETE FROM session_events
+        WHERE id IN (${RANKED} SELECT r.id FROM ranked r WHERE ${unreachableSql(db)})`,
+    )
+    .run(Math.max(0, keepPerSession) as SqlParam);
+  return Number(result.changes ?? 0);
+}
+
+/**
+ * Delete unreachable events, in their own transaction, and return how many
+ * went. No count first: the disk budget's automatic clean-up needs only the
+ * number removed.
+ */
+export async function deleteUnreachable(db: Db, keepPerSession: number): Promise<number> {
+  return withTransaction(db, () => deleteUnreachableRows(db, keepPerSession));
 }
 
 /**
@@ -127,36 +195,30 @@ export async function prunableEvents(db: Db, keepPerSession: number): Promise<Pr
  * reported is the number removed even if something writes concurrently.
  */
 export async function pruneEvents(db: Db, keepPerSession: number): Promise<PruneStats> {
-  const keep = Math.max(0, keepPerSession) as SqlParam;
-
   return withTransaction(db, async () => {
     const before = await prunableEvents(db, keepPerSession);
-    await db
-      .prepare(
-        `DELETE FROM session_events
-        WHERE id IN (${RANKED} SELECT r.id FROM ranked r WHERE ${UNREACHABLE})`,
-      )
-      .run(keep);
+    await deleteUnreachableRows(db, keepPerSession);
     return before;
   });
 }
 
 /**
- * Lines skipped by choice that `prune --skipped` may delete: every one no
- * fact's provenance names (none should; the guard stays). No working-memory
- * spare: these lines were never read.
+ * Lines skipped by choice that `prune --skipped` may delete: the lines
+ * skipped by a history window (`SKIPPED_LINES_FROM`, the one definition) that
+ * no fact's provenance names (none should; the guard stays). No
+ * working-memory spare: these lines were never read.
  */
-const SKIPPED_REMOVABLE = `
-  FROM session_events e
-  JOIN extract_skips k ON k.event_id = e.id
- WHERE NOT EXISTS (SELECT 1 FROM session_fact_sources s WHERE s.event_id = e.id)`;
+function skippedRemovableSql(db: Db): string {
+  return `${SKIPPED_LINES_FROM("e")}
+   AND ${noFactSourceNames(db, "e")}`;
+}
 
 /** What `pruneSkippedEvents` would remove, without removing it. */
 export async function skippedPrunable(db: Db): Promise<PruneStats> {
   const row = (await db
     .prepare(
       `SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(COALESCE(e.content, ''))), 0) AS bytes
-       ${SKIPPED_REMOVABLE}`,
+       ${skippedRemovableSql(db)}`,
     )
     .get()) as { events: number | string; bytes: number | string } | undefined;
   return { events: Number(row?.events ?? 0), bytes: Number(row?.bytes ?? 0) };
@@ -175,7 +237,7 @@ export async function pruneSkippedEvents(db: Db): Promise<PruneStats> {
     if (await leaseHeld(db)) throw new SkippedPruneBusyError();
     const before = await skippedPrunable(db);
     await db
-      .prepare(`DELETE FROM session_events WHERE id IN (SELECT e.id ${SKIPPED_REMOVABLE})`)
+      .prepare(`DELETE FROM session_events WHERE id IN (SELECT e.id ${skippedRemovableSql(db)})`)
       .run();
     await db
       .prepare(
@@ -185,17 +247,6 @@ export async function pruneSkippedEvents(db: Db): Promise<PruneStats> {
       .run();
     return before;
   });
-}
-
-/** Lines skipped by choice that plain prune keeps, and their size. */
-export async function skippedKept(db: Db): Promise<PruneStats> {
-  const row = (await db
-    .prepare(
-      `SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(COALESCE(e.content, ''))), 0) AS bytes
-         FROM session_events e JOIN extract_skips k ON k.event_id = e.id`,
-    )
-    .get()) as { events: number | string; bytes: number | string } | undefined;
-  return { events: Number(row?.events ?? 0), bytes: Number(row?.bytes ?? 0) };
 }
 
 /**

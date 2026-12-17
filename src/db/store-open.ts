@@ -17,7 +17,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import { pragmaRead, pragmaWrite, type Db } from "./connection.js";
+import { pragmaWrite, type Db } from "./connection.js";
 import { applySchema, getSchemaVersion } from "./schema.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import {
@@ -27,9 +27,17 @@ import {
   type StoreMeta,
   type StoreMode,
 } from "./store-guard.js";
-import { ingestHeldEvents, type IngestResult } from "./held-events.js";
+import { heldEventCounts, ingestHeldEvents, type IngestResult } from "./held-events.js";
+import {
+  diskBudgetFacts,
+  diskBudgetUsage,
+  getBoundDiskBudget,
+  linesAllowed,
+  reclaimForLines,
+  type DiskBudgetFacts,
+} from "./disk-budget.js";
 import { packageVersion } from "../package-version.js";
-import { storeCommand } from "../identity.js";
+import { LOG_PREFIX, storeCommand } from "../identity.js";
 
 /** Folder of pre-upgrade backups, under the data directory. One definition. */
 export const BACKUPS_DIR = "backups";
@@ -267,9 +275,8 @@ function ingestQuietly(result: IngestResult): { ingested: number; heldWaiting: n
 
 /**
  * Upgrade an existing store: backup, then the migration steps. The disk
- * budget is lifted while the steps run (it is a per-connection page cap, and
- * a store at its cap must not fail its own upgrade and retry for ever), then
- * put back.
+ * budget never refuses them: it is checked by Facthouse for new lines and
+ * knowledge only, and sets no SQLite page limit.
  */
 async function upgradeStore(
   db: Db,
@@ -303,8 +310,6 @@ async function upgradeStore(
       });
     }
   }
-  const pageCap = sqlite ? await pragmaRead(db, "max_page_count") : 0;
-  if (sqlite) await pragmaWrite(db, "max_page_count = 4294967294");
   try {
     await applySchema(db, { engine: opts.engine });
   } catch (err) {
@@ -312,11 +317,63 @@ async function upgradeStore(
     throw new StoreUpgradeError(err instanceof Error ? err.message : String(err), backup, {
       cause: err,
     });
-  } finally {
-    if (sqlite && pageCap > 0) await pragmaWrite(db, `max_page_count = ${pageCap}`);
   }
   return { from, to: SCHEMA_VERSION, backup };
 }
+
+/**
+ * Room after a consolidate run (the CLI, init's historic offer, and every run
+ * the server makes): when new lines are refused, remove the read lines nothing
+ * needs; then, if lines are allowed and held lines wait, add them once; then
+ * the run's `diskBudget` is the limit as it stands: re-measured while lines
+ * are still refused; kept when it is a line too big for the store (no room
+ * made here lets it in, and the person is told once which conversation
+ * waits); otherwise removed.
+ *
+ * Best-effort: the run has already committed, so a failure here (another
+ * writer holding the store past the busy timeout) never fails it. The run's
+ * own `diskBudget` is kept as it was and the next opener tries again.
+ */
+export async function afterRunRoom(
+  db: Db,
+  dataDir: string,
+  result: { diskBudget?: DiskBudgetFacts },
+): Promise<void> {
+  if (!getBoundDiskBudget(db)) return;
+  try {
+    if (!(await linesAllowed(db))) await reclaimForLines(db);
+    if ((await linesAllowed(db)) && heldEventCounts(dataDir).files > 0) {
+      await ingestHeldEvents(db, dataDir);
+    }
+    const usage = await diskBudgetUsage(db);
+    // Conversations stopped at a line too big for the store stay told,
+    // whatever else the state is.
+    const stoppedAt = result.diskBudget?.stoppedAt ?? [];
+    if (usage && !usage.linesAllowed) {
+      result.diskBudget = await diskBudgetFacts(db, usage.factsAllowed ? "lines" : "ceiling", undefined, {
+        stoppedAt,
+      });
+    } else if (stoppedAt.length > 0) {
+      const largest = stoppedAt.reduce((n, s) => Math.max(n, s.lineBytes), 0);
+      result.diskBudget = await diskBudgetFacts(db, "oversized", largest, { stoppedAt });
+    } else {
+      delete result.diskBudget;
+    }
+  } catch (err) {
+    // Best-effort: see above. A busy store is expected and quiet (with
+    // FACTHOUSE_DEBUG it is logged); anything else is logged once per
+    // message, so a fault here is never silent and never repeated.
+    const message = err instanceof Error ? err.message : String(err);
+    const expected = isBusyError(err);
+    if (expected ? process.env.FACTHOUSE_DEBUG : !roomFaultsLogged.has(message)) {
+      roomFaultsLogged.add(message);
+      process.stderr.write(`${LOG_PREFIX} Making room after the run did not finish: ${message}\n`);
+    }
+  }
+}
+
+/** afterRunRoom faults already logged in this process, by message. */
+const roomFaultsLogged = new Set<string>();
 
 /** The copy this process took of each store before upgrading it from a format. */
 const backupsThisProcess = new Map<string, string>();
