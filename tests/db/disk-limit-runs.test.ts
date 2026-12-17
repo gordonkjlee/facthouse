@@ -11,7 +11,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,7 +43,8 @@ const { insertFact } = await import("../../src/db/facts.js");
 const { quarantineCounts } = await import("../../src/db/extract-quarantine.js");
 const { afterRunLines } = await import("../../src/cli/after-run.js");
 const { formatConsolidate } = await import("../../src/cli/query.js");
-const { runImport } = await import("../../src/cli/import.js");
+const { runImport, IMPORT_PROMPTS } = await import("../../src/cli/import.js");
+const { createCopyHeartbeat, createCopyPassCache } = await import("../../src/sources/copy.js");
 const { createSessionManager } = await import("../../src/tools/session-manager.js");
 const { createFactManager } = await import("../../src/tools/fact-manager.js");
 
@@ -185,10 +186,12 @@ describe("room after a run", () => {
       expect(await usedPages(db)).toBeLessThan(BUDGET_PAGES);
       expect(result.diskBudget).toBeUndefined();
       // A line too big for the store is not helped by room: it stays reported.
-      const over = { ...(await diskBudgetFacts(db, "oversized", 3 * MiB)), stoppedAt: { conversation: "sess-alex", line: 3 } };
+      const stoppedAt = [{ conversation: "sess-alex", line: 3, lineBytes: 3 * MiB }];
+      const over = await diskBudgetFacts(db, "oversized", 3 * MiB, { stoppedAt });
       const kept: { diskBudget?: typeof over } = { diskBudget: over };
       await afterRunRoom(db, scratch, kept);
-      expect(kept.diskBudget).toBe(over);
+      expect(kept.diskBudget?.kind).toBe("oversized");
+      expect(kept.diskBudget?.stoppedAt).toEqual(stoppedAt);
     } finally {
       await closeDatabase(db);
     }
@@ -535,6 +538,8 @@ describe("import at the limit", () => {
           expect(body.disk_budget).toMatch(/disk budget/);
         } else {
           expect(out).toContain(`Copied ${copied.toLocaleString("en-GB")} lines from 1 conversation.`);
+          // What was copied is waiting to be read: the next step is offered.
+          expect(out).toContain(IMPORT_PROMPTS.next(path.join(scratch, "store-dir")));
           expect(t.err.chunks.join("")).toMatch(/disk budget/);
         }
       } finally {
@@ -694,4 +699,182 @@ describe.runIf(existsSync(SERVER))("the built server at the limit", () => {
       await exited;
     }
   }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// One state, one sentence; every stop told
+// ---------------------------------------------------------------------------
+
+/** A line of `bytes` characters for transcript line `i` of `name`. */
+function jsonLine(name: string, i: number, content: string): string {
+  return JSON.stringify({ type: "user", sessionId: name, uuid: `${name}-${i}`, message: { role: "user", content } });
+}
+
+function writeTranscript(name: string, lines: string[]): void {
+  const file = path.join(claudeHome(), "projects", "C--dev-acme", `${name}.jsonl`);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, lines.map((c, i) => jsonLine(name, i, c)).join("\n") + "\n");
+}
+
+async function mcpConsolidate(db: Db, copyToo = false): Promise<Record<string, unknown>> {
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const server = new McpServer({ name: "facthouse-test", version: "0.0.0" });
+  const sessions = createSessionManager(db);
+  await sessions.startSession("test", null);
+  const { provider } = counting();
+  const facts = createFactManager(db, sessions, {
+    autoLinkEvents: 0,
+    intelligence: provider as never,
+    serverConfig: { domains: PERSONAL_VOCABULARY, extraction: { enabled: true } } as never,
+    ...(copyToo ? { copy: () => copySources(db, [{ kind: "claude-code", home: claudeHome() }]) } : {}),
+    // The server's own room pass.
+    afterRun: (r) => afterRunRoom(db, scratch, r),
+  });
+  facts.registerTools(server);
+  const [x, y] = InMemoryTransport.createLinkedPair();
+  await server.connect(x);
+  const client = new Client({ name: "t", version: "0" });
+  await client.connect(y);
+  try {
+    const r = (await client.callTool({ name: "consolidate", arguments: {} })) as { content: Array<{ text: string }> };
+    return JSON.parse(r.content.map((c) => c.text).join("")) as Record<string, unknown>;
+  } finally {
+    await client.close();
+  }
+}
+
+describe("one state, one sentence", () => {
+  it("a run refused at its start, with read lines it can remove, gives the reason the room pass reports", async () => {
+    const db = openDatabase(path.join(scratch, "memory.db"));
+    try {
+      await applySchema(db);
+      // Read lines with plenty removable, then non-line rows well past the budget plus the reserve,
+      // so removing the read lines still leaves the store over it.
+      await readLinesTo(db, BUDGET_PAGES, 100, 51, 1000);
+      await padTo(db, CEILING_PAGES + 600);
+      bind(db);
+      expect((await prunableEvents(db, KEEP)).events).toBeGreaterThan(0);
+      const body = await mcpConsolidate(db);
+      expect(body.skipped).toBe(true);
+      expect(body.disk_budget).toMatch(/^The store has used its disk budget/);
+      expect(body.skip_reason).toBe(body.disk_budget);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  it("a run whose start finds room once read lines are removed is not refused", async () => {
+    const db = openDatabase(path.join(scratch, "memory.db"));
+    try {
+      await applySchema(db);
+      // Read lines past the budget plus the reserve: removing them makes room.
+      await readLinesTo(db, CEILING_PAGES + 2, 1000, 61, 1000);
+      bind(db);
+      expect((await prunableEvents(db, KEEP)).events).toBeGreaterThan(0);
+      const body = await mcpConsolidate(db);
+      expect(body.skipped).toBe(false);
+      expect(body.skip_reason).toBeNull();
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+});
+
+describe("every conversation stopped at a line too big for the store", () => {
+  it("is named, by copy, by a run's report and over MCP", async () => {
+    const db = await budgetStore();
+    try {
+      const big = "q".repeat(2 * MiB);
+      writeTranscript("sess-alex-one", ["Alex one", big, "Alex one after"]);
+      writeTranscript("sess-alex-two", ["Alex two", "Alex two again", big, "Alex two after"]);
+      const err = (await copy(db)) as InstanceType<typeof DiskBudgetError> | null;
+      expect(err).toBeInstanceOf(DiskBudgetError);
+      expect(err?.message).toMatch(/^2 conversations stopped at a line larger than/);
+      expect(err?.message).toMatch(/line 2 of conversation sess-alex-one/);
+      expect(err?.message).toMatch(/line 3 of conversation sess-alex-two/);
+      const body = await mcpConsolidate(db, true);
+      expect(String(body.disk_budget)).toMatch(/line 2 of conversation sess-alex-one/);
+      expect(String(body.disk_budget)).toMatch(/line 3 of conversation sess-alex-two/);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  it("is still named when the same pass is refused for lines, and on the server's next pass", async () => {
+    const db = await budgetStore(1 * MiB);
+    try {
+      writeTranscript("a-sess-alex-big", ["Alex before", "q".repeat(2 * MiB), "Alex after"]);
+      writeTranscript("b-sess-alex-fill", Array.from({ length: 400 }, (_, i) => prose(90_000 + i, 6000)));
+      // The walk takes the oversized file first (older), then the one that fills the store.
+      const now = Date.now() / 1000;
+      const dirOf = path.join(claudeHome(), "projects", "C--dev-acme");
+      utimesSync(path.join(dirOf, "a-sess-alex-big.jsonl"), now - 100, now - 100);
+      utimesSync(path.join(dirOf, "b-sess-alex-fill.jsonl"), now, now);
+      const cache = createCopyPassCache();
+      const pass = () =>
+        copySources(db, [{ kind: "claude-code", home: claudeHome() }], cache).then(
+          () => null,
+          (e: unknown) => e as InstanceType<typeof DiskBudgetError>,
+        );
+      const first = await pass();
+      // Precondition: the pass ended refused for lines, after the oversized stop.
+      expect(first?.kind).toBe("lines");
+      expect(first?.message).toMatch(/line 2 of conversation a-sess-alex-big/i);
+      // The server's next pass skips the remembered file unread, and still names it.
+      const second = await pass();
+      expect(second?.message).toMatch(/line 2 of conversation a-sess-alex-big/i);
+      // A run's room pass keeps it however the store's state changes.
+      const result: { diskBudget?: NonNullable<typeof second>["facts"] } = { diskBudget: second!.facts! };
+      await db.exec("DELETE FROM session_events WHERE client_session_id = 'b-sess-alex-fill'");
+      await afterRunRoom(db, scratch, result);
+      expect(result.diskBudget?.kind).toBe("oversized");
+      expect(diskBudgetRefusedMessage(result.diskBudget!)).toMatch(/line 2 of conversation a-sess-alex-big/i);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  it("the server says a refusal that stays the same once, not on every tool call", async () => {
+    const db = await budgetStore();
+    try {
+      writeTranscript("sess-alex-big", ["Alex", "q".repeat(2 * MiB)]);
+      const said: string[] = [];
+      const hb = createCopyHeartbeat({
+        db,
+        sources: [{ kind: "claude-code", home: claudeHome() }],
+        debounceMs: 0,
+        onError: (e) => said.push(e.message),
+      });
+      for (let i = 0; i < 3; i++) await hb.copyIfGrown();
+      expect(said).toHaveLength(1);
+      expect(said[0]).toMatch(/line 2 of conversation sess-alex-big/);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+});
+
+describe("room after a run, when it fails", () => {
+  it("logs an unexpected fault once, never silently and never twice", async () => {
+    const db = await budgetStore();
+    await closeDatabase(db);
+    const written: string[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    (process.stderr as unknown as { write: (c: string) => boolean }).write = (c: string) => {
+      written.push(String(c));
+      return true;
+    };
+    try {
+      for (let i = 0; i < 2; i++) {
+        const r: { diskBudget?: never } = {};
+        expect(await afterRunRoom(db, scratch, r).then(() => null, (e: unknown) => e)).toBeNull();
+      }
+    } finally {
+      (process.stderr as unknown as { write: typeof write }).write = write;
+    }
+    const logged = written.filter((t) => /Making room after the run did not finish/.test(t));
+    expect(logged).toHaveLength(1);
+  });
 });

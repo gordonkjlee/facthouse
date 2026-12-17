@@ -423,8 +423,11 @@ describe("the copy cache and a line too big for the store", () => {
       expect(first).toBeInstanceOf(DiskBudgetError);
       expect(first?.kind).toBe("oversized");
       expect(await linesOf(db, name)).toBe(2);
-      // Same file, same budget: not read again.
-      expect(await run()).toBeNull();
+      // Same file, same budget: not read again, and still reported (from the cache).
+      const again = (await run()) as (Error & { kind?: string; stoppedAt?: Array<{ conversation: string }> }) | null;
+      expect(again).toBeInstanceOf(DiskBudgetError);
+      expect(again?.kind).toBe("oversized");
+      expect(again?.stoppedAt?.map((s) => s.conversation)).toEqual([name]);
       expect(await linesOf(db, name)).toBe(2);
       // The person raises the limit: the stamp no longer matches, the rest goes in.
       bindDiskBudget(db, { bytes: 64 * MiB, keepPerSession: KEEP });
