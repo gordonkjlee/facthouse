@@ -351,10 +351,19 @@ export interface DiskBudgetFacts {
   totalLines: number | null;
   keepPerSession: number;
   /**
-   * Kind `oversized` from the copy: the conversation and transcript line it
-   * stopped at. Its later lines wait there until the number is raised.
+   * Every conversation the copy stopped at a line too big for the store: the
+   * transcript line and what it stores. Their later lines wait there until
+   * the number is raised. Carried by a `lines` or `ceiling` refusal of the
+   * same pass too, so no stop goes untold. Empty when none.
    */
-  stoppedAt: { conversation: string; line: number } | null;
+  stoppedAt: OversizedStop[];
+}
+
+/** A conversation the copy stopped at a line too big for the store. */
+export interface OversizedStop {
+  conversation: string;
+  line: number;
+  lineBytes: number;
 }
 
 /** A line or new knowledge refused by the disk budget. `settle` measures what the sentence says. */
@@ -367,7 +376,7 @@ export class DiskBudgetError extends Error {
   readonly dialect: "sqlite" | "postgres";
   readonly budgetBytes: number;
   readonly lineBytes: number | null;
-  readonly stoppedAt: { conversation: string; line: number } | null;
+  readonly stoppedAt: OversizedStop[];
   /** `lines` becomes `ceiling` when settling finds new knowledge refused too: one state, one sentence. */
   kind: DiskBudgetKind;
 
@@ -377,7 +386,7 @@ export class DiskBudgetError extends Error {
       dialect: "sqlite" | "postgres";
       budgetBytes: number;
       lineBytes?: number;
-      stoppedAt?: { conversation: string; line: number };
+      stoppedAt?: OversizedStop[];
     },
   ) {
     super(unsettledMessage(kind, at.dialect, at.budgetBytes));
@@ -386,7 +395,7 @@ export class DiskBudgetError extends Error {
     this.dialect = at.dialect;
     this.budgetBytes = at.budgetBytes;
     this.lineBytes = at.lineBytes ?? null;
-    this.stoppedAt = at.stoppedAt ?? null;
+    this.stoppedAt = at.stoppedAt ?? [];
   }
 
   /**
@@ -399,7 +408,7 @@ export class DiskBudgetError extends Error {
     this.facts = await diskBudgetFacts(db, this.kind, this.lineBytes ?? undefined, {
       ...opts,
       budgetBytes: this.budgetBytes,
-      ...(this.stoppedAt ? { stoppedAt: this.stoppedAt } : {}),
+      stoppedAt: this.stoppedAt,
     });
     this.kind = this.facts.kind;
     this.message = diskBudgetRefusedMessage(this.facts);
@@ -429,9 +438,46 @@ export function diskBudgetClause(facts: DiskBudgetFacts): "R" | "S" | "N" | null
   return "N";
 }
 
-/** One key per state a person would be told about, for saying it once. */
+/**
+ * One key per state a person would be told about, for saying it once. The
+ * conversations stopped at a line too big for the store are part of the state.
+ */
 export function diskBudgetStateKey(facts: DiskBudgetFacts): string {
-  return `${facts.dialect}:${facts.kind}:${diskBudgetClause(facts) ?? "-"}`;
+  const stops = (facts.stoppedAt ?? []).map((s) => `${s.conversation}#${s.line}`).sort().join(",");
+  return `${facts.dialect}:${facts.kind}:${diskBudgetClause(facts) ?? "-"}${stops ? `:${stops}` : ""}`;
+}
+
+/** How many stopped conversations a sentence names; the rest are counted. */
+const STOPS_NAMED = 5;
+
+/**
+ * The sentence naming every conversation stopped at a line too big for the
+ * store (the first few by name, the rest counted), or null when none.
+ */
+function stopsSentence(facts: DiskBudgetFacts, standalone: boolean): string | null {
+  const stops = facts.stoppedAt ?? [];
+  if (stops.length === 0) return null;
+  const f = formatDiskBudget;
+  const max = f(facts.lineMaxBytes ?? 0);
+  const budget = f(facts.budgetBytes);
+  if (stops.length === 1) {
+    const s = stops[0]!;
+    return standalone
+      ? `A line of ${f(s.lineBytes)} (line ${s.line} of conversation ${s.conversation}) is larger than the ${max} ` +
+          `this store takes in one line under its disk budget of ${budget}, so it was not saved; ` +
+          `that conversation's later lines wait until the number is raised.`
+      : `Line ${s.line} of conversation ${s.conversation} (${f(s.lineBytes)}) is also larger than the ${max} ` +
+          `this store takes in one line, so that conversation's later lines wait until the number is raised.`;
+  }
+  const named = stops
+    .slice(0, STOPS_NAMED)
+    .map((s) => `line ${s.line} of conversation ${s.conversation} (${f(s.lineBytes)})`);
+  const more = stops.length - named.length;
+  const list = more > 0 ? `${named.join(", ")} and ${count(more, "more conversation", "more conversations")}` : named.join(", ");
+  return (
+    `${count(stops.length, "conversation")} ${standalone ? "stopped" : "also stopped"} at a line larger than the ${max} ` +
+    `this store takes in one line under its disk budget of ${budget}, and their later lines wait until the number is raised: ${list}.`
+  );
 }
 
 /**
@@ -446,12 +492,10 @@ export function diskBudgetRefusedMessage(facts: DiskBudgetFacts): string {
     return `The database is at its disk budget (${used} of ${budget}), so new lines are not being saved.`;
   }
   if (facts.kind === "oversized") {
-    const at = facts.stoppedAt;
-    const where = at ? ` (line ${at.line} of conversation ${at.conversation})` : "";
-    const rest = at ? "; that conversation's later lines wait until the number is raised" : "";
     return (
-      `A line of ${f(facts.lineBytes ?? 0)}${where} is larger than the ${f(facts.lineMaxBytes ?? 0)} ` +
-      `this store takes in one line under its disk budget of ${budget}, so it was not saved${rest}.`
+      stopsSentence(facts, true) ??
+      `A line of ${f(facts.lineBytes ?? 0)} is larger than the ${f(facts.lineMaxBytes ?? 0)} ` +
+        `this store takes in one line under its disk budget of ${budget}, so it was not saved.`
     );
   }
   const reserve = f(facts.reserveBytes ?? 0);
@@ -460,21 +504,20 @@ export function diskBudgetRefusedMessage(facts: DiskBudgetFacts): string {
       ? `The store has used its disk budget and the ${reserve} kept above it (${used} used of ${f(facts.ceilingBytes ?? 0)}), so no new lines or facts are being saved.`
       : `The store is at its disk budget (${used} used of ${budget}), so new lines are not being saved; ${f(facts.roomBytes ?? 0)} of the ${reserve} kept above it for facts is still free.`;
   const clause = diskBudgetClause(facts);
+  let text = head;
   if (clause === "R") {
     const r = facts.reclaimable!;
-    return `${head} ${count(r.events, "line")} already read can be removed (${f(r.bytes)} of text).`;
-  }
-  if (clause === "S") {
-    const s = facts.skipped!;
-    return `${head} ${count(s.events, "line")} skipped by a history window take up ${f(s.bytes)} of text; they are kept until deleted on request.`;
-  }
-  if (clause === "N") {
-    return (
+    text = `${head} ${count(r.events, "line")} already read can be removed (${f(r.bytes)} of text).`;
+  } else if (clause === "S") {
+    const sk = facts.skipped!;
+    text = `${head} ${count(sk.events, "line")} skipped by a history window take up ${f(sk.bytes)} of text; they are kept until deleted on request.`;
+  } else if (clause === "N") {
+    text =
       `${head} None of the ${count(facts.totalLines ?? 0, "line")} it holds can be removed automatically; ` +
-      `${count(facts.waiting ?? 0, "line is", "lines are")} waiting to be read.`
-    );
+      `${count(facts.waiting ?? 0, "line is", "lines are")} waiting to be read.`;
   }
-  return head;
+  const stops = stopsSentence(facts, false);
+  return stops ? `${text} ${stops}` : text;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +572,7 @@ export async function diskBudgetFacts(
   opts: {
     writtenSince?: ReadonlySet<string>;
     budgetBytes?: number;
-    stoppedAt?: { conversation: string; line: number };
+    stoppedAt?: OversizedStop[];
   } = {},
 ): Promise<DiskBudgetFacts> {
   const budget = opts.budgetBytes ?? getBoundDiskBudget(db)?.bytes ?? 0;
@@ -540,7 +583,7 @@ export async function diskBudgetFacts(
   const base: DiskBudgetFacts = {
     ...usage,
     kind: stateKind,
-    stoppedAt: stateKind === "oversized" ? (opts.stoppedAt ?? null) : null,
+    stoppedAt: opts.stoppedAt ?? [],
     lineBytes: stateKind === "oversized" ? (lineBytes ?? null) : null,
     reclaimable: null,
     skipped: null,
@@ -548,7 +591,8 @@ export async function diskBudgetFacts(
     totalLines: null,
     keepPerSession: keep,
   };
-  if (db.dialect !== "sqlite") return base;
+  // An oversized refusal's sentence uses no row counts: none are measured.
+  if (db.dialect !== "sqlite" || stateKind === "oversized") return base;
 
   const cache = await cacheAt(db);
   if (!cache.reclaimable) {

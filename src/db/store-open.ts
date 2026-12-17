@@ -37,7 +37,7 @@ import {
   type DiskBudgetFacts,
 } from "./disk-budget.js";
 import { packageVersion } from "../package-version.js";
-import { storeCommand } from "../identity.js";
+import { LOG_PREFIX, storeCommand } from "../identity.js";
 
 /** Folder of pre-upgrade backups, under the data directory. One definition. */
 export const BACKUPS_DIR = "backups";
@@ -346,15 +346,34 @@ export async function afterRunRoom(
       await ingestHeldEvents(db, dataDir);
     }
     const usage = await diskBudgetUsage(db);
+    // Conversations stopped at a line too big for the store stay told,
+    // whatever else the state is.
+    const stoppedAt = result.diskBudget?.stoppedAt ?? [];
     if (usage && !usage.linesAllowed) {
-      result.diskBudget = await diskBudgetFacts(db, usage.factsAllowed ? "lines" : "ceiling");
-    } else if (result.diskBudget?.kind !== "oversized") {
+      result.diskBudget = await diskBudgetFacts(db, usage.factsAllowed ? "lines" : "ceiling", undefined, {
+        stoppedAt,
+      });
+    } else if (stoppedAt.length > 0) {
+      const largest = stoppedAt.reduce((n, s) => Math.max(n, s.lineBytes), 0);
+      result.diskBudget = await diskBudgetFacts(db, "oversized", largest, { stoppedAt });
+    } else {
       delete result.diskBudget;
     }
-  } catch {
-    // Best-effort: see above.
+  } catch (err) {
+    // Best-effort: see above. A busy store is expected and quiet (with
+    // FACTHOUSE_DEBUG it is logged); anything else is logged once per
+    // message, so a fault here is never silent and never repeated.
+    const message = err instanceof Error ? err.message : String(err);
+    const expected = isBusyError(err);
+    if (expected ? process.env.FACTHOUSE_DEBUG : !roomFaultsLogged.has(message)) {
+      roomFaultsLogged.add(message);
+      process.stderr.write(`${LOG_PREFIX} Making room after the run did not finish: ${message}\n`);
+    }
   }
 }
+
+/** afterRunRoom faults already logged in this process, by message. */
+const roomFaultsLogged = new Set<string>();
 
 /** The copy this process took of each store before upgrading it from a format. */
 const backupsThisProcess = new Map<string, string>();

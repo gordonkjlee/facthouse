@@ -106,6 +106,7 @@ import {
   DiskBudgetError,
   diskBudgetFacts,
   diskBudgetRefusedMessage,
+  reclaimForLines,
   EXTRACT_BYTES_PER_LINE,
   factsAllowed,
   type DiskBudgetFacts,
@@ -602,7 +603,13 @@ export async function consolidate(
   const defaultsByDomain = importanceDefaults(storeVocabulary);
 
   // The disk budget: at the budget plus its reserve no model step runs
-  // (embedding included), since nothing it found could be saved.
+  // (embedding included), since nothing it found could be saved. The read
+  // lines nothing needs are removed first, as the room pass after a run
+  // would: the check then judges the state the run would leave, so the
+  // reason a refused run gives is the state it reports.
+  if ((doExtract || doIntegrate) && !(await factsAllowed(db))) {
+    await reclaimForLines(db).catch(() => 0);
+  }
   if ((doExtract || doIntegrate) && !(await factsAllowed(db))) {
     diskBudget = await ceilingFacts();
     return withSkip({
@@ -3389,7 +3396,7 @@ async function extractFactsFromEvents(
       calls: { made: calls, clean: cleanCalls, onlyReReads: true },
       read,
       readBy,
-      ...(haltForDiskBudget ? { extractStopped: true, diskBudgetHalt: true } : {}),
+      ...(haltForDiskBudget ? { diskBudgetHalt: true } : {}),
     };
   }
   const counted = await unexaminedEventCount(db);
@@ -3414,8 +3421,7 @@ async function extractFactsFromEvents(
   let degraded = false;
   let advanced = false;
   let tokenBreach: TokenBudgetBreach | null = null;
-  // A disk-budget halt in the set-aside retry stops the walk too.
-  let extractStopped = haltForDiskBudget;
+  let extractStopped = false;
 
   const leaseLost = async (): Promise<boolean> => {
     if (!ownsLock) return false;

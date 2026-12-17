@@ -13,12 +13,15 @@ import type { CaptureSourceKind } from "../types/config.js";
 import type { Db } from "../db/connection.js";
 import {
   DiskBudgetError,
+  diskBudgetStateKey,
   getBoundDiskBudget,
   linesAllowed,
   reclaimForLines,
+  type OversizedStop,
 } from "../db/disk-budget.js";
 import { storeHasNamedSources } from "../tools/capture-fact-description.js";
 import { statSync } from "node:fs";
+import path from "node:path";
 import {
   discoverClaudeCodeFiles,
   copyClaudeCodeFile,
@@ -64,6 +67,12 @@ export interface CopyPassCache {
   relistedAt: number;
   /** The cache's clock; tests pass a fake one. */
   now: () => number;
+  /**
+   * Files stopped at a line too big for the store, by path: the stamp they
+   * were stopped under and where. A pass that skips such a file unread still
+   * reports its stop, so it is never left untold.
+   */
+  oversized: Map<string, { stamp: string; stop: OversizedStop }>;
 }
 
 /**
@@ -78,7 +87,7 @@ export const RELIST_EVERY_PASSES = 50;
 export const RELIST_EVERY_MS = 5 * 60 * 1000;
 
 export function createCopyPassCache(now: () => number = Date.now): CopyPassCache {
-  return { groups: new Map(), files: new Map(), passes: 0, relistedAt: now(), now };
+  return { groups: new Map(), files: new Map(), passes: 0, relistedAt: now(), now, oversized: new Map() };
 }
 
 export interface PassContext {
@@ -164,6 +173,8 @@ export function createCopyHeartbeat(opts: CopyHeartbeatOpts): CopyHeartbeat {
   let lastWalkAt: number | null = null;
   // One walk at a time; every caller that shares it sees the same outcome.
   let inFlight: Promise<{ result: CopyResult; refusal: DiskBudgetError | null }> | null = null;
+  // The last disk-budget refusal said, by state.
+  let lastRefusalKey: string | null = null;
 
   return {
     async copyIfGrown(call: { force?: boolean } = {}): Promise<CopyResult> {
@@ -178,11 +189,20 @@ export function createCopyHeartbeat(opts: CopyHeartbeatOpts): CopyHeartbeat {
         inFlight = (async () => {
           try {
             const result = await copy(opts.db, opts.sources, cache);
+            lastRefusalKey = null;
             if (result.events_inserted > 0) opts.onCopied?.(result);
             return { result, refusal: null };
           } catch (err) {
             const error = err instanceof Error ? err : new Error(String(err));
-            opts.onError?.(error);
+            if (error instanceof DiskBudgetError) {
+              // Said once per state: a store that stays at its limit is walked
+              // on every tool call, and the same sentence each time is noise.
+              const key = error.facts ? diskBudgetStateKey(error.facts) : error.message;
+              if (key !== lastRefusalKey) opts.onError?.(error);
+              lastRefusalKey = key;
+            } else {
+              opts.onError?.(error);
+            }
             if (error instanceof DiskBudgetError) {
               // What the walk did copy before the limit stopped it.
               const partial = error.partial;
@@ -335,13 +355,10 @@ export async function copyResolvedSources(
   const budget = getBoundDiskBudget(db);
   let cleaned = false;
   const writtenSince = new Set<string>();
-  let linesRefusal: DiskBudgetError | null = null;
-  let oversized: DiskBudgetError | null = null;
-  const refusal = (
-    kind: "lines" | "oversized",
-    lineBytes?: number,
-    stoppedAt?: { conversation: string; line: number },
-  ) => new DiskBudgetError(kind, { dialect: db.dialect, budgetBytes: budget!.bytes, lineBytes, stoppedAt });
+  let linesRefused = false;
+  // Every conversation this pass found (or the server's cache remembers)
+  // stopped at a line too big for the store, by file.
+  const stops = new Map<string, OversizedStop>();
   /** The automatic clean-up, at most once per pass. Returns how many lines it removed. */
   const cleanUp = async (): Promise<number> => {
     cleaned = true;
@@ -373,7 +390,7 @@ export async function copyResolvedSources(
     if (budget && !(await linesAllowed(db))) {
       if (!cleaned) await cleanUp();
       if (!(await linesAllowed(db))) {
-        linesRefusal = refusal("lines");
+        linesRefused = true;
         break;
       }
     }
@@ -400,29 +417,49 @@ export async function copyResolvedSources(
     // A file that could not be read, or stopped because lines are refused, is
     // asked about again. One stopped at a line too big for the store waits
     // until the limit changes.
+    const over = fileResult.refused?.kind === "oversized" ? fileResult.refused : null;
+    const stop: OversizedStop | null = over
+      ? { conversation: over.conversation ?? path.basename(file), line: over.line ?? 0, lineBytes: over.lineBytes }
+      : null;
     if (stamp !== null && !fileResult.retry) {
-      if (!fileResult.refused) cache!.files.set(file, stamp);
-      else if (fileResult.refused.kind === "oversized") {
+      if (!fileResult.refused) {
+        cache!.files.set(file, stamp);
+        cache!.oversized.delete(file);
+      } else if (stop) {
         cache!.files.set(file, oversizedStamp(stamp, budget!.bytes));
+        cache!.oversized.set(file, { stamp: oversizedStamp(stamp, budget!.bytes), stop });
       }
     }
     result.files_done += 1;
     opts.onFile?.(result.files_done, work.length, fileInserted);
-    if (fileResult.refused?.kind === "oversized") {
-      const { conversation, line } = fileResult.refused;
-      oversized ??= refusal(
-        "oversized",
-        fileResult.refused.lineBytes,
-        conversation !== undefined && line !== undefined ? { conversation, line } : undefined,
-      );
-    } else if (fileResult.refused?.kind === "lines") {
-      linesRefusal = refusal("lines");
+    if (stop) stops.set(file, stop);
+    else if (fileResult.refused?.kind === "lines") {
+      linesRefused = true;
       break;
     }
   }
 
-  const refused = linesRefusal ?? oversized;
-  if (refused) {
+  // Stops the server's cache remembers for files this pass did not read
+  // (passed over as unchanged, or not reached after lines were refused).
+  if (cache && budget) {
+    for (const { file } of work) {
+      const remembered = cache.oversized.get(file);
+      const stamp = remembered ? fileStamp(file) : null;
+      if (remembered && stamp !== null && remembered.stamp === oversizedStamp(stamp, budget.bytes) && !stops.has(file)) {
+        stops.set(file, remembered.stop);
+      }
+    }
+  }
+
+  if (linesRefused || stops.size > 0) {
+    // A lines refusal of the same pass carries every stop with it.
+    const stoppedAt = [...stops.values()];
+    const refused = new DiskBudgetError(linesRefused ? "lines" : "oversized", {
+      dialect: db.dialect,
+      budgetBytes: budget!.bytes,
+      lineBytes: stoppedAt.reduce((n, s) => Math.max(n, s.lineBytes), 0) || undefined,
+      stoppedAt,
+    });
     refused.partial = result;
     throw await refused.settle(db, cleaned ? { writtenSince } : {});
   }
