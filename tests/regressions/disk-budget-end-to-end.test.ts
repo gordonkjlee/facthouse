@@ -180,8 +180,8 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(r.stderr).toMatch(/disk budget/i);
   }, 90_000);
 
-// Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"): one collector per command;
-  // PR 1 leaves the held-line refusal printed once per store open, as today.
+  // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
+  // one collector per command. PR 1 leaves the held-line refusal printed once per store open, as today.
   it.skip("5a-2 `consolidate` says once that a held line could not be added", async () => {
     const s = await fullStore();
     hold(s);
@@ -190,7 +190,8 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(said.length, r.stderr).toBe(1);
   }, 90_000);
 
-// Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"): the CLI next step.
+  // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
+  // the CLI next step.
   it.skip("4a-F3 the CLI at the budget prints one next command, and it names the store", async () => {
     const s = await fullStore();
     hold(s);
@@ -269,8 +270,9 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     }
   }, 90_000);
 
-// Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"): the server telling a held-line
-  // refusal (its own notice key). PR 1 keeps the line held; it does not say so on notify.
+  // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
+  // the server telling a held-line refusal (its own notice key). PR 1 keeps the line held;
+  // it does not say so on notify.
   it.skip("5a-3 after a notify, the server says why a held line was not added", async () => {
     const s = await fullStore();
     const env = { ...s.env, FACTHOUSE_DATA: s.dir };
@@ -343,10 +345,11 @@ describe("N-1 a line that does not fit below the budget", () => {
 });
 
 describe("5a-6 prune on Postgres", () => {
-// Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"): prune's Postgres report. Superseded
-  // as written: VACUUM does give space back on Postgres (measured in challenge-1a), so PR 2 replaces
-  // this with "reports the database size before and after and claims no file rewrite", with an
-  // assertion that can fail for --vacuum (challenge-2b F6).
+  // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
+  // prune's Postgres report. Superseded as written: VACUUM does give space back on
+  // Postgres (measured on PGlite after pruning skipped lines), so PR 2 replaces this with
+  // "reports the database size before and after and claims no file rewrite", asserted so
+  // that it can fail when --vacuum is passed.
   it.skip("never sends VACUUM to Postgres (measured: it gives no space back there)", async () => {
     const sent: string[] = [];
     // A Postgres handle whose every statement is recorded; nothing is run.
@@ -363,5 +366,191 @@ describe("5a-6 prune on Postgres", () => {
     expect(db.dialect).toBe("postgres");
     await vacuum(db);
     expect(sent.filter((q) => /\bVACUUM\b/i.test(q))).toEqual([]);
+  });
+});
+
+/**
+ * Clean-up that actually runs. A copy refused at the budget used to roll its
+ * whole file back, which put the store back under the budget: the automatic
+ * clean-up then saw room, removed nothing, and the next pass was refused the
+ * same way for ever. What a refusal reports must be measured after any
+ * clean-up, and a write that follows a "disk full" inside a transaction must
+ * never be kept (SQLite has already rolled the whole transaction back).
+ */
+describe("clean-up at the budget", () => {
+  const BUDGET = 2 * 1024 * 1024;
+  const KEEP = 50;
+
+  /** Varied words, so the keyword index grows the way real text makes it. */
+  function prose(seed: number, bytes: number): string {
+    let x = seed * 2654435761 + 1;
+    let s = "Alex at Acme";
+    while (s.length < bytes) {
+      x = (x * 1103515245 + 12345) & 0x7fffffff;
+      s += ` w${x % 50_000}`;
+    }
+    return s.slice(0, bytes);
+  }
+
+  async function budgetStore(): Promise<Db> {
+    const { openDatabase } = await import("../../src/db/connection.js");
+    const { applySchema } = await import("../../src/db/schema.js");
+    const { applySqliteDiskBudget, bindDiskBudget } = await import("../../src/db/disk-budget.js");
+    const db = openDatabase(path.join(scratch, "memory.db"));
+    await applySchema(db);
+    await applySqliteDiskBudget(db, BUDGET);
+    bindDiskBudget(db, { bytes: BUDGET, keepPerSession: KEEP });
+    return db;
+  }
+
+  async function usedPages(db: Db): Promise<number> {
+    const { pragmaRead } = await import("../../src/db/connection.js");
+    return (await pragmaRead(db, "page_count")) - (await pragmaRead(db, "freelist_count"));
+  }
+
+  /** Conversations of `perConversation` lines until used pages are `gapPages` under the budget. */
+  async function fillTo(db: Db, gapPages: number, perConversation: number, seed: number): Promise<number> {
+    const budgetPages = Math.ceil(BUDGET / 4096);
+    let n = 0;
+    let session: string | null = null;
+    while ((await usedPages(db)) < budgetPages - gapPages) {
+      if (!session || n % perConversation === 0) {
+        session = (await createSession(db, { source_tool: "test", project: null })).id;
+      }
+      await insertEvent(db, {
+        mcp_session_id: session,
+        event_type: "message",
+        role: "user",
+        content: prose(seed + n, 1000),
+      });
+      n += 1;
+    }
+    return n;
+  }
+
+  async function markAllRead(db: Db): Promise<void> {
+    const { advanceExtractMarksToCurrentMax } = await import("../../src/db/extract-watermarks.js");
+    await advanceExtractMarksToCurrentMax(db);
+  }
+
+  function transcript(lines: number): { home: string; id: string } {
+    const home = path.join(scratch, "claude-home");
+    const id = "sess-alex-long";
+    const file = path.join(home, "projects", "C--dev-acme", `${id}.jsonl`);
+    mkdirSync(path.dirname(file), { recursive: true });
+    const body: string[] = [];
+    for (let i = 0; i < lines; i++) {
+      body.push(
+        JSON.stringify({ type: "user", sessionId: id, uuid: `t-${i}`, message: { role: "user", content: prose(900_000 + i, 1000) } }),
+      );
+    }
+    writeFileSync(file, body.join("\n") + "\n");
+    return { home, id };
+  }
+
+  async function linesOf(db: Db, conversation: string): Promise<number> {
+    const row = (await db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM session_events WHERE client_session_id = ? OR mcp_session_id = ?",
+      )
+      .get(conversation, conversation)) as { n: number };
+    return row.n;
+  }
+
+  it("a transcript larger than the room left gets in when read lines can be removed to make room", async () => {
+    const { prunableEvents } = await import("../../src/db/prune.js");
+    const db = await budgetStore();
+    try {
+      // Read conversations of 100 lines: 50 of each are removable.
+      await fillTo(db, 30, 100, 1);
+      await markAllRead(db);
+      const removable = await prunableEvents(db, KEEP);
+      // Preconditions: plenty can be removed, and 30 pages (120 KB) is far less than 300 lines need.
+      expect(removable.events).toBeGreaterThan(300);
+      const t = transcript(300);
+      const err = await copySources(db, [{ kind: "claude-code", home: t.home }]).then(
+        () => null,
+        (e: unknown) => e as Error,
+      );
+      expect(err, String(err)).toBeNull();
+      expect(await linesOf(db, t.id)).toBe(300);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  it("a transcript larger than all the room that can be made keeps the lines that fit", async () => {
+    const db = await budgetStore();
+    try {
+      await fillTo(db, 30, 100, 2);
+      await markAllRead(db);
+      // Far more than the budget holds: some lines must wait.
+      const t = transcript(3000);
+      const err = await copySources(db, [{ kind: "claude-code", home: t.home }]).then(
+        () => null,
+        (e: unknown) => e as Error,
+      );
+      expect(err).toBeInstanceOf(DiskBudgetError);
+      // The lines that fitted were kept: the copy did not roll the whole file back.
+      expect(await linesOf(db, t.id)).toBeGreaterThan(0);
+      expect(await usedPages(db)).toBeGreaterThanOrEqual(Math.ceil(BUDGET / 4096));
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 180_000);
+
+  it("a copy refusal reports what can be removed as measured after the clean-up it ran", async () => {
+    const { prunableEvents } = await import("../../src/db/prune.js");
+    const db = await budgetStore();
+    try {
+      // Two read conversations of 70 lines (20 removable), then unread lines up to the gap.
+      for (let c = 0; c < 2; c++) {
+        const session = (await createSession(db, { source_tool: "test", project: null })).id;
+        for (let i = 0; i < 70; i++) {
+          await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: prose(3000 + c * 100 + i, 1000) });
+        }
+      }
+      await markAllRead(db);
+      expect((await prunableEvents(db, KEEP)).events).toBeGreaterThan(0);
+      await fillTo(db, 30, 60, 4);
+      const t = transcript(300);
+      const err = (await copySources(db, [{ kind: "claude-code", home: t.home }]).then(
+        () => null,
+        (e: unknown) => e,
+      )) as (Error & { facts?: { reclaimable?: { events: number } } }) | null;
+      expect(err).toBeInstanceOf(DiskBudgetError);
+      const after = await prunableEvents(db, KEEP);
+      expect(err?.facts?.reclaimable?.events).toBe(after.events);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  it("a write after a caught 'disk full' inside a transaction is never kept", async () => {
+    const { openDatabase, pragmaRead, pragmaWrite, withTransaction } = await import("../../src/db/connection.js");
+    const db = openDatabase(path.join(scratch, "tx.db"));
+    try {
+      await db.exec("CREATE TABLE t(x); CREATE TABLE u(x)");
+      await pragmaWrite(db, `max_page_count = ${(await pragmaRead(db, "page_count")) + 20}`);
+      let full: unknown = null;
+      await withTransaction(db, async () => {
+        await db.prepare("INSERT INTO u VALUES ('first')").run();
+        try {
+          await withTransaction(db, async () => {
+            for (let i = 0; i < 500; i++) await db.prepare("INSERT INTO t VALUES (?)").run("y".repeat(3000));
+          });
+        } catch (e) {
+          full = e; // a step that treats its own failure as non-critical
+        }
+        await db.prepare("INSERT INTO u VALUES ('after the caught error')").run();
+        throw new Error("the caller fails and expects nothing kept");
+      }).catch(() => undefined);
+      // Precondition: the inner block did hit the page cap.
+      expect(String(full)).toMatch(/full|disk budget/i);
+      const rows = (await db.prepare("SELECT x FROM u").all()) as Array<{ x: string }>;
+      expect(rows.map((r) => r.x)).toEqual([]);
+    } finally {
+      await closeDatabase(db);
+    }
   });
 });
