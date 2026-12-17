@@ -350,6 +350,11 @@ export interface DiskBudgetFacts {
   waiting: number | null;
   totalLines: number | null;
   keepPerSession: number;
+  /**
+   * Kind `oversized` from the copy: the conversation and transcript line it
+   * stopped at. Its later lines wait there until the number is raised.
+   */
+  stoppedAt: { conversation: string; line: number } | null;
 }
 
 /** A line or new knowledge refused by the disk budget. `settle` measures what the sentence says. */
@@ -362,16 +367,26 @@ export class DiskBudgetError extends Error {
   readonly dialect: "sqlite" | "postgres";
   readonly budgetBytes: number;
   readonly lineBytes: number | null;
+  readonly stoppedAt: { conversation: string; line: number } | null;
+  /** `lines` becomes `ceiling` when settling finds new knowledge refused too: one state, one sentence. */
+  kind: DiskBudgetKind;
 
   constructor(
-    readonly kind: DiskBudgetKind,
-    at: { dialect: "sqlite" | "postgres"; budgetBytes: number; lineBytes?: number },
+    kind: DiskBudgetKind,
+    at: {
+      dialect: "sqlite" | "postgres";
+      budgetBytes: number;
+      lineBytes?: number;
+      stoppedAt?: { conversation: string; line: number };
+    },
   ) {
     super(unsettledMessage(kind, at.dialect, at.budgetBytes));
     this.name = "DiskBudgetError";
+    this.kind = kind;
     this.dialect = at.dialect;
     this.budgetBytes = at.budgetBytes;
     this.lineBytes = at.lineBytes ?? null;
+    this.stoppedAt = at.stoppedAt ?? null;
   }
 
   /**
@@ -384,7 +399,9 @@ export class DiskBudgetError extends Error {
     this.facts = await diskBudgetFacts(db, this.kind, this.lineBytes ?? undefined, {
       ...opts,
       budgetBytes: this.budgetBytes,
+      ...(this.stoppedAt ? { stoppedAt: this.stoppedAt } : {}),
     });
+    this.kind = this.facts.kind;
     this.message = diskBudgetRefusedMessage(this.facts);
     return this;
   }
@@ -429,9 +446,12 @@ export function diskBudgetRefusedMessage(facts: DiskBudgetFacts): string {
     return `The database is at its disk budget (${used} of ${budget}), so new lines are not being saved.`;
   }
   if (facts.kind === "oversized") {
+    const at = facts.stoppedAt;
+    const where = at ? ` (line ${at.line} of conversation ${at.conversation})` : "";
+    const rest = at ? "; that conversation's later lines wait until the number is raised" : "";
     return (
-      `A line of ${f(facts.lineBytes ?? 0)} is larger than the ${f(facts.lineMaxBytes ?? 0)} ` +
-      `this store takes in one line under its disk budget of ${budget}, so it was not saved.`
+      `A line of ${f(facts.lineBytes ?? 0)}${where} is larger than the ${f(facts.lineMaxBytes ?? 0)} ` +
+      `this store takes in one line under its disk budget of ${budget}, so it was not saved${rest}.`
     );
   }
   const reserve = f(facts.reserveBytes ?? 0);
@@ -506,15 +526,22 @@ export async function diskBudgetFacts(
   db: Db,
   kind: DiskBudgetKind,
   lineBytes?: number,
-  opts: { writtenSince?: ReadonlySet<string>; budgetBytes?: number } = {},
+  opts: {
+    writtenSince?: ReadonlySet<string>;
+    budgetBytes?: number;
+    stoppedAt?: { conversation: string; line: number };
+  } = {},
 ): Promise<DiskBudgetFacts> {
   const budget = opts.budgetBytes ?? getBoundDiskBudget(db)?.bytes ?? 0;
   const keep = keepPerSessionOf(db);
   const usage = (await diskBudgetUsage(db, budget))!;
+  // Lines refused while new knowledge is refused too is the ceiling state.
+  const stateKind: DiskBudgetKind = kind === "lines" && !usage.factsAllowed ? "ceiling" : kind;
   const base: DiskBudgetFacts = {
     ...usage,
-    kind,
-    lineBytes: kind === "oversized" ? (lineBytes ?? null) : null,
+    kind: stateKind,
+    stoppedAt: stateKind === "oversized" ? (opts.stoppedAt ?? null) : null,
+    lineBytes: stateKind === "oversized" ? (lineBytes ?? null) : null,
     reclaimable: null,
     skipped: null,
     waiting: null,

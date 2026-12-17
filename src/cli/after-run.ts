@@ -148,7 +148,9 @@ export function afterRunLines(
   }
 
   // 2. Another run held the store (a budget skip says its own reason below).
-  if (result.skipped && skips.length === 0 && result.skipReason) {
+  // The disk budget's skip reason is its own line above.
+  const budgetSentence = result.diskBudget ? diskBudgetRefusedMessage(result.diskBudget) : null;
+  if (result.skipped && skips.length === 0 && result.skipReason && result.skipReason !== budgetSentence) {
     lines.push({ kind: "busy", text: result.skipReason });
   }
 

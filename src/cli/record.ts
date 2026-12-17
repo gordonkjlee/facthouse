@@ -21,6 +21,7 @@ import { loadShippedStoreConfig } from "../config.js";
 import { envValue } from "../identity.js";
 import { CLAUDE_CODE_CLIENT, sessionProject } from "../sources/resolve.js";
 import { notifyServer } from "../ipc/scheduler-ipc.js";
+import { DiskBudgetError } from "../db/disk-budget.js";
 import type { SessionEvent } from "../types/data.js";
 
 export interface RecordEventArgs {
@@ -133,6 +134,10 @@ export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome>
           // The disk budget or a full disk: kept for the next opener that can add it.
           await rememberSession(db, ev);
           outcome = holdOrDrop(args.dataDir, ev, err instanceof Error ? err.message : String(err));
+          // A line too big for the store goes in only once the number is raised.
+          if (outcome.kind === "held" && err instanceof DiskBudgetError && err.kind === "oversized") {
+            outcome.until = "limit-raised";
+          }
         } else {
           throw err;
         }
@@ -174,8 +179,11 @@ export const RECORD_BUSY_REASON =
 /** What `record` did with one event. */
 export type RecordOutcome =
   | { kind: "inserted"; event: SessionEvent }
-  /** Held on disk; the next opener that can write the store inserts it. */
-  | { kind: "held"; id: string; reason: string }
+  /**
+   * Held on disk; the next opener that can write the store inserts it.
+   * `limit-raised`: too big for the store's disk budget, so only once the number is raised.
+   */
+  | { kind: "held"; id: string; reason: string; until?: "limit-raised" }
   /** The held-events folder is full; the event was not kept. */
   | { kind: "dropped"; reason: string };
 

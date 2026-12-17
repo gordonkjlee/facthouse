@@ -337,8 +337,11 @@ export async function copyResolvedSources(
   const writtenSince = new Set<string>();
   let linesRefusal: DiskBudgetError | null = null;
   let oversized: DiskBudgetError | null = null;
-  const refusal = (kind: "lines" | "oversized", lineBytes?: number) =>
-    new DiskBudgetError(kind, { dialect: db.dialect, budgetBytes: budget!.bytes, lineBytes });
+  const refusal = (
+    kind: "lines" | "oversized",
+    lineBytes?: number,
+    stoppedAt?: { conversation: string; line: number },
+  ) => new DiskBudgetError(kind, { dialect: db.dialect, budgetBytes: budget!.bytes, lineBytes, stoppedAt });
   /** The automatic clean-up, at most once per pass. Returns how many lines it removed. */
   const cleanUp = async (): Promise<number> => {
     cleaned = true;
@@ -406,7 +409,12 @@ export async function copyResolvedSources(
     result.files_done += 1;
     opts.onFile?.(result.files_done, work.length, fileInserted);
     if (fileResult.refused?.kind === "oversized") {
-      oversized ??= refusal("oversized", fileResult.refused.lineBytes);
+      const { conversation, line } = fileResult.refused;
+      oversized ??= refusal(
+        "oversized",
+        fileResult.refused.lineBytes,
+        conversation !== undefined && line !== undefined ? { conversation, line } : undefined,
+      );
     } else if (fileResult.refused?.kind === "lines") {
       linesRefusal = refusal("lines");
       break;

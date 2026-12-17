@@ -1,21 +1,16 @@
 /**
- * The disk-space limit end to end (roadmap: "Bug: disk-space limit end to end
- * (2026-12-16)"). A store at its `retention.disk_budget` must say so, once,
- * on every surface, with one next step a person can follow — and none in MCP
- * tool output.
+ * The disk-space limit end to end, on the surfaces a person uses: the CLI,
+ * `record`, held lines, prune and the MCP tools. A store at its
+ * `retention.disk_budget` says so in one plain sentence, names no command in
+ * MCP tool output, and keeps what it cannot save yet.
  *
- * - 5a-1: copy at the budget raised "database table is locked" (a WAL
- *   checkpoint inside the copy transaction), never the budget refusal.
- * - 5a-2: `consolidate` opens the store twice, so a held-line refusal prints
- *   twice.
- * - 5a-3: the server's notify path drops a held-line refusal in silence.
- * - 5a-6: `prune --vacuum` sends VACUUM to Postgres, which gives nothing back.
- * - 4a-F3: the refusal names a bare CLI command (no `--data`) in MCP output
- *   and on the CLI, says "events", says nothing reclaimable remains when
- *   skipped lines hold the space, and `record` at the budget loses the line.
- * - N-1: a line too big for the pages left below the ceiling fails as a raw
- *   SQLITE_FULL; the guard only refuses when the file is exactly at its cap.
- * - 4a-F2 lives in skip-read-paths.test.ts.
+ * - Copy at the budget is refused by the disk budget, never by a lock error.
+ * - The refusal says "lines", never "events", and says when lines skipped by a
+ *   history window hold the space.
+ * - `record` at the budget keeps the line for later and exits 0.
+ * - A line too big for the pages left is refused by the disk budget, never as
+ *   SQLite's raw "database or disk is full".
+ * - Held lines go in once a run or a prune makes room.
  *
  * Synthetic stores only (temp `--data`, HOME at temp, store env stripped); no
  * model calls (a fake `claude` that exits 3). Alex / Acme only.
@@ -164,7 +159,7 @@ const cli = (s: Store, args: string[]) =>
 const commandLines = (text: string) => text.split("\n").filter((l) => /\bfacthouse [a-z]/.test(l));
 
 describe.runIf(existsSync(CLI))("disk budget end to end", () => {
-  it("5a-1 copy at the budget refuses with the disk budget, not a lock error (engine)", async () => {
+  it("copy at the budget refuses with the disk budget, not a lock error (engine)", async () => {
     const s = await fullStore({ sources: true });
     writeTranscript(s, 20);
     const db = await openFor(s);
@@ -180,7 +175,7 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     }
   }, 90_000);
 
-  it("5a-1 `consolidate --copy` at the budget says the store is at its disk budget", async () => {
+  it("`consolidate --copy` at the budget says the store is at its disk budget", async () => {
     const s = await fullStore({ sources: true });
     writeTranscript(s, 20);
     const r = cli(s, ["consolidate", "--copy"]);
@@ -188,9 +183,9 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(r.stderr).toMatch(/disk budget/i);
   }, 90_000);
 
-  // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
-  // one collector per command. PR 1 leaves the held-line refusal printed once per store open, as today.
-  it.skip("5a-2 `consolidate` says once that a held line could not be added", async () => {
+  // Skipped until the limit is told once per command and surface:
+  // one collector per command. The engine leaves the held-line refusal printed once per store open, as today.
+  it.skip("`consolidate` says once that a held line could not be added", async () => {
     const s = await fullStore();
     hold(s);
     const r = cli(s, ["consolidate"]);
@@ -198,9 +193,9 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(said.length, r.stderr).toBe(1);
   }, 90_000);
 
-  // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
+  // Skipped until the limit is told once per command and surface:
   // the CLI next step.
-  it.skip("4a-F3 the CLI at the budget prints one next command, and it names the store", async () => {
+  it.skip("the CLI at the budget prints one next command, and it names the store", async () => {
     const s = await fullStore();
     hold(s);
     const r = cli(s, ["consolidate", "--copy"]);
@@ -210,7 +205,7 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(commands[0]).toContain(`--data ${s.dir.replace(/\\/g, "/")}`);
   }, 90_000);
 
-  it("4a-F3 the refusal says lines, never events", async () => {
+  it("the refusal says lines, never events", async () => {
     const s = await fullStore();
     hold(s);
     const r = cli(s, ["consolidate", "--copy"]);
@@ -218,7 +213,7 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(r.stderr).not.toMatch(/\bevents?\b|raw notes/i);
   }, 90_000);
 
-  it("4a-F3 `record` at the budget keeps the line for later and exits 0", async () => {
+  it("`record` at the budget keeps the line for later and exits 0", async () => {
     const s = await fullStore();
     const r = cli(s, ["record", "--content", "Alex prefers the Acme report on Mondays."]);
     expect(r.status, r.stderr).toBe(0);
@@ -226,7 +221,7 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(readdirSync(path.join(s.dir, "held")).filter((n) => n.endsWith(".json"))).toHaveLength(1);
   }, 90_000);
 
-  it("4a-F3 when skipped lines hold the space, the refusal says so instead of 'nothing reclaimable'", async () => {
+  it("when skipped lines hold the space, the refusal says so instead of 'nothing reclaimable'", async () => {
     const s = initStore();
     const db = await openFor(s);
     try {
@@ -251,7 +246,7 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     }
   }, 90_000);
 
-  it("4a-F3 log_event at the budget: the tool output names no command and says lines", async () => {
+  it("log_event at the budget: the tool output names no command and says lines", async () => {
     const s = await fullStore();
     const db = await openFor(s);
     try {
@@ -306,9 +301,8 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
   }, 120_000);
 
   // Guard, green at 630438d: the held line's own insert at open runs the automatic
-  // clean-up (outside any transaction), which removes the read lines first. The
-  // design moves that clean-up and adds a held-line pass after prune's delete
-  // (2b-F2); this must stay green through it.
+  // clean-up (outside any transaction), which removes the read lines first. Prune also adds held lines
+  // after its own delete; this must stay green through it.
   it("a held line goes in after `prune --apply` removes read lines", async () => {
     const s = await fullStore();
     {
@@ -325,7 +319,7 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(await heldLineIn(s)).toBe(1);
   }, 120_000);
 
-  // 5b-F5. The open's held-line insert runs the automatic clean-up first, so by
+  // The open's held-line insert runs the automatic clean-up first, so by
   // the time `prune --apply --vacuum` deletes, nothing is left to delete: on
   // 6abc4c3 it prints "Nothing to reclaim" and skips VACUUM (it compacts only
   // after a delete of its own), and the file keeps every freed page. With
@@ -358,10 +352,10 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(after.pages, r.stdout).toBeLessThan(before.pages);
   }, 120_000);
 
-  // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
-  // the server telling a held-line refusal (its own notice key). PR 1 keeps the line held;
+  // Skipped until the limit is told once per command and surface:
+  // the server telling a held-line refusal (its own notice key). The engine keeps the line held;
   // it does not say so on notify.
-  it.skip("5a-3 after a notify, the server says why a held line was not added", async () => {
+  it.skip("after a notify, the server says why a held line was not added", async () => {
     const s = await fullStore();
     const env = { ...s.env, FACTHOUSE_DATA: s.dir };
     const srv = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -399,7 +393,7 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
   }, 90_000);
 });
 
-describe("N-1 a line that does not fit below the budget", () => {
+describe("a line that does not fit below the budget", () => {
   it("is refused as the disk budget, not as a raw 'database or disk is full'", async () => {
     const { openDatabase, pragmaRead } = await import("../../src/db/connection.js");
     const { applySchema } = await import("../../src/db/schema.js");
@@ -432,10 +426,10 @@ describe("N-1 a line that does not fit below the budget", () => {
   }, 60_000);
 });
 
-describe("5a-6 prune on Postgres", () => {
-  // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
+describe("prune on Postgres", () => {
+  // Skipped until the limit is told once per command and surface:
   // prune's Postgres report. Superseded as written: VACUUM does give space back on
-  // Postgres (measured on PGlite after pruning skipped lines), so PR 2 replaces this with
+  // Postgres (measured on PGlite after pruning skipped lines), so a later change replaces this with
   // "reports the database size before and after and claims no file rewrite", asserted so
   // that it can fail when --vacuum is passed.
   it.skip("never sends VACUUM to Postgres (measured: it gives no space back there)", async () => {
@@ -614,11 +608,11 @@ describe("clean-up at the budget", () => {
     }
   }, 120_000);
 
-  // Not the disk limit's any more (Design v5): the limit sets no SQLite page
+  // Not the disk limit's any more: the limit sets no SQLite page
   // limit, so "disk full" means a full disk, as on 0.60.0. SQLite does roll the
   // whole transaction back then, and a later write in the same callback would
-  // run outside it; no transaction body catches and continues today (audit in
-  // Design v3). Skipped, not deleted: Open questions v5 asks where it goes.
+  // run outside it; no transaction body catches and continues today (an audit
+  // found none). Skipped, not deleted, so the repro is not lost.
   it.skip("a write after a caught 'disk full' inside a transaction is never kept", async () => {
     const { openDatabase, pragmaRead, pragmaWrite, withTransaction } = await import("../../src/db/connection.js");
     const db = openDatabase(path.join(scratch, "tx.db"));
@@ -648,12 +642,12 @@ describe("clean-up at the budget", () => {
   });
 });
 
-// 5b-F5 / 5b-F8 and the reserve. On 6abc4c3 the README says a full store
+// The README paragraph and the reserve. On 6abc4c3 the README says a full store
 // prunes and then refuses "raw events", says nothing of the room kept above the
 // number, and is silent on Postgres, where removing lines does not make the
 // database smaller (measured: neither DELETE nor VACUUM lowers
 // pg_database_size), so it must not suggest that clean-up makes room there.
-// The paragraph is frozen to the design's text, and its "a tenth" and "4 MB"
+// The paragraph is frozen here, and its "a tenth" and "4 MB"
 // to the reserve the code computes.
 describe("the README on the disk limit", () => {
   it("says what the engine does, on SQLite and on Postgres", async () => {
@@ -663,7 +657,7 @@ describe("the README on the disk limit", () => {
       "Set `retention.disk_budget` in `config.json` to a size such as `\"2GB\"`. Unset is unlimited; init does not write a cap. " +
         "On SQLite (the default), when `memory.db` holds that much, new conversation lines stop being saved; lines already read that nothing needs are removed automatically first to make room. " +
         "Reading waiting lines and saving facts go on until the store is a tenth larger (at least 4 MB more), so `memory.db` can be larger than the number you set; work already under way when that is reached finishes. " +
-        "A single line that would take more than that room is not saved until the number is raised. " +
+        "A single line that stores more than half that room less 0.5 MB (1.5 MB when the room is 4 MB) is not saved until the number is raised. " +
         "Facts are never deleted to meet it, and removing lines always works. " +
         "On SQLite, compacting (`--vacuum`) copies the whole file so the operating system sees the smaller size; it is still a human step. " +
         "On Postgres the number is the whole database's size, which removing lines does not make smaller: when it is reached, new lines stop being saved until the number is raised; nothing is removed automatically, and facts are not held back by it.",
@@ -673,5 +667,12 @@ describe("the README on the disk limit", () => {
     expect(typeof reserveOf).toBe("function");
     expect(reserveOf!(1024 * 1024)).toBe(4 * 1024 * 1024);
     expect(reserveOf!(2 * 1024 * 1024 * 1024)).toBe((2 * 1024 * 1024 * 1024) / 10);
+    // "Half that room less 0.5 MB (1.5 MB when the room is 4 MB)": the line maximum the code applies.
+    const lineMax = budget.lineMaxBytes as ((bytes: number) => number) | undefined;
+    expect(typeof lineMax).toBe("function");
+    for (const b of [1024 * 1024, 100 * 1024 * 1024, 2 * 1024 * 1024 * 1024]) {
+      expect(lineMax!(b)).toBe(Math.floor(reserveOf!(b) / 2 - 0.5 * 1024 * 1024));
+    }
+    expect(lineMax!(1024 * 1024)).toBe(1.5 * 1024 * 1024);
   });
 });

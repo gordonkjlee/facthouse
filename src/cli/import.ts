@@ -16,6 +16,7 @@ import { parseDays } from "./history-days.js";
 import { INIT_PROMPTS, KIND_LABEL } from "./init-knobs.js";
 import { createLiveRegion, formatClock, renderProgressLine } from "./progress-screen.js";
 import { count } from "./plural.js";
+import { DiskBudgetError } from "../db/disk-budget.js";
 
 /** "Claude Code, Cursor or Grok Build", from the one label map. */
 function clientNames(
@@ -170,7 +171,7 @@ function refusal(target: Exclude<ImportTarget, { kind: "ok" }>, from: string): s
   }
 }
 
-/** Exit code: 0 done, 1 refused, 130 stopped. */
+/** Exit code: 0 done, 1 refused (by the target, the store, or its disk budget part-way), 130 stopped. */
 export async function runImport(opts: RunImportOpts): Promise<number> {
   const { io } = opts;
   const now = opts.now ?? Date.now;
@@ -244,15 +245,23 @@ export async function runImport(opts: RunImportOpts): Promise<number> {
     }
   };
 
+  // The store's disk budget can stop the copy part-way: what it copied is
+  // kept and reported like any other result, then the refusal is said.
+  let budgetRefusal: DiskBudgetError | null = null;
   const result = await opts.withDb((db) =>
     importDirectory(db, target.source, {
       since,
       onFile,
       stopped: opts.stopped,
       mtimeMs: opts.mtimeMs,
+    }).catch((err: unknown) => {
+      if (!(err instanceof DiskBudgetError) || !err.partial) throw err;
+      budgetRefusal = err;
+      return err.partial;
     }),
   );
   live?.finish();
+  const refused = budgetRefusal as DiskBudgetError | null;
 
   if (opts.json) {
     line(
@@ -272,12 +281,20 @@ export async function runImport(opts: RunImportOpts): Promise<number> {
           lines_skipped: result.events_skipped,
           stopped: result.stopped,
           elapsed: formatClock(now() - started),
+          ...(refused ? { disk_budget: refused.message } : {}),
         },
         null,
         2,
       ),
     );
-    return result.stopped ? 130 : 0;
+    return result.stopped ? 130 : refused ? 1 : 0;
+  }
+
+  if (refused) {
+    if (result.events_inserted > 0) line(io.out, IMPORT_PROMPTS.done(result));
+    line(io.err, refused.message);
+    if (result.events_inserted > 0) line(io.out, IMPORT_PROMPTS.next(opts.dataDir));
+    return 1;
   }
 
   if (result.stopped) {

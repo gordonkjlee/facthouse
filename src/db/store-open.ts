@@ -325,8 +325,14 @@ async function upgradeStore(
  * Room after a consolidate run (the CLI, init's historic offer, and every run
  * the server makes): when new lines are refused, remove the read lines nothing
  * needs; then, if lines are allowed and held lines wait, add them once; then
- * the run's `diskBudget` is the limit as it stands (re-measured while lines
- * are still refused, removed once they are allowed).
+ * the run's `diskBudget` is the limit as it stands: re-measured while lines
+ * are still refused; kept when it is a line too big for the store (no room
+ * made here lets it in, and the person is told once which conversation
+ * waits); otherwise removed.
+ *
+ * Best-effort: the run has already committed, so a failure here (another
+ * writer holding the store past the busy timeout) never fails it. The run's
+ * own `diskBudget` is kept as it was and the next opener tries again.
  */
 export async function afterRunRoom(
   db: Db,
@@ -334,15 +340,19 @@ export async function afterRunRoom(
   result: { diskBudget?: DiskBudgetFacts },
 ): Promise<void> {
   if (!getBoundDiskBudget(db)) return;
-  if (!(await linesAllowed(db))) await reclaimForLines(db);
-  if ((await linesAllowed(db)) && heldEventCounts(dataDir).files > 0) {
-    await ingestHeldEvents(db, dataDir);
-  }
-  const usage = await diskBudgetUsage(db);
-  if (usage && !usage.linesAllowed) {
-    result.diskBudget = await diskBudgetFacts(db, usage.factsAllowed ? "lines" : "ceiling");
-  } else {
-    delete result.diskBudget;
+  try {
+    if (!(await linesAllowed(db))) await reclaimForLines(db);
+    if ((await linesAllowed(db)) && heldEventCounts(dataDir).files > 0) {
+      await ingestHeldEvents(db, dataDir);
+    }
+    const usage = await diskBudgetUsage(db);
+    if (usage && !usage.linesAllowed) {
+      result.diskBudget = await diskBudgetFacts(db, usage.factsAllowed ? "lines" : "ceiling");
+    } else if (result.diskBudget?.kind !== "oversized") {
+      delete result.diskBudget;
+    }
+  } catch {
+    // Best-effort: see above.
   }
 }
 

@@ -105,6 +105,7 @@ import { type ConversationRef } from "../db/sessions.js";
 import {
   DiskBudgetError,
   diskBudgetFacts,
+  diskBudgetRefusedMessage,
   EXTRACT_BYTES_PER_LINE,
   factsAllowed,
   type DiskBudgetFacts,
@@ -618,6 +619,8 @@ export async function consolidate(
       summary: null,
       openThreads: [],
       skipped: true,
+      // The true reason, as every skip carries one (`diskBudget` holds its facts).
+      skipReason: diskBudgetRefusedMessage(diskBudget),
       eventsCopied,
       eventsRemaining: await remainingEvents(),
       examinedThrough: await extractWatermark(db),
@@ -3217,6 +3220,12 @@ async function extractFactsFromEvents(
         let failedKind = "other";
         let failedCleanOnly = false;
         while (work.length > 0) {
+          // The disk budget, before each chunk is sent: at the budget plus the
+          // reserve the row stays set aside, unread, as after a token stop.
+          if (opts.factsAllowed && !(await opts.factsAllowed(0))) {
+            haltForDiskBudget = true;
+            break retryRows;
+          }
           const chunk = work.shift()!;
           const relatedFacts = await relatedFactsForExtract(db, chunk);
           const extras = {
@@ -3380,6 +3389,7 @@ async function extractFactsFromEvents(
       calls: { made: calls, clean: cleanCalls, onlyReReads: true },
       read,
       readBy,
+      ...(haltForDiskBudget ? { extractStopped: true, diskBudgetHalt: true } : {}),
     };
   }
   const counted = await unexaminedEventCount(db);
@@ -3404,7 +3414,8 @@ async function extractFactsFromEvents(
   let degraded = false;
   let advanced = false;
   let tokenBreach: TokenBudgetBreach | null = null;
-  let extractStopped = false;
+  // A disk-budget halt in the set-aside retry stops the walk too.
+  let extractStopped = haltForDiskBudget;
 
   const leaseLost = async (): Promise<boolean> => {
     if (!ownsLock) return false;

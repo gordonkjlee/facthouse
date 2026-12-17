@@ -1656,7 +1656,11 @@ async function runRecord() {
     } else if (outcome.kind === "held") {
       // Exit 0: a failing hook can block the client. The line is saved; it
       // reaches the store when a Facthouse that can change it next opens it.
-      console.error(`${outcome.reason} This line is held until then.`);
+      console.error(
+        outcome.until === "limit-raised"
+          ? `${outcome.reason} It is held on disk and added once the disk budget is raised.`
+          : `${outcome.reason} This line is held until then.`,
+      );
       console.log(JSON.stringify({ event_id: outcome.id, held: true }));
     } else {
       console.error(outcome.reason);

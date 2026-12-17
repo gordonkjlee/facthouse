@@ -53,7 +53,7 @@ export interface JsonlFileCopy {
    * (the next line stores more than the store takes in one line). The lines
    * before the stop are kept and the watermark resumes at the stop.
    */
-  refused?: { kind: "lines" | "oversized"; lineBytes: number };
+  refused?: { kind: "lines" | "oversized"; lineBytes: number; conversation?: string; line?: number };
   /** Conversations (partition keys, as prune ranks them) this copy inserted a line into. */
   conversations?: string[];
 }
@@ -191,7 +191,7 @@ export async function copyJsonlFile(
           const lineBytes = storedLineBytes(mapped);
           const admission = await lineAdmission(db, lineBytes);
           if (admission !== "ok") {
-            refused = { kind: admission, lineBytes };
+            refused = { kind: admission, lineBytes, conversation: sessionId, line: number };
             break;
           }
         }
@@ -246,7 +246,6 @@ export async function copyJsonlFile(
       ...(refused ? { refused } : {}),
       ...(conversations.size > 0 ? { conversations: [...conversations] } : {}),
     };
-    return { path: abs, inserted, skipped, duplicates };
   } finally {
     closeSync(fd);
   }
