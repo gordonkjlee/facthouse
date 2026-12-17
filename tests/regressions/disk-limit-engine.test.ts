@@ -22,7 +22,14 @@ import type { SessionEvent } from "../../src/types/data.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 
 const conn = await import("../../src/db/connection.js");
-const { openDatabase, closeDatabase, pragmaRead, withTransaction } = conn;
+const { openDatabase: openStoreFile, closeDatabase, pragmaRead, withTransaction } = conn;
+// Fixtures write thousands of lines one commit at a time; on a slow CI disk
+// every commit waits on the disk. Durability is not what these tests check.
+const openDatabase = (file: string): Db => {
+  const db = openStoreFile(file);
+  void db.exec("PRAGMA synchronous = OFF");
+  return db;
+};
 const { applySchema } = await import("../../src/db/schema.js");
 const { createSession, ensureSession, insertEvent } = await import("../../src/db/sessions.js");
 const budget = (await import("../../src/db/disk-budget.js")) as Record<string, unknown> &
