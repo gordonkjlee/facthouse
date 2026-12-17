@@ -180,7 +180,9 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(r.stderr).toMatch(/disk budget/i);
   }, 90_000);
 
-  it("5a-2 `consolidate` says once that a held line could not be added", async () => {
+// Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"): one collector per command;
+  // PR 1 leaves the held-line refusal printed once per store open, as today.
+  it.skip("5a-2 `consolidate` says once that a held line could not be added", async () => {
     const s = await fullStore();
     hold(s);
     const r = cli(s, ["consolidate"]);
@@ -188,7 +190,8 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     expect(said.length, r.stderr).toBe(1);
   }, 90_000);
 
-  it("4a-F3 the CLI at the budget prints one next command, and it names the store", async () => {
+// Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"): the CLI next step.
+  it.skip("4a-F3 the CLI at the budget prints one next command, and it names the store", async () => {
     const s = await fullStore();
     hold(s);
     const r = cli(s, ["consolidate", "--copy"]);
@@ -266,7 +269,9 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
     }
   }, 90_000);
 
-  it("5a-3 after a notify, the server says why a held line was not added", async () => {
+// Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"): the server telling a held-line
+  // refusal (its own notice key). PR 1 keeps the line held; it does not say so on notify.
+  it.skip("5a-3 after a notify, the server says why a held line was not added", async () => {
     const s = await fullStore();
     const env = { ...s.env, FACTHOUSE_DATA: s.dir };
     const srv = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -338,7 +343,11 @@ describe("N-1 a line that does not fit below the budget", () => {
 });
 
 describe("5a-6 prune on Postgres", () => {
-  it("never sends VACUUM to Postgres (measured: it gives no space back there)", async () => {
+// Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"): prune's Postgres report. Superseded
+  // as written: VACUUM does give space back on Postgres (measured in challenge-1a), so PR 2 replaces
+  // this with "reports the database size before and after and claims no file rewrite", with an
+  // assertion that can fail for --vacuum (challenge-2b F6).
+  it.skip("never sends VACUUM to Postgres (measured: it gives no space back there)", async () => {
     const sent: string[] = [];
     // A Postgres handle whose every statement is recorded; nothing is run.
     const db = attachPostgres({

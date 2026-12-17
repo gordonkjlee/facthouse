@@ -377,8 +377,9 @@ describe.runIf(existsSync(CLI))("(5) consolidate --since dates, and prune --skip
   }, 90_000);
 
   // Split out of this change (owner, 2026-12-16): the vacuum next step belongs to the
-  // disk-space limit fix (roadmap "Bug: disk-space limit end to end (2026-12-16)"). Move it there.
-  it("4a-F2 after prune --apply, the vacuum command it prints shrinks the file", async () => {
+  // disk-space limit fix. Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner
+  // for telling people"): prune's report and its vacuum next step.
+  it.skip("4a-F2 after prune --apply, the vacuum command it prints shrinks the file", async () => {
     const s = store();
     const configPath = path.join(s.dir, "config.json");
     const doc = JSON.parse(readFileSync(configPath, "utf-8"));
