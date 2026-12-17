@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.60.1](https://github.com/gordonkjlee/facthouse/compare/v0.60.0...v0.60.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **publish:** wait until npm can resolve the new version; a failed smoke install fails loudly with a truthful issue ([#443](https://github.com/gordonkjlee/facthouse/issues/443)) ([0b2b62b](https://github.com/gordonkjlee/facthouse/commit/0b2b62b5849a7b804c84a9dbe075240b624858f1))
+* **store:** the disk budget stops new lines early and keeps room to read, clean up and save facts ([#445](https://github.com/gordonkjlee/facthouse/issues/445)) ([7f63431](https://github.com/gordonkjlee/facthouse/commit/7f6343150d9dbd0a436dd7dffe2aec7c69823cc7))
+
 ## [0.60.0](https://github.com/gordonkjlee/facthouse/compare/v0.59.0...v0.60.0) (2026-12-16)
 
 
