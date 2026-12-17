@@ -1,12 +1,11 @@
 /**
- * The disk-space limit, PR 1 (the engine), 4a-F11: a copy pass against a store
- * whose lines are refused must not read transcripts it cannot keep.
+ * The disk-space limit: a copy pass against a store whose lines are refused
+ * must not read transcripts it cannot keep.
  *
  * On 6abc4c3 the copy reads a file's whole unread remainder, opens its
  * transaction, and only then meets the budget (the first insert). The server
  * walks on every tool call, so a store at its budget re-read every waiting
- * transcript each time. Under Design v5 the walk checks the limit before it
- * opens a file.
+ * transcript each time. The walk checks the limit before it opens a file.
  *
  * `node:fs` is wrapped here (pass-through, counting bytes read per path), so
  * this lives in its own file. Synthetic store in a temp folder; no model call.

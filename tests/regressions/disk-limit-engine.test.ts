@@ -1,7 +1,5 @@
 /**
- * The disk-space limit, PR 1 (the engine). Roadmap row "Bug: disk-space limit end
- * to end (2026-12-16)"; the telling half is the row "Disk-space limit PR 2: one
- * owner for telling people".
+ * The disk-space limit in the engine.
  *
  * Two limits on a SQLite store with `retention.disk_budget` set, both checked
  * by Facthouse itself from used pages before work starts (SQLite's own page
@@ -51,7 +49,7 @@ const { skippedPrunable, pruneSkippedEvents } = await import("../../src/db/prune
 
 const MiB = 1024 * 1024;
 const BUDGET = 2 * MiB;
-/** The reserve the design sets for a 2 MB budget: max(budget / 10, 4 MiB). */
+/** The reserve for a 2 MB budget: max(budget / 10, 4 MiB). */
 const RESERVE = 4 * MiB;
 const KEEP = 50;
 const PAGE = 4096;
@@ -274,7 +272,7 @@ describe("the two limits", () => {
 
   // On 6abc4c3 every open of a budgeted store sets SQLite's page limit on its
   // connection (`openStore` → `applySqliteDiskBudget`). The pragma is not kept
-  // in the file (probe v5/persist.mjs: a second connection, and a reopen, read
+  // in the file (measured: a second connection, and a reopen, read
   // SQLite's default), so the open itself must not set one.
   it("a store opened with a budget has no SQLite page limit, after an older engine had one", async () => {
     const { openStore } = await import("../../src/db/store.js");
@@ -312,7 +310,7 @@ describe("the two limits", () => {
         intelligence: createHeuristicProvider(PERSONAL_VOCABULARY) as never,
         serverConfig: { domains: PERSONAL_VOCABULARY } as never,
       });
-      // Lines are refused (at 630438d sometimes as SQLite's raw error: the N-1 repro).
+      // Lines are refused (at 630438d sometimes as SQLite's raw error).
       expect(await fillUntilRefused(db)).toBeInstanceOf(Error);
       // About 300 KB of facts: far more than the few pages SQLite's raw stop can leave free,
       // far less than the 4 MiB reserve.
@@ -421,12 +419,12 @@ describe("the two limits", () => {
 // ---------------------------------------------------------------------------
 
 describe("transactions on two handles", () => {
-  // A real, older bug in connection.ts (found by challenge 2a): "inside a
+  // A real, older bug in connection.ts: "inside a
   // transaction" is one flag for the whole async stack, so a first transaction
   // on handle B started inside one on handle A becomes a savepoint inside
   // whatever B is doing on another stack, and B's rollback takes it away. The
-  // disk limit no longer depends on "inside a transaction" (Design v5), so this
-  // is not PR 1's to fix: Open questions v5 asks where it goes. Skipped, not
+  // disk limit no longer depends on "inside a transaction", so this
+  // is not this change's to fix. Skipped, not
   // deleted, so the repro is not lost.
   it.skip("a transaction on another handle is its own transaction, not part of whatever that handle is doing", async () => {
     const a = openDatabase(path.join(scratch, "a.db"));
@@ -468,10 +466,10 @@ describe("transactions on two handles", () => {
 // ---------------------------------------------------------------------------
 
 describe("copy at the budget", () => {
-  // At 630438d the file's whole transaction rolls back (0 rows). Under the v3
-  // design the per-line check passes, the line's second or third event is then
+  // At 630438d the file's whole transaction rolls back (0 rows). Under an earlier
+  // rule the per-line check passes, the line's second or third event is then
   // refused inside the transaction by `insertEvent`'s own check, and the file
-  // still rolls back whole (probe c3a/multievent.mjs: 0 rows on every pass).
+  // still rolls back whole (measured: 0 rows on every pass).
   it("a transcript whose lines map to several events keeps whole lines up to the budget", async () => {
     const db = await budgetStore();
     try {
@@ -488,10 +486,10 @@ describe("copy at the budget", () => {
     }
   }, 180_000);
 
-  // At 630438d the first pass keeps nothing (whole-file rollback). Under the v3
-  // design the resume offset was summed from decoded text, so each invalid
+  // At 630438d the first pass keeps nothing (whole-file rollback). Under an earlier
+  // rule the resume offset was summed from decoded text, so each invalid
   // UTF-8 sequence before the stop moved it one byte too far and the next line
-  // was read from its second byte and dropped (probe c3a/offset.mjs).
+  // was read from its second byte and dropped.
   it("a copy stopped at the budget resumes at the exact next line, even after invalid UTF-8", async () => {
     const db = await budgetStore();
     try {
@@ -526,9 +524,9 @@ describe("copy at the budget", () => {
   }, 180_000);
 
   // On 6abc4c3 the oversized line fails as raw "database or disk is full", the
-  // file rolls back, and the walk stops there. Under v3 the pass stopped at the
+  // file rolls back, and the walk stops there. Under an earlier rule the pass stopped at the
   // first still-refused file, so one line that can never fit held back every
-  // later file (3a-F6).
+  // later file.
   it("one line too big for the store waits without holding back other files", async () => {
     const db = await budgetStore();
     try {
@@ -546,8 +544,8 @@ describe("copy at the budget", () => {
     }
   }, 180_000);
 
-  // 4a-F7. On 6abc4c3 a 2 MB line just under a 2 MB budget fails as SQLite's raw
-  // "database or disk is full". Under v4 it was admitted (used was under the
+  // On 6abc4c3 a 2 MB line just under a 2 MB budget fails as SQLite's raw
+  // "database or disk is full". Under an earlier rule it was admitted (used was under the
   // budget) and could fill the whole reserve, after which consolidate was refused
   // and nothing could read it: no way out. A line is admitted only if, landed, it
   // still leaves room to read lines; otherwise it waits as too big.
@@ -556,7 +554,7 @@ describe("copy at the budget", () => {
     try {
       await fillTo(db, 30, 60, 16);
       const session = (await createSession(db, { source_tool: "test", project: null })).id;
-      // Under the reserve (4 MiB), over what one line may take (see the design: 1.5 MiB at this budget).
+      // Under the reserve (4 MiB), over what one line may take (1.5 MiB at this budget).
       const err = (await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: prose(2, 2 * MiB + 512 * 1024) }).then(
         () => null,
         (e: unknown) => e,
@@ -574,9 +572,9 @@ describe("copy at the budget", () => {
     }
   }, 180_000);
 
-  // 4a-F3. On 6abc4c3 the first pass keeps nothing (whole-file rollback). Once a
+  // On 6abc4c3 the first pass keeps nothing (whole-file rollback). Once a
   // copy keeps the lines that fit, the server's pass cache must not remember the
-  // file as done: under v4 its stamp (size and time) was recorded after a partial
+  // file as done: under an earlier rule its stamp (size and time) was recorded after a partial
   // copy, so the rest of the file was never copied for the life of the server.
   it("a file the copy stopped part-way through is copied on by the next pass of the same cache", async () => {
     const { createCopyPassCache } = await import("../../src/sources/copy.js");
@@ -605,9 +603,9 @@ describe("copy at the budget", () => {
   }, 180_000);
 
   // At 630438d the first pass keeps nothing, so the whole file arrives after the
-  // choice and every old line waits to be read. Under v3 the part copied before
-  // the choice is skipped and the rest, copied later, waits (probe
-  // c3a/skiplate.mjs: skipped 30, waiting 30).
+  // choice and every old line waits to be read. Under an earlier rule the part copied before
+  // the choice is skipped and the rest, copied later, waits (measured:
+  // skipped 30, waiting 30).
   it("lines of a conversation copied after a history-window choice are skipped like the rest of it", async () => {
     const db = await budgetStore();
     try {
@@ -630,8 +628,8 @@ describe("copy at the budget", () => {
     }
   }, 180_000);
 
-  // 4a-F2. On 6abc4c3 the copy never looks up a conversation's history-window
-  // choice (3a-F5 above). Under v4 the lookup matched the conversation by the
+  // On 6abc4c3 the copy never looks up a conversation's history-window
+  // choice. Under an earlier rule the lookup matched the conversation by the
   // window-function expression, which no index serves: a scan of every line, per
   // conversation per file (222 ms at 100,000 lines). The lookup must use an index.
   it("the history-window lookup for a later remainder uses an index, not a scan of every line", async () => {
@@ -817,7 +815,7 @@ function facts(over: Facts = {}): Facts {
 
 describe("the sentence", () => {
   // On 6abc4c3 the sentence takes { budgetBytes, storeBytes, reclaimable },
-  // says "raw events" and names `facthouse prune --apply --vacuum`. 5b-F6: the
+  // says "raw events" and names `facthouse prune --apply --vacuum`. The
   // room above the budget is for reading and facts; clean-up needs none of it
   // (nothing refuses clean-up), so the head no longer says "and clean-up".
   it("is built from the facts only, in one head and at most one clause", () => {
@@ -875,8 +873,8 @@ describe("the sentence", () => {
     );
   });
 
-  // 4b-F4. On 6abc4c3 after-run results carry no disk-budget facts, so nothing
-  // is said. Under v4 the moment log keyed the whole list of lines together, so
+  // On 6abc4c3 after-run results carry no disk-budget facts, so nothing
+  // is said. Under an earlier rule the moment log keyed the whole list of lines together, so
   // the limit line was said again whenever any other line beside it changed.
   it("a server moment does not repeat the limit because another line beside it changed", () => {
     const written: string[] = [];
@@ -891,8 +889,8 @@ describe("the sentence", () => {
   });
 
   // On 6abc4c3 after-run results carry no disk-budget facts, so nothing is
-  // said. The design adds one line; keyed on its text, the server's moment log
-  // would print it again whenever a number in it changed (3b-F6).
+  // said. The engine adds one line; keyed on its text, the server's moment log
+  // would print it again whenever a number in it changed.
   it("a server moment says the limit once while it stays in the same state", () => {
     const written: string[] = [];
     const log = createMomentLog((t) => written.push(t));
@@ -944,8 +942,8 @@ describe("get_stats and the limit", () => {
 
   // On 6abc4c3 there is no `store.limit` and no refusal facts. After a person
   // lowers the limit below the file, the limits are the number set plus its
-  // reserve (nothing ratchets up to the file's size, as SQLite's page limit did:
-  // 3b-F3, 4a-F5): new lines and facts are refused, and clean-up still runs.
+  // reserve (nothing ratchets up to the file's size, as SQLite's page limit did):
+  // new lines and facts are refused, and clean-up still runs.
   it("after the limit is lowered below the file, reports the number set plus its reserve and still cleans up", async () => {
     const db = openDatabase(path.join(scratch, "memory.db"));
     try {
@@ -983,7 +981,7 @@ describe("get_stats and the limit", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Round 5 (challenge-5a / 5b): one failing test per finding in PR 1
+// Lines by what they store, work under way, and clean-up's counts
 // ---------------------------------------------------------------------------
 
 /** Wait (by event-loop turns, never by the clock) until `ready()` holds. */
@@ -1003,14 +1001,14 @@ async function factCount(db: Db): Promise<number> {
   return ((await db.prepare("SELECT COUNT(*) AS n FROM facts").get()) as { n: number }).n;
 }
 
-describe("round 5: what a line stores, and work under way", () => {
-  // 5a-F1 / 5b-F1. On 6abc4c3 the 20,000-result line meets SQLite's page limit
-  // and the file rolls back whole (0 lines kept). Under Design v5 a line was
+describe("what a line stores, and work under way", () => {
+  // On 6abc4c3 the 20,000-result line meets SQLite's page limit
+  // and the file rolls back whole (0 lines kept). Under an earlier rule a line was
   // admitted by its raw transcript bytes: the pasted screenshot (2.1 MB raw,
   // one line of 84 bytes stored) and the PNG read (2.1 MB raw, no line at all)
   // were refused as too big and stopped the conversation for good, while the
-  // line of 20,000 tiny results (1.4 MB raw, 6.2 MB stored: probe
-  // c5a/multi2.mjs) was admitted and passed the room it was meant to leave.
+  // line of 20,000 tiny results (1.4 MB raw, 6.2 MB stored,
+  // measured) was admitted and passed the room it was meant to leave.
   it("admits a line by what it stores: a screenshot gets in, a line of thousands of tiny results is too big", async () => {
     const db = await budgetStore();
     try {
@@ -1066,8 +1064,8 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 180_000);
 
-  // 5a-F2. On 6abc4c3 nothing checks, so every conversation is walked. Under
-  // Design v5 the facts check ran before each walk started, which misses the
+  // On 6abc4c3 nothing checks, so every conversation is walked. Under
+  // an earlier rule the facts check ran before each walk started, which misses the
   // walks planned ahead (up to concurrency × 16) and, by stopping the way the
   // token check does, threw away walks that had finished and been paid for.
   // The check halts planning only; every walk already finished commits.
@@ -1114,7 +1112,7 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 120_000);
 
-  // 5a-F2 (integrate). On 6abc4c3 nothing checks. Under Design v5 the check ran
+  // On 6abc4c3 nothing checks. Under an earlier rule the check ran
   // "before each integrate batch", but integrate claims every pending fact in
   // one transaction and is not split: the check belongs before that claim.
   it("integrate claims nothing once the store is at the budget plus the reserve", async () => {
@@ -1145,7 +1143,7 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 120_000);
 
-  // 5a-F3 / 5b-F2. On 6abc4c3, and under Design v5, the embed step drains every
+  // On 6abc4c3, and under an earlier rule, the embed step drains every
   // fact missing a vector with no check (about 6 KB a fact at 1,536 dimensions).
   // Each embed batch is checked before it is sent.
   it("stops embedding at the batch that took the store to the budget plus the reserve", async () => {
@@ -1179,8 +1177,8 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 120_000);
 
-  // 5a-F4. On 6abc4c3 the oversized held line meets SQLite's page limit, counts
-  // as "store refused for now", and ingest stops there. Under Design v5 (held
+  // On 6abc4c3 the oversized held line meets SQLite's page limit, counts
+  // as "store refused for now", and ingest stops there. Under an earlier rule (held
   // queue waits behind an oversized line) the same: every later hook line
   // stays held, and once the folder holds 1,000 files or 50 MB new ones are
   // dropped. An oversized held line is passed over and kept; the rest go in.
@@ -1205,7 +1203,7 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 120_000);
 
-  // 5a-F5. Under Design v5 `insertEvent` checked before its BEGIN IMMEDIATE, so
+  // Under an earlier rule `insertEvent` checked before its BEGIN IMMEDIATE, so
   // two writers that both checked first each wrote (here: another process adds
   // 300 KB between this writer's check and its write). On 6abc4c3 this handle's
   // SQLite page limit fails the write raw ("database or disk is full"). The
@@ -1248,7 +1246,7 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 120_000);
 
-  // 5a-F6. On 6abc4c3 (copy.ts) the server's heartbeat catches every copy error,
+  // On 6abc4c3 (copy.ts) the server's heartbeat catches every copy error,
   // prints it and returns zeros, so the consolidate step it serves never sees a
   // disk-budget refusal or what the walk did copy. A forced walk (the
   // consolidate step's) hands the refusal on, with its partial counts; a tool
@@ -1292,10 +1290,10 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   });
 
-  // 5b-F3. On 6abc4c3 "no fact source names this line" is a NOT EXISTS per
+  // On 6abc4c3 "no fact source names this line" is a NOT EXISTS per
   // line on `session_fact_sources`, which has no index on event_id: a scan of
   // the sources per line (prunableEvents 58 s at 100,000 copied lines and
-  // 10,000 sources, c6/bench.mjs; 4.3 s with none). Every clean-up and count
+  // 10,000 sources, measured; 4.3 s with none). Every clean-up and count
   // reads the sources once (`NOT IN (SELECT event_id …)`).
   it("clean-up and its counts read the fact sources once, never once per line", async () => {
     const db = await budgetStore();
@@ -1336,7 +1334,7 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 180_000);
 
-  // 5b-F4. Design v5 recounted what can be removed in the one conversation its
+  // An earlier rule recounted what can be removed in the one conversation its
   // retry wrote, but a pass goes on to other files after the retry: each line
   // it adds to an already-read conversation makes that conversation's oldest
   // kept line removable. On 6abc4c3 the refusal carries no facts at all.
@@ -1374,7 +1372,7 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 240_000);
 
-  // 5b-F7 (and 4b-F7). Three definitions of "skipped by a history window":
+  // Three definitions of "skipped by a history window":
   // `get_stats` counted `extract_skips` rows, prune counted its own join, and
   // the refusal's clause used prune's. A line is skipped when SKIPPED_SQL holds
   // for it; every count of skipped lines is a count of lines. (A row whose line
@@ -1410,7 +1408,7 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 120_000);
 
-  // Minor (5a). On 6abc4c3, and under Design v5, confirming an inference is not
+  // On 6abc4c3, and under an earlier rule, confirming an inference is not
   // checked, but it writes a source and a fact: new knowledge. Rejecting one is
   // bookkeeping and is never refused.
   it("confirming an inference at the budget plus the reserve is refused before writing; rejecting is not", async () => {
@@ -1436,8 +1434,8 @@ describe("round 5: what a line stores, and work under way", () => {
     }
   }, 120_000);
 
-  // Minor (5a). On 6abc4c3 the store's size is `page_count` read alone; under
-  // Design v5 used pages were two pragma reads, which another connection's
+  // On 6abc4c3 the store's size is `page_count` read alone; under
+  // an earlier rule used pages were two pragma reads, which another connection's
   // commit can fall between. Used pages are one statement over both.
   it("reads used pages in one statement over both page counts", async () => {
     const db = await budgetStore();

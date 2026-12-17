@@ -1,5 +1,5 @@
 /**
- * The disk-space limit, PR 1 (the engine): the cases added with the build.
+ * The disk-space limit in the engine: the pieces the regression repros rest on.
  * The regression repros live in tests/regressions/disk-limit-*.test.ts; these
  * pin the pieces they rest on (the size model, the clean-up and its recount,
  * the change-token cache, the copy cache, the wire fields, Postgres).
