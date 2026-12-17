@@ -1348,9 +1348,10 @@ describe("round 5: what a line stores, and work under way", () => {
       expect(await copy(db)).toBeNull();
       await applySqliteDiskBudget(db, BUDGET);
       bindDiskBudget(db, { bytes: BUDGET, keepPerSession: KEEP });
-      // Read conversations of 100 lines (50 removable each) up to 8 pages under the budget:
-      // less room than the 30 new lines of the first conversation need, so the pass cleans up there.
-      await fillTo(db, 8, 100, 41);
+      // Read conversations of 100 lines (50 removable each) up to the budget, so the pass
+      // cleans up before the first grown file. (A gap of a few pages is not enough: keyword-index
+      // merges free pages as lines go in, and the first file's 30 lines fitted in 8 pages.)
+      await fillTo(db, 0, 100, 41);
       await advanceExtractMarksToCurrentMax(db);
       // Each read conversation grows by 30 lines; a fourth is larger than any room clean-up makes.
       for (const [k, name] of convs.entries()) transcript(name, 110, { seed: 1_000_000 + k * 1000 });

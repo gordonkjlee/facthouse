@@ -22,6 +22,7 @@ const { applySchema, getSchemaVersion, MIGRATIONS, stampsAt } = await import(
 );
 const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
 const guard = await import("../../src/db/store-guard.js");
+const { applySqliteDiskBudget, bindDiskBudget } = await import("../../src/db/disk-budget.js");
 const {
   prepareStore,
   backupStore,
@@ -363,21 +364,16 @@ describe("prepareStore", () => {
     expect(await getSchemaVersion(old)).toBe(35);
   });
 
-  it("lifts the disk cap while upgrading and puts it back", async () => {
-    // Precondition: a store at its cap cannot take the upgrade's own pages.
-    const capped = await storeAt(path.join(dir, "capped.db"), 35);
-    await pragmaWrite(capped, `max_page_count = ${await pragmaRead(capped, "page_count")}`);
-    await expect(applySchema(capped)).rejects.toThrow(/full/);
-
+  it("upgrades a store with a disk budget and sets no SQLite page limit", async () => {
+    // The disk budget is Facthouse's own check on new lines and knowledge; it
+    // never sets SQLite's page limit, so an upgrade has none to lift or put back.
     const old = await storeAt(dbPath, 35);
-    const pages = await pragmaRead(old, "page_count");
-    await pragmaWrite(old, `max_page_count = ${pages}`);
+    await applySqliteDiskBudget(old, 1024 * 1024);
+    bindDiskBudget(old, { bytes: 1024 * 1024, keepPerSession: 50 });
     const state = await prepareStore(old, dir, { purpose: "write", backup: false });
     expect(state.mode).toBe("write");
-    // Put back: SQLite never sets a cap below the file's current size.
-    const cap = await pragmaRead(old, "max_page_count");
-    expect(cap).toBe(await pragmaRead(old, "page_count"));
-    expect(cap).toBeLessThan(4294967294);
+    expect(state.upgraded?.from).toBe(35);
+    expect(await pragmaRead(old, "max_page_count")).toBe(4294967294);
   });
 });
 
