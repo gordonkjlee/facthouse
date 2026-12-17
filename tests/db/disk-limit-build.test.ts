@@ -608,3 +608,51 @@ describe("the MCP wire", () => {
     }
   }, 120_000);
 });
+
+describe("clean-up on Postgres", () => {
+  type PlanNode = { "Relation Name"?: string; "Parent Relationship"?: string; Plans?: PlanNode[] };
+  /** Relations read inside a subplan (run once per outer row, or hashed and quadratic past memory). */
+  function inSubPlan(node: PlanNode, under = false, out: string[] = []): string[] {
+    const sub = under || node["Parent Relationship"] === "SubPlan";
+    if (sub && node["Relation Name"]) out.push(node["Relation Name"]);
+    for (const child of node.Plans ?? []) inSubPlan(child, sub, out);
+    return out;
+  }
+
+  it("reads the fact sources as an anti-join, never in a subplan", async () => {
+    const db = await openPgliteDatabase();
+    try {
+      const sql: Array<{ text: string; params: unknown[] }> = [];
+      const own = db as unknown as { prepare: (s: string) => { get: (...p: unknown[]) => unknown; all: (...p: unknown[]) => unknown; run: (...p: unknown[]) => unknown } };
+      const original = own.prepare.bind(db);
+      own.prepare = (text: string) => {
+        const st = original(text);
+        const note = (params: unknown[]) => {
+          if (/\bsession_fact_sources\b/i.test(text) && !/^\s*INSERT\b/i.test(text)) sql.push({ text, params });
+        };
+        return {
+          get: (...p: unknown[]) => (note(p), st.get(...p)),
+          all: (...p: unknown[]) => (note(p), st.all(...p)),
+          run: (...p: unknown[]) => (note(p), st.run(...p)),
+        };
+      };
+      try {
+        await prunableEvents(db, KEEP);
+        await deleteUnreachable(db, KEEP);
+        const { skippedPrunable } = await import("../../src/db/prune.js");
+        await skippedPrunable(db);
+      } finally {
+        own.prepare = original;
+      }
+      expect(sql.length).toBeGreaterThanOrEqual(3);
+      for (const { text, params } of sql) {
+        const rows = (await db.prepare(`EXPLAIN (FORMAT JSON) ${text}`).all(...(params as never[]))) as Array<Record<string, unknown>>;
+        const raw = rows[0]!["QUERY PLAN"];
+        const plan = (typeof raw === "string" ? JSON.parse(raw) : raw) as Array<{ Plan: PlanNode }>;
+        expect(inSubPlan(plan[0]!.Plan), text).not.toContain("session_fact_sources");
+      }
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+});

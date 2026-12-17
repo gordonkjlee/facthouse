@@ -606,8 +606,8 @@ export async function consolidate(
   const defaultsByDomain = importanceDefaults(storeVocabulary);
 
   // The disk budget: at the budget plus its reserve no model step runs
-  // (embedding included), since nothing it found could be saved. The read
-  // lines nothing needs are removed first, as the room pass after a run
+  // (embedding included), since nothing it found could be saved. Lines
+  // already read that no fact cites are removed first, as the room pass after a run
   // would: the check then judges the state the run would leave, so the
   // reason a refused run gives is the state it reports.
   if ((doExtract || doIntegrate) && !(await factsAllowed(db))) {

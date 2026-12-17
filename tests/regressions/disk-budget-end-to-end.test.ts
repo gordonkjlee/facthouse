@@ -655,7 +655,7 @@ describe("the README on the disk limit", () => {
     const paragraph = readme.split(/\r?\n/).find((l) => l.startsWith("Set `retention.disk_budget`"));
     expect(paragraph).toBe(
       "Set `retention.disk_budget` in `config.json` to a size such as `\"2GB\"`. Unset is unlimited; init does not write a cap. " +
-        "On SQLite (the default), when `memory.db` holds that much, new conversation lines stop being saved; lines already read that nothing needs are removed automatically first to make room. " +
+        "On SQLite (the default), when `memory.db` holds that much, new conversation lines stop being saved; lines already read that no fact cites are removed automatically first to make room. " +
         "Reading waiting lines and saving facts go on until the store is a tenth larger (at least 4 MB more), so `memory.db` can be larger than the number you set; work already under way when that is reached finishes. " +
         "A single line that stores more than half that room less 0.5 MB (1.5 MB when the room is 4 MB) is not saved until the number is raised. " +
         "Facts are never deleted to meet it, and removing lines always works. " +

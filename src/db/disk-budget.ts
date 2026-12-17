@@ -6,8 +6,10 @@
  * (`page_count − freelist_count`, in one statement) before work starts and
  * again inside the write that would cross them:
  *
- * - **Lines**: new conversation lines stop at the number set. Read lines that
- *   nothing needs are removed automatically first (`reclaimForLines`).
+ * - **Lines**: new conversation lines stop at the number set. Lines already
+ *   read that no fact cites (beyond each conversation's recent spare) are
+ *   removed automatically first (`reclaimForLines`). Integrated knowledge is
+ *   unaffected; the raw-line search fallback no longer finds them.
  * - **Facts**: reading waiting lines and saving facts go on until the number
  *   plus a reserve (`diskBudgetReserve`), so the store can always read what it
  *   holds. Work already under way when that is reached finishes.
@@ -465,9 +467,9 @@ function stopsSentence(facts: DiskBudgetFacts, standalone: boolean): string | nu
     return standalone
       ? `A line of ${f(s.lineBytes)} (line ${s.line} of conversation ${s.conversation}) is larger than the ${max} ` +
           `this store takes in one line under its disk budget of ${budget}, so it was not saved; ` +
-          `that conversation's later lines wait until the number is raised.`
+          `that conversation's later lines wait until the disk budget is raised.`
       : `Line ${s.line} of conversation ${s.conversation} (${f(s.lineBytes)}) is also larger than the ${max} ` +
-          `this store takes in one line, so that conversation's later lines wait until the number is raised.`;
+          `this store takes in one line, so that conversation's later lines wait until the disk budget is raised.`;
   }
   const named = stops
     .slice(0, STOPS_NAMED)
@@ -476,7 +478,7 @@ function stopsSentence(facts: DiskBudgetFacts, standalone: boolean): string | nu
   const list = more > 0 ? `${named.join(", ")} and ${count(more, "more conversation", "more conversations")}` : named.join(", ");
   return (
     `${count(stops.length, "conversation")} ${standalone ? "stopped" : "also stopped"} at a line larger than the ${max} ` +
-    `this store takes in one line under its disk budget of ${budget}, and their later lines wait until the number is raised: ${list}.`
+    `this store takes in one line under its disk budget of ${budget}, and their later lines wait until the disk budget is raised: ${list}.`
   );
 }
 
@@ -512,9 +514,13 @@ export function diskBudgetRefusedMessage(facts: DiskBudgetFacts): string {
     const sk = facts.skipped!;
     text = `${head} ${count(sk.events, "line")} skipped by a history window take up ${f(sk.bytes)} of text; they are kept until deleted on request.`;
   } else if (clause === "N") {
-    text =
-      `${head} None of the ${count(facts.totalLines ?? 0, "line")} it holds can be removed automatically; ` +
-      `${count(facts.waiting ?? 0, "line is", "lines are")} waiting to be read.`;
+    // At the ceiling nothing is read either: the waiting lines are kept, not
+    // in progress, so the sentence never invites a run that will be refused.
+    const waiting =
+      facts.kind === "ceiling"
+        ? `${count(facts.waiting ?? 0, "line waiting to be read is", "lines waiting to be read are")} kept and read once there is room.`
+        : `${count(facts.waiting ?? 0, "line is", "lines are")} waiting to be read.`;
+    text = `${head} None of the ${count(facts.totalLines ?? 0, "line")} it holds can be removed automatically; ${waiting}`;
   }
   const stops = stopsSentence(facts, false);
   return stops ? `${text} ${stops}` : text;
@@ -623,7 +629,7 @@ export async function diskBudgetFacts(
 
 /**
  * The automatic clean-up when lines are refused (SQLite only): delete the
- * read lines nothing needs, in their own transaction. No VACUUM and no
+ * lines already read that no fact cites, in their own transaction. No VACUUM and no
  * checkpoint. Returns how many went; 0 without a query when this unchanged
  * store was already cleaned. Call only outside any transaction.
  *
@@ -639,6 +645,10 @@ export async function reclaimForLines(db: Db): Promise<number> {
   const before = await cacheAt(db);
   if (before.reclaimedToNothing) return 0;
   const removed = await deleteUnreachable(db, binding.keepPerSession);
+  // Read after the commit, not inside the transaction: the keyword index
+  // writes its pending segments at commit, which moves total_changes(). The
+  // delete's continuation runs before any write queued behind it on this
+  // handle (a test holds that order).
   const after = await cacheAt(db);
   after.reclaimedToNothing = true;
   after.reclaimable = { events: 0, bytes: 0 };

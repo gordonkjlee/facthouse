@@ -316,7 +316,7 @@ describe("copy and its recount", () => {
       const said = lines.filter((l) => l.kind === "disk-budget");
       expect(said).toHaveLength(1);
       expect(said[0]!.text).toMatch(/\(line 3 of conversation sess-alex-big\)/);
-      expect(said[0]!.text).toMatch(/that conversation's later lines wait until the number is raised\.$/);
+      expect(said[0]!.text).toMatch(/that conversation's later lines wait until the disk budget is raised\.$/);
       expect(await linesOf(db, "sess-alex-big")).toBe(2);
     } finally {
       await closeDatabase(db);
@@ -491,8 +491,10 @@ describe("consolidate at the limit", () => {
       expect(after).toHaveLength(1);
       const tools = (await client.listTools()).tools;
       const description = tools.find((t) => t.name === "consolidate")?.description ?? "";
-      expect(description).toMatch(/disk_budget/);
-      expect(description).not.toMatch(/facthouse [a-z]|--[a-z]/);
+      expect(description).toMatch(/disk_budget is present while the store is at its disk budget/);
+      expect(description).toMatch(/do not call consolidate again in this conversation/);
+      expect(description).toMatch(/retention\.disk_budget setting/);
+      expect(description).not.toMatch(/disk-space limit|facthouse [a-z]|--[a-z]/);
       await client.close();
     } finally {
       await closeDatabase(db);
@@ -912,5 +914,101 @@ describe("room after a run, when it fails", () => {
     }
     const logged = written.filter((t) => /Making room after the run did not finish/.test(t));
     expect(logged).toHaveLength(1);
+  });
+});
+
+describe("what a client reads about the disk budget", () => {
+  it("get_stats documents store.limit and names the setting, never a command", async () => {
+    const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const { registerReadTools } = await import("../../src/tools/read-tools.js");
+    const db = await budgetStore();
+    try {
+      const server = new McpServer({ name: "facthouse-test", version: "0.0.0" });
+      registerReadTools(server, db);
+      const [x, y] = InMemoryTransport.createLinkedPair();
+      await server.connect(x);
+      const client = new Client({ name: "t", version: "0" });
+      await client.connect(y);
+      const description = (await client.listTools()).tools.find((t) => t.name === "get_stats")?.description ?? "";
+      expect(description).toMatch(/`store\.limit` is present only when a disk budget is set/);
+      expect(description).toMatch(/lines_refused true means new conversation lines are not being saved/);
+      expect(description).toMatch(/facts_refused true means facts are not being saved either/);
+      expect(description).toMatch(/retention\.disk_budget setting/);
+      expect(description).not.toMatch(/facthouse [a-z]|--[a-z]/);
+      await client.close();
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+
+  it("at the budget plus the reserve the sentence never says lines are waiting to be read", async () => {
+    const db = await budgetStore();
+    try {
+      await padTo(db, CEILING_PAGES + 2);
+      const facts = await diskBudgetFacts(db, "ceiling");
+      expect(facts.kind).toBe("ceiling");
+      const text = diskBudgetRefusedMessage(facts);
+      expect(text).not.toMatch(/are waiting to be read|is waiting to be read/);
+      expect(text).toMatch(/kept and read once there is room\.$/);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+});
+
+describe("the clean-up's record of where it left the store", () => {
+  it("is not moved past a write queued on the same handle while it ran", async () => {
+    const { reclaimForLines } = await import("../../src/db/disk-budget.js");
+    const { withTransaction } = await import("../../src/db/connection.js");
+    const db = openDatabase(path.join(scratch, "memory.db"));
+    try {
+      await applySchema(db);
+      const session = (await createSession(db, { source_tool: "test", project: null })).id;
+      for (let i = 0; i < KEEP + 5; i++) {
+        await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: `Alex read ${i}` });
+      }
+      await advanceExtractMarksToCurrentMax(db);
+      bind(db);
+      // A write queued behind the clean-up's transaction (from outside it): one more
+      // line in the same conversation, so its oldest kept read line becomes removable.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      let began = false;
+      const own = db as unknown as { exec: (s: string) => Promise<unknown> };
+      const exec = own.exec;
+      own.exec = async function (s: string) {
+        if (!began && /^\s*BEGIN/i.test(s)) {
+          began = true;
+          await gate;
+        }
+        return exec.call(db, s);
+      };
+      let first: number;
+      try {
+        const cleaning = reclaimForLines(db);
+        for (let i = 0; i < 1000 && !began; i++) await new Promise((r) => setImmediate(r));
+        expect(began).toBe(true);
+        const queued = withTransaction(db, async () => {
+          await db
+            .prepare(
+              "INSERT INTO session_events (id, mcp_session_id, sequence, event_type, role, content_type, content, created_at) VALUES ('queued-line', ?, (SELECT MAX(sequence) + 1 FROM session_events), 'message', 'user', 'text', 'Alex queued', ?)",
+            )
+            .run(session, new Date().toISOString());
+        });
+        release();
+        first = await cleaning;
+        await queued;
+      } finally {
+        own.exec = exec;
+      }
+      expect(first).toBe(5);
+      // Precondition: the queued line made one more line removable.
+      expect((await prunableEvents(db, KEEP)).events).toBe(1);
+      expect(await reclaimForLines(db)).toBe(1);
+    } finally {
+      await closeDatabase(db);
+    }
   });
 });

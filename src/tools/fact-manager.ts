@@ -624,12 +624,12 @@ export function createFactManager(
             `with resets_at. skip_reason is set only when the whole run was ` +
             `skipped; on a partial run it is null and steps_skipped says what did ` +
             `not run.\n\n` +
-            `disk_budget is present when the store's disk-space limit refused ` +
-            `something this run: new lines, a line too big for the store, or (once ` +
-            `the room kept above the limit is used too) reading lines and saving ` +
-            `facts. It is one sentence to tell the user once; what was already ` +
-            `saved is kept. When the whole run was refused, skip_reason is the ` +
-            `same sentence.`,
+            `disk_budget is present while the store is at its disk budget, or when ` +
+            `this run refused a line too big for the store. Tell the user what it ` +
+            `says, once; what was already saved is kept. When the whole run was ` +
+            `refused for the disk budget, skip_reason is that same text: do not ` +
+            `call consolidate again in this conversation. Tell the user, and that ` +
+            `raising the retention.disk_budget setting makes room.`,
           {
             all: z
               .boolean()

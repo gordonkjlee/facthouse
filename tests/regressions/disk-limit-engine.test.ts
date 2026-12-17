@@ -835,7 +835,7 @@ describe("the sentence", () => {
       ],
       [
         facts({ kind: "ceiling", usedBytes: 6 * MiB, roomBytes: 0, factsAllowed: false, totalLines: 300, waiting: 40 }),
-        "The store has used its disk budget and the 4 MB kept above it (6 MB used of 6 MB), so no new lines or facts are being saved. None of the 300 lines it holds can be removed automatically; 40 lines are waiting to be read.",
+        "The store has used its disk budget and the 4 MB kept above it (6 MB used of 6 MB), so no new lines or facts are being saved. None of the 300 lines it holds can be removed automatically; 40 lines waiting to be read are kept and read once there is room.",
       ],
       [
         facts({ kind: "oversized", usedBytes: 1 * MiB, roomBytes: 5 * MiB, linesAllowed: true, lineBytes: 6 * MiB, reclaimable: { events: 12, bytes: MiB } }),
