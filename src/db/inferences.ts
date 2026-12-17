@@ -11,6 +11,7 @@ import { withTransaction } from "./connection.js";
 import type { Db } from "./connection.js";
 import { getFact, insertFact } from "./facts.js";
 import { createSource } from "./sources.js";
+import { requireFactsAllowed } from "./disk-budget.js";
 import { recomputeConfidence } from "../intelligence/credence.js";
 import { getEntityById, recordSameAs } from "./entities.js";
 import type { Fact, Inference, InferenceStatus } from "../types/data.js";
@@ -129,6 +130,9 @@ export async function insertInference(
     ? await requireEntityPair(db, input.entity_ids)
     : [];
   const metadata = entityIds.length === 2 ? JSON.stringify({ entity_ids: entityIds }) : null;
+  // A hypothesis is new knowledge: checked against the store's disk budget
+  // before it is written (capture_inference).
+  await requireFactsAllowed(db);
 
   const id = randomUUID();
   const now = new Date().toISOString();
@@ -221,6 +225,9 @@ export async function validateInference(
   db: Db,
   input: ValidateInference,
 ): Promise<{ inference: Inference; fact: Fact | null }> {
+  // Confirming writes a source and a fact: new knowledge, checked against the
+  // store's disk budget before anything is written. Rejecting is bookkeeping.
+  if (input.confirmed) await requireFactsAllowed(db);
   return withTransaction(db, async () => {
     const existing = await getInference(db, input.id);
     if (!existing) {

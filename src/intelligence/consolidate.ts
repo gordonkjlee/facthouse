@@ -102,6 +102,13 @@ import {
   UTTERED_BY,
 } from "../db/session-facts.js";
 import { type ConversationRef } from "../db/sessions.js";
+import {
+  DiskBudgetError,
+  diskBudgetFacts,
+  EXTRACT_BYTES_PER_LINE,
+  factsAllowed,
+  type DiskBudgetFacts,
+} from "../db/disk-budget.js";
 import { noteExtractRun, writeExtractBacklog, writeExtractLastRun } from "../db/extract-health.js";
 import {
   clearSkips,
@@ -402,6 +409,12 @@ export interface ConsolidationResult {
    * their failed chunks are to quarantine. Absent when none were paused.
    */
   extractPaused?: ExtractPaused;
+  /**
+   * The store's disk budget refused something this run: the copy step's new
+   * lines, or (kind `ceiling`) a model step, integrate's claim or an embed
+   * batch. The run goes on where it can: reading is how room is made.
+   */
+  diskBudget?: DiskBudgetFacts;
 }
 
 export interface ExtractQuarantineReport {
@@ -428,6 +441,8 @@ export interface EmbedRunReport {
   /** Current facts still without a vector for this model. Omitted when the pair is unknown. */
   missing?: number;
   error?: string;
+  /** The disk budget stopped embedding before a batch; the facts left are the normal queue. */
+  refused?: "disk-budget";
 }
 
 /**
@@ -498,11 +513,23 @@ export async function consolidate(
     caller.extractLimit === undefined ? EXTRACT_CAP_EVENTS : caller.extractLimit;
   const remainingEvents = () => unexaminedEventCount(db);
 
+  // The store's disk budget, once something this run did was refused by it.
+  let diskBudget: DiskBudgetFacts | undefined;
+  const ceilingFacts = (): Promise<DiskBudgetFacts> => diskBudgetFacts(db, "ceiling");
+
   // Step 1: copy. Sources → D through the caller's copier. Runs before the
-  // lock: copying is an append and needs no exclusivity.
+  // lock: copying is an append and needs no exclusivity. A copy the disk
+  // budget stopped keeps what it copied, and the run goes on: reading is how
+  // room is made.
   let eventsCopied = 0;
   if (steps.copy && caller.copy) {
-    eventsCopied = (await caller.copy()).events_inserted;
+    try {
+      eventsCopied = (await caller.copy()).events_inserted;
+    } catch (err) {
+      if (!(err instanceof DiskBudgetError)) throw err;
+      eventsCopied = err.partial?.events_inserted ?? 0;
+      diskBudget = err.facts ?? (await err.settle(db)).facts ?? undefined;
+    }
   }
 
   // The person's history window, recorded before the lock in one step a stop
@@ -523,9 +550,13 @@ export async function consolidate(
     }
     skipped = { lines: recorded.lines, before: recorded.before };
   }
-  // Every result this run returns carries the choice it recorded.
-  const withSkip = <T extends ConsolidationResult>(r: T): T =>
-    skipped ? { ...r, skippedByChoice: skipped } : r;
+  // Every result this run returns carries the choice it recorded, and the
+  // disk budget's refusal when there was one.
+  const withSkip = <T extends ConsolidationResult>(r: T): T => ({
+    ...r,
+    ...(skipped ? { skippedByChoice: skipped } : {}),
+    ...(diskBudget ? { diskBudget } : {}),
+  });
   // The one stop before the lock: no lock was held, so none is released and
   // no usage row is written. The partial is built in a try: a read that
   // fails drops the partial, never the stop or the recorded choice.
@@ -568,6 +599,30 @@ export async function consolidate(
   // know which it is looking at.
   const storeVocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
   const defaultsByDomain = importanceDefaults(storeVocabulary);
+
+  // The disk budget: at the budget plus its reserve no model step runs
+  // (embedding included), since nothing it found could be saved.
+  if ((doExtract || doIntegrate) && !(await factsAllowed(db))) {
+    diskBudget = await ceilingFacts();
+    return withSkip({
+      consolidationId,
+      factsIn: 0,
+      factsIntegrated: 0,
+      factsRejected: 0,
+      entitiesCreated: 0,
+      entitiesLinked: 0,
+      supersessions: 0,
+      keptAlongside: 0,
+      corroborations: 0,
+      relations: [],
+      summary: null,
+      openThreads: [],
+      skipped: true,
+      eventsCopied,
+      eventsRemaining: await remainingEvents(),
+      examinedThrough: await extractWatermark(db),
+    });
+  }
 
   // Phase A: Acquire lock
   const locked = await acquireLock(db, consolidationId);
@@ -636,6 +691,8 @@ export async function consolidate(
   const budgetNow = new Date();
   const finish = async (result: ConsolidationResult, persist = true) => {
     if (skipped) result.skippedByChoice = skipped;
+    if (result.embedding?.refused === "disk-budget" && !diskBudget) diskBudget = await ceilingFacts();
+    if (diskBudget) result.diskBudget = diskBudget;
     if (extractReturned) result.eventsExamined = extractReturned.committed ?? 0;
     result.pendingFacts = await countPendingFacts(db);
     // A skipped run integrated nothing; its recovered facts are simply pending.
@@ -872,9 +929,11 @@ export async function consolidate(
           autoRetryParked:
             caller.retryQuarantine !== true &&
             resolveStageProviderType(intel, "extract") === "http",
+          factsAllowed: (pendingBytes) => factsAllowed(db, { pendingBytes }),
         },
       );
       extractReturned = extracted;
+      if (extracted.diskBudgetHalt) diskBudget = await ceilingFacts();
       extractProviderStop = extracted.providerStop;
       extractFit = extracted.fit;
       extractPaused = extracted.paused;
@@ -993,6 +1052,13 @@ export async function consolidate(
         stoppedForBudget = true;
         budgetSkipped.push(budgetStepSkip("integrate", refusal));
       }
+    }
+
+    // The disk budget, checked once before integrate's one claim: refused,
+    // nothing is claimed and the facts stay pending. Once claimed it finishes.
+    if (integrateNow && !(await factsAllowed(db))) {
+      integrateNow = false;
+      diskBudget = await ceilingFacts();
     }
 
     if (integrateNow) {
@@ -2754,6 +2820,8 @@ type ExtractResult = {
   read?: ExtractReadCounts;
   /** Which route read a real chunk cleanly this run (the last run's `read_by`). */
   readBy?: { primary: boolean; fallback: boolean };
+  /** The disk budget halted planning: conversations not planned stay waiting. */
+  diskBudgetHalt?: boolean;
 };
 
 /** The read scope a run used, and the tool lines it did not send whole. */
@@ -2964,7 +3032,12 @@ async function extractFactsFromEvents(
   onTokenBudget?: () => Promise<TokenBudgetBreach | null>,
   ownsLock?: () => Promise<boolean>,
   retryQuarantine = false,
-  opts: { fallback?: ExtractFallback; autoRetryParked?: boolean } = {},
+  opts: {
+    fallback?: ExtractFallback;
+    autoRetryParked?: boolean;
+    /** The disk budget's facts check, with the bytes planned and not yet committed. */
+    factsAllowed?: (pendingBytes: number) => Promise<boolean>;
+  } = {},
 ): Promise<ExtractResult> {
   const fallback: ExtractFallback = opts.fallback ?? { allowed: false };
   // Learned during this run only (the HTTP host's window).
@@ -2974,6 +3047,11 @@ async function extractFactsFromEvents(
   let providerStop: ExtractProviderStop | undefined;
   // No more conversations this run: the provider stopped and nothing takes over.
   let haltForProvider = false;
+  // No more conversations planned this run: the store reached its disk budget
+  // plus the reserve. Walks already planned finish and commit.
+  let haltForDiskBudget = false;
+  // Lines loaded by plans not yet committed, by conversation index.
+  const plannedLines = new Map<number, number>();
   const fit = { splits: 0, cuts: 0 };
   // Calls whose answer was a clean read of a real chunk.
   let cleanCalls = 0;
@@ -3787,8 +3865,17 @@ async function extractFactsFromEvents(
 
   async function planNext(): Promise<{ index: number; plan: ConversationPlan } | null> {
     while (nextPlan < conversations.length) {
-      if (stopped || haltForProvider) return null;
+      if (stopped || haltForProvider || haltForDiskBudget) return null;
       throwIfAborted(abort);
+      if (opts.factsAllowed) {
+        let planned = 0;
+        for (const n of plannedLines.values()) planned += n;
+        if (!(await opts.factsAllowed(planned * EXTRACT_BYTES_PER_LINE))) {
+          haltForDiskBudget = true;
+          extractStopped = true;
+          return null;
+        }
+      }
       if (await leaseLost()) {
         lockLost = true;
         stopped = true;
@@ -3831,6 +3918,7 @@ async function extractFactsFromEvents(
         };
       }
       const chunks = packEventsForExtract(prepared.send, batchSize, maxContentLength);
+      plannedLines.set(index, loaded.length);
       return {
         index,
         plan: {
@@ -3848,6 +3936,7 @@ async function extractFactsFromEvents(
 
   /** The writes the one-at-a-time loop made for one conversation. */
   async function commitOne(index: number, plan: ConversationPlan, walk: ConversationWalk | null): Promise<void> {
+    plannedLines.delete(index);
     if (plan.kind === "unkeyed") {
       await setConversationExtractThrough(db, plan.conv, plan.conv.minSequence);
       advanced = true;
@@ -4097,6 +4186,7 @@ async function extractFactsFromEvents(
     session,
     read,
     readBy,
+    ...(haltForDiskBudget ? { diskBudgetHalt: true } : {}),
   };
 }
 
@@ -4205,6 +4295,11 @@ async function embedIntegratedFacts(
     const attempted = new Set<string>();
     for (;;) {
       throwIfAborted(caller.abort);
+      // The disk budget, before each batch: at the budget plus the reserve the
+      // facts left without vectors wait, as after any other stop.
+      if (!(await factsAllowed(db))) {
+        return { model, dimensions, embedded, missing: await missingOf(), refused: "disk-budget" };
+      }
       const pending = await getFactsMissingEmbeddings(db, model, dimensions, batchSize);
       if (pending.length === 0) {
         return { model, dimensions, embedded, missing: 0 };

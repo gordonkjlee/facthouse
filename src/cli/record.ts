@@ -14,6 +14,7 @@ import {
   heldEventsPath,
   holdEvent,
   insertRecordedEvent,
+  isTransientStoreRefusal,
   type RecordedEvent,
 } from "../db/held-events.js";
 import { loadShippedStoreConfig } from "../config.js";
@@ -123,12 +124,17 @@ export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome>
           // opener that can write adds it.
           await rememberSession(db, ev);
           outcome = holdOrDrop(args.dataDir, ev, RECORD_BUSY_REASON);
-        } else {
+        } else if (isStoreGuardError(err)) {
           // Another engine raised the store's stamp since this one opened it.
-          if (!isStoreGuardError(err)) throw err;
           const meta = await readStoreMeta(db);
           await rememberSession(db, ev);
           outcome = holdOrDrop(args.dataDir, ev, storeTooNewMessage(meta, packageVersion(), "read", "cli"));
+        } else if (isTransientStoreRefusal(err)) {
+          // The disk budget or a full disk: kept for the next opener that can add it.
+          await rememberSession(db, ev);
+          outcome = holdOrDrop(args.dataDir, ev, err instanceof Error ? err.message : String(err));
+        } else {
+          throw err;
         }
       }
     }

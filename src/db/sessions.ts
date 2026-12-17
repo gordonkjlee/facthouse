@@ -7,7 +7,14 @@ import { withTransaction } from "./connection.js";
 import type { Db } from "./connection.js";
 import type { Session, SessionEvent } from "../types/data.js";
 import { speakerNameOf } from "./session-facts.js";
-import { ensureRoomForData } from "./disk-budget.js";
+import {
+  conversationKeyOf,
+  DiskBudgetError,
+  getBoundDiskBudget,
+  lineAdmission,
+  reclaimForLines,
+  storedLineBytes,
+} from "./disk-budget.js";
 
 // ---------------------------------------------------------------------------
 // Input types
@@ -205,13 +212,67 @@ export async function getLatestSession(
 /**
  * Insert a new event. Assigns the next global sequence number
  * and updates the MCP session's last_activity_at (if applicable).
+ *
+ * On a store with a disk budget the line is checked by what it stores
+ * (`storedLineBytes`) before the write transaction — refusing at once a line
+ * larger than the store takes, and cleaning up read lines when lines are
+ * refused — and again inside it, so another writer's line that landed in
+ * between is seen. A refusal is a settled `DiskBudgetError`; nothing is
+ * written before a check passes. `lineAdmitted`: the copy already checked
+ * this line inside its own transaction.
  */
 export async function insertEvent(
   db: Db,
   event: NewSessionEvent,
+  opts: { lineAdmitted?: boolean } = {},
 ): Promise<SessionEvent> {
-  await ensureRoomForData(db);
+  const binding = opts.lineAdmitted ? null : getBoundDiskBudget(db);
+  if (!binding) return writeEvent(db, event, null);
 
+  const at = { dialect: db.dialect, budgetBytes: binding.bytes, lineBytes: storedLineBytes([event]) };
+  // A refused line was not written; its conversation is still the one whose
+  // ranks it would have shifted.
+  // An unkeyed line with no id yet is its own (empty) partition.
+  const ownKey = conversationKeyOf({ ...event, id: event.id ?? "" });
+  const ownConversation = new Set(ownKey ? [ownKey] : []);
+  let cleaned = false;
+  const first = await lineAdmission(db, at.lineBytes);
+  if (first === "oversized") throw await new DiskBudgetError("oversized", at).settle(db);
+  if (first === "lines") {
+    if (db.dialect !== "sqlite") throw await new DiskBudgetError("lines", at).settle(db);
+    await reclaimForLines(db);
+    cleaned = true;
+  }
+  const settled = (err: DiskBudgetError) =>
+    err.settle(db, cleaned ? { writtenSince: ownConversation } : {});
+  try {
+    return await writeEvent(db, event, at);
+  } catch (err) {
+    if (!(err instanceof DiskBudgetError) || err.facts) throw err;
+    if (err.kind !== "lines" || cleaned || db.dialect !== "sqlite") throw await settled(err);
+  }
+  // Refused inside the transaction after the first check passed: another
+  // writer's line landed in between. Clean up once and try once more.
+  await reclaimForLines(db);
+  cleaned = true;
+  try {
+    return await writeEvent(db, event, at);
+  } catch (err) {
+    if (err instanceof DiskBudgetError && !err.facts) throw await settled(err);
+    throw err;
+  }
+}
+
+/**
+ * The insert itself, in its write transaction. `check`: the line's size and
+ * budget, checked again inside the transaction (BEGIN IMMEDIATE holds the
+ * only write lock), before anything is written.
+ */
+async function writeEvent(
+  db: Db,
+  event: NewSessionEvent,
+  check: { dialect: "sqlite" | "postgres"; budgetBytes: number; lineBytes: number } | null,
+): Promise<SessionEvent> {
   const id = event.id ?? randomUUID();
   const now = event.created_at ?? new Date().toISOString();
   // Empty string is missing — same truthiness as conversationRef / prune NULLIF.
@@ -225,6 +286,10 @@ export async function insertEvent(
   const speaker = speakerNameOf(event.speaker);
 
   const result = await withTransaction(db, async () => {
+    if (check) {
+      const admission = await lineAdmission(db, check.lineBytes);
+      if (admission !== "ok") throw new DiskBudgetError(admission, check);
+    }
     const seqRow = (await db
       .prepare(
         `SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM session_events`,

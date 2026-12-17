@@ -14,7 +14,7 @@ import { checkCounts } from "./fact-checks.js";
 import { openConflictCount } from "./open-conflicts.js";
 import type { Db } from "./connection.js";
 import { prunableEvents } from "./prune.js";
-import { getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.js";
+import { diskBudgetUsage, getBoundDiskBudget, keepPerSessionOf, storeBytes } from "./disk-budget.js";
 import { extractWatermark, unexaminedEventCount } from "./extract-watermarks.js";
 import { quarantineCounts } from "./extract-quarantine.js";
 import { countPendingFacts } from "./session-facts.js";
@@ -121,7 +121,25 @@ export interface KnowledgeStats {
    * Main store size (SQLite pages, or Postgres database size) and the
    * optional disk budget. Omitted fields mean unknown or unset.
    */
-  store?: { bytes?: number; budget_bytes?: number };
+  store?: {
+    bytes?: number;
+    budget_bytes?: number;
+    /**
+     * The disk budget's limits now, when one is set: new lines stop at
+     * `budget_bytes`, reading and new facts at `ceiling_bytes` (the budget plus
+     * `reserve_bytes`). Postgres: reserve, ceiling and room are null and facts
+     * are never refused.
+     */
+    limit?: {
+      budget_bytes: number;
+      used_bytes: number | null;
+      reserve_bytes: number | null;
+      ceiling_bytes: number | null;
+      room_bytes: number | null;
+      lines_refused: boolean;
+      facts_refused: boolean;
+    };
+  };
   /**
    * The answering engine's version and the store's format number
    * (`PRAGMA user_version`; Postgres: the newest applied migration).
@@ -325,11 +343,25 @@ export async function getStats(
   const reclaimable = await prunableEvents(db, keepPerSessionOf(db));
   const bytes = await storeBytes(db);
   const budgetBytes = getBoundDiskBudget(db)?.bytes;
+  const usage = await diskBudgetUsage(db);
   const store =
     bytes != null || budgetBytes != null
       ? {
           ...(bytes != null ? { bytes } : {}),
           ...(budgetBytes != null ? { budget_bytes: budgetBytes } : {}),
+          ...(usage
+            ? {
+                limit: {
+                  budget_bytes: usage.budgetBytes,
+                  used_bytes: usage.usedBytes,
+                  reserve_bytes: usage.reserveBytes,
+                  ceiling_bytes: usage.ceilingBytes,
+                  room_bytes: usage.roomBytes,
+                  lines_refused: !usage.linesAllowed,
+                  facts_refused: !usage.factsAllowed,
+                },
+              }
+            : {}),
         }
       : undefined;
 

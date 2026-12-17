@@ -246,12 +246,85 @@ export async function clearSkips(db: Db, eventIds: readonly string[]): Promise<v
   }
 }
 
+/**
+ * `FROM … WHERE` over the lines skipped by a history window, for event alias
+ * `alias`: the one definition every count of skipped lines builds on
+ * (`skippedLines`, `get_stats`, the disk budget's facts, doctor) and the set
+ * `prune --skipped` narrows with its provenance guard.
+ */
+export function SKIPPED_LINES_FROM(alias: string): string {
+  return `FROM session_events ${alias} WHERE ${SKIPPED_SQL(alias)}`;
+}
+
+/** The count and text size of the lines skipped by a history window, as one statement. */
+export function SKIPPED_LINES_SQL(): string {
+  return `SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(COALESCE(e.content, ''))), 0) AS bytes
+       ${SKIPPED_LINES_FROM("e")}`;
+}
+
+/** The latest cut-off among choices whose line is still in the store. */
+export function SKIPPED_BEFORE_SQL(): string {
+  return `SELECT MAX(k.before) AS b FROM extract_skips k JOIN session_events e ON e.id = k.event_id`;
+}
+
+/** Lines skipped by a history window: how many, and their text. */
+export async function skippedLines(db: Db): Promise<{ events: number; bytes: number }> {
+  const row = (await db.prepare(SKIPPED_LINES_SQL()).get()) as
+    | { events: number | string; bytes: number | string }
+    | undefined;
+  return { events: Number(row?.events ?? 0), bytes: Number(row?.bytes ?? 0) };
+}
+
 /** Lines skipped by choice in the store, or null when none. */
 export async function skippedByChoice(db: Db): Promise<SkippedByChoice | null> {
-  const row = (await db
-    .prepare(`SELECT COUNT(*) AS n, MAX(before) AS b FROM extract_skips`)
-    .get()) as { n: number | string; b: string | null } | undefined;
-  const lines = Number(row?.n ?? 0);
-  if (lines < 1 || !row?.b) return null;
+  const lines = (await skippedLines(db)).events;
+  if (lines < 1) return null;
+  const row = (await db.prepare(SKIPPED_BEFORE_SQL()).get()) as { b: string | null } | undefined;
+  if (!row?.b) return null;
   return { lines, before: String(row.b) };
+}
+
+/** The history-window choice that covers a conversation. */
+export interface SkipWindow {
+  before: string;
+  chosen_at: string;
+  origin: SkipOrigin;
+}
+
+/**
+ * The latest choice recorded on any line of this client conversation, or
+ * null. Looked up through the client-conversation index (never a scan of
+ * every line), once per conversation per copied file.
+ */
+export async function skipWindowOf(db: Db, clientSessionId: string): Promise<SkipWindow | null> {
+  const row = (await db
+    .prepare(
+      `SELECT k.before AS before, k.chosen_at AS chosen_at, k.origin AS origin
+         FROM session_events e
+         JOIN extract_skips k ON k.event_id = e.id
+        WHERE e.client_session_id = ?
+        ORDER BY k.before DESC
+        LIMIT 1`,
+    )
+    .get(clientSessionId)) as { before: string; chosen_at: string; origin: SkipOrigin } | undefined;
+  return row ? { before: String(row.before), chosen_at: String(row.chosen_at), origin: row.origin } : null;
+}
+
+/**
+ * A line copied into a conversation after a history-window choice covered
+ * it: skipped like the rest when it was said before the cut-off. Returns
+ * whether it was skipped. Call inside the copy's transaction.
+ */
+export async function skipCopiedLine(
+  db: Db,
+  line: { id: string; occurred_at?: string | null; created_at?: string | null; metadata?: unknown },
+  window: SkipWindow,
+): Promise<boolean> {
+  if (!(lineTimeMs(line) < Date.parse(window.before))) return false;
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO extract_skips (event_id, before, chosen_at, origin) VALUES (?, ?, ?, ?)`,
+    )
+    .run(line.id, window.before, window.chosen_at, window.origin);
+  return true;
 }

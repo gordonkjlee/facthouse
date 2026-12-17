@@ -17,7 +17,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import { pragmaRead, pragmaWrite, type Db } from "./connection.js";
+import { pragmaWrite, type Db } from "./connection.js";
 import { applySchema, getSchemaVersion } from "./schema.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import {
@@ -27,7 +27,15 @@ import {
   type StoreMeta,
   type StoreMode,
 } from "./store-guard.js";
-import { ingestHeldEvents, type IngestResult } from "./held-events.js";
+import { heldEventCounts, ingestHeldEvents, type IngestResult } from "./held-events.js";
+import {
+  diskBudgetFacts,
+  diskBudgetUsage,
+  getBoundDiskBudget,
+  linesAllowed,
+  reclaimForLines,
+  type DiskBudgetFacts,
+} from "./disk-budget.js";
 import { packageVersion } from "../package-version.js";
 import { storeCommand } from "../identity.js";
 
@@ -267,9 +275,8 @@ function ingestQuietly(result: IngestResult): { ingested: number; heldWaiting: n
 
 /**
  * Upgrade an existing store: backup, then the migration steps. The disk
- * budget is lifted while the steps run (it is a per-connection page cap, and
- * a store at its cap must not fail its own upgrade and retry for ever), then
- * put back.
+ * budget never refuses them: it is checked by Facthouse for new lines and
+ * knowledge only, and sets no SQLite page limit.
  */
 async function upgradeStore(
   db: Db,
@@ -303,8 +310,6 @@ async function upgradeStore(
       });
     }
   }
-  const pageCap = sqlite ? await pragmaRead(db, "max_page_count") : 0;
-  if (sqlite) await pragmaWrite(db, "max_page_count = 4294967294");
   try {
     await applySchema(db, { engine: opts.engine });
   } catch (err) {
@@ -312,10 +317,33 @@ async function upgradeStore(
     throw new StoreUpgradeError(err instanceof Error ? err.message : String(err), backup, {
       cause: err,
     });
-  } finally {
-    if (sqlite && pageCap > 0) await pragmaWrite(db, `max_page_count = ${pageCap}`);
   }
   return { from, to: SCHEMA_VERSION, backup };
+}
+
+/**
+ * Room after a consolidate run (the CLI, init's historic offer, and every run
+ * the server makes): when new lines are refused, remove the read lines nothing
+ * needs; then, if lines are allowed and held lines wait, add them once; then
+ * the run's `diskBudget` is the limit as it stands (re-measured while lines
+ * are still refused, removed once they are allowed).
+ */
+export async function afterRunRoom(
+  db: Db,
+  dataDir: string,
+  result: { diskBudget?: DiskBudgetFacts },
+): Promise<void> {
+  if (!getBoundDiskBudget(db)) return;
+  if (!(await linesAllowed(db))) await reclaimForLines(db);
+  if ((await linesAllowed(db)) && heldEventCounts(dataDir).files > 0) {
+    await ingestHeldEvents(db, dataDir);
+  }
+  const usage = await diskBudgetUsage(db);
+  if (usage && !usage.linesAllowed) {
+    result.diskBudget = await diskBudgetFacts(db, usage.factsAllowed ? "lines" : "ceiling");
+  } else {
+    delete result.diskBudget;
+  }
 }
 
 /** The copy this process took of each store before upgrading it from a format. */

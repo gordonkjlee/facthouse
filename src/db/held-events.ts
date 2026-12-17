@@ -31,7 +31,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { isStoreBusyError, type Db } from "./connection.js";
+import { isSqliteFullError, isStoreBusyError, type Db } from "./connection.js";
 import {
   createSession,
   ensureSession,
@@ -41,7 +41,7 @@ import {
 } from "./sessions.js";
 import type { SessionEvent } from "../types/data.js";
 import { isStoreGuardError } from "./store-guard.js";
-import { DiskBudgetError } from "./disk-budget.js";
+import { DiskBudgetError, type DiskBudgetFacts } from "./disk-budget.js";
 
 /** Folder under the data directory. One definition. */
 export const HELD_EVENTS_DIR = "held";
@@ -187,22 +187,39 @@ export function holdEvent(dataDir: string, ev: RecordedEvent, now: Date = new Da
 
 export interface IngestResult {
   inserted: number;
-  /** 1 when a line failed (ingest stops there), else 0. */
+  /** Lines that could not be added this pass (kept for a later one), or set aside. */
   failed: number;
   /** Lines still waiting after this pass. */
   waiting: number;
   reason: string | null;
+  /** The last disk-budget refusal's facts, when one refused a line. */
+  refused: DiskBudgetFacts | null;
+}
+
+/**
+ * The store refused a write for now, not for anything wrong with the line:
+ * another version's guard, a busy lock, the disk budget, or a full disk. The
+ * one list: a held line refused for one of these is kept for the next try.
+ */
+export function isTransientStoreRefusal(err: unknown): boolean {
+  return (
+    isStoreGuardError(err) ||
+    isStoreBusyError(err) ||
+    err instanceof DiskBudgetError ||
+    isSqliteFullError(err)
+  );
 }
 
 /**
  * Add every held line, oldest first, deleting each file after its own commit.
- * Best-effort, never throws: it stops at the first line that fails and leaves
- * the rest for the next opener. A file that does not parse, or whose insert
- * fails for a reason other than the store's guard, is renamed `.bad` and left
- * for a person (never retried for ever, never silently deleted; renaming it
- * back to `.json` puts it in the queue again). A refusal by the store itself
- * (another version raised the stamp, a busy lock, a full disk cap) leaves the
- * file as it is.
+ * Best-effort, never throws: it stops at the first line the store refuses
+ * for now and leaves the rest for the next opener. A file that does not
+ * parse, or whose insert fails for a reason outside
+ * {@link isTransientStoreRefusal}, is renamed `.bad` and left for a person
+ * (never retried for ever, never silently deleted; renaming it back to
+ * `.json` puts it in the queue again). A line larger than the store takes in
+ * one line under its disk budget is passed over and kept as it is (it goes in
+ * by itself once the limit is raised); the lines behind it still go in.
  */
 export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestResult> {
   const dir = heldEventsPath(dataDir);
@@ -212,9 +229,12 @@ export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestR
       .filter((n) => n.endsWith(".json"))
       .sort();
   } catch {
-    return { inserted: 0, failed: 0, waiting: 0, reason: null };
+    return { inserted: 0, failed: 0, waiting: 0, reason: null, refused: null };
   }
   let inserted = 0;
+  let passedOver = 0;
+  let reason: string | null = null;
+  let refused: DiskBudgetFacts | null = null;
   for (let i = 0; i < names.length; i += 1) {
     const file = path.join(dir, names[i]);
     let ev: RecordedEvent;
@@ -228,16 +248,24 @@ export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestR
     try {
       await insertRecordedEvent(db, ev);
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      // The store refused for now (guard, busy, disk cap full): the line stays
-      // where it is and counts as waiting. Anything else is this file's fault.
-      const transient =
-        isStoreGuardError(err) ||
-        isStoreBusyError(err) ||
-        err instanceof DiskBudgetError ||
-        /SQLITE_FULL|database or disk is full/i.test(reason);
+      const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof DiskBudgetError) refused = err.facts;
+      if (err instanceof DiskBudgetError && err.kind === "oversized") {
+        // Too big for this store's limit, whatever is removed: kept, and the
+        // lines behind it go on.
+        passedOver += 1;
+        reason = message;
+        continue;
+      }
+      const transient = isTransientStoreRefusal(err);
       if (!transient) setAside(file);
-      return { inserted, failed: 1, waiting: names.length - i - (transient ? 0 : 1), reason };
+      return {
+        inserted,
+        failed: passedOver + 1,
+        waiting: passedOver + names.length - i - (transient ? 0 : 1),
+        reason: message,
+        refused,
+      };
     }
     inserted += 1;
     try {
@@ -246,7 +274,7 @@ export async function ingestHeldEvents(db: Db, dataDir: string): Promise<IngestR
       // Already added and deleted by another opener; the id keeps it single.
     }
   }
-  return { inserted, failed: 0, waiting: 0, reason: null };
+  return { inserted, failed: passedOver, waiting: passedOver, reason, refused };
 }
 
 function setAside(file: string): void {
