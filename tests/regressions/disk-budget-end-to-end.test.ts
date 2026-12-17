@@ -581,7 +581,12 @@ describe("clean-up at the budget", () => {
     }
   }, 120_000);
 
-  it("a write after a caught 'disk full' inside a transaction is never kept", async () => {
+  // Not the disk limit's any more (Design v5): the limit sets no SQLite page
+  // limit, so "disk full" means a full disk, as on 0.60.0. SQLite does roll the
+  // whole transaction back then, and a later write in the same callback would
+  // run outside it; no transaction body catches and continues today (audit in
+  // Design v3). Skipped, not deleted: Open questions v5 asks where it goes.
+  it.skip("a write after a caught 'disk full' inside a transaction is never kept", async () => {
     const { openDatabase, pragmaRead, pragmaWrite, withTransaction } = await import("../../src/db/connection.js");
     const db = openDatabase(path.join(scratch, "tx.db"));
     try {

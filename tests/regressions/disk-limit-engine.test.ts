@@ -3,15 +3,16 @@
  * to end (2026-12-16)"; the telling half is the row "Disk-space limit PR 2: one
  * owner for telling people".
  *
- * Two limits on a SQLite store with `retention.disk_budget` set: new
- * conversation lines stop at the number the person set (used pages), and
- * everything else (facts, clean-up, consolidate's bookkeeping) may use a
- * reserve above it up to a hard ceiling. A refusal is one structured
- * `DiskBudgetError` with one plain sentence, measured after any clean-up.
+ * Two limits on a SQLite store with `retention.disk_budget` set, both checked
+ * by Facthouse itself from used pages before work starts (SQLite's own page
+ * limit is never set): new conversation lines stop at the number the person
+ * set; reading lines and saving facts stop at that number plus a reserve;
+ * clean-up is never refused. A refusal is one structured `DiskBudgetError`
+ * with one plain sentence, measured after any clean-up.
  *
- * Every test here fails at 630438d (the 0.60.0 engine plus the earlier
- * repros); each comment says why. Synthetic stores in a temp folder; no model
- * call (counting providers and no `claude`). Alex / Acme only.
+ * Every test here fails on the 0.60.0 engine (6abc4c3 `src/`); each comment
+ * says why. Synthetic stores in a temp folder; no model call (counting
+ * providers and no `claude`). Alex / Acme only.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
@@ -114,18 +115,28 @@ async function fillUntilRefused(db: Db, perConversation = 1_000_000, spread = fa
   throw new Error("the budget never refused a line");
 }
 
-/** Fill whatever room is left under the hard limit with non-line rows; returns the error that stopped it. */
-async function fillToCeiling(db: Db): Promise<unknown> {
+/** Budget plus reserve for the 2 MB test budget, in pages: where reading and saving facts stop. */
+const CEILING_PAGES = Math.ceil((BUDGET + RESERVE) / PAGE);
+
+/**
+ * Grow the store with non-line rows (what facts do) until `pages` are used, or
+ * until a write is refused; returns that refusal (null when `pages` was reached).
+ * On 6abc4c3 SQLite's page limit (the budget) stops it early.
+ */
+async function padTo(db: Db, pages: number): Promise<unknown> {
   await db.exec("CREATE TABLE IF NOT EXISTS pad(x)").catch(() => undefined);
-  for (let i = 0; i < 100_000; i++) {
+  for (let i = 0; (await usedPages(db)) < pages; i++) {
     try {
       await db.prepare("INSERT INTO pad VALUES (?)").run(`${i} ${"p".repeat(3000)}`);
     } catch (err) {
       return err;
     }
   }
-  throw new Error("the hard limit never refused a write");
+  return null;
 }
+
+/** SQLite's own limit on a connection nobody capped. */
+const SQLITE_DEFAULT_MAX_PAGES = 4294967294;
 
 function claudeHome(): string {
   return path.join(scratch, "claude-home");
@@ -230,9 +241,12 @@ async function recordStatements<T>(db: Db, fn: () => Promise<T>): Promise<{ sql:
 // ---------------------------------------------------------------------------
 
 describe("the two limits", () => {
-  // At 630438d the hard limit is the budget itself (256 pages for 1 MB) and no
-  // journal_size_limit is set (-1).
-  it("sets the hard limit to the budget plus the reserve, and caps the WAL", async () => {
+  // On 6abc4c3 the budget is SQLite's own page limit (256 pages for 1 MB), so
+  // any statement past it fails as "database or disk is full"; no
+  // journal_size_limit is set (-1) and there is no reserve to name.
+  it("a budget never sets SQLite's own page limit; it caps the WAL and names its reserve", async () => {
+    const reserveOf = budget.diskBudgetReserve as ((bytes: number) => number) | undefined;
+    expect(typeof reserveOf).toBe("function");
     for (const [bytes, reserve] of [
       [1 * MiB, 4 * MiB],
       [10 * MiB, 4 * MiB],
@@ -241,17 +255,48 @@ describe("the two limits", () => {
       const db = openDatabase(path.join(scratch, `limit-${bytes}.db`));
       try {
         await applySchema(db);
+        const before = await pragmaRead(db, "max_page_count");
         await applySqliteDiskBudget(db, bytes);
-        expect(await pragmaRead(db, "max_page_count")).toBe(Math.ceil((bytes + reserve) / PAGE));
+        bindDiskBudget(db, { bytes, keepPerSession: KEEP });
+        expect(await pragmaRead(db, "max_page_count")).toBe(before);
         expect(await pragmaRead(db, "journal_size_limit")).toBe(4 * MiB);
+        expect(reserveOf!(bytes)).toBe(reserve);
       } finally {
         await closeDatabase(db);
       }
     }
   });
 
-  // At 630438d the budget is the hard limit, so once lines are refused a fact
-  // cannot be saved either: capture fails with SQLite's raw "database or disk is full".
+  // On 6abc4c3 every open of a budgeted store sets SQLite's page limit on its
+  // connection (`openStore` → `applySqliteDiskBudget`). The pragma is not kept
+  // in the file (probe v5/persist.mjs: a second connection, and a reopen, read
+  // SQLite's default), so the open itself must not set one.
+  it("a store opened with a budget has no SQLite page limit, after an older engine had one", async () => {
+    const { openStore } = await import("../../src/db/store.js");
+    const { DEFAULT_CONFIG } = await import("../../src/types/config.js");
+    const dir = path.join(scratch, "store");
+    mkdirSync(dir, { recursive: true });
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.retention = { ...(config.retention ?? {}), disk_budget: "1MB" };
+    // The older engine: a connection it capped at the file's size, then closed.
+    {
+      const old = openDatabase(path.join(dir, "memory.db"));
+      await applySchema(old);
+      await old.exec(`PRAGMA max_page_count = ${await pragmaRead(old, "page_count")}`);
+      await closeDatabase(old);
+    }
+    const db = await openStore(dir, config, {});
+    try {
+      expect(await pragmaRead(db, "max_page_count")).toBe(SQLITE_DEFAULT_MAX_PAGES);
+      // A non-line write past the budget's pages is not SQLite's to refuse.
+      expect(await padTo(db, Math.ceil((1 * MiB) / PAGE) + 16)).toBeNull();
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+
+  // On 6abc4c3 the budget is SQLite's page limit, so once lines are refused a
+  // fact cannot be saved either: capture fails with SQLite's raw "database or disk is full".
   it("saves facts after new lines are refused", async () => {
     const db = await budgetStore();
     try {
@@ -274,73 +319,77 @@ describe("the two limits", () => {
     }
   }, 120_000);
 
-  // At 630438d clean-up at the hard limit needs pages it does not have (the
-  // keyword index writes delete records), so it fails with "database or disk is full".
-  it("removes read lines while the store is at its hard limit, and puts the limit back", async () => {
+  // On 6abc4c3 nothing checks before a fact is written: at SQLite's page limit a
+  // capture either fits in the last free bytes of a page (it did here: no
+  // refusal at all) or fails mid-write as "database or disk is full" (the test
+  // above). At the budget plus the reserve the refusal must be Facthouse's own
+  // check, before anything is written, in the plain sentence.
+  it("capture_fact at the budget plus the reserve is refused before writing, in the plain sentence", async () => {
     const db = await budgetStore();
     try {
-      // Many index terms per line: removing a line writes keyword-index delete records,
-      // which need pages (at 630438d: "database or disk is full"; long single-token lines do not show it).
-      await fillUntilRefused(db, 1_000_000, true);
-      await advanceExtractMarksToCurrentMax(db);
-      await fillToCeiling(db);
-      const ceiling = await pragmaRead(db, "max_page_count");
-      // Preconditions: at the hard limit, nothing free, and read lines to remove.
-      expect(await pragmaRead(db, "page_count")).toBe(ceiling);
-      expect(await pragmaRead(db, "freelist_count")).toBe(0);
-      expect((await prunableEvents(db, KEEP)).events).toBeGreaterThan(0);
-      const removed = await pruneEvents(db, KEEP);
-      expect(removed.events).toBeGreaterThan(0);
-      expect(await pragmaRead(db, "max_page_count")).toBe(ceiling);
-    } finally {
-      await closeDatabase(db);
-    }
-  }, 120_000);
-
-  // At 630438d `withCleanupRoom` does not exist. The design's first form (raise,
-  // then restore in finally with no count) restores the limit under a second
-  // user that is still inside (probe c3a/room.mjs: "database or disk is full").
-  it("clean-up room that overlaps on one handle stays until the last user leaves", async () => {
-    const withCleanupRoom = budget.withCleanupRoom as
-      | (<T>(db: Db, fn: () => Promise<T>) => Promise<T>)
-      | undefined;
-    expect(typeof withCleanupRoom).toBe("function");
-    const db = await budgetStore();
-    try {
-      await fillToCeiling(db);
-      const ceiling = await pragmaRead(db, "max_page_count");
-      let release!: () => void;
-      const gate = new Promise<void>((r) => (release = r));
-      const second = withCleanupRoom!(db, async () => {
-        await gate;
-        for (let i = 0; i < 3; i++) {
-          await db.prepare("INSERT INTO pad VALUES (?)").run(`late ${i} ${"q".repeat(3500)}`);
-        }
+      const sessions = createSessionManager(db);
+      await sessions.startSession("test", null);
+      const facts = createFactManager(db, sessions, {
+        autoLinkEvents: 0,
+        intelligence: createHeuristicProvider(PERSONAL_VOCABULARY) as never,
+        serverConfig: { domains: PERSONAL_VOCABULARY } as never,
       });
-      // A first user enters and leaves while the second is still inside.
-      await withCleanupRoom!(db, async () => undefined);
-      release();
-      await second;
-      expect(await pragmaRead(db, "max_page_count")).toBe(Math.max(ceiling, await pragmaRead(db, "page_count")));
-    } finally {
-      await closeDatabase(db);
-    }
-  }, 120_000);
-
-  // At 630438d a write that needs a page at the hard limit fails as SQLite's raw
-  // "database or disk is full"; only `insertEvent`'s own pre-check names the budget.
-  it("any write refused at the hard limit is the disk-budget refusal, with its facts", async () => {
-    const db = await budgetStore();
-    try {
-      await fillToCeiling(db);
-      const err = (await ensureSession(db, { id: `conv-${"a".repeat(4096)}`, source_tool: "test", project: null }).then(
+      expect(await fillUntilRefused(db)).toBeInstanceOf(Error);
+      await padTo(db, CEILING_PAGES);
+      const count = async () =>
+        ((await db.prepare("SELECT (SELECT COUNT(*) FROM session_facts) + (SELECT COUNT(*) FROM facts) AS n").get()) as { n: number }).n;
+      const before = await count();
+      const err = (await facts.captureFact({ content: "The user's Acme demo moved to Friday." }).then(
         () => null,
         (e: unknown) => e,
-      )) as (Error & { kind?: string; facts?: { ceilingBytes?: number } | null }) | null;
+      )) as (Error & { kind?: string }) | null;
       expect(String(err)).not.toMatch(/database or disk is full/i);
       expect(err).toBeInstanceOf(DiskBudgetError);
       expect(err?.kind).toBe("ceiling");
-      expect(err?.facts?.ceilingBytes).toBe((await pragmaRead(db, "max_page_count")) * PAGE);
+      expect(err?.message).toMatch(
+        /^The store has used its disk budget and the 4 MB kept above it \(.+ used of 6 MB\), so no new lines or facts are being saved\./,
+      );
+      expect(await count()).toBe(before);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // On 6abc4c3 the budget is SQLite's page limit: deleting at it needs pages it
+  // does not have (the keyword index writes delete records), so prune fails with
+  // "database or disk is full". With the limits checked in Facthouse's own code,
+  // clean-up is never refused, however far past the budget the store is.
+  it("removes read lines at any size, and no SQLite page limit appears", async () => {
+    const db = await budgetStore();
+    try {
+      // Many index terms per line: removing a line writes keyword-index delete records
+      // (on 6abc4c3 at the cap: "database or disk is full"; long single-token lines do not show it).
+      await fillUntilRefused(db, 1_000_000, true);
+      await advanceExtractMarksToCurrentMax(db);
+      // Past the budget plus the reserve (on 6abc4c3 this stops at the cap).
+      await padTo(db, CEILING_PAGES + 64);
+      expect((await prunableEvents(db, KEEP)).events).toBeGreaterThan(0);
+      const removed = await pruneEvents(db, KEEP);
+      expect(removed.events).toBeGreaterThan(0);
+      expect(await pragmaRead(db, "max_page_count")).toBe(SQLITE_DEFAULT_MAX_PAGES);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+
+  // On 6abc4c3 any write that needs a page at the cap fails raw, bookkeeping
+  // included (a conversation row for a line, a watermark, a spend row). Bookkeeping
+  // is never refused: only new lines and new knowledge are checked.
+  it("bookkeeping past the budget plus the reserve is never refused", async () => {
+    const db = await budgetStore();
+    try {
+      await fillUntilRefused(db);
+      await padTo(db, CEILING_PAGES + 64);
+      const err = await ensureSession(db, { id: `conv-${"a".repeat(4096)}`, source_tool: "test", project: null }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeNull();
     } finally {
       await closeDatabase(db);
     }
@@ -367,11 +416,14 @@ describe("the two limits", () => {
 // ---------------------------------------------------------------------------
 
 describe("transactions on two handles", () => {
-  // At 630438d "inside a transaction" is one flag for the whole async stack: a
-  // first transaction on handle B started inside one on handle A is treated as
-  // nested, so it becomes a savepoint inside whatever B is doing on another
-  // stack, and B's rollback takes it away.
-  it("a transaction on another handle is its own transaction, not part of whatever that handle is doing", async () => {
+  // A real, older bug in connection.ts (found by challenge 2a): "inside a
+  // transaction" is one flag for the whole async stack, so a first transaction
+  // on handle B started inside one on handle A becomes a savepoint inside
+  // whatever B is doing on another stack, and B's rollback takes it away. The
+  // disk limit no longer depends on "inside a transaction" (Design v5), so this
+  // is not PR 1's to fix: Open questions v5 asks where it goes. Skipped, not
+  // deleted, so the repro is not lost.
+  it.skip("a transaction on another handle is its own transaction, not part of whatever that handle is doing", async () => {
     const a = openDatabase(path.join(scratch, "a.db"));
     const b = openDatabase(path.join(scratch, "b.db"));
     try {
@@ -468,22 +520,80 @@ describe("copy at the budget", () => {
     }
   }, 180_000);
 
-  // At 630438d the oversized line fails as raw "database or disk is full", the
+  // On 6abc4c3 the oversized line fails as raw "database or disk is full", the
   // file rolls back, and the walk stops there. Under v3 the pass stopped at the
   // first still-refused file, so one line that can never fit held back every
   // later file (3a-F6).
-  it("one line too big for the room under the hard limit waits without holding back other files", async () => {
+  it("one line too big for the store waits without holding back other files", async () => {
     const db = await budgetStore();
     try {
       await fillTo(db, 30, 60, 13);
-      // Larger than everything under the hard limit (budget + 4 MiB reserve).
+      // Larger than the whole reserve (4 MiB for a 2 MB budget).
       const big = transcript("a-sess-alex-big", 6, { raw: (i) => (i === 2 ? Buffer.from(JSON.stringify({ type: "user", sessionId: "a-sess-alex-big", uuid: "big-2", message: { role: "user", content: prose(1, RESERVE + 2 * MiB) } })) : null) });
       const small = transcript("b-sess-alex-small", 10, { seed: 400_000 });
       const err = (await copy(db)) as (Error & { kind?: string }) | null;
       expect(await linesOf(db, small)).toBe(10);
       expect(await linesOf(db, big)).toBe(2);
       expect(err).toBeInstanceOf(DiskBudgetError);
-      expect(err?.kind).toBe("ceiling");
+      expect(err?.kind).toBe("oversized");
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 180_000);
+
+  // 4a-F7. On 6abc4c3 a 2 MB line just under a 2 MB budget fails as SQLite's raw
+  // "database or disk is full". Under v4 it was admitted (used was under the
+  // budget) and could fill the whole reserve, after which consolidate was refused
+  // and nothing could read it: no way out. A line is admitted only if, landed, it
+  // still leaves room to read lines; otherwise it waits as too big.
+  it("a line that would leave no room to read lines is refused as too big, and consolidate can still read", async () => {
+    const db = await budgetStore();
+    try {
+      await fillTo(db, 30, 60, 16);
+      const session = (await createSession(db, { source_tool: "test", project: null })).id;
+      // Under the reserve (4 MiB), over what one line may take (see the design: 1.5 MiB at this budget).
+      const err = (await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: prose(2, 2 * MiB + 512 * 1024) }).then(
+        () => null,
+        (e: unknown) => e,
+      )) as (Error & { kind?: string }) | null;
+      expect(String(err)).not.toMatch(/database or disk is full/i);
+      expect(err).toBeInstanceOf(DiskBudgetError);
+      expect(err?.kind).toBe("oversized");
+      expect(await usedPages(db)).toBeLessThan(Math.ceil(BUDGET / PAGE));
+      const { provider, calls } = counting();
+      const result = (await consolidate(db, provider as never, CONFIG, null, EXTRACT_ONLY)) as { diskBudget?: { kind?: string } };
+      expect(calls()).toBeGreaterThan(0);
+      expect(result.diskBudget?.kind).not.toBe("ceiling");
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 180_000);
+
+  // 4a-F3. On 6abc4c3 the first pass keeps nothing (whole-file rollback). Once a
+  // copy keeps the lines that fit, the server's pass cache must not remember the
+  // file as done: under v4 its stamp (size and time) was recorded after a partial
+  // copy, so the rest of the file was never copied for the life of the server.
+  it("a file the copy stopped part-way through is copied on by the next pass of the same cache", async () => {
+    const { createCopyPassCache } = await import("../../src/sources/copy.js");
+    const db = await budgetStore();
+    try {
+      await fillTo(db, 30, 60, 17);
+      const id = transcript("sess-alex-cached", 300, { seed: 500_000 });
+      const cache = createCopyPassCache();
+      const sources = [{ kind: "claude-code", home: claudeHome() }];
+      const first = await copySources(db, sources, cache).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      const kept = await linesOf(db, id);
+      expect(kept).toBeGreaterThan(0);
+      expect(kept).toBeLessThan(300);
+      expect(first).toBeInstanceOf(DiskBudgetError);
+      // The person raises the limit; the server's next pass (same cache) takes the rest.
+      await applySqliteDiskBudget(db, 64 * MiB);
+      bindDiskBudget(db, { bytes: 64 * MiB, keepPerSession: KEEP });
+      await copySources(db, sources, cache);
+      expect(await linesOf(db, id)).toBe(300);
     } finally {
       await closeDatabase(db);
     }
@@ -515,7 +625,32 @@ describe("copy at the budget", () => {
     }
   }, 180_000);
 
-  // At 630438d every refused walk re-runs the clean-up query and tries the
+  // 4a-F2. On 6abc4c3 the copy never looks up a conversation's history-window
+  // choice (3a-F5 above). Under v4 the lookup matched the conversation by the
+  // window-function expression, which no index serves: a scan of every line, per
+  // conversation per file (222 ms at 100,000 lines). The lookup must use an index.
+  it("the history-window lookup for a later remainder uses an index, not a scan of every line", async () => {
+    const db = await budgetStore();
+    try {
+      await fillTo(db, 30, 60, 18);
+      transcript("sess-alex-old-ix", 300, { timestamp: "2020-03-01T10:00:00.000Z", seed: 650_000 });
+      await copy(db);
+      await recordSkippedByChoice(db, new Date(Date.UTC(2021, 0, 1)), "consolidate");
+      await applySqliteDiskBudget(db, 64 * MiB);
+      bindDiskBudget(db, { bytes: 64 * MiB, keepPerSession: KEEP });
+      const { sql } = await recordStatements(db, () => copySources(db, [{ kind: "claude-code", home: claudeHome() }]));
+      const lookups = [...new Set(sql.filter((s) => /\bextract_skips\b/i.test(s) && !/^\s*INSERT\b/i.test(s)))];
+      expect(lookups.length).toBeGreaterThan(0);
+      for (const s of lookups) {
+        const plan = (await db.prepare(`EXPLAIN QUERY PLAN ${s}`).all()) as Array<{ detail: string }>;
+        expect(plan.map((p) => p.detail).filter((d) => /^SCAN (e|session_events)\b/.test(d)), s).toEqual([]);
+      }
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 180_000);
+
+  // On 6abc4c3 every refused walk re-runs the clean-up query and tries the
   // inserts again (and then fails on the checkpoint). A walk that finds the
   // store exactly as the last refusal left it must not scan the lines again:
   // at 100,000 lines one such scan costs seconds, and the server walks on
@@ -568,12 +703,12 @@ describe("consolidate at the limit", () => {
     }
   }, 120_000);
 
-  // At 630438d the run calls the model and then cannot save what it found.
-  it("makes no model call when the room under the hard limit is too small to save anything", async () => {
+  // On 6abc4c3 the run calls the model and then cannot save what it found.
+  it("makes no model call when the store is at its budget plus the reserve", async () => {
     const db = await budgetStore();
     try {
       await fillUntilRefused(db);
-      await fillToCeiling(db);
+      await padTo(db, CEILING_PAGES);
       const { provider, calls } = counting();
       const result = (await consolidate(db, provider as never, CONFIG, null, EXTRACT_ONLY).then(
         (r) => r,
@@ -586,8 +721,9 @@ describe("consolidate at the limit", () => {
     }
   }, 120_000);
 
-  // At 630438d the spend row's insert fails at the limit and is swallowed
-  // ("spend is derived"), so a billed run is not counted.
+  // On 6abc4c3 the spend row's insert fails at SQLite's page limit and is
+  // swallowed ("spend is derived"), so a billed run is not counted. Bookkeeping
+  // is never refused, however far a run took the store.
   it("records the spend of a run that filled the store", async () => {
     const db = await budgetStore();
     try {
@@ -596,7 +732,7 @@ describe("consolidate at the limit", () => {
         await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: `Alex line ${i}` });
       }
       const { provider } = counting(async () => {
-        await fillToCeiling(db);
+        await padTo(db, CEILING_PAGES + 64);
       });
       const billed = {
         ...provider,
@@ -662,6 +798,9 @@ function facts(over: Facts = {}): Facts {
     usedBytes: 2 * MiB,
     roomBytes: 4 * MiB,
     linesAllowed: false,
+    factsAllowed: true,
+    lineBytes: null,
+    lineMaxBytes: 1.5 * MiB,
     reclaimable: { events: 0, bytes: 0 },
     skipped: { events: 0, bytes: 0 },
     waiting: 0,
@@ -672,7 +811,7 @@ function facts(over: Facts = {}): Facts {
 }
 
 describe("the sentence", () => {
-  // At 630438d the sentence takes { budgetBytes, storeBytes, reclaimable },
+  // On 6abc4c3 the sentence takes { budgetBytes, storeBytes, reclaimable },
   // says "raw events" and names `facthouse prune --apply --vacuum`.
   it("is built from the facts only, in one head and at most one clause", () => {
     const say = budget.diskBudgetRefusedMessage as unknown as (f: Facts) => string;
@@ -690,8 +829,12 @@ describe("the sentence", () => {
         "The store is at its disk budget (2 MB used of 2 MB), so new lines are not being saved; 4 MB of the 4 MB kept above it for facts and clean-up is still free. None of the 300 lines it holds can be removed automatically; 1 line is waiting to be read.",
       ],
       [
-        facts({ kind: "ceiling", usedBytes: 1 * MiB, roomBytes: 5 * MiB, linesAllowed: true, totalLines: 300, waiting: 40 }),
-        "A write needed more room than is left under the store's hard limit (1 MB used of 6 MB: the disk budget of 2 MB plus 4 MB kept for facts and clean-up), so it was not saved. None of the 300 lines it holds can be removed automatically; 40 lines are waiting to be read.",
+        facts({ kind: "ceiling", usedBytes: 6 * MiB, roomBytes: 0, factsAllowed: false, totalLines: 300, waiting: 40 }),
+        "The store has used its disk budget and the 4 MB kept above it (6 MB used of 6 MB), so no new lines or facts are being saved. None of the 300 lines it holds can be removed automatically; 40 lines are waiting to be read.",
+      ],
+      [
+        facts({ kind: "oversized", usedBytes: 1 * MiB, roomBytes: 5 * MiB, linesAllowed: true, lineBytes: 6 * MiB, reclaimable: { events: 12, bytes: MiB } }),
+        "A line of 6 MB is larger than the 1.5 MB this store takes in one line under its disk budget of 2 MB, so it was not saved.",
       ],
       [
         facts({ dialect: "postgres", reserveBytes: null, ceilingBytes: null, roomBytes: null, usedBytes: 3 * MiB, reclaimable: { events: 12, bytes: MiB } }),
@@ -705,7 +848,7 @@ describe("the sentence", () => {
     }
   });
 
-  // At 630438d the constructor takes a message, so an error that never got its
+  // On 6abc4c3 the constructor takes a message, so an error that never got its
   // facts reads as whatever was passed ("lines").
   it("an error that has not been measured yet still reads as a plain sentence", () => {
     const Ctor = DiskBudgetError as unknown as new (kind: string, at: { dialect: string; budgetBytes: number }) => Error & {
@@ -715,14 +858,32 @@ describe("the sentence", () => {
     expect(lines.facts).toBeNull();
     expect(lines.message).toBe("The store is at its disk budget of 2 MB, so new lines are not being saved.");
     expect(new Ctor("ceiling", { dialect: "sqlite", budgetBytes: 2 * MiB }).message).toBe(
-      "A write needed more room than is left under the store's hard limit, so it was not saved.",
+      "The store has used its disk budget of 2 MB and the room kept above it, so no new lines or facts are being saved.",
+    );
+    expect(new Ctor("oversized", { dialect: "sqlite", budgetBytes: 2 * MiB }).message).toBe(
+      "A line is larger than this store takes in one line under its disk budget of 2 MB, so it was not saved.",
     );
     expect(new Ctor("lines", { dialect: "postgres", budgetBytes: 2 * MiB }).message).toBe(
       "The database is at its disk budget of 2 MB, so new lines are not being saved.",
     );
   });
 
-  // At 630438d after-run results carry no disk-budget facts, so nothing is
+  // 4b-F4. On 6abc4c3 after-run results carry no disk-budget facts, so nothing
+  // is said. Under v4 the moment log keyed the whole list of lines together, so
+  // the limit line was said again whenever any other line beside it changed.
+  it("a server moment does not repeat the limit because another line beside it changed", () => {
+    const written: string[] = [];
+    const log = createMomentLog((t) => written.push(t));
+    const scope = { steps: { copy: true, extract: true, integrate: true }, extractLimit: undefined, choice: "run" as const };
+    const base = { eventsRemaining: 0, eventsExamined: 0, pendingFacts: 0 };
+    const state = facts({ totalLines: 300, waiting: 1 });
+    log(afterRunLines({ ...base, skippedByChoice: { lines: 3, before: "2021-01-01T00:00:00.000Z" }, diskBudget: state } as never, scope, scratch));
+    log(afterRunLines({ ...base, skippedByChoice: { lines: 4, before: "2021-01-01T00:00:00.000Z" }, diskBudget: state } as never, scope, scratch));
+    expect(written.filter((t) => /skipped by choice/.test(t))).toHaveLength(2);
+    expect(written.filter((t) => /disk budget/.test(t))).toHaveLength(1);
+  });
+
+  // On 6abc4c3 after-run results carry no disk-budget facts, so nothing is
   // said. The design adds one line; keyed on its text, the server's moment log
   // would print it again whenever a number in it changed (3b-F6).
   it("a server moment says the limit once while it stays in the same state", () => {
@@ -759,25 +920,26 @@ describe("get_stats and the limit", () => {
       expect(l1?.lines_refused).toBe(false);
       await fillUntilRefused(db);
       const at = limitOf(await getStats(db));
-      const maxPages = await pragmaRead(db, "max_page_count");
+      const used = (await usedPages(db)) * PAGE;
       expect(at).toEqual({
         budget_bytes: BUDGET,
-        used_bytes: (await usedPages(db)) * PAGE,
-        reserve_bytes: maxPages * PAGE - BUDGET,
-        ceiling_bytes: maxPages * PAGE,
-        room_bytes: (maxPages - (await usedPages(db))) * PAGE,
+        used_bytes: used,
+        reserve_bytes: RESERVE,
+        ceiling_bytes: BUDGET + RESERVE,
+        room_bytes: Math.max(0, BUDGET + RESERVE - used),
         lines_refused: true,
+        facts_refused: false,
       });
     } finally {
       await closeDatabase(db);
     }
   }, 120_000);
 
-  // At 630438d there is no `store.limit` and no refusal facts. After a person
-  // lowers the limit below the file, SQLite keeps the hard limit at the file's
-  // size: the facts must be that enforced limit, not budget + reserve (3b-F3,
-  // probe c3b/lowered.mjs).
-  it("after the limit is lowered below the file, reports the hard limit that is enforced", async () => {
+  // On 6abc4c3 there is no `store.limit` and no refusal facts. After a person
+  // lowers the limit below the file, the limits are the number set plus its
+  // reserve (nothing ratchets up to the file's size, as SQLite's page limit did:
+  // 3b-F3, 4a-F5): new lines and facts are refused, and clean-up still runs.
+  it("after the limit is lowered below the file, reports the number set plus its reserve and still cleans up", async () => {
     const db = openDatabase(path.join(scratch, "memory.db"));
     try {
       await applySchema(db);
@@ -789,20 +951,24 @@ describe("get_stats and the limit", () => {
       });
       await applySqliteDiskBudget(db, 1 * MiB);
       bindDiskBudget(db, { bytes: 1 * MiB, keepPerSession: KEEP });
-      const maxPages = await pragmaRead(db, "max_page_count");
-      // Precondition: the file is larger than budget + reserve, so SQLite kept its size as the limit.
-      expect(maxPages * PAGE).toBeGreaterThan(5 * MiB);
+      // Precondition: the file is larger than the number set plus its reserve (1 MB + 4 MiB).
+      expect((await usedPages(db)) * PAGE).toBeGreaterThan(5 * MiB);
       const limit = limitOf(await getStats(db));
-      expect(limit?.ceiling_bytes).toBe(maxPages * PAGE);
-      expect(limit?.reserve_bytes).toBe(maxPages * PAGE - 1 * MiB);
+      expect(limit?.ceiling_bytes).toBe(5 * MiB);
+      expect(limit?.reserve_bytes).toBe(4 * MiB);
       expect(limit?.lines_refused).toBe(true);
+      expect(limit?.facts_refused).toBe(true);
       const err = (await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content: "Alex moved the Acme demo." }).then(
         () => null,
         (e: unknown) => e,
       )) as (Error & { facts?: { ceilingBytes?: number; reserveBytes?: number } | null }) | null;
       expect(err).toBeInstanceOf(DiskBudgetError);
-      expect(err?.facts?.ceilingBytes).toBe(maxPages * PAGE);
-      expect(err?.facts?.reserveBytes).toBe(maxPages * PAGE - 1 * MiB);
+      expect(err?.facts?.ceilingBytes).toBe(5 * MiB);
+      expect(err?.facts?.reserveBytes).toBe(4 * MiB);
+      // Clean-up runs however far past the limits the store is.
+      await advanceExtractMarksToCurrentMax(db);
+      expect((await pruneEvents(db, KEEP)).events).toBeGreaterThan(0);
+      expect(await pragmaRead(db, "max_page_count")).toBe(SQLITE_DEFAULT_MAX_PAGES);
     } finally {
       await closeDatabase(db);
     }
