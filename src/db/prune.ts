@@ -37,10 +37,12 @@
  * (`deleteUnreachable`, from the disk budget's clean-up). That path does not
  * VACUUM.
  *
- * "No fact source names this line" is an uncorrelated `NOT IN` over
- * `session_fact_sources.event_id` (NOT NULL, so exact): the sources are read
- * once into a list, never scanned once per line (that table has no index on
- * event_id).
+ * "No fact source names this line" has one definition per engine
+ * (`noFactSourceNames`): on SQLite an uncorrelated `NOT IN` over
+ * `session_fact_sources.event_id` (NOT NULL, so exact), read once into a list
+ * rather than scanned once per line (that table has no index on event_id); on
+ * Postgres `NOT EXISTS`, which it plans as an anti-join (it cannot do so for
+ * `NOT IN`, and past its hash memory that plan goes quadratic).
  */
 
 import { withTransaction, type Db, type SqlParam } from "./connection.js";
@@ -75,14 +77,26 @@ export interface PruneStats {
  * disagree about what would be removed — a dry run that reports a different set
  * from the one the apply deletes is worse than no dry run at all.
  */
-const UNREACHABLE = `
+function unreachableSql(db: Db): string {
+  return `
       r.sequence <= (${EXTRACT_WATERMARK_SQL})
   AND r.rn > ?
-  AND r.id NOT IN (SELECT event_id FROM session_fact_sources)
+  AND ${noFactSourceNames(db, "r")}
   AND NOT EXISTS (
     SELECT 1 FROM session_events e
      WHERE e.id = r.id AND ${QUARANTINED_EVENT_SQL})
   AND NOT ${SKIPPED_SQL("r")}`;
+}
+
+/**
+ * True for line alias `alias` when no fact's provenance names it: the one
+ * definition for each engine (see the module comment for why they differ).
+ */
+export function noFactSourceNames(db: Db, alias: string): string {
+  return db.dialect === "postgres"
+    ? `NOT EXISTS (SELECT 1 FROM session_fact_sources s WHERE s.event_id = ${alias}.id)`
+    : `${alias}.id NOT IN (SELECT event_id FROM session_fact_sources)`;
+}
 
 /**
  * Rank each event within its own session, newest first.
@@ -146,7 +160,7 @@ export async function prunableEvents(
       `${keys !== null ? rankedSql(true) : RANKED}
        SELECT COUNT(*) AS events, COALESCE(SUM(r.size), 0) AS bytes
          FROM ranked r
-        WHERE ${UNREACHABLE}`,
+        WHERE ${unreachableSql(db)}`,
     )
     .get(...(keys !== null ? [keys, keys, keys, keep] : [keep]))) as
     | { events: number | string; bytes: number | string }
@@ -159,7 +173,7 @@ async function deleteUnreachableRows(db: Db, keepPerSession: number): Promise<nu
   const result = await db
     .prepare(
       `DELETE FROM session_events
-        WHERE id IN (${RANKED} SELECT r.id FROM ranked r WHERE ${UNREACHABLE})`,
+        WHERE id IN (${RANKED} SELECT r.id FROM ranked r WHERE ${unreachableSql(db)})`,
     )
     .run(Math.max(0, keepPerSession) as SqlParam);
   return Number(result.changes ?? 0);
@@ -194,15 +208,17 @@ export async function pruneEvents(db: Db, keepPerSession: number): Promise<Prune
  * no fact's provenance names (none should; the guard stays). No
  * working-memory spare: these lines were never read.
  */
-const SKIPPED_REMOVABLE = `${SKIPPED_LINES_FROM("e")}
-   AND e.id NOT IN (SELECT event_id FROM session_fact_sources)`;
+function skippedRemovableSql(db: Db): string {
+  return `${SKIPPED_LINES_FROM("e")}
+   AND ${noFactSourceNames(db, "e")}`;
+}
 
 /** What `pruneSkippedEvents` would remove, without removing it. */
 export async function skippedPrunable(db: Db): Promise<PruneStats> {
   const row = (await db
     .prepare(
       `SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(COALESCE(e.content, ''))), 0) AS bytes
-       ${SKIPPED_REMOVABLE}`,
+       ${skippedRemovableSql(db)}`,
     )
     .get()) as { events: number | string; bytes: number | string } | undefined;
   return { events: Number(row?.events ?? 0), bytes: Number(row?.bytes ?? 0) };
@@ -221,7 +237,7 @@ export async function pruneSkippedEvents(db: Db): Promise<PruneStats> {
     if (await leaseHeld(db)) throw new SkippedPruneBusyError();
     const before = await skippedPrunable(db);
     await db
-      .prepare(`DELETE FROM session_events WHERE id IN (SELECT e.id ${SKIPPED_REMOVABLE})`)
+      .prepare(`DELETE FROM session_events WHERE id IN (SELECT e.id ${skippedRemovableSql(db)})`)
       .run();
     await db
       .prepare(
