@@ -66,19 +66,27 @@ interface Store {
 }
 
 /** A store made by `init`, with a 1 MB budget, a fake `claude`, and the given sources. */
-function initStore(opts: { sources?: boolean } = {}): Store {
+/** A fake `claude` that reads every line it is sent and finds nothing. */
+const ANSWERING_EMPTY =
+  "process.stdin.resume();\nprocess.stdin.on('end', () => { process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', " +
+  "usage: { input_tokens: 10, output_tokens: 2 }, structured_output: { facts: [], confidence: 0.9 } }) + '\\n'); });\n";
+
+function initStore(opts: { sources?: boolean; answering?: boolean } = {}): Store {
   const dir = path.join(scratch, "store");
   const env = { ...withoutStoreEnv(), HOME: scratch, USERPROFILE: scratch } as NodeJS.ProcessEnv;
   const init = spawnSync(process.execPath, [CLI, "init", dir, "--yes"], { encoding: "utf-8", env });
   expect(init.status, init.stderr).toBe(0);
   const claude = path.join(scratch, "claude.cjs");
-  writeFileSync(claude, "process.stdin.resume();\nprocess.stdin.on('end', () => process.exit(3));\n");
+  writeFileSync(
+    claude,
+    opts.answering ? ANSWERING_EMPTY : "process.stdin.resume();\nprocess.stdin.on('end', () => process.exit(3));\n",
+  );
   const claudeHome = path.join(scratch, "claude-home");
   const configPath = path.join(dir, "config.json");
   const doc = JSON.parse(readFileSync(configPath, "utf-8"));
   doc.sources = opts.sources ? [{ kind: "claude-code", home: claudeHome }] : [];
   doc.retention = { ...(doc.retention ?? {}), disk_budget: "1MB" };
-  doc.extraction = { ...doc.extraction, enabled: true, batch_size: 1 };
+  doc.extraction = { ...doc.extraction, enabled: true, batch_size: opts.answering ? 50 : 1 };
   doc.consolidation = { ...doc.consolidation, triggers: ["threshold"] };
   doc.intelligence = {
     ...doc.intelligence,
@@ -112,7 +120,7 @@ async function fill(db: Db, occurredAt?: string): Promise<Error> {
   throw new Error("the budget never refused a line");
 }
 
-async function fullStore(opts: { sources?: boolean } = {}): Promise<Store> {
+async function fullStore(opts: { sources?: boolean; answering?: boolean } = {}): Promise<Store> {
   const s = initStore(opts);
   const db = await openFor(s);
   const refusal = await fill(db);
@@ -269,6 +277,53 @@ describe.runIf(existsSync(CLI))("disk budget end to end", () => {
       await closeDatabase(db);
     }
   }, 90_000);
+
+  const heldFiles = (s: Store) => readdirSync(path.join(s.dir, "held")).filter((n) => n.endsWith(".json"));
+
+  async function heldLineIn(s: Store): Promise<number> {
+    // A plain open: no held-line pass of its own.
+    const { openDatabase } = await import("../../src/db/connection.js");
+    const db = openDatabase(path.join(s.dir, "memory.db"));
+    try {
+      const row = (await db
+        .prepare("SELECT COUNT(*) AS n FROM session_events WHERE content = 'Alex said the Acme demo moved to Friday.'")
+        .get()) as { n: number };
+      return row.n;
+    } finally {
+      await closeDatabase(db);
+    }
+  }
+
+  // At 630438d the held line is tried only when a command opens the store, which is
+  // before `consolidate` reads anything; the room the run makes is never offered to it.
+  it("a held line goes in after `consolidate` reads lines and room is made", async () => {
+    const s = await fullStore({ answering: true });
+    hold(s);
+    expect(heldFiles(s)).toHaveLength(1);
+    const r = cli(s, ["consolidate"]);
+    expect(heldFiles(s), r.stderr).toEqual([]);
+    expect(await heldLineIn(s)).toBe(1);
+  }, 120_000);
+
+  // Guard, green at 630438d: the held line's own insert at open runs the automatic
+  // clean-up (outside any transaction), which removes the read lines first. The
+  // design moves that clean-up and adds a held-line pass after prune's delete
+  // (2b-F2); this must stay green through it.
+  it("a held line goes in after `prune --apply` removes read lines", async () => {
+    const s = await fullStore();
+    {
+      const { openDatabase } = await import("../../src/db/connection.js");
+      const { advanceExtractMarksToCurrentMax } = await import("../../src/db/extract-watermarks.js");
+      const db = openDatabase(path.join(s.dir, "memory.db"));
+      await advanceExtractMarksToCurrentMax(db);
+      await closeDatabase(db);
+    }
+    hold(s);
+    const r = cli(s, ["prune", "--apply"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(heldFiles(s), r.stderr).toEqual([]);
+    expect(await heldLineIn(s)).toBe(1);
+  }, 120_000);
 
   // Disk-space limit PR 2 (roadmap row "Disk-space limit PR 2: one owner for telling people"):
   // the server telling a held-line refusal (its own notice key). PR 1 keeps the line held;
