@@ -517,7 +517,10 @@ export async function consolidate(
 
   // The store's disk budget, once something this run did was refused by it.
   let diskBudget: DiskBudgetFacts | undefined;
-  const ceilingFacts = (): Promise<DiskBudgetFacts> => diskBudgetFacts(db, "ceiling");
+  // A stop the copy step reported stays told when the run is then refused at
+  // the ceiling: the ceiling's facts carry the same pass's stops.
+  const ceilingFacts = (): Promise<DiskBudgetFacts> =>
+    diskBudgetFacts(db, "ceiling", undefined, { stoppedAt: diskBudget?.stoppedAt ?? [] });
 
   // Step 1: copy. Sources → D through the caller's copier. Runs before the
   // lock: copying is an append and needs no exclusivity. A copy the disk

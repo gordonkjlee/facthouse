@@ -856,6 +856,42 @@ describe("every conversation stopped at a line too big for the store", () => {
   }, 120_000);
 });
 
+describe("a stop the copy reported, at the ceiling", () => {
+  it("is still named when the run is refused at its start", async () => {
+    const db = await budgetStore();
+    try {
+      await padTo(db, CEILING_PAGES + 2);
+      const stop = { conversation: "sess-alex-big", line: 2, lineBytes: 2 * MiB };
+      let copied = 0;
+      const caller = {
+        copy: async (): Promise<{ events_inserted: number }> => {
+          copied++;
+          const err = new DiskBudgetError("oversized", { dialect: "sqlite", budgetBytes: BUDGET, stoppedAt: [stop] });
+          await err.settle(db);
+          throw err;
+        },
+      };
+      const result = await consolidate(
+        db,
+        createHeuristicProvider() as never,
+        CONFIG,
+        null,
+        { copy: true, extract: true, integrate: false },
+        caller as never,
+      );
+      expect(result.skipped).toBe(true);
+      expect(result.diskBudget?.kind).toBe("ceiling");
+      expect(copied).toBe(1);
+      expect(result.diskBudget?.stoppedAt.map((s) => s.conversation)).toEqual(["sess-alex-big"]);
+      await afterRunRoom(db, scratch, result);
+      expect(result.diskBudget?.stoppedAt.map((s) => s.conversation)).toEqual(["sess-alex-big"]);
+      expect(diskBudgetRefusedMessage(result.diskBudget!)).toMatch(/sess-alex-big/);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 120_000);
+});
+
 describe("room after a run, when it fails", () => {
   it("logs an unexpected fault once, never silently and never twice", async () => {
     const db = await budgetStore();
