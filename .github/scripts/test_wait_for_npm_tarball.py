@@ -549,6 +549,11 @@ BIN
     else:
         install = """  echo "npm error code ETARGET" >&2
   echo "npm error notarget No matching version found for @facthouse/mcp@0.32.0." >&2
+  # Real npm 11/12 follows the error with advice and a log path; the step
+  # must not cut the error line off (the issue body points to it).
+  echo "npm error notarget In most cases you or one of your dependencies are requesting" >&2
+  echo "npm error notarget a package version that doesn't exist." >&2
+  echo "npm error A complete log of this run can be found in: /tmp/npm-debug.log" >&2
   exit 1"""
     write_exe(
         bin_dir / "npm",
@@ -587,7 +592,7 @@ def run_smoke(tmp_path: Path, *, install_ok: bool):
 def test_smoke_install_failure_fails_the_step_and_says_so(tmp_path: Path):
     completed, recorded = run_smoke(tmp_path, install_ok=False)
     assert completed.returncode == 1, completed.stdout + completed.stderr
-    assert "notarget" in completed.stdout
+    assert "No matching version found for @facthouse/mcp@0.32.0" in completed.stdout
     assert (
         "::error::@facthouse/mcp@0.32.0 did not install from npm "
         "(see the npm error above)." in completed.stdout

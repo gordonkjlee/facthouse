@@ -262,7 +262,7 @@ jobs:
           # pipefail makes the install's own status count; failed=install
           # tells the issue step this is not the "installed but broken" case.
           set -o pipefail
-          if ! npm install "@facthouse/mcp@${VERSION}" 2>&1 | tail -3; then
+          if ! npm install "@facthouse/mcp@${VERSION}" 2>&1 | tail -n 30; then
             echo "failed=install" >> "$GITHUB_OUTPUT"
             echo "::error::@facthouse/mcp@${VERSION} did not install from npm (see the npm error above)."
             exit 1
