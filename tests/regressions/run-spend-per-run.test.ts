@@ -1,5 +1,5 @@
 /**
- * A run's spend is its own: two consolidate runs on one provider object.
+ * A run's spend is its own: consolidate runs on one provider object.
  *
  * The server builds one intelligence provider and hands it to every run (the
  * scheduler's moments and the consolidate tool alike). Usage is tallied on
@@ -11,15 +11,24 @@
  * per-session summaries (model calls), so the next run can take the lease
  * and extract while the first is still summarising.
  *
- * Each test asserts the correct behaviour on a recorded surface (the spend
- * rows, get_stats' intelligence block, the token cap) and fails before the
- * fix. Held promises decide every ordering; no wall clock, no sleeps.
+ * Every run here goes through the real CLI provider (`createCliProvider`)
+ * with a fake `claude`: a node script that answers each stage, reports
+ * fixed token counts, logs which stage it served, and can hold a call until
+ * the test drops a release file. So the same fixture is red before the fix
+ * and green after it, whatever the provider keeps internally. Orderings are
+ * decided by those held calls, never by a wall-clock ratio.
  *
- * Synthetic stores, fake providers, no model calls. Alex / Acme only.
+ * Synthetic stores, fake model processes, no model calls. Alex / Acme only.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { Db } from "../../src/db/connection.js";
+import type { IntelligenceUsage } from "../../src/intelligence/usage.js";
+import type { HttpFetcher } from "../../src/intelligence/http.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
@@ -29,105 +38,151 @@ const { insertSessionFact } = await import("../../src/db/session-facts.js");
 const { listIntelligenceRuns } = await import("../../src/db/intelligence-runs.js");
 const { getStats } = await import("../../src/db/stats.js");
 const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { ConsolidateAbortError } = await import("../../src/intelligence/abort.js");
+const { createCliProvider } = await import("../../src/intelligence/cli.js");
+const { createHttpProvider } = await import("../../src/intelligence/http.js");
+const { createSamplingProvider } = await import("../../src/intelligence/sampling.js");
+const { createStageRouter } = await import("../../src/intelligence/stage-router.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
-const { UsageAccumulator } = await import("../../src/intelligence/usage.js");
+const { evaluateTokenBudget } = await import("../../src/intelligence/token-budget.js");
 const { DEFAULT_CONFIG } = await import("../../src/types/config.js");
 
+/** The context this module loaded in: no run is active here. */
+const outsideAnyRun = AsyncLocalStorage.snapshot();
+
 let db: Db;
+let scratch: string;
 
 beforeEach(async () => {
   db = openDatabase(":memory:");
   await applySchema(db);
+  scratch = mkdtempSync(path.join(tmpdir(), "fh-run-spend-"));
+  vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   await closeDatabase(db);
+  rmSync(scratch, { recursive: true, force: true });
 });
 
-/** One macrotask turn: every microtask the run queued has run. */
-const quiesce = () => new Promise<void>((r) => setImmediate(r));
+// ---------------------------------------------------------------------------
+// The fake `claude`
+// ---------------------------------------------------------------------------
 
-/** Turn until `cond` holds; fails loudly instead of hanging. */
-async function until(cond: () => boolean, what: string): Promise<void> {
-  for (let turn = 0; !cond(); turn++) {
-    expect(turn, `reached: ${what}`).toBeLessThan(500);
-    await quiesce();
+type Stage = "extract" | "classify" | "entities" | "reconcile" | "supersede" | "summarise";
+
+const SYSTEM_INIT = JSON.stringify({ type: "system", subtype: "init", session_id: "synthetic-session", model: "haiku" });
+
+const OUTPUT: Record<Stage, unknown> = {
+  extract: {
+    facts: [{ content: "Alex prefers oat milk at Acme", domain: "preferences", confidence: 0.9, entities: [] }],
+    confidence: 0.9,
+  },
+  classify: { classifications: [] },
+  entities: { facts: [] },
+  reconcile: { decisions: [] },
+  supersede: { supersessions: [] },
+  summarise: { summary: "Alex prefers oat milk.", openThreads: [] },
+};
+
+/**
+ * A fake `claude` for every stage. Each spawn appends its stage to `log`,
+ * prints a session line, touches `started-<stage>-<n>`, and answers with
+ * `tokens[stage]` input tokens (absent: a session with no result line, an
+ * uncounted call). When `hold-<stage>-<n>` exists it waits for
+ * `hold-<stage>-<n>.go` before answering.
+ */
+function fakeClaude(dir: string, tokens: Partial<Record<Stage, number | null>>): string[] {
+  const file = path.join(dir, "claude.cjs");
+  const body = `
+const fs = require("fs");
+const path = require("path");
+const D = ${JSON.stringify(dir)};
+const TOKENS = ${JSON.stringify(tokens)};
+const OUTPUT = ${JSON.stringify(OUTPUT)};
+const a = process.argv.slice(2);
+const s = a[a.indexOf("--json-schema") + 1] || "";
+const stage = s.includes('"session_now"') ? "extract"
+  : s.includes('"classifications"') ? "classify"
+  : s.includes('"decisions"') ? "reconcile"
+  : s.includes('"supersessions"') ? "supersede"
+  : s.includes('"openThreads"') ? "summarise"
+  : "entities";
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const log = path.join(D, "log");
+  const before = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\\n").filter((l) => l === stage).length : 0;
+  const n = before + 1;
+  fs.appendFileSync(log, stage + "\\n");
+  process.stdout.write(${JSON.stringify(SYSTEM_INIT)} + "\\n", () => {
+    fs.writeFileSync(path.join(D, "started-" + stage + "-" + n), "1");
+    const answer = () => {
+      const t = TOKENS[stage];
+      if (t === null) { process.exit(1); return; }
+      process.stdout.write(JSON.stringify({
+        type: "result", is_error: false, result: "",
+        usage: { input_tokens: t ?? 0, output_tokens: 0 },
+        structured_output: OUTPUT[stage],
+      }) + "\\n");
+    };
+    const gate = path.join(D, "hold-" + stage + "-" + n);
+    if (!fs.existsSync(gate)) return answer();
+    const t = setInterval(() => {
+      if (fs.existsSync(gate + ".go")) { clearInterval(t); answer(); }
+    }, 20);
+  });
+});
+`;
+  writeFileSync(file, body, "utf-8");
+  return [process.execPath, file];
+}
+
+/** The fake `claude` and its control files, in one directory per test. */
+function claudeHarness(tokens: Partial<Record<Stage, number | null>>) {
+  const dir = mkdtempSync(path.join(scratch, "claude-"));
+  const command = fakeClaude(dir, tokens);
+  return {
+    dir,
+    /** A fresh CLI provider (one object: the server's shape when shared). */
+    provider: () => createCliProvider({ command, timeoutMs: 60_000 }, createHeuristicProvider(PERSONAL_VOCABULARY), PERSONAL_VOCABULARY),
+    hold: (stage: Stage, n: number) => writeFileSync(path.join(dir, `hold-${stage}-${n}`), "1"),
+    release: (stage: Stage, n: number) => writeFileSync(path.join(dir, `hold-${stage}-${n}.go`), "1"),
+    started: (stage: Stage, n: number) => waitFile(path.join(dir, `started-${stage}-${n}`)),
+    /** How many times each stage was spawned. */
+    spawns: (stage: Stage): number => {
+      const log = path.join(dir, "log");
+      return existsSync(log) ? readFileSync(log, "utf-8").split("\n").filter((l) => l === stage).length : 0;
+    },
+  };
+}
+
+/** Real-timer polling by turns, so it also works with a faked Date. */
+async function waitFile(file: string): Promise<void> {
+  for (let turn = 0; !existsSync(file); turn++) {
+    expect(turn, `never saw ${path.basename(file)}`).toBeLessThan(1500);
+    await new Promise((r) => setTimeout(r, 20));
   }
 }
 
-function held() {
-  let release!: () => void;
-  const promise = new Promise<void>((r) => (release = r));
-  return { promise, release };
-}
+// ---------------------------------------------------------------------------
+// Store and run helpers
+// ---------------------------------------------------------------------------
 
 const INTEGRATE_ONLY = { copy: false, extract: false, integrate: true };
 const EXTRACT_ONLY = { copy: false, extract: true, integrate: false };
+const EXTRACT_INTEGRATE = { copy: false, extract: true, integrate: true };
 
-function cliConfig(cap?: number) {
+function cliConfig(cap?: Record<string, number>) {
   return {
     extraction: { enabled: true, batch_size: 1 } as never,
     intelligence: {
       provider: "cli" as const,
       api_key: null,
-      ...(cap == null ? {} : { token_budget: { cli: { week: cap } } }),
+      ...(cap == null ? {} : { token_budget: { cli: cap } }),
     },
-  };
-}
-
-/**
- * One provider object, as the server has: CLI-billed extract and summarise,
- * metered on the object itself the way every real provider meters.
- * `summariseGate` holds a summarise call after it has been billed;
- * `extractGates[i]` holds the i-th extract call after it has been billed.
- */
-function sharedProvider(opts: {
-  summariseTokens?: number;
-  extractTokens?: number;
-  summariseGate?: Promise<void>;
-  extractGates?: Array<Promise<void> | undefined>;
-}) {
-  const acc = new UsageAccumulator({ provider: "cli", model: "haiku" });
-  const base = createHeuristicProvider(PERSONAL_VOCABULARY);
-  const seen = { summarise: 0, extract: 0 };
-  const provider = {
-    ...base,
-    async extractFactsFromEvents(events: Array<{ content: string | null }>) {
-      const n = seen.extract;
-      seen.extract += 1;
-      acc.record("extract", {
-        provider: "cli",
-        elapsed_ms: 1,
-        input_tokens: opts.extractTokens ?? 1000,
-        output_tokens: 0,
-      });
-      await opts.extractGates?.[n];
-      return {
-        facts: [
-          {
-            content: `Alex prefers oat milk (${n + 1}): ${(events[0]?.content ?? "").slice(0, 20)}`,
-            domain_hint: "preferences",
-          },
-        ],
-        degraded: false,
-        confidence: 0.9,
-      };
-    },
-    async summarise(...args: Parameters<typeof base.summarise>) {
-      seen.summarise += 1;
-      acc.record("summarise", {
-        provider: "cli",
-        elapsed_ms: 1,
-        input_tokens: opts.summariseTokens ?? 100,
-        output_tokens: 0,
-      });
-      await opts.summariseGate;
-      return base.summarise(...args);
-    },
-    takeUsage: () => acc.take(),
-    peekUsage: () => acc.peek(),
-  };
-  return { provider, seen };
+  } as never;
 }
 
 async function seedPendingFact(): Promise<void> {
@@ -140,186 +195,447 @@ async function seedPendingFact(): Promise<void> {
 }
 
 /** Lines in one conversation, each wide enough to be its own batch. */
-async function seedLines(n: number): Promise<void> {
+async function seedLines(n: number, conversation = "sess-extract"): Promise<void> {
   const width = DEFAULT_CONFIG.extraction.max_content_length;
   for (let i = 0; i < n; i++) {
     await insertEvent(db, {
-      client_session_id: "sess-extract",
+      client_session_id: conversation,
       event_type: "message",
       role: "user",
-      content: `line ${i + 1} about oat milk at Acme `.padEnd(width, "x"),
+      content: `line ${i + 1}: Alex prefers oat milk at Acme `.padEnd(width, "x"),
     });
   }
 }
 
+async function rowFor(consolidationId: string) {
+  const rows = (await listIntelligenceRuns(db)).filter((r) => r.consolidation_id === consolidationId);
+  expect(rows, `spend rows for ${consolidationId}`).toHaveLength(1);
+  return rows[0]!;
+}
+
+const plainStages = (u: IntelligenceUsage) => Object.keys(u.stages).map((k) => k.split("@")[0]).sort();
+
+/** CLI tokens the budget reads from one usage blob. */
+function cliUsed(usage: IntelligenceUsage): number {
+  const report = evaluateTokenBudget(
+    [{ id: "r", kind: "consolidate", consolidation_id: "r", created_at: new Date().toISOString(), usage }],
+    { cli: { week: 10_000_000 } },
+  );
+  return report.providers.cli!.windows[0]!.used;
+}
+
+// ---------------------------------------------------------------------------
+// Overlap: two runs on one provider
+// ---------------------------------------------------------------------------
+
 describe("two runs on one provider: each records its own spend", () => {
-  it("the run that finishes first does not record the other run's calls", async () => {
+  it("the run that finishes first does not record the other run's calls (rows, results, get_stats)", async () => {
     await seedPendingFact();
     await seedLines(1);
-    const gateA = held();
-    const { provider, seen } = sharedProvider({
-      summariseTokens: 100,
-      extractTokens: 1000,
-      summariseGate: gateA.promise,
-    });
+    const claude = claudeHarness({ extract: 1000, summarise: 100 });
+    const provider = claude.provider();
+    claude.hold("summarise", 1);
 
     // A: an automatic moment integrating; held in its summary, lease released.
-    const runA = consolidate(db, provider as never, cliConfig(), null, INTEGRATE_ONLY, {
-      trigger: "scheduler",
-    });
-    await until(() => seen.summarise === 1, "A is summarising");
+    const runA = consolidate(db, provider as never, cliConfig(), null, INTEGRATE_ONLY, { trigger: "scheduler" });
+    await claude.started("summarise", 1);
 
     // B: the consolidate tool, extracting, runs to the end meanwhile.
     const b = await consolidate(db, provider as never, cliConfig(), null, EXTRACT_ONLY, {
       trigger: "mcp",
       extractLimit: null,
     });
-    expect(seen.extract).toBe(1);
-
-    gateA.release();
+    claude.release("summarise", 1);
     const a = await runA;
     expect(a.skipped).toBe(false);
     expect(b.skipped).toBe(false);
+    const extractCalls = claude.spawns("extract");
+    expect(extractCalls).toBeGreaterThan(0);
 
-    // What each run tells its caller.
-    expect(b.usage?.stages.extract?.input_tokens).toBe(1000);
-    expect(b.usage?.stages.summarise).toBeUndefined();
-    expect(a.usage?.stages.summarise?.input_tokens).toBe(100);
-    expect(a.usage?.stages.extract).toBeUndefined();
+    const rowA = await rowFor(a.consolidationId);
+    const rowB = await rowFor(b.consolidationId);
+    expect(rowA.trigger).toBe("scheduler");
+    expect(plainStages(rowA.usage)).not.toContain("extract");
+    expect(rowA.usage.stages.summarise?.input_tokens).toBe(100);
+    expect(rowB.trigger).toBe("mcp");
+    expect(plainStages(rowB.usage)).toEqual(["extract"]);
+    expect(rowB.usage.input_tokens).toBe(1000 * extractCalls);
 
-    // The spend rows the budget and stats read.
-    const runs = await listIntelligenceRuns(db);
-    const rowA = runs.find((r) => r.consolidation_id === a.consolidationId);
-    const rowB = runs.find((r) => r.consolidation_id === b.consolidationId);
-    expect(rowA, "A's spend row").toBeDefined();
-    expect(rowB, "B's spend row").toBeDefined();
-    expect(rowA!.trigger).toBe("scheduler");
-    expect(rowA!.usage.input_tokens).toBe(100);
-    expect(Object.keys(rowA!.usage.stages)).toEqual(["summarise"]);
-    expect(rowB!.trigger).toBe("mcp");
-    expect(rowB!.usage.input_tokens).toBe(1000);
-    expect(Object.keys(rowB!.usage.stages)).toEqual(["extract"]);
+    // What each run returned is what it recorded.
+    expect(a.usage).toEqual(rowA.usage);
+    expect(b.usage).toEqual(rowB.usage);
 
     // get_stats' recent runs: one per run, each with its own stages.
     const recent = (await getStats(db)).intelligence.recent;
     const byId = new Map(recent.map((r) => [r.consolidation_id, r]));
     expect(byId.get(a.consolidationId)?.trigger).toBe("scheduler");
-    expect(Object.keys(byId.get(a.consolidationId)?.stages ?? {})).toEqual(["summarise"]);
+    expect(Object.keys(byId.get(a.consolidationId)?.stages ?? {})).not.toContain("extract");
     expect(byId.get(b.consolidationId)?.trigger).toBe("mcp");
     expect(Object.keys(byId.get(b.consolidationId)?.stages ?? {})).toEqual(["extract"]);
-  });
+  }, 120_000);
 
   it("control: one run alone stops at the cap after its second call", async () => {
     await seedLines(3);
-    const { provider, seen } = sharedProvider({ extractTokens: 1000 });
-    const b = await consolidate(db, provider as never, cliConfig(1500), null, EXTRACT_ONLY, {
+    const claude = claudeHarness({ extract: 1000 });
+    const b = await consolidate(db, claude.provider() as never, cliConfig({ week: 1500 }), null, EXTRACT_ONLY, {
       trigger: "mcp",
       extractLimit: null,
     });
-    expect(seen.extract).toBe(2);
+    expect(claude.spawns("extract")).toBe(2);
     expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", used: 2000, cap: 1500 });
-  });
+    expect((await rowFor(b.consolidationId)).usage.input_tokens).toBe(2000);
+  }, 120_000);
 
-  it("the token cap still sees a run's own spend after another run finishes", async () => {
-    // Cap 1500 on the CLI; each extract call bills 1000. One run alone
-    // makes two calls (1000 < 1500, then 2000) and stops before the third.
+  it("the token cap still sees a run's own spend after another run finishes, and each row is its own", async () => {
+    // Cap 1500; each extract call bills 1000. Alone, B makes two calls.
     await seedPendingFact();
     await seedLines(3);
-    const gateA = held();
-    const gateB1 = held();
-    const { provider, seen } = sharedProvider({
-      summariseTokens: 0,
-      extractTokens: 1000,
-      summariseGate: gateA.promise,
-      extractGates: [gateB1.promise],
-    });
+    const claude = claudeHarness({ extract: 1000, summarise: 0 });
+    const provider = claude.provider();
+    claude.hold("summarise", 1);
+    claude.hold("extract", 2);
 
-    const runA = consolidate(db, provider as never, cliConfig(1500), null, INTEGRATE_ONLY, {
-      trigger: "scheduler",
-    });
-    await until(() => seen.summarise === 1, "A is summarising");
-
-    const runB = consolidate(db, provider as never, cliConfig(1500), null, EXTRACT_ONLY, {
+    const runA = consolidate(db, provider as never, cliConfig({ week: 1500 }), null, INTEGRATE_ONLY, { trigger: "scheduler" });
+    await claude.started("summarise", 1);
+    const runB = consolidate(db, provider as never, cliConfig({ week: 1500 }), null, EXTRACT_ONLY, {
       trigger: "mcp",
       extractLimit: null,
     });
-    await until(() => seen.extract === 1, "B's first extract call is billed");
+    // B's first call has answered (and been recorded); its second is in flight.
+    await claude.started("extract", 2);
 
-    // A finishes while B's first call is in flight.
-    gateA.release();
-    await runA;
-    gateB1.release();
+    // A finishes now, then B's second call answers.
+    claude.release("summarise", 1);
+    const a = await runA;
+    claude.release("extract", 2);
     const b = await runB;
 
-    expect(seen.extract, "B stops at the cap after its second call").toBe(2);
-    expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", provider: "cli", cap: 1500 });
-    expect(b.budgetStop?.used).toBe(2000);
-  });
+    expect(claude.spawns("extract"), "B stops at the cap after its second call").toBe(2);
+    expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", provider: "cli", cap: 1500, used: 2000 });
+    expect(plainStages((await rowFor(a.consolidationId)).usage)).not.toContain("extract");
+    const rowB = await rowFor(b.consolidationId);
+    expect(rowB.usage.stages.extract?.input_tokens).toBe(2000);
+    expect(b.usage).toEqual(rowB.usage);
+  }, 120_000);
+
+  it("window edge: a run that started outside the cap's window cannot carry this run's spend out of it", async () => {
+    // Hourly cap 1500. A starts 61 minutes before B; whatever A records is
+    // stamped at A's start, outside B's hour. B's own 1000 per call must
+    // still count: two calls, then the stop.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = new Date("2026-12-01T09:00:00.000Z").getTime();
+    vi.setSystemTime(t0);
+    await seedPendingFact();
+    await seedLines(3);
+    const claude = claudeHarness({ extract: 1000, summarise: 0 });
+    const provider = claude.provider();
+    claude.hold("summarise", 1);
+    claude.hold("extract", 2);
+
+    const runA = consolidate(db, provider as never, cliConfig({ hour: 1500 }), null, INTEGRATE_ONLY, { trigger: "scheduler" });
+    await claude.started("summarise", 1);
+    vi.setSystemTime(t0 + 61 * 60 * 1000);
+    const runB = consolidate(db, provider as never, cliConfig({ hour: 1500 }), null, EXTRACT_ONLY, {
+      trigger: "mcp",
+      extractLimit: null,
+    });
+    await claude.started("extract", 2);
+    claude.release("summarise", 1);
+    await runA;
+    claude.release("extract", 2);
+    const b = await runB;
+
+    expect(claude.spawns("extract"), "B stops at the cap after its second call").toBe(2);
+    expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", scale: "hour", used: 2000, cap: 1500 });
+    expect((await rowFor(b.consolidationId)).usage.stages.extract?.input_tokens).toBe(2000);
+  }, 120_000);
+
   it("the token cap counts a run that finished while this one was running", async () => {
-    // Cap 1500. A bills 600 summarising while B's first extract call (1000)
-    // is in flight, then finishes. 1600 is over the cap, so B makes no
-    // second call.
+    // Cap 2500; extract bills 1000 per call, A's summary 600. A finishes
+    // during B's second call: 2000 of B's own plus A's 600 is over the cap,
+    // so B makes no third call. B's own 2000 alone is not.
     await seedPendingFact();
     await seedLines(3);
-    const gateA = held();
-    const gateB1 = held();
-    const { provider, seen } = sharedProvider({
-      summariseTokens: 600,
-      extractTokens: 1000,
-      summariseGate: gateA.promise,
-      extractGates: [gateB1.promise],
-    });
+    const claude = claudeHarness({ extract: 1000, summarise: 600 });
+    const provider = claude.provider();
+    claude.hold("summarise", 1);
+    claude.hold("extract", 2);
 
-    const runA = consolidate(db, provider as never, cliConfig(1500), null, INTEGRATE_ONLY, {
-      trigger: "scheduler",
-    });
-    await until(() => seen.summarise === 1, "A is summarising");
-    const runB = consolidate(db, provider as never, cliConfig(1500), null, EXTRACT_ONLY, {
+    const runA = consolidate(db, provider as never, cliConfig({ week: 2500 }), null, INTEGRATE_ONLY, { trigger: "scheduler" });
+    await claude.started("summarise", 1);
+    const runB = consolidate(db, provider as never, cliConfig({ week: 2500 }), null, EXTRACT_ONLY, {
       trigger: "mcp",
       extractLimit: null,
     });
-    await until(() => seen.extract === 1, "B's first extract call is billed");
-    gateA.release();
+    await claude.started("extract", 2);
+    claude.release("summarise", 1);
     await runA;
-    gateB1.release();
+    claude.release("extract", 2);
     const b = await runB;
 
-    expect(seen.extract, "B stops at the cap after its first call").toBe(1);
-    expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", provider: "cli", cap: 1500 });
-    expect(b.budgetStop?.used).toBe(1600);
-  });
+    expect(claude.spawns("extract"), "B stops at the cap after its second call").toBe(2);
+    expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", provider: "cli", cap: 2500, used: 2600 });
+  }, 120_000);
+});
 
-  it("a run that loses the lease after billing does not leave its calls for the next run", async () => {
+// ---------------------------------------------------------------------------
+// Every exit that writes a row: the row is the run's, and the run says so
+// ---------------------------------------------------------------------------
+
+describe("every exit after billing records the run's own spend once, and returns it", () => {
+  it("lease lost before an extract commit: A's row is A's, A reports it, and the next run has none", async () => {
     await seedLines(1);
-    const gate = held();
-    const { provider, seen } = sharedProvider({ extractTokens: 1000, extractGates: [gate.promise] });
+    const claude = claudeHarness({ extract: 1000 });
+    const provider = claude.provider();
+    claude.hold("extract", 1);
 
-    // A: extract bills one call, then loses the lease before it commits.
     const runA = consolidate(db, provider as never, cliConfig(), null, EXTRACT_ONLY, {
       trigger: "scheduler",
       extractLimit: null,
     });
-    await until(() => seen.extract === 1, "A's extract call is billed");
+    await claude.started("extract", 1);
     await db.prepare(`DELETE FROM consolidation_lock`).run();
-    gate.release();
+    claude.release("extract", 1);
     const a = await runA;
     expect(a.skipped).toBe(true);
 
     // B: a later run on the same provider that calls no model.
-    const b = await consolidate(db, provider as never, cliConfig(), null, INTEGRATE_ONLY, {
-      trigger: "mcp",
-    });
-    expect(seen.extract).toBe(1);
-    expect(seen.summarise).toBe(0);
+    const b = await consolidate(db, provider as never, cliConfig(), null, INTEGRATE_ONLY, { trigger: "mcp" });
+    expect(claude.spawns("extract")).toBe(1);
 
     const runs = await listIntelligenceRuns(db);
-    expect(
-      runs.find((r) => r.consolidation_id === b.consolidationId),
-      "B made no model call, so it has no spend row",
-    ).toBeUndefined();
-    const rowA = runs.find((r) => r.consolidation_id === a.consolidationId);
-    expect(rowA, "A's billed call is recorded as A's").toBeDefined();
-    expect(rowA!.trigger).toBe("scheduler");
-    expect(rowA!.usage.input_tokens).toBe(1000);
+    expect(runs.find((r) => r.consolidation_id === b.consolidationId), "B made no model call").toBeUndefined();
+    const rowA = await rowFor(a.consolidationId);
+    expect(rowA.trigger).toBe("scheduler");
+    expect(rowA.usage.input_tokens).toBe(1000);
+    expect(a.usage).toEqual(rowA.usage);
+  }, 120_000);
+
+  it("lease lost after extract committed, at integrate's claim: the row is written and returned", async () => {
+    await seedLines(1);
+    const claude = claudeHarness({ extract: 1000 });
+    // The lease goes when extract records its last run: after its commit,
+    // before integrate claims.
+    await db.exec(
+      `CREATE TEMP TRIGGER lose_lease AFTER UPDATE ON store_meta
+         WHEN NEW.key = 'extract_last_run'
+       BEGIN DELETE FROM consolidation_lock; END;`,
+    );
+    const a = await consolidate(db, claude.provider() as never, cliConfig(), null, EXTRACT_INTEGRATE, {
+      trigger: "mcp",
+      extractLimit: null,
+    });
+    // Precondition: extract billed and committed, then the claim found the lease gone.
+    expect(claude.spawns("extract")).toBe(1);
+    expect(a.skipped).toBe(true);
+    const pending = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts`).get()) as { n: number };
+    expect(pending.n).toBeGreaterThan(0);
+
+    const rowA = await rowFor(a.consolidationId);
+    expect(rowA.usage.input_tokens).toBe(1000);
+    expect(a.usage).toEqual(rowA.usage);
+  }, 120_000);
+
+  it("stopped (Ctrl+C) mid-call: the partial reports the same usage as the row", async () => {
+    await seedLines(1);
+    const claude = claudeHarness({ extract: 1000 });
+    claude.hold("extract", 1);
+    const abort = new AbortController();
+    const run = consolidate(db, claude.provider() as never, cliConfig(), null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+      abort: abort.signal,
+    } as never);
+    await claude.started("extract", 1);
+    abort.abort();
+    const err = await run.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ConsolidateAbortError);
+    const partial = (err as InstanceType<typeof ConsolidateAbortError>).partial;
+    expect(partial, "the stop carries what the run did").toBeDefined();
+
+    const runs = await listIntelligenceRuns(db);
+    expect(runs, "the started call is recorded").toHaveLength(1);
+    expect(runs[0]!.usage.calls).toBe(1);
+    expect(partial!.usage).toEqual(runs[0]!.usage);
+  }, 120_000);
+
+  it("a spend row whose first insert fails is still written once", async () => {
+    await seedLines(1);
+    const claude = claudeHarness({ extract: 1000 });
+    // The first insert into intelligence_runs fails (and only the first).
+    await db.exec(`CREATE TEMP TABLE insert_failures (n INTEGER NOT NULL); INSERT INTO insert_failures VALUES (0);`);
+    await db.exec(
+      `CREATE TEMP TRIGGER fail_first_spend_row BEFORE INSERT ON intelligence_runs
+         WHEN (SELECT n FROM insert_failures) = 0
+       BEGIN UPDATE insert_failures SET n = 1; SELECT RAISE(FAIL, 'synthetic insert failure'); END;`,
+    );
+    const a = await consolidate(db, claude.provider() as never, cliConfig(), null, EXTRACT_ONLY, {
+      trigger: "mcp",
+      extractLimit: null,
+    });
+    // Precondition: the first insert was refused.
+    const failures = (await db.prepare(`SELECT n FROM insert_failures`).get()) as { n: number };
+    expect(failures.n).toBe(1);
+    expect(claude.spawns("extract")).toBe(1);
+
+    const rowA = await rowFor(a.consolidationId);
+    expect(rowA.usage.input_tokens).toBe(1000);
+    expect(a.usage).toEqual(rowA.usage);
+  }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// One run, two providers on one stage: each keeps its own entry
+// ---------------------------------------------------------------------------
+
+describe("HTTP extract stops and the CLI takes over: the row keeps both providers", () => {
+  it("HTTP tokens stay on extract (http), CLI tokens on extract@cli, and the CLI cap reads only the CLI's", async () => {
+    const MODEL = "qwen2.5:7b";
+    let chats = 0;
+    let httpIn = 0;
+    const json = (status: number, body: unknown) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
+    // Answers the first chat, then the host is gone.
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (init.method === "GET") {
+        if (url.endsWith("/api/ps")) {
+          return json(200, { models: chats === 0 ? [] : [{ name: MODEL, model: MODEL, context_length: 8192 }] });
+        }
+        if (url.endsWith("/models")) return json(200, { data: [{ id: MODEL }] });
+        return json(404, { error: "not found" });
+      }
+      chats += 1;
+      if (chats > 1) throw new Error("fetch failed (ECONNREFUSED)");
+      // Like the host: about four characters a token, plus its template.
+      const prompt: string = JSON.parse(init.body ?? "{}").messages?.[0]?.content ?? "";
+      httpIn = Math.ceil(prompt.length / 4) + 30;
+      return json(200, {
+        choices: [
+          {
+            message: { content: JSON.stringify({ facts: [{ content: "Alex prefers green tea", domain: "preferences" }] }) },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: httpIn, completion_tokens: 20 },
+      });
+    };
+    for (const [conv, content] of [["sess-aaa", "Alex prefers green tea."], ["sess-bbb", "Alex works at Acme."]]) {
+      await insertEvent(db, { client_session_id: conv, event_type: "message", role: "user", content });
+    }
+    const claude = claudeHarness({ extract: 1000 });
+    const intelligence = {
+      provider: "cli" as const,
+      api_key: null,
+      http: { model: MODEL },
+      stages: { extract: { provider: "http" as const, on_fail: "cli" as const } },
+    };
+    const provider = createStageRouter(intelligence, {
+      fetch: fetchImpl,
+      sleep: async () => {},
+      cli: claude.provider() as never,
+    });
+    const result = await consolidate(
+      db,
+      provider as never,
+      { extraction: { enabled: true, batch_size: 1 } as never, intelligence } as never,
+      null,
+      EXTRACT_ONLY,
+      { trigger: "mcp", extractLimit: null },
+    );
+    // Precondition: HTTP answered once, then stopped and the CLI took the rest.
+    expect(result.extractStop?.switchedTo, JSON.stringify({ stop: result.extractStop, chats, usage: result.usage })).toBe("cli");
+    const cliCalls = claude.spawns("extract");
+    expect(cliCalls).toBeGreaterThan(0);
+
+    const row = await rowFor(result.consolidationId);
+    expect(row.usage.stages.extract?.provider).toBe("http");
+    expect(row.usage.stages.extract?.input_tokens).toBe(httpIn);
+    expect(row.usage.stages["extract@cli"]?.provider).toBe("cli");
+    expect(row.usage.stages["extract@cli"]?.input_tokens).toBe(1000 * cliCalls);
+    expect(cliUsed(row.usage)).toBe(1000 * cliCalls);
+    expect(result.usage).toEqual(row.usage);
+  }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// A billed call needs a run to own it
+// ---------------------------------------------------------------------------
+
+describe("a billed call outside any run is refused before it is made", () => {
+  it("CLI: refused with RunMeterMissingError and `claude` is never spawned", async () => {
+    const claude = claudeHarness({ extract: 1000 });
+    const provider = claude.provider();
+    const err = await provider
+      .extractFactsFromEvents(
+        [{ id: "e1", role: "user", content: "Alex prefers oat milk at Acme", sequence: 1 } as never],
+        [],
+      )
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect((err as Error | null)?.name).toBe("RunMeterMissingError");
+    expect(claude.spawns("extract")).toBe(0);
+  }, 60_000);
+
+  it("sampling: refused with RunMeterMissingError (not swallowed by its fallback) and no message is sent", async () => {
+    const createMessage = vi.fn().mockResolvedValue({ content: { type: "text", text: '{"decision":"add"}' } });
+    const server = { getClientCapabilities: () => ({ sampling: {} }), createMessage };
+    const provider = createSamplingProvider(server as never, createHeuristicProvider(PERSONAL_VOCABULARY), PERSONAL_VOCABULARY);
+    const err = await provider
+      .reconcile({ id: "s1", content: "Alex prefers oat milk" } as never, [{ id: "f1", content: "Alex works at Acme" } as never])
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect((err as Error | null)?.name).toBe("RunMeterMissingError");
+    expect(createMessage).not.toHaveBeenCalled();
+  });
+
+  it("summarise in a run whose context was lost: the run fails loudly, not silently without a summary", async () => {
+    await seedPendingFact();
+    const claude = claudeHarness({ summarise: 100 });
+    const cli = claude.provider();
+    // Same provider, but summarise runs outside the run's async context.
+    const provider = {
+      ...cli,
+      summarise: (...args: Parameters<typeof cli.summarise>) => outsideAnyRun(() => cli.summarise(...args)),
+    };
+    const err = await consolidate(db, provider as never, cliConfig(), null, INTEGRATE_ONLY, { trigger: "mcp" }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect((err as Error | null)?.name).toBe("RunMeterMissingError");
+    expect(claude.spawns("summarise")).toBe(0);
+  }, 60_000);
+
+  it("guard: unbilled HTTP outside a run still answers (it records nothing and throws nothing)", async () => {
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (init.method === "GET") {
+        const body = url.endsWith("/models")
+          ? { data: [{ id: "qwen2.5:7b" }] }
+          : { models: [{ name: "qwen2.5:7b", model: "qwen2.5:7b", context_length: 8192 }] };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+      }
+      const prompt: string = JSON.parse(init.body ?? "{}").messages?.[0]?.content ?? "";
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ facts: [{ content: "Alex prefers green tea", domain: "preferences" }] }) }, finish_reason: "stop" }],
+            usage: { prompt_tokens: Math.ceil(prompt.length / 4) + 30, completion_tokens: 5 },
+          }),
+      };
+    };
+    const provider = createHttpProvider({ model: "qwen2.5:7b", fetch: fetchImpl, sleep: async () => {} } as never);
+    const out = await provider.extractFactsFromEvents(
+      [{ id: "e1", role: "user", content: "Alex prefers green tea", sequence: 1 } as never],
+      [],
+    );
+    expect(out.degraded, JSON.stringify(out)).toBe(false);
+    expect(out.facts.length).toBeGreaterThan(0);
   });
 });
