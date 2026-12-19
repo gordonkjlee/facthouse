@@ -966,6 +966,62 @@ describe("what a client reads about the disk budget", () => {
 });
 
 describe("the clean-up's record of where it left the store", () => {
+  // 1b-F2: the clean-up reads its change token after COMMIT. A plain write
+  // from another caller must land neither inside the clean-up's transaction
+  // nor between its COMMIT and that read, or the store is recorded as
+  // cleaned while a line it could remove is there.
+  it("is not moved past a plain write made while its transaction was open", async () => {
+    const { reclaimForLines } = await import("../../src/db/disk-budget.js");
+    const db = openDatabase(path.join(scratch, "memory.db"));
+    try {
+      await applySchema(db);
+      const session = (await createSession(db, { source_tool: "test", project: null })).id;
+      for (let i = 0; i < KEEP + 5; i++) {
+        await insertEvent(db, { mcp_session_id: session, event_type: "message", role: "user", content: `Alex read ${i}` });
+      }
+      await advanceExtractMarksToCurrentMax(db);
+      bind(db);
+      // Hold the clean-up just before its COMMIT, its delete done.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      let committing = false;
+      const own = db as unknown as { exec: (s: string) => Promise<unknown> };
+      const exec = own.exec;
+      own.exec = async function (s: string) {
+        if (!committing && /^\s*COMMIT/i.test(s)) {
+          committing = true;
+          await gate;
+        }
+        return exec.call(db, s);
+      };
+      let first: number;
+      try {
+        const cleaning = reclaimForLines(db);
+        for (let i = 0; i < 1000 && !committing; i++) await new Promise((r) => setImmediate(r));
+        expect(committing).toBe(true);
+        // A plain write from another caller: one more line in the same
+        // conversation, so its oldest kept read line becomes removable.
+        const plain = db
+          .prepare(
+            "INSERT INTO session_events (id, mcp_session_id, sequence, event_type, role, content_type, content, created_at) VALUES ('plain-line', ?, (SELECT MAX(sequence) + 1 FROM session_events), 'message', 'user', 'text', 'Alex plain', ?)",
+          )
+          .run(session, new Date().toISOString());
+        await new Promise((r) => setImmediate(r));
+        release();
+        first = await cleaning;
+        await plain;
+      } finally {
+        own.exec = exec;
+      }
+      expect(first).toBe(5);
+      // Precondition: the plain line made one more line removable.
+      expect((await prunableEvents(db, KEEP)).events).toBe(1);
+      expect(await reclaimForLines(db)).toBe(1);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+
   it("is not moved past a write queued on the same handle while it ran", async () => {
     const { reclaimForLines } = await import("../../src/db/disk-budget.js");
     const { withTransaction } = await import("../../src/db/connection.js");

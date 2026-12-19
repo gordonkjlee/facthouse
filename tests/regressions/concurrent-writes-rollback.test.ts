@@ -20,6 +20,7 @@ import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { openPgliteDatabase } from "../helpers/pglite-store.js";
 
 const { openDatabase, closeDatabase, withTransaction } = await import("../../src/db/connection.js");
+const { connectPostgres } = await import("../../src/db/pg-backend.js");
 const { applySchema } = await import("../../src/db/schema.js");
 const sessionMod = await import("../../src/tools/session-manager.js");
 const factMod = await import("../../src/tools/fact-manager.js");
@@ -214,6 +215,8 @@ describe("the server's one handle", () => {
       await consolidate;
       const captured = await capture;
       expect(captured).not.toBeNull();
+      // Precondition: the integrate commit really rolled back (no fact kept).
+      expect(await count(inner, "facts")).toBe(0);
 
       const links = (await inner
         .prepare("SELECT event_id FROM session_fact_sources WHERE session_fact_id = ?")
@@ -294,6 +297,221 @@ describe("transactions on two handles", () => {
     } finally {
       await closeDatabase(a);
       await closeDatabase(b);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Challenge round 1 (design v2)
+// ---------------------------------------------------------------------------
+
+describe("the session a tool call writes under", () => {
+  // 1a-F1 / 1b-F1: the server starts its session after the handshake without
+  // waiting for it (server.ts), and a tool call that arrives first finds no
+  // session. It only worked because every statement used to finish at once.
+  it("a tool call made while the session is starting waits for it instead of failing", async () => {
+    const inner = openDatabase(path.join(scratch, "start.db"));
+    try {
+      await applySchema(inner);
+      const { db, arm } = holdable(inner);
+      const sessionManager = sessionMod.createSessionManager(db);
+      const factManager = factMod.createFactManager(db, sessionManager);
+      const starting = arm(/INSERT INTO sessions\b/);
+      const started = sessionManager.startSession("test-client", null);
+      await starting.reached;
+      const capture = factManager.captureFact({ content: "The user prefers tea" }).then(
+        (fact) => ({ fact, error: null as string | null }),
+        (err: Error) => ({ fact: null, error: err.message }),
+      );
+      await quiesce();
+      starting.release();
+      await started;
+      const outcome = await capture;
+      expect(outcome.error).toBeNull();
+      expect(outcome.fact?.session_id).toBe(sessionManager.getActiveSession()?.id);
+    } finally {
+      await closeDatabase(inner);
+    }
+  });
+});
+
+describe("a savepoint after the engine ended the transaction", () => {
+  // 1a-F2: a SAVEPOINT outside any transaction opens a new one, and RELEASE
+  // commits it: a nested block after an engine rollback is kept on its own.
+  it("a nested block after SQLite rolled the transaction back is not kept", async () => {
+    const db = openDatabase(path.join(scratch, "savepoint.db"));
+    try {
+      await db.exec("CREATE TABLE t (x TEXT)");
+      await db.exec("CREATE TABLE boom (x TEXT)");
+      await db.exec(
+        "CREATE TRIGGER boom_ends_tx BEFORE INSERT ON boom BEGIN SELECT RAISE(ROLLBACK, 'the engine ended the transaction'); END",
+      );
+      const outcome = await withTransaction(db, async () => {
+        await db.prepare("INSERT INTO t VALUES ('before')").run();
+        try {
+          await db.prepare("INSERT INTO boom VALUES ('x')").run();
+        } catch {
+          // A caller that carries on after a failed statement.
+        }
+        try {
+          await withTransaction(db, async () => {
+            await db.prepare("INSERT INTO t VALUES ('nested')").run();
+          });
+        } catch {
+          // Its own block failing is the caller's to absorb.
+        }
+      }).then(
+        () => "committed",
+        () => "failed",
+      );
+      const rows = (await db.prepare("SELECT x FROM t ORDER BY rowid").all()) as Array<{ x: string }>;
+      expect(outcome).toBe("failed");
+      expect(rows.map((r) => r.x)).toEqual([]);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+});
+
+describe("Postgres: a transaction Postgres aborted", () => {
+  // 1a-F4 / 1b-F4: after a caught error Postgres refuses the rest, and COMMIT
+  // of the aborted transaction answers ROLLBACK without an error, so the
+  // caller is told it committed while nothing was kept.
+  it("is reported as failed, not committed", async () => {
+    const db = await openPgliteDatabase();
+    try {
+      await db.exec("CREATE TABLE t (x TEXT)");
+      const outcome = await withTransaction(db, async () => {
+        await db.prepare("INSERT INTO t VALUES ('before')").run();
+        try {
+          await db.prepare("SELECT 1 / 0").get();
+        } catch {
+          // A caller that carries on after a failed statement.
+        }
+      }).then(
+        () => "committed",
+        () => "failed",
+      );
+      expect(await count(db, "t")).toBe(0);
+      expect(outcome).toBe("failed");
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+
+  // Guard (passes before and after): a nested block that fails is rolled
+  // back to its savepoint and the outer transaction still commits.
+  it("a failed nested block still leaves the outer transaction to commit", async () => {
+    const db = await openPgliteDatabase();
+    try {
+      await db.exec("CREATE TABLE t (x TEXT)");
+      await withTransaction(db, async () => {
+        await db.prepare("INSERT INTO t VALUES ('outer')").run();
+        await withTransaction(db, async () => {
+          await db.prepare("SELECT 1 / 0").get();
+        }).catch(() => undefined);
+        await db.prepare("INSERT INTO t VALUES ('after')").run();
+      });
+      expect(await count(db, "t")).toBe(2);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+});
+
+const liveUrl = process.env.FACTHOUSE_TEST_POSTGRES_URL?.trim();
+
+describe.skipIf(!liveUrl)("Postgres (live): a statement outside another caller's transaction", () => {
+  // Decision revision 2026-12-19: on Postgres a statement outside a
+  // transaction neither waits for nor joins another caller's open
+  // transaction. Waiting would cost a round trip per statement of the other
+  // commit (1b-F3); joining is the bug. Needs two sessions, so a real server
+  // (PGlite has one session).
+  it("does not see its rows and does not wait for it", async () => {
+    const db = await connectPostgres(liveUrl as string);
+    const table = `fh_lane_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await db.exec(`CREATE TABLE ${table} (x INTEGER)`);
+      const a = heldTransactionThatRollsBack(db, async () => {
+        await db.prepare(`INSERT INTO ${table} VALUES (1)`).run();
+      });
+      await a.inside;
+      // Awaited before the other transaction is released: if it waited for
+      // that transaction, this test would time out.
+      const seen = (await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()) as { n: number | string };
+      await db.prepare(`INSERT INTO ${table} VALUES (2)`).run();
+      a.release();
+      expect(await a.done).toBe("rolled back");
+      expect(Number(seen.n)).toBe(0);
+      const kept = (await db.prepare(`SELECT x FROM ${table}`).all()) as Array<{ x: number }>;
+      expect(kept.map((r) => Number(r.x))).toEqual([2]);
+    } finally {
+      await db.exec(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+      await closeDatabase(db);
+    }
+  }, 30_000);
+});
+
+describe("the queue on one handle", () => {
+  // A plain statement waiting while transactions run back to back is not
+  // starved: it runs after the one in progress and before the next it was
+  // called ahead of. Before the fix it runs inside the first and is lost.
+  it("a plain write called between two queued transactions runs between them, and is kept", async () => {
+    const db = openDatabase(path.join(scratch, "fifo.db"));
+    try {
+      await db.exec("CREATE TABLE lane_b (x INTEGER)");
+      const first = heldTransactionThatRollsBack(db, async () => undefined);
+      await first.inside;
+      const seenBy: Record<string, number> = {};
+      const second = withTransaction(db, async () => {
+        seenBy.second = await count(db, "lane_b");
+      });
+      const plain = db.prepare("INSERT INTO lane_b VALUES (1)").run();
+      const third = withTransaction(db, async () => {
+        seenBy.third = await count(db, "lane_b");
+      });
+      await quiesce();
+      first.release();
+      await Promise.all([first.done, second, plain, third]);
+      expect(seenBy).toEqual({ second: 0, third: 1 });
+      expect(await count(db, "lane_b")).toBe(1);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+
+  // A timer started inside a transaction keeps that transaction's async
+  // context after it ends. Its later transaction is its own, not a savepoint
+  // in whatever another caller has open then.
+  it("a timer started inside a finished transaction writes outside it, and its write is kept", async () => {
+    const db = openDatabase(path.join(scratch, "stale.db"));
+    try {
+      await db.exec("CREATE TABLE timer_rows (x INTEGER)");
+      let fire!: () => void;
+      const fired = new Promise<void>((r) => (fire = r));
+      let timerWrite!: Promise<unknown>;
+      await withTransaction(db, async () => {
+        // The timer's callback inherits this transaction's async context.
+        setTimeout(() => {
+          timerWrite = withTransaction(db, async () => {
+            await db.prepare("INSERT INTO timer_rows VALUES (1)").run();
+          }).then(
+            () => "committed",
+            () => "failed",
+          );
+          fire();
+        }, 0);
+      });
+      const other = heldTransactionThatRollsBack(db, async () => undefined);
+      await other.inside;
+      await fired;
+      await quiesce();
+      other.release();
+      await other.done;
+      expect(await timerWrite).toBe("committed");
+      expect(await count(db, "timer_rows")).toBe(1);
+    } finally {
+      await closeDatabase(db);
     }
   });
 });
