@@ -17,10 +17,12 @@ import path from "node:path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { Db, Statement } from "../../src/db/connection.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
+import { PGlite } from "@electric-sql/pglite";
 import { openPgliteDatabase } from "../helpers/pglite-store.js";
 
 const { openDatabase, closeDatabase, withTransaction } = await import("../../src/db/connection.js");
 const { connectPostgres } = await import("../../src/db/pg-backend.js");
+const { attachPostgres } = await import("../../src/db/index.js");
 const { applySchema } = await import("../../src/db/schema.js");
 const sessionMod = await import("../../src/tools/session-manager.js");
 const factMod = await import("../../src/tools/fact-manager.js");
@@ -422,11 +424,11 @@ describe("Postgres: a transaction Postgres aborted", () => {
 const liveUrl = process.env.FACTHOUSE_TEST_POSTGRES_URL?.trim();
 
 describe.skipIf(!liveUrl)("Postgres (live): a statement outside another caller's transaction", () => {
-  // Decision revision 2026-12-19: on Postgres a statement outside a
-  // transaction neither waits for nor joins another caller's open
-  // transaction. Waiting would cost a round trip per statement of the other
-  // commit (1b-F3); joining is the bug. Needs two sessions, so a real server
-  // (PGlite has one session).
+  // Decision revision 2026-12-19, narrowed by design v3: on Postgres a read
+  // outside a transaction neither waits for nor joins another caller's open
+  // transaction (waiting would cost a round trip per statement of the other
+  // commit, 1b-F3); a write outside waits its turn and never joins it.
+  // Needs two sessions, so a real server (PGlite has one session).
   it("does not see its rows and does not wait for it", async () => {
     const db = await connectPostgres(liveUrl as string);
     const table = `fh_lane_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -436,12 +438,14 @@ describe.skipIf(!liveUrl)("Postgres (live): a statement outside another caller's
         await db.prepare(`INSERT INTO ${table} VALUES (1)`).run();
       });
       await a.inside;
-      // Awaited before the other transaction is released: if it waited for
-      // that transaction, this test would time out.
+      // The read is awaited before the other transaction is released: if it
+      // waited for that transaction, this test would time out. A write
+      // outside waits its turn (design v3) and is kept after the rollback.
+      const write = db.prepare(`INSERT INTO ${table} VALUES (2)`).run();
       const seen = (await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()) as { n: number | string };
-      await db.prepare(`INSERT INTO ${table} VALUES (2)`).run();
       a.release();
       expect(await a.done).toBe("rolled back");
+      await write;
       expect(Number(seen.n)).toBe(0);
       const kept = (await db.prepare(`SELECT x FROM ${table}`).all()) as Array<{ x: number }>;
       expect(kept.map((r) => Number(r.x))).toEqual([2]);
@@ -514,4 +518,132 @@ describe("the queue on one handle", () => {
       await closeDatabase(db);
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Challenge round 2 (design v3)
+// ---------------------------------------------------------------------------
+
+const uniq = (stem: string) => `${stem}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+describe.skipIf(!liveUrl)("Postgres (live): a read while a write waits for another caller's commit", () => {
+  // 2a-F1: an outside write that touches a row the open transaction has
+  // locked waits for its commit (the lease heartbeat against integrate's
+  // fence). A read made after it must not wait behind it, and must not see
+  // the open transaction's rows.
+  it("is answered at once and sees only committed rows; the write lands after the commit", async () => {
+    const db = await connectPostgres(liveUrl as string);
+    const locked = uniq("fh_locked");
+    const rows = uniq("fh_rows");
+    try {
+      await db.exec(`CREATE TABLE ${locked} (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)`);
+      await db.exec(`CREATE TABLE ${rows} (x INTEGER)`);
+      await db.prepare(`INSERT INTO ${locked} VALUES (1, 0)`).run();
+      const a = heldTransactionThatRollsBack(db, async () => {
+        await db.prepare(`UPDATE ${locked} SET n = n + 1 WHERE id = 1`).run();
+        await db.prepare(`INSERT INTO ${rows} VALUES (1)`).run();
+      });
+      await a.inside;
+      const write = db.prepare(`UPDATE ${locked} SET n = n + 10 WHERE id = 1`).run();
+      await quiesce();
+      // Awaited before the transaction is released: a read queued behind the
+      // waiting write would time this test out.
+      const seen = (await db.prepare(`SELECT COUNT(*) AS n FROM ${rows}`).get()) as { n: number | string };
+      a.release();
+      expect(await a.done).toBe("rolled back");
+      await write;
+      expect(Number(seen.n)).toBe(0);
+      const after = (await db.prepare(`SELECT n FROM ${locked} WHERE id = 1`).get()) as { n: number | string };
+      expect(Number(after.n)).toBe(10);
+    } finally {
+      await db.exec(`DROP TABLE IF EXISTS ${locked}`).catch(() => undefined);
+      await db.exec(`DROP TABLE IF EXISTS ${rows}`).catch(() => undefined);
+      await closeDatabase(db);
+    }
+  }, 30_000);
+});
+
+describe.skipIf(!liveUrl)("Postgres (live): a role allowed one connection", () => {
+  // 2a-F3: when a second session cannot be opened, a read outside another
+  // caller's transaction waits for it on the one session instead of failing
+  // (and still never sees its rows).
+  it("a read outside another caller's transaction waits for it and sees only committed rows", async () => {
+    const admin = await connectPostgres(liveUrl as string);
+    const role = "fh_one_connection";
+    const table = uniq("fh_limited");
+    let db: Db | undefined;
+    try {
+      await admin.exec(
+        `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE ${role} LOGIN PASSWORD 'fh-one' CONNECTION LIMIT 1; END IF; END $$`,
+      );
+      await admin.exec(`CREATE TABLE ${table} (x INTEGER)`);
+      await admin.exec(`GRANT ALL ON ${table} TO ${role}`);
+      const url = new URL(liveUrl as string);
+      url.username = role;
+      url.password = "fh-one";
+      db = await connectPostgres(url.toString());
+      const one = db;
+      const a = heldTransactionThatRollsBack(one, async () => {
+        await one.prepare(`INSERT INTO ${table} VALUES (1)`).run();
+      });
+      await a.inside;
+      const read = (one.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as Promise<{ n: number | string }>).then(
+        (row) => ({ n: Number(row.n), error: null as string | null }),
+        (err: Error) => ({ n: -1, error: err.message }),
+      );
+      await quiesce();
+      a.release();
+      expect(await a.done).toBe("rolled back");
+      expect(await read).toEqual({ n: 0, error: null });
+    } finally {
+      if (db) await closeDatabase(db);
+      await admin.exec(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+      await closeDatabase(admin);
+    }
+  }, 30_000);
+});
+
+describe("Postgres: a second session that cannot be opened", () => {
+  // 2a-F3 without a server: the backend offers a second session but opening
+  // it fails (as at a connection limit). An outside read falls back to
+  // waiting on the one session; it neither fails nor sees unfinished rows.
+  it("a read outside another caller's transaction waits on the one session instead of failing", async () => {
+    const pg = new PGlite();
+    await pg.waitReady;
+    const db = attachPostgres({
+      async query(sql, params) {
+        const result = await pg.query(sql, params ?? []);
+        return {
+          rows: result.rows as Record<string, unknown>[],
+          rowCount: result.affectedRows ?? result.rowCount ?? result.rows.length,
+        };
+      },
+      async exec(sql) {
+        await pg.exec(sql);
+      },
+      async close() {
+        await pg.close();
+      },
+      async openSession() {
+        throw new Error("sorry, too many clients already");
+      },
+    });
+    try {
+      await db.exec("CREATE TABLE t (x INTEGER)");
+      const a = heldTransactionThatRollsBack(db, async () => {
+        await db.prepare("INSERT INTO t VALUES (1)").run();
+      });
+      await a.inside;
+      const read = (db.prepare("SELECT COUNT(*) AS n FROM t").get() as Promise<{ n: number | string }>).then(
+        (row) => ({ n: Number(row.n), error: null as string | null }),
+        (err: Error) => ({ n: -1, error: err.message }),
+      );
+      await quiesce();
+      a.release();
+      expect(await a.done).toBe("rolled back");
+      expect(await read).toEqual({ n: 0, error: null });
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
 });
