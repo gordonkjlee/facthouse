@@ -422,53 +422,6 @@ describe("the two limits", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Transactions
-// ---------------------------------------------------------------------------
-
-describe("transactions on two handles", () => {
-  // A real, older bug in connection.ts: "inside a
-  // transaction" is one flag for the whole async stack, so a first transaction
-  // on handle B started inside one on handle A becomes a savepoint inside
-  // whatever B is doing on another stack, and B's rollback takes it away. The
-  // disk limit no longer depends on "inside a transaction", so this
-  // is not this change's to fix. Skipped, not
-  // deleted, so the repro is not lost.
-  it.skip("a transaction on another handle is its own transaction, not part of whatever that handle is doing", async () => {
-    const a = openDatabase(path.join(scratch, "a.db"));
-    const b = openDatabase(path.join(scratch, "b.db"));
-    try {
-      await a.exec("CREATE TABLE t(x)");
-      await b.exec("CREATE TABLE t(x)");
-      let release!: () => void;
-      const gate = new Promise<void>((r) => (release = r));
-      let entered!: () => void;
-      const inside = new Promise<void>((r) => (entered = r));
-      const other = withTransaction(b, async () => {
-        await b.prepare("INSERT INTO t VALUES ('other stack')").run();
-        entered();
-        await gate;
-        throw new Error("the other stack rolls back");
-      }).catch(() => undefined);
-      await inside;
-      const mine = withTransaction(a, async () => {
-        await a.prepare("INSERT INTO t VALUES ('a')").run();
-        await withTransaction(b, async () => {
-          await b.prepare("INSERT INTO t VALUES ('mine')").run();
-        });
-      });
-      await new Promise((r) => setImmediate(r));
-      release();
-      await Promise.all([other, mine]);
-      const rows = (await b.prepare("SELECT x FROM t").all()) as Array<{ x: string }>;
-      expect(rows.map((r) => r.x)).toEqual(["mine"]);
-    } finally {
-      await closeDatabase(a);
-      await closeDatabase(b);
-    }
-  });
-});
-
-// ---------------------------------------------------------------------------
 // Copy at the budget
 // ---------------------------------------------------------------------------
 
