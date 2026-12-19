@@ -46,6 +46,7 @@ const { createStageRouter } = await import("../../src/intelligence/stage-router.
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { evaluateTokenBudget } = await import("../../src/intelligence/token-budget.js");
 const { DEFAULT_CONFIG } = await import("../../src/types/config.js");
+const { startScheduler } = await import("../../src/scheduler.js");
 
 /** The context this module loaded in: no run is active here. */
 const outsideAnyRun = AsyncLocalStorage.snapshot();
@@ -192,6 +193,15 @@ async function seedPendingFact(): Promise<void> {
     content: "Alex prefers oat milk in coffee",
     domain_hint: "preferences",
   });
+}
+
+/** One pending fact in each of `n` sessions (one summary call per session). */
+async function seedPendingFactsInSessions(n: number): Promise<void> {
+  const contents = ["Alex prefers oat milk in coffee", "Alex works at Acme as an engineer", "Alex cycles to work"];
+  for (let i = 0; i < n; i++) {
+    const session = await createSession(db, { source_tool: `client-${i + 1}`, project: "app" });
+    await insertSessionFact(db, { session_id: session.id, content: contents[i]!, domain_hint: "preferences" });
+  }
 }
 
 /** Lines in one conversation, each wide enough to be its own batch. */
@@ -376,6 +386,71 @@ describe("two runs on one provider: each records its own spend", () => {
     expect(claude.spawns("extract"), "B stops at the cap after its second call").toBe(2);
     expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", provider: "cli", cap: 2500, used: 2600 });
   }, 120_000);
+
+  it("another run's finished calls count at once: B's cap sees A's first summary while A is still summarising", async () => {
+    // A summarises two sessions: the first summary (600) has answered, the
+    // second is held. Cap 1500; B's first extract call bills 1000. 1600 is
+    // over the cap, so B makes no second call. A's row already holds its
+    // first summary while A runs, and B's row is B's alone.
+    await seedPendingFactsInSessions(2);
+    await seedLines(3);
+    const claude = claudeHarness({ extract: 1000, summarise: 600 });
+    const provider = claude.provider();
+    claude.hold("summarise", 2);
+    const runA = consolidate(db, provider as never, cliConfig({ week: 1500 }), null, INTEGRATE_ONLY, { trigger: "scheduler" });
+    await claude.started("summarise", 2);
+
+    const b = await consolidate(db, provider as never, cliConfig({ week: 1500 }), null, EXTRACT_ONLY, {
+      trigger: "mcp",
+      extractLimit: null,
+    });
+    const midway = (await listIntelligenceRuns(db)).filter((r) => r.trigger === "scheduler");
+    claude.release("summarise", 2);
+    const a = await runA;
+
+    expect(claude.spawns("extract"), "B stops at the cap after its first call").toBe(1);
+    expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", provider: "cli", cap: 1500, used: 1600 });
+    expect(midway, "A's row exists while A is still summarising").toHaveLength(1);
+    expect(midway[0]!.usage.stages.summarise?.input_tokens).toBe(600);
+    expect(plainStages((await rowFor(b.consolidationId)).usage)).toEqual(["extract"]);
+    expect((await rowFor(a.consolidationId)).usage.stages.summarise?.input_tokens).toBe(1200);
+  }, 120_000);
+
+  it("the integrate gate counts other runs' spend even when this run has billed nothing yet", async () => {
+    // Week cap 1500. After B's start gate, another run's row (2000 CLI
+    // tokens) lands: here a trigger writes it when B advances its extract
+    // marks (extraction off). B has billed nothing, so its own meter is
+    // empty; the gate must still refuse integrate on the stored rows.
+    await seedPendingFact();
+    await seedLines(1);
+    const claude = claudeHarness({ summarise: 100 });
+    const other = JSON.stringify({
+      calls: 1,
+      elapsed_ms: 1,
+      input_tokens: 2000,
+      output_tokens: 0,
+      stages: { reconcile: { provider: "cli", model: "sonnet", calls: 1, elapsed_ms: 1, input_tokens: 2000, output_tokens: 0 } },
+    });
+    await db.exec(
+      `CREATE TEMP TRIGGER other_run_lands AFTER INSERT ON extract_watermarks
+       BEGIN
+         INSERT INTO intelligence_runs (id, kind, consolidation_id, created_at, usage, trigger)
+         VALUES ('other-run', 'consolidate', 'other-run', strftime('%Y-%m-%dT%H:%M:%fZ','now'), '${other}', 'cli');
+       END;`,
+    );
+    const config = {
+      extraction: { enabled: false } as never,
+      intelligence: { provider: "cli" as const, api_key: null, token_budget: { cli: { week: 1500 } } },
+    } as never;
+    const b = await consolidate(db, claude.provider() as never, config, null, EXTRACT_INTEGRATE, { trigger: "mcp" });
+    // Precondition: the other run's row landed during B.
+    expect((await listIntelligenceRuns(db)).some((r) => r.id === "other-run")).toBe(true);
+
+    expect((b.budgetSkipped ?? []).map((s) => s.step), JSON.stringify(b)).toContain("integrate");
+    expect(claude.spawns("classify") + claude.spawns("entities") + claude.spawns("reconcile") + claude.spawns("summarise")).toBe(0);
+    const pending = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`).get()) as { n: number };
+    expect(pending.n).toBe(1);
+  }, 120_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -484,6 +559,27 @@ describe("every exit after billing records the run's own spend once, and returns
     const rowA = await rowFor(a.consolidationId);
     expect(rowA.usage.input_tokens).toBe(1000);
     expect(a.usage).toEqual(rowA.usage);
+  }, 120_000);
+
+  it("guard: an insert whose outcome is ambiguous never leaves two rows for one run", async () => {
+    // The row is written, then the statement reports failure (AFTER INSERT
+    // trigger, RAISE(FAIL) keeps the row). A retry must not add a second.
+    await seedLines(1);
+    const claude = claudeHarness({ extract: 1000 });
+    await db.exec(`CREATE TEMP TABLE insert_failures (n INTEGER NOT NULL); INSERT INTO insert_failures VALUES (0);`);
+    await db.exec(
+      `CREATE TEMP TRIGGER fail_after_first_spend_row AFTER INSERT ON intelligence_runs
+         WHEN (SELECT n FROM insert_failures) = 0
+       BEGIN UPDATE insert_failures SET n = 1; SELECT RAISE(FAIL, 'ambiguous insert outcome'); END;`,
+    );
+    const a = await consolidate(db, claude.provider() as never, cliConfig(), null, EXTRACT_ONLY, {
+      trigger: "mcp",
+      extractLimit: null,
+    });
+    const failures = (await db.prepare(`SELECT n FROM insert_failures`).get()) as { n: number };
+    expect(failures.n).toBe(1);
+    const rowA = await rowFor(a.consolidationId);
+    expect(rowA.usage.input_tokens).toBe(1000);
   }, 120_000);
 });
 
@@ -610,6 +706,33 @@ describe("a billed call outside any run is refused before it is made", () => {
     expect((err as Error | null)?.name).toBe("RunMeterMissingError");
     expect(claude.spawns("summarise")).toBe(0);
   }, 60_000);
+
+  it("satellite summaries (several sessions) in a run whose context was lost: the run fails loudly", async () => {
+    await seedPendingFactsInSessions(2);
+    const claude = claudeHarness({ summarise: 100 });
+    const cli = claude.provider();
+    const provider = {
+      ...cli,
+      summarise: (...args: Parameters<typeof cli.summarise>) => outsideAnyRun(() => cli.summarise(...args)),
+    };
+    const err = await consolidate(db, provider as never, cliConfig(), null, INTEGRATE_ONLY, { trigger: "mcp" }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect((err as Error | null)?.name).toBe("RunMeterMissingError");
+    expect(claude.spawns("summarise")).toBe(0);
+  }, 60_000);
+
+  it("the scheduler names a RunMeterMissingError instead of swallowing it", async () => {
+    const errors = vi.mocked(console.error);
+    errors.mockClear();
+    const bug = Object.assign(new Error("a billed call had no run to own it"), { name: "RunMeterMissingError" });
+    const scheduler = startScheduler({ db, runConsolidate: async () => { throw bug; }, threshold: 1 });
+    const result = await scheduler.run("manual");
+    expect(result).toBeNull();
+    const logged = errors.mock.calls.map((c) => c.map(String).join(" ")).join("\n");
+    expect(logged).toMatch(/RunMeterMissingError|a billed call had no run to own it/);
+  });
 
   it("guard: unbilled HTTP outside a run still answers (it records nothing and throws nothing)", async () => {
     const fetchImpl: HttpFetcher = async (url, init) => {
