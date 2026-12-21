@@ -14,7 +14,7 @@
 
 import { isReplacementBasis } from "../types/data.js";
 import { randomUUID } from "node:crypto";
-import { withTransaction } from "../db/connection.js";
+import { isStoreBusyError, withTransaction } from "../db/connection.js";
 import type { Db } from "../db/connection.js";
 import type {
   ContextVerdict,
@@ -193,10 +193,11 @@ import {
   getFactsMissingEmbeddings,
   insertEmbeddings,
 } from "../db/embeddings.js";
-import { insertIntelligenceRun, listIntelligenceRunsSince } from "../db/intelligence-runs.js";
+import { listIntelligenceRunsSince, upsertRunSpend } from "../db/intelligence-runs.js";
 import {
-  peekProviderUsage,
-  takeProviderUsage,
+  RunMeter,
+  RunMeterMissingError,
+  withRunMeter,
   type IntelligenceUsage,
   type StoredIntelligenceRun,
 } from "./usage.js";
@@ -219,6 +220,7 @@ import {
   getBoundTokenBudget,
   isBilledProvider,
   loadRunsForBudget,
+  longestWindowMs,
   parseIntelligenceTokenBudget,
   verdictForProvider,
   type ParsedTokenBudget,
@@ -494,7 +496,28 @@ function pickUtteredByPerson(persons: Entity[], speakerName: string): Entity | n
 // Pipeline
 // ---------------------------------------------------------------------------
 
-export async function consolidate(
+/** Tries at the run's last spend-row write while another process holds the store. */
+const SPEND_SETTLE_ATTEMPTS = 3;
+
+export function consolidate(
+  db: Db,
+  intelligence: IntelligenceProvider,
+  config?: Partial<ServerConfig>,
+  embeddingProvider: EmbeddingProvider | null = null,
+  steps: ConsolidateSteps = ALL_STEPS,
+  caller: ConsolidateCaller = {},
+): Promise<ConsolidationResult> {
+  // The run owns every call made for it: providers record here, never on the
+  // provider object the server shares between runs.
+  const intel: IntelligenceConfig = config?.intelligence ?? { provider: "cli", api_key: null };
+  const meter = new RunMeter((stage) => resolveStageProviderType(intel, stage));
+  return withRunMeter(meter, () =>
+    consolidateRun(meter, db, intelligence, config, embeddingProvider, steps, caller),
+  );
+}
+
+async function consolidateRun(
+  meter: RunMeter,
   db: Db,
   intelligence: IntelligenceProvider,
   config?: Partial<ServerConfig>,
@@ -698,10 +721,57 @@ export async function consolidate(
   let extractFit: { splits: number; cuts: number } | undefined;
   let extractPaused: ExtractPaused | undefined;
   let recoveredClaims = 0;
-  // One clock for the whole run so a long extract does not slide the window.
-  // The run's usage row is stored at this instant too, so the in-run check,
-  // the stop line and stats read the same row at the same time.
+  // One clock for the whole run's windows so a long extract does not slide them.
   const budgetNow = new Date();
+
+  // The run's spend row: one id for the whole run, rewritten after every call
+  // it makes (so other runs and processes count finished calls at once) and
+  // once at its end. It carries the time of the run's latest call. Each write
+  // is one plain statement; a failed one is rewritten by the next write.
+  const spendRowId = randomUUID();
+  let spendWrites: Promise<void> = Promise.resolve();
+  let spendWriteFailed = false;
+  const writeSpendRow = async (): Promise<void> => {
+    const usage = meter.peek();
+    if (!usage || !meter.latestCallAt) return;
+    await upsertRunSpend(db, {
+      id: spendRowId,
+      consolidationId,
+      usage,
+      at: meter.latestCallAt,
+      trigger: caller.trigger ?? null,
+      sourceTool: caller.sourceTool ?? null,
+      project: caller.project ?? null,
+    });
+  };
+  const noteSpendWriteFailure = (err: unknown): void => {
+    if (spendWriteFailed) return;
+    spendWriteFailed = true;
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`${LOG_PREFIX} could not record this run's spend yet: ${message}`);
+  };
+  meter.onRecord = () => {
+    spendWrites = spendWrites.then(writeSpendRow).catch(noteSpendWriteFailure);
+  };
+  /**
+   * The run's spend, written once more and returned: what its row, its result
+   * and its stop all report. Waits for queued writes, retries a busy store,
+   * and never throws (spend is derived; it must not cost the run).
+   */
+  const settleSpend = async (): Promise<IntelligenceUsage | null> => {
+    await spendWrites;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await writeSpendRow();
+        break;
+      } catch (err) {
+        if (attempt < SPEND_SETTLE_ATTEMPTS && isStoreBusyError(err)) continue;
+        noteSpendWriteFailure(err);
+        break;
+      }
+    }
+    return meter.peek();
+  };
   const finish = async (result: ConsolidationResult, persist = true) => {
     if (skipped) result.skippedByChoice = skipped;
     if (result.embedding?.refused === "disk-budget" && !diskBudget) diskBudget = await ceilingFacts();
@@ -726,15 +796,9 @@ export async function consolidate(
         result.quarantine = { ...quarantineRun, chunks: held.chunks, lines: held.lines };
       }
     }
-    // A stopped run has already persisted its usage (before any read that can throw).
+    // A stopped run has already settled its spend (before any read that can throw).
     if (!persist) return result;
-    const usage = await persistIntelligenceUsage(
-      db,
-      intelligence,
-      consolidationId,
-      caller,
-      budgetNow,
-    );
+    const usage = await settleSpend();
     if (usage) result.usage = usage;
     return result;
   };
@@ -761,9 +825,8 @@ export async function consolidate(
   };
   const parsedBudget =
     getBoundTokenBudget(db) ?? parseIntelligenceTokenBudget(intel);
-  let budgetRuns: StoredIntelligenceRun[] = [];
   if (parsedBudget && (doExtract || doIntegrate)) {
-    budgetRuns = await loadRunsForBudget(
+    const budgetRuns = await loadRunsForBudget(
       (since) => listIntelligenceRunsSince(db, since),
       parsedBudget,
       budgetNow,
@@ -825,24 +888,30 @@ export async function consolidate(
   const extractNow = doExtract && !skipExtract;
   let integrateNow = doIntegrate && !skipIntegrate;
 
-  // Prior window usage plus tokens this run has billed so far. The in-flight
-  // row is not written until the run finishes; peek leaves that envelope intact.
-  const liveBreach = (provider: string): TokenBudgetBreach | null => {
+  // Every other run's spend as stored now (re-read on every check: other runs
+  // write their rows after each call), plus this run's own from its meter,
+  // never from its row. Evaluated even before this run has billed anything.
+  const liveBreach = async (provider: string): Promise<TokenBudgetBreach | null> => {
     if (!parsedBudget || !isBilledProvider(provider)) return null;
-    const usage = peekProviderUsage(intelligence);
-    if (!usage) return null;
-    const inFlight: StoredIntelligenceRun = {
-      id: consolidationId,
-      kind: "consolidate",
-      consolidation_id: consolidationId,
-      created_at: budgetNow.toISOString(),
-      usage,
-    };
-    const report = evaluateTokenBudget(
-      [...budgetRuns, inFlight],
-      parsedBudget,
-      budgetNow,
-    );
+    const windows = parsedBudget[provider];
+    if (!windows) return null;
+    const since = new Date(budgetNow.getTime() - longestWindowMs(windows)).toISOString();
+    const others = (await listIntelligenceRunsSince(db, since)).filter((r) => r.id !== spendRowId);
+    const usage = meter.peek();
+    const own: StoredIntelligenceRun[] =
+      usage && meter.latestCallAt
+        ? [
+            {
+              id: spendRowId,
+              kind: "consolidate",
+              consolidation_id: consolidationId,
+              // The instant this run's row carries, so the stop line and stats agree.
+              created_at: meter.latestCallAt.toISOString(),
+              usage,
+            },
+          ]
+        : [];
+    const report = evaluateTokenBudget([...others, ...own], parsedBudget, budgetNow);
     return breachForProvider(report, provider);
   };
 
@@ -981,7 +1050,7 @@ export async function consolidate(
       extractionDegraded = extracted.degraded;
       extractPending = extracted.pending;
       prefixCommitted = extracted.prefixCommitted;
-      if (extracted.lockLost) return await skipLost();
+      if (extracted.lockLost) return await finish(await skipLost());
       // The backlog as this finished walk leaves it: how many lines wait and
       // when the oldest was said. Display only; a read never scans for it.
       const oldest = await scanOldestWaiting(db);
@@ -1056,7 +1125,9 @@ export async function consolidate(
     // to completion, even if that step itself crosses the cap.
     if (integrateNow && parsedBudget) {
       // Same coverage as the start gate: every billed provider integrate calls.
-      const refusal = latestClearingRefusal(integrateProviders.map((p) => liveBreach(p)));
+      const refusal = latestClearingRefusal(
+        await Promise.all(integrateProviders.map((p) => liveBreach(p))),
+      );
       if (refusal) {
         integrateNow = false;
         // An extract stop already named the stop; otherwise integrate is where it stopped.
@@ -1085,7 +1156,7 @@ export async function consolidate(
         recoveredClaims = await releaseStrandedClaims(db, consolidationId);
         return await claimForConsolidation(db, consolidationId);
       });
-      if (claimed === null) return await skipLost();
+      if (claimed === null) return await finish(await skipLost());
       caller.onIntegrateStart?.(claimed);
     }
     const sessionFacts = integrateNow
@@ -2250,7 +2321,9 @@ export async function consolidate(
         await db.prepare(
           `UPDATE consolidations SET summary = ?, open_threads = ? WHERE id = ?`,
         ).run(summaryText, JSON.stringify(threads), consolidationId);
-      } catch {
+      } catch (err) {
+        // A billed call with no run is a bug, not a missing summary.
+        if (err instanceof RunMeterMissingError) throw err;
         // Non-critical: the run stands without its summary.
       }
     } else {
@@ -2304,7 +2377,9 @@ export async function consolidate(
               new Date().toISOString(),
             );
           }
-        } catch {
+        } catch (err) {
+          // A billed call with no run is a bug, not a missing summary.
+          if (err instanceof RunMeterMissingError) throw err;
           // Satellite summary is non-critical — the run row already advanced
           // the watermark and the facts are integrated.
         }
@@ -2362,8 +2437,8 @@ export async function consolidate(
     }
     // Release lock on error if not already released
     await releaseLock(db, consolidationId);
-    // Usage first and unconditionally: a read below may throw.
-    await persistIntelligenceUsage(db, intelligence, consolidationId, caller, budgetNow);
+    // Spend first and unconditionally: a read below may throw.
+    const settled = await settleSpend();
     if (err instanceof ConsolidateAbortError) {
       // First: the recorded choice survives any failure building the partial.
       if (skipped) err.skippedByChoice = skipped;
@@ -2402,39 +2477,17 @@ export async function consolidate(
         );
         // Extract stopped before it returned: only conversations it committed count.
         if (!extractReturned) err.partial.eventsExamined = err.examined ?? 0;
+        // The stop reports the spend its row holds.
+        if (settled) err.partial.usage = settled;
       } catch {
         delete err.partial;
       }
     }
     throw err;
+  } finally {
+    // Backstop for any exit not settled above (idempotent: same row, same id).
+    await settleSpend();
   }
-}
-
-/** Persist billed usage for this run. Must not fail the pipeline. */
-async function persistIntelligenceUsage(
-  db: Db,
-  intelligence: IntelligenceProvider,
-  consolidationId: string,
-  caller: ConsolidateCaller = {},
-  /** The run's start: the row sits where the budget checks placed it in flight. */
-  startedAt?: Date,
-): Promise<IntelligenceUsage | null> {
-  const usage = takeProviderUsage(intelligence);
-  if (!usage || usage.calls < 1) return usage;
-  try {
-    await insertIntelligenceRun(db, {
-      kind: "consolidate",
-      consolidationId,
-      usage,
-      ...(startedAt ? { createdAt: startedAt.toISOString() } : {}),
-      trigger: caller.trigger ?? null,
-      sourceTool: caller.sourceTool ?? null,
-      project: caller.project ?? null,
-    });
-  } catch {
-    // Spend is derived. A failed insert must not cost integrated facts.
-  }
-  return usage;
 }
 
 // ---------------------------------------------------------------------------

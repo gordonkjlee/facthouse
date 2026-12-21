@@ -29,7 +29,7 @@ const {
   conversationExtractThrough,
   unexaminedEventCount,
 } = await import("../../src/db/extract-watermarks.js");
-const { UsageAccumulator } = await import("../../src/intelligence/usage.js");
+import { runRecorder } from "../helpers/run-meter.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 
 // ---------------------------------------------------------------------------
@@ -169,7 +169,7 @@ describe("consolidation pipeline", () => {
   it("persists classify spend for explicit captures on the integrate run", async () => {
     const sessionId = await setupSession();
     const base = createHeuristicProvider(PERSONAL_VOCABULARY);
-    const acc = new UsageAccumulator({ provider: "cli", model: "haiku" });
+    const acc = runRecorder({ provider: "cli", model: "haiku" });
     const provider = {
       ...base,
       async classifyFacts(
@@ -182,9 +182,6 @@ describe("consolidation pipeline", () => {
           elapsed_ms: 25,
         });
         return base.classifyFacts(facts, ctx);
-      },
-      takeUsage() {
-        return acc.take();
       },
     };
     await insertSessionFact(db, {
@@ -1755,7 +1752,7 @@ describe("token budget gate", () => {
 
   function extractingSpy() {
     let calls = 0;
-    const acc = new UsageAccumulator({ provider: "cli", model: "haiku" });
+    const acc = runRecorder({ provider: "cli", model: "haiku" });
     const provider = {
       ...createHeuristicProvider(PERSONAL_VOCABULARY),
       async extractFactsFromEvents() {
@@ -1774,12 +1771,6 @@ describe("token budget gate", () => {
           ],
           degraded: false,
         };
-      },
-      takeUsage() {
-        return acc.take();
-      },
-      peekUsage() {
-        return acc.peek();
       },
     };
     return {
@@ -2241,7 +2232,7 @@ describe("token budget gate", () => {
     let calls = 0;
     const seen: string[] = [];
     const name = opts.providerName ?? "cli";
-    const acc = new UsageAccumulator({ provider: name, model: "haiku" });
+    const acc = runRecorder({ provider: name, model: "haiku" });
     const base = createHeuristicProvider(PERSONAL_VOCABULARY);
     const provider = {
       ...base,
@@ -2282,12 +2273,6 @@ describe("token budget gate", () => {
           });
         }
         return base.reconcile(candidate, existing);
-      },
-      peekUsage() {
-        return acc.peek();
-      },
-      takeUsage() {
-        return acc.take();
       },
     };
     return {

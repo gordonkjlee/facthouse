@@ -36,6 +36,7 @@ import type { Db } from "../../src/db/connection.js";
 import type { IntelligenceUsage, StoredIntelligenceRun } from "../../src/intelligence/usage.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { ownedByOneRun } from "../helpers/run-meter.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
@@ -328,7 +329,7 @@ describe("(c) the run lines wrap whole clauses", () => {
 describe("(f) recorded usage of failed CLI attempts", () => {
   it("a spawn error (no such command) is not recorded as a billed call that makes the CLI unmetered", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const provider = createCliProvider({ command: [path.join(scratch, "no-such-claude.exe")] });
+    const provider = ownedByOneRun(createCliProvider({ command: [path.join(scratch, "no-such-claude.exe")] }));
     await provider.extractFactsFromEvents([EVENT], []);
     const view = budgetView(provider.takeUsage?.());
     expect(view.unmetered).toBe(false);
@@ -340,7 +341,7 @@ describe("(f) recorded usage of failed CLI attempts", () => {
     const started = path.join(scratch, "hang-started");
     const hang = fakeClaude("hang", startedThenHang(started));
     const stop = new AbortController();
-    const provider = createCliProvider({ command: hang, timeoutMs: 60_000 });
+    const provider = ownedByOneRun(createCliProvider({ command: hang, timeoutMs: 60_000 }));
     const call = provider.extractFactsFromEvents([EVENT], [], null, [], { abort: stop.signal } as never);
     await waitFor(started);
     stop.abort();
@@ -365,7 +366,7 @@ describe("(f) recorded usage of failed CLI attempts", () => {
       "is-error",
       `process.stdin.resume();\nprocess.stdin.on("end", () => { process.stdout.write(${JSON.stringify(JSON.stringify(envelope))} + "\\n"); });\n`,
     );
-    const provider = createCliProvider({ command: isError, timeoutMs: 30_000 });
+    const provider = ownedByOneRun(createCliProvider({ command: isError, timeoutMs: 30_000 }));
     await provider.extractFactsFromEvents([EVENT], []);
     const view = budgetView(provider.takeUsage?.());
     expect(view.used).toBe(507);
@@ -382,7 +383,7 @@ describe("(f) recorded usage of failed CLI attempts", () => {
         `if (fs.existsSync(${JSON.stringify(answered)})) { process.stdout.write(${JSON.stringify(SYSTEM_INIT)} + "\\n", () => process.exit(3)); }\n` +
         `else { fs.writeFileSync(${JSON.stringify(answered)}, "1"); ${ANSWERING} }\n`,
     );
-    const provider = createCliProvider({ command: mixed, timeoutMs: 30_000 });
+    const provider = ownedByOneRun(createCliProvider({ command: mixed, timeoutMs: 30_000 }));
     await provider.extractFactsFromEvents([EVENT], []);
     await provider.extractFactsFromEvents([EVENT], []);
     const usage = provider.takeUsage?.();
@@ -399,7 +400,7 @@ describe("(f) recorded usage of failed CLI attempts", () => {
     // The way resolveCommand runs an npm install: node + cli-wrapper.cjs, here a path that does not exist.
     vi.stubEnv("CLAUDE_CLI_PATH", path.join(scratch, "missing-install", "cli-wrapper.cjs"));
     try {
-      const provider = createCliProvider({ timeoutMs: 30_000 });
+      const provider = ownedByOneRun(createCliProvider({ timeoutMs: 30_000 }));
       await provider.extractFactsFromEvents([EVENT], []);
       const usage = provider.takeUsage?.();
       // Precondition: the wrapper really failed to load.
@@ -414,7 +415,7 @@ describe("(f) recorded usage of failed CLI attempts", () => {
   it("a call that opened a session and then went silent until the timeout is an uncounted call: unmetered", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const started = path.join(scratch, "silent-started");
-    const provider = createCliProvider({ command: fakeClaude("silent", startedThenHang(started)), timeoutMs: 2_000 });
+    const provider = ownedByOneRun(createCliProvider({ command: fakeClaude("silent", startedThenHang(started)), timeoutMs: 2_000 }));
     await provider.extractFactsFromEvents([EVENT], []);
     expect(existsSync(started)).toBe(true);
     const usage = provider.takeUsage?.();
@@ -583,7 +584,7 @@ describe("A1-3 a rate-limit failure with no usage", () => {
       "rate-limited",
       `process.stdin.resume();\nprocess.stdin.on("end", () => { process.stdout.write(${JSON.stringify(JSON.stringify(envelope))} + "\\n"); });\n`,
     );
-    const provider = createCliProvider({ command: limited, timeoutMs: 30_000 });
+    const provider = ownedByOneRun(createCliProvider({ command: limited, timeoutMs: 30_000 }));
     await provider.extractFactsFromEvents([EVENT], []);
     const usage = provider.takeUsage?.();
     // Precondition: the call was made and recorded.
@@ -616,7 +617,7 @@ describe("B1-4 a non-zero exit that printed a usage envelope", () => {
       counter,
       `process.stdin.resume();\nprocess.stdin.on("end", () => { process.stdout.write(${JSON.stringify(JSON.stringify(envelope))} + "\\n", () => process.exit(1)); });\n`,
     );
-    const provider = createCliProvider({ command: failing, timeoutMs: 30_000 });
+    const provider = ownedByOneRun(createCliProvider({ command: failing, timeoutMs: 30_000 }));
     await provider.extractFactsFromEvents([EVENT], []);
     const usage = provider.takeUsage?.();
     const n = spawns(counter);
@@ -824,7 +825,7 @@ describe("v6.1 a result line, then silence until the idle timeout", () => {
         `  process.stdout.write(${JSON.stringify(SYSTEM_INIT)} + "\\n" + ${JSON.stringify(JSON.stringify(envelope))} + "\\n");\n` +
         `  setInterval(() => {}, 1000);\n});\n`,
     );
-    const provider = createCliProvider({ command: hang, timeoutMs: 2_000 });
+    const provider = ownedByOneRun(createCliProvider({ command: hang, timeoutMs: 2_000 }));
     await provider.extractFactsFromEvents([EVENT], []);
     const usage = provider.takeUsage?.();
     const n = spawns(counter);
@@ -992,7 +993,7 @@ describe("v6.2 G-3 an abort settles only after the child closes", () => {
         `});\n`,
     );
     const stop = new AbortController();
-    const provider = createCliProvider({ command: child, timeoutMs: 60_000 });
+    const provider = ownedByOneRun(createCliProvider({ command: child, timeoutMs: 60_000 }));
     const call = provider.extractFactsFromEvents([EVENT], [], null, [], { abort: stop.signal } as never);
     // The loop runs while we wait, so the parent reads the init line: a session has started.
     await waitFor(initSeen);

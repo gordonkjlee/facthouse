@@ -53,6 +53,45 @@ export async function insertIntelligenceRun(
   return id;
 }
 
+/**
+ * A running consolidate's own spend row: one id for the whole run, written
+ * after every call it makes and once at its end. One plain statement, so it
+ * is atomic on its own and never waits for, or rides in, a transaction; a
+ * retry rewrites the same row and can never add one. `created_at` is the
+ * time of the run's latest call, so its spend sits in the windows it was
+ * billed in (a long run's early spend may also count in later windows:
+ * fail-closed).
+ */
+export async function upsertRunSpend(
+  db: Db,
+  row: {
+    id: string;
+    consolidationId: string;
+    usage: IntelligenceUsage;
+    at: Date;
+    trigger?: IntelligenceRunTrigger | null;
+    sourceTool?: string | null;
+    project?: string | null;
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO intelligence_runs
+         (id, kind, consolidation_id, created_at, usage, trigger, source_tool, project)
+       VALUES (?, 'consolidate', ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET usage = excluded.usage, created_at = excluded.created_at`,
+    )
+    .run(
+      row.id,
+      row.consolidationId,
+      row.at.toISOString(),
+      JSON.stringify(row.usage),
+      row.trigger ?? null,
+      row.sourceTool ?? null,
+      row.project ?? null,
+    );
+}
+
 type RunRow = {
   id: string;
   kind: string;

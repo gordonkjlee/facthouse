@@ -18,7 +18,9 @@ const { applySchema } = await import("../../src/db/schema.js");
 const { insertEvent } = await import("../../src/db/sessions.js");
 const { consolidate, PROVIDER_CHECK_LINE } = await import("../../src/intelligence/consolidate.js");
 const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
-const { createStageRouter, mergeUsage } = await import("../../src/intelligence/stage-router.js");
+const { createStageRouter } = await import("../../src/intelligence/stage-router.js");
+const { mergeUsage } = await import("../../src/intelligence/usage.js");
+import { runRecorder } from "../helpers/run-meter.js";
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const {
   answerLooped,
@@ -697,30 +699,17 @@ describe("consolidate with HTTP extract", () => {
 
   it("gates a billed fallback mid-run against the CLI cap", async () => {
     let cliCalls = 0;
-    let billed = 0;
-    const usage = () =>
-      billed > 0
-        ? {
-            calls: cliCalls,
-            elapsed_ms: 1,
-            input_tokens: billed,
-            stages: {
-              extract: { provider: "cli", model: "haiku", calls: cliCalls, elapsed_ms: 1, input_tokens: billed },
-            },
-          }
-        : null;
+    const billing = runRecorder({ provider: "cli", model: "haiku" });
     const cli = {
       ...createHeuristicProvider(PERSONAL_VOCABULARY),
       async extractFactsFromEvents(events: SessionEvent[]) {
         cliCalls += 1;
-        billed += 80;
+        billing.record("extract", { elapsed_ms: 1, input_tokens: 80 });
         return {
           facts: events.map((e) => ({ content: e.content as string, domain_hint: "preferences" })),
           degraded: false,
         };
       },
-      peekUsage: usage,
-      takeUsage: usage,
     };
     const down: HttpFetcher = async () => {
       throw new Error("fetch failed (ECONNREFUSED)");

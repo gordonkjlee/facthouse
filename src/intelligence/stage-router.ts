@@ -17,13 +17,6 @@ import {
   type StageOnFail,
 } from "../types/config.js";
 import type { IntelligenceProvider } from "./types.js";
-import type { IntelligenceUsage } from "./usage.js";
-import {
-  STAGE_PROVIDER_SEPARATOR,
-  addOptional,
-  sumStageUsage,
-  usageStageName,
-} from "./usage.js";
 import { createCliProvider } from "./cli.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
@@ -198,62 +191,8 @@ function stageForMethod(
   }
 }
 
-/** The configured stage a usage key belongs to (classify and entities follow extract). */
-function configStageOfUsageKey(key: string): IntelligenceStageName {
-  if (key === "summarise" || key === "reconcile" || key === "supersede") return key;
-  return "extract";
-}
-
-
-/**
- * One run's usage across the router's providers. A stage two providers ran
- * (HTTP extract, then the CLI after a provider stop) keeps both: the stage's
- * configured provider under the plain key, any other as `<stage>@<provider>`.
- * The token cap reads every entry by its provider, so no billed call is lost.
- */
-export function mergeUsage(
-  parts: Array<IntelligenceUsage | null | undefined>,
-  configuredProvider: (stage: IntelligenceStageName) => string = () => "",
-): IntelligenceUsage | null {
-  const present = parts.filter((p): p is IntelligenceUsage => Boolean(p));
-  if (present.length === 0) return null;
-  const stages: IntelligenceUsage["stages"] = {};
-  let calls = 0;
-  let elapsed = 0;
-  let input: number | undefined;
-  let output: number | undefined;
-  for (const part of present) {
-    calls += part.calls;
-    elapsed += part.elapsed_ms;
-    input = addOptional(input, part.input_tokens);
-    output = addOptional(output, part.output_tokens);
-    for (const [key, stage] of Object.entries(part.stages)) {
-      const plain = usageStageName(key);
-      const own = stage.provider === configuredProvider(configStageOfUsageKey(plain));
-      const existing = stages[plain];
-      let target: string;
-      if (!existing || existing.provider === stage.provider) {
-        target = plain;
-      } else if (own) {
-        // The configured provider takes the plain key; the other moves aside.
-        const moved = `${plain}${STAGE_PROVIDER_SEPARATOR}${existing.provider}`;
-        stages[moved] = stages[moved] ? sumStageUsage(stages[moved]!, existing) : existing;
-        delete stages[plain];
-        target = plain;
-      } else {
-        target = `${plain}${STAGE_PROVIDER_SEPARATOR}${stage.provider}`;
-      }
-      stages[target] = stages[target] ? sumStageUsage(stages[target]!, stage) : { ...stage };
-    }
-  }
-  return {
-    calls,
-    elapsed_ms: elapsed,
-    stages,
-    ...(input != null ? { input_tokens: input } : {}),
-    ...(output != null ? { output_tokens: output } : {}),
-  };
-}
+/** One run's usage across providers: one definition, in usage.ts. */
+export { mergeUsage } from "./usage.js";
 
 export interface StageRouterContext {
   heuristic?: IntelligenceProvider;
@@ -274,8 +213,6 @@ export function createStageRouter(
   const vocabulary = ctx.vocabulary ?? [];
   const heuristic = ctx.heuristic ?? createHeuristicProvider(vocabulary);
   const env = ctx.env ?? process.env;
-  const configuredProvider = (stage: IntelligenceStageName): string =>
-    resolveStageProviderType(config, stage, env);
   let resolvedModel = httpModelOf(config.http);
   let baseUrl = httpBaseUrlOf(config.http);
   // One discovery per router. Concurrent callers share it, so a second caller
@@ -431,26 +368,6 @@ export function createStageRouter(
         config.stages?.summarise?.model?.trim() || (await ensureHttpModel());
       if (!model) return heuristic.summarise(...args);
       return httpFor(model).summarise(...args);
-    },
-    takeUsage(): IntelligenceUsage | null {
-      return mergeUsage(
-        [
-          ...[...cliByModel.values()].map((p) => p.takeUsage?.() ?? null),
-          ...[...httpByModel.values()].map((p) => p.takeUsage?.() ?? null),
-          ctx.cli?.takeUsage?.() ?? null,
-        ],
-        configuredProvider,
-      );
-    },
-    peekUsage(): IntelligenceUsage | null {
-      return mergeUsage(
-        [
-          ...[...cliByModel.values()].map((p) => p.peekUsage?.() ?? null),
-          ...[...httpByModel.values()].map((p) => p.peekUsage?.() ?? null),
-          ctx.cli?.peekUsage?.() ?? null,
-        ],
-        configuredProvider,
-      );
     },
   };
   return self;

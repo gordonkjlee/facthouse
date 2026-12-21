@@ -17,6 +17,8 @@
  */
 
 import { pragmaRead } from "./db/connection.js";
+import { LOG_PREFIX } from "./identity.js";
+import { RunMeterMissingError } from "./intelligence/usage.js";
 import type { Db } from "./db/connection.js";
 import { unexaminedEventCount } from "./db/extract-watermarks.js";
 import type { ConsolidationResult } from "./intelligence/consolidate.js";
@@ -97,9 +99,13 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
 
         try {
           return await opts.runConsolidate({ ...policy.steps }, moment);
-        } catch {
-          // The scheduler must not crash the server. Failure is observable
-          // via the consolidations table (no new row written).
+        } catch (err) {
+          // A billed call with no run to own it is a bug: say so. Other
+          // failures stay quiet (observable as no new consolidations row).
+          if (err instanceof RunMeterMissingError) {
+            console.error(`${LOG_PREFIX} consolidation stopped: ${err.name}: ${err.message}`);
+          }
+          // The scheduler must not crash the server.
           return null;
         } finally {
           lastRunAt = Date.now();

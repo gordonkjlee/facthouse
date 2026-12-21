@@ -47,6 +47,7 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const { evaluateTokenBudget } = await import("../../src/intelligence/token-budget.js");
 const { DEFAULT_CONFIG } = await import("../../src/types/config.js");
 const { startScheduler } = await import("../../src/scheduler.js");
+const { RunMeterMissingError } = await import("../../src/intelligence/usage.js");
 
 /** The context this module loaded in: no run is active here. */
 const outsideAnyRun = AsyncLocalStorage.snapshot();
@@ -628,6 +629,30 @@ describe("every exit after billing records the run's own spend once, and returns
     expect(a.usage).toEqual(rowA.usage);
   }, 120_000);
 
+  it("a busy store at the run's last spend write is retried, and the run still ends normally", async () => {
+    // The first four writes of the run's row find the store busy: the write
+    // after its call and the closing write's three tries. The backstop write
+    // then lands. Without the retry, the backstop is only the third write and
+    // the run would end with no row.
+    await seedLines(1);
+    const claude = claudeHarness({ extract: 1000 });
+    await db.exec(`CREATE TEMP TABLE busy_writes (n INTEGER NOT NULL); INSERT INTO busy_writes VALUES (0);`);
+    await db.exec(
+      `CREATE TEMP TRIGGER busy_spend_row BEFORE INSERT ON intelligence_runs
+         WHEN (SELECT n FROM busy_writes) < 4
+       BEGIN UPDATE busy_writes SET n = n + 1; SELECT RAISE(FAIL, 'database is locked'); END;`,
+    );
+    const a = await consolidate(db, claude.provider() as never, cliConfig(), null, EXTRACT_ONLY, {
+      trigger: "mcp",
+      extractLimit: null,
+    });
+    const busy = (await db.prepare(`SELECT n FROM busy_writes`).get()) as { n: number };
+    expect(busy.n).toBe(4);
+    expect(a.skipped).toBe(false);
+    const rowA = await rowFor(a.consolidationId);
+    expect(rowA.usage.input_tokens).toBe(1000);
+  }, 120_000);
+
   it("guard: an insert whose outcome is ambiguous never leaves two rows for one run", async () => {
     // The row is written, then the statement reports failure (AFTER INSERT
     // trigger, RAISE(FAIL) keeps the row). A retry must not add a second.
@@ -793,12 +818,13 @@ describe("a billed call outside any run is refused before it is made", () => {
   it("the scheduler names a RunMeterMissingError instead of swallowing it", async () => {
     const errors = vi.mocked(console.error);
     errors.mockClear();
-    const bug = Object.assign(new Error("a billed call had no run to own it"), { name: "RunMeterMissingError" });
+    const bug = new RunMeterMissingError();
     const scheduler = startScheduler({ db, runConsolidate: async () => { throw bug; }, threshold: 1 });
     const result = await scheduler.run("manual");
     expect(result).toBeNull();
     const logged = errors.mock.calls.map((c) => c.map(String).join(" ")).join("\n");
-    expect(logged).toMatch(/RunMeterMissingError|a billed call had no run to own it/);
+    expect(logged).toContain("RunMeterMissingError");
+    expect(logged).toContain(bug.message);
   });
 
   it("guard: unbilled HTTP outside a run still answers (it records nothing and throws nothing)", async () => {

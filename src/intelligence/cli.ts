@@ -50,10 +50,10 @@ import {
   supersessionPayload,
 } from "./supersession.js";
 import {
-  UsageAccumulator,
+  RunMeter,
+  requireRunMeter,
   canonicalStage,
   parseEnvelopeUsage,
-  type IntelligenceUsage,
 } from "./usage.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import { ConsolidateAbortError } from "./abort.js";
@@ -890,12 +890,8 @@ export function createCliProvider(
     if (opts.debug) console.error("[facthouse cli-provider]", ...args);
   };
 
-  const usageAcc = new UsageAccumulator({
-    provider: "cli",
-    model: opts.model,
-  });
-
   function recordAttempt(
+    meter: RunMeter,
     stageName: string,
     result: SubprocessResult | SubprocessFailure,
     effort: CliEffort | undefined,
@@ -906,7 +902,7 @@ export function createCliProvider(
     if (!reach?.started) return;
     const tokens = reach.tokens;
     const counted = tokens.input_tokens != null || tokens.output_tokens != null;
-    usageAcc.record(stageName, {
+    meter.record(stageName, {
       ...tokens,
       // No result line, an unparsable one, or one without usage: billed, uncounted.
       ...(counted ? {} : { uncounted: true }),
@@ -931,11 +927,13 @@ export function createCliProvider(
     schema: unknown,
     callOpts: Parameters<typeof invokeClaude>[3],
   ): Promise<SubprocessResult | SubprocessFailure> {
+    // The run that owns this call, taken before anything is spent: no run, no call.
+    const meter = requireRunMeter();
     if (!effortUnsupported) {
       const effort = cliEffortForStage(canonicalStage(stageName));
       const result = await invokeClaude(prompt, schema, getCommand(), callOpts, effort);
       if (!isEffortFlagRejected(result)) {
-        recordAttempt(stageName, result, effort);
+        recordAttempt(meter, stageName, result, effort);
         return result;
       }
       // Log on the transition only: calls already in flight when the first
@@ -949,7 +947,7 @@ export function createCliProvider(
       }
     }
     const result = await invokeClaude(prompt, schema, getCommand(), callOpts);
-    recordAttempt(stageName, result, undefined);
+    recordAttempt(meter, stageName, result, undefined);
     return result;
   }
 
@@ -1410,13 +1408,6 @@ export function createCliProvider(
       return { summary: result.summary, openThreads: result.openThreads };
     },
 
-    takeUsage(): IntelligenceUsage | null {
-      return usageAcc.take();
-    },
-
-    peekUsage(): IntelligenceUsage | null {
-      return usageAcc.peek();
-    },
   };
   return provider;
 }

@@ -1,6 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { createSamplingProvider } from "../../src/intelligence/sampling.js";
+import { createSamplingProvider as rawCreateSamplingProvider } from "../../src/intelligence/sampling.js";
+import { ownedByOneRun } from "../helpers/run-meter.js";
+
+// Direct provider calls run inside one test run (billed calls need a run).
+const createSamplingProvider = (...args: Parameters<typeof rawCreateSamplingProvider>) =>
+  ownedByOneRun(rawCreateSamplingProvider(...args));
 
 // Minimal Server stub — only the methods the sampling provider touches.
 function makeServer(overrides: Partial<Record<string, any>>): Server {

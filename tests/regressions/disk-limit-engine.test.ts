@@ -14,6 +14,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { runRecorder } from "../helpers/run-meter.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -744,13 +745,14 @@ describe("consolidate at the limit", () => {
       const { provider } = counting(async () => {
         await padTo(db, CEILING_PAGES + 64);
       });
+      const billing = runRecorder({ provider: "fake" });
       const billed = {
         ...provider,
-        takeUsage: () => ({
-          calls: 1,
-          elapsed_ms: 1,
-          stages: { extract: { provider: "fake", model: `m-${"x".repeat(20_000)}`, calls: 1, elapsed_ms: 1 } },
-        }),
+        async extractFactsFromEvents(...args: Parameters<typeof provider.extractFactsFromEvents>) {
+          const out = await provider.extractFactsFromEvents(...args);
+          billing.record("extract", { model: `m-${"x".repeat(20_000)}`, elapsed_ms: 1 });
+          return out;
+        },
       };
       await consolidate(db, billed as never, CONFIG, null, EXTRACT_ONLY).catch(() => undefined);
       const row = (await db.prepare("SELECT COUNT(*) AS n FROM intelligence_runs").get()) as { n: number };

@@ -44,7 +44,7 @@ import {
   type ExtractPromptParts,
 } from "./extract-prompt.js";
 import { domainRoutingInstruction, normaliseDomainName } from "../schemas/domains.js";
-import { UsageAccumulator, addOptional, type IntelligenceUsage } from "./usage.js";
+import { addOptional, currentRunMeter } from "./usage.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
   SUPERSESSION_CONTEXT_INSTRUCTION,
@@ -1045,7 +1045,6 @@ export function createHttpProvider(
   const timeoutMs = userOpts.timeoutMs ?? HTTP_DEFAULT_TIMEOUT_MS;
   const fetchImpl = userOpts.fetch ?? fetch;
   const sleep = userOpts.sleep ?? realSleep;
-  const usageAcc = new UsageAccumulator({ provider: "http", model });
 
   /**
    * Learn the window the host serves this model.
@@ -1260,6 +1259,8 @@ export function createHttpProvider(
 
     for (;;) {
       session.calls = (session.calls ?? 0) + 1;
+      // Unbilled: recorded for the run that owns the call, if any (evals have none).
+      const meter = currentRunMeter();
       const out = await httpChatCall({
         baseUrl,
         model,
@@ -1270,7 +1271,7 @@ export function createHttpProvider(
         maxTokens,
         ...(penalty != null ? { frequencyPenalty: penalty } : {}),
       });
-      usageAcc.record("stage-1-extract", {
+      meter?.record("stage-1-extract", {
         provider: "http",
         model,
         elapsed_ms: out.elapsed_ms,
@@ -1566,6 +1567,7 @@ export function createHttpProvider(
   }
 
   async function runStage(stageName: string, prompt: string): Promise<unknown | null> {
+    const meter = currentRunMeter();
     try {
       const result = await httpChatJson({
         baseUrl,
@@ -1575,7 +1577,7 @@ export function createHttpProvider(
         fetchImpl,
         abort: userOpts.abort,
       });
-      usageAcc.record(stageName, {
+      meter?.record(stageName, {
         provider: "http",
         model,
         elapsed_ms: result.elapsed_ms,
@@ -1596,7 +1598,7 @@ export function createHttpProvider(
         err && typeof err === "object" && "elapsed_ms" in err
           ? Number((err as { elapsed_ms: number }).elapsed_ms)
           : 0;
-      usageAcc.record(stageName, { provider: "http", model, elapsed_ms });
+      meter?.record(stageName, { provider: "http", model, elapsed_ms });
       console.error(
         `${LOG_PREFIX} http ${stageName}:`,
         withoutCredentials(err instanceof Error ? err.message : String(err), [baseUrl]),
@@ -1832,12 +1834,5 @@ export function createHttpProvider(
       };
     },
 
-    takeUsage(): IntelligenceUsage | null {
-      return usageAcc.take();
-    },
-
-    peekUsage(): IntelligenceUsage | null {
-      return usageAcc.peek();
-    },
   };
 }
