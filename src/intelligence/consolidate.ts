@@ -744,29 +744,42 @@ async function consolidateRun(
       project: caller.project ?? null,
     });
   };
+  // After a call: one note per run, since the closing write tries again.
   const noteSpendWriteFailure = (err: unknown): void => {
     if (spendWriteFailed) return;
     spendWriteFailed = true;
     const message = err instanceof Error ? err.message : String(err);
-    console.error(`${LOG_PREFIX} could not record this run's spend yet: ${message}`);
+    console.error(
+      `${LOG_PREFIX} could not write this run's spend after a call (the run writes it again when it ends): ${message}`,
+    );
   };
   meter.onRecord = () => {
     spendWrites = spendWrites.then(writeSpendRow).catch(noteSpendWriteFailure);
   };
+  // The meter's record count when the closing write last ran: a backstop
+  // with nothing recorded since does not repeat it (or its busy waits).
+  let settledAtRecord: number | null = null;
   /**
    * The run's spend, written once more and returned: what its row, its result
-   * and its stop all report. Waits for queued writes, retries a busy store,
-   * and never throws (spend is derived; it must not cost the run).
+   * and its stop all report. Waits for queued writes, tries a busy store at
+   * most SPEND_SETTLE_ATTEMPTS times, and never throws (spend is derived; it
+   * must not cost the run).
    */
   const settleSpend = async (): Promise<IntelligenceUsage | null> => {
     await spendWrites;
+    if (settledAtRecord === meter.recordCount) return meter.peek();
+    settledAtRecord = meter.recordCount;
     for (let attempt = 1; ; attempt++) {
       try {
         await writeSpendRow();
         break;
       } catch (err) {
         if (attempt < SPEND_SETTLE_ATTEMPTS && isStoreBusyError(err)) continue;
-        noteSpendWriteFailure(err);
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(
+          `${LOG_PREFIX} this run's spend was not recorded: ${message}. ` +
+            `Calls it made since its spend was last written are missing from the token budget and stats.`,
+        );
         break;
       }
     }
@@ -2485,7 +2498,8 @@ async function consolidateRun(
     }
     throw err;
   } finally {
-    // Backstop for any exit not settled above (idempotent: same row, same id).
+    // Backstop for any exit not settled above. A no-op when the closing write
+    // already ran and nothing was recorded since.
     await settleSpend();
   }
 }

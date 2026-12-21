@@ -5,7 +5,13 @@
  * is deliberately no way around that refusal for tests.
  */
 
-import { RunMeter, requireRunMeter, withRunMeter, type IntelligenceUsage } from "../../src/intelligence/usage.js";
+import {
+  RunMeter,
+  currentRunMeter,
+  requireRunMeter,
+  withRunMeter,
+  type IntelligenceUsage,
+} from "../../src/intelligence/usage.js";
 
 export async function inRun<T>(
   fn: () => Promise<T> | T,
@@ -18,7 +24,8 @@ export async function inRun<T>(
 /**
  * The provider with every method called inside one test run. `takeUsage`
  * returns that run's spend so far and starts a fresh run; `peekUsage` reads
- * it. Test plumbing only: the product reads a run's own meter.
+ * it. A call made inside a real run (the provider reached consolidate) is
+ * left to that run's meter: this never replaces it. Test plumbing only.
  */
 export function ownedByOneRun<P extends object>(
   provider: P,
@@ -36,7 +43,10 @@ export function ownedByOneRun<P extends object>(
       if (prop === "peekUsage") return () => meter.peek();
       const value = Reflect.get(target, prop, receiver);
       if (typeof value !== "function") return value;
-      return (...args: unknown[]) => withRunMeter(meter, () => value.apply(target, args));
+      return (...args: unknown[]) =>
+        currentRunMeter()
+          ? value.apply(target, args)
+          : withRunMeter(meter, () => value.apply(target, args));
     },
   }) as P & { takeUsage(): IntelligenceUsage | null; peekUsage(): IntelligenceUsage | null };
 }

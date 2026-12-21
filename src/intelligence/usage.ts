@@ -484,6 +484,8 @@ export class RunMeter {
   private readonly parts = new Map<string, UsageAccumulator>();
   /** When the latest call was recorded: the time the run's spend row carries. */
   latestCallAt: Date | null = null;
+  /** Calls recorded so far (a write of the row knows whether anything is new). */
+  recordCount = 0;
   /** Called after every record (the run writes its spend row). */
   onRecord?: () => void;
 
@@ -500,6 +502,7 @@ export class RunMeter {
       this.parts.set(key, part);
     }
     part.record(stage, call);
+    this.recordCount += 1;
     this.latestCallAt = new Date();
     this.onRecord?.();
   }
