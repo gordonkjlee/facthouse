@@ -1143,3 +1143,72 @@ describe.skipIf(!liveUrl)("Postgres (live): a role allowed two connections", () 
     }
   }, 30_000);
 });
+
+describe("read tools that arrive while the session is starting", () => {
+  /** A stand-in MCP server that keeps each tool's handler. */
+  function toolServer() {
+    const handlers: Record<string, (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>> = {};
+    const server = {
+      tool: (name: string, ...rest: unknown[]) => {
+        handlers[name] = rest[rest.length - 1] as never;
+      },
+      registerTool: () => undefined,
+      registerResource: () => undefined,
+      resource: () => undefined,
+    };
+    return { server, handlers };
+  }
+
+  it("get_events waits for the session instead of saying there is none", async () => {
+    const inner = openDatabase(path.join(scratch, "events-start.db"));
+    try {
+      await applySchema(inner);
+      const { db, arm } = holdable(inner);
+      const sessionManager = sessionMod.createSessionManager(db);
+      const { server, handlers } = toolServer();
+      sessionMod.registerSessionReadTools(server as never, sessionManager, db);
+      const hold = arm(/INSERT INTO sessions\b/);
+      const started = sessionManager.startSession("test-client", null);
+      await hold.reached;
+      const call = track(handlers["get_events"]!({ limit: 50 }));
+      await quiesce();
+      expect(call.state.settled).toBe(false);
+      hold.release();
+      await started;
+      const outcome = await call.done;
+      expect(outcome.error).toBeNull();
+      expect(outcome.value?.isError).not.toBe(true);
+    } finally {
+      await closeDatabase(inner);
+    }
+  });
+
+  it("check_fact records the answer under the session that was starting", async () => {
+    const { insertFact } = await import("../../src/db/facts.js");
+    const inner = openDatabase(path.join(scratch, "check-start.db"));
+    try {
+      await applySchema(inner);
+      const fact = await insertFact(inner, { content: "Alex prefers tea", domain: "preferences", source_type: "conversation" } as never);
+      const { db, arm } = holdable(inner);
+      const sessionManager = sessionMod.createSessionManager(db);
+      const factManager = factMod.createFactManager(db, sessionManager);
+      const { server, handlers } = toolServer();
+      factManager.registerTools(server as never);
+      const hold = arm(/INSERT INTO sessions\b/);
+      const started = sessionManager.startSession("test-client", null);
+      await hold.reached;
+      const call = track(handlers["check_fact"]!({ fact_id: fact.id, answer: "confirmed" }));
+      await quiesce();
+      hold.release();
+      await started;
+      expect((await call.done).error).toBeNull();
+      const row = (await inner.prepare("SELECT session_id FROM fact_checks WHERE fact_id = ?").get(fact.id)) as
+        | { session_id: string | null }
+        | undefined;
+      expect(row).toBeDefined();
+      expect(row!.session_id).toBe(sessionManager.getActiveSession()?.id);
+    } finally {
+      await closeDatabase(inner);
+    }
+  });
+});
