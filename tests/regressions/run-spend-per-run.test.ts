@@ -451,6 +451,73 @@ describe("two runs on one provider: each records its own spend", () => {
     const pending = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`).get()) as { n: number };
     expect(pending.n).toBe(1);
   }, 120_000);
+
+  it("another run's call that finishes after this run started is seen by this run's next check", async () => {
+    // A (two sessions) is held before its first summary; B extracts under a
+    // week cap of 2500 at 1000 per call. After B's first call, A's first
+    // summary (600) answers while A is still running. B's own 2000 alone is
+    // under the cap; with A's 600 it is over, so B makes no third call.
+    await seedPendingFactsInSessions(2);
+    await seedLines(3);
+    const claude = claudeHarness({ extract: 1000, summarise: 600 });
+    const provider = claude.provider();
+    claude.hold("summarise", 1);
+    claude.hold("summarise", 2);
+    claude.hold("extract", 2);
+    const runA = consolidate(db, provider as never, cliConfig({ week: 2500 }), null, INTEGRATE_ONLY, { trigger: "scheduler" });
+    await claude.started("summarise", 1);
+    const runB = consolidate(db, provider as never, cliConfig({ week: 2500 }), null, EXTRACT_ONLY, {
+      trigger: "mcp",
+      extractLimit: null,
+    });
+    await claude.started("extract", 2);
+    claude.release("summarise", 1);
+    await claude.started("summarise", 2);
+    claude.release("extract", 2);
+    const b = await runB;
+    claude.release("summarise", 2);
+    const a = await runA;
+
+    expect(claude.spawns("extract"), "B stops at the cap after its second call").toBe(2);
+    expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", provider: "cli", cap: 2500, used: 2600 });
+    expect(plainStages((await rowFor(b.consolidationId)).usage)).toEqual(["extract"]);
+    expect((await rowFor(a.consolidationId)).usage.stages.summarise?.input_tokens).toBe(1200);
+  }, 120_000);
+
+  it("a long run's row is stamped at its latest call, so its spend counts in the window it was billed in", async () => {
+    // Hourly cap 1500. A starts at t0 and bills its first summary (600) at
+    // t0 + 61 min, then holds its second. B starts at t0 + 61 min (1000 per
+    // call). A's 600 was billed inside B's hour: 1600, so B stops after one
+    // call. Stamped at A's start (t0), it would fall outside B's hour.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = new Date("2026-12-01T09:00:00.000Z").getTime();
+    vi.setSystemTime(t0);
+    await seedPendingFactsInSessions(2);
+    await seedLines(3);
+    const claude = claudeHarness({ extract: 1000, summarise: 600 });
+    const provider = claude.provider();
+    claude.hold("summarise", 1);
+    claude.hold("summarise", 2);
+    const runA = consolidate(db, provider as never, cliConfig({ hour: 1500 }), null, INTEGRATE_ONLY, { trigger: "scheduler" });
+    await claude.started("summarise", 1);
+    const later = t0 + 61 * 60 * 1000;
+    vi.setSystemTime(later);
+    claude.release("summarise", 1);
+    await claude.started("summarise", 2);
+
+    const b = await consolidate(db, provider as never, cliConfig({ hour: 1500 }), null, EXTRACT_ONLY, {
+      trigger: "mcp",
+      extractLimit: null,
+    });
+    claude.release("summarise", 2);
+    const a = await runA;
+
+    expect(claude.spawns("extract"), "B stops at the cap after its first call").toBe(1);
+    expect(b.budgetStop).toMatchObject({ stopped: true, step: "extract", scale: "hour", cap: 1500, used: 1600 });
+    expect(plainStages((await rowFor(b.consolidationId)).usage)).toEqual(["extract"]);
+    const rowA = await rowFor(a.consolidationId);
+    expect(Date.parse(rowA.created_at), "A's row sits at its latest call").toBe(later);
+  }, 120_000);
 });
 
 // ---------------------------------------------------------------------------
