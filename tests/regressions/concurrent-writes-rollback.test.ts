@@ -1212,3 +1212,44 @@ describe("read tools that arrive while the session is starting", () => {
     }
   });
 });
+
+describe.skipIf(!liveUrl)("Postgres (live): the consolidation lock at two connections, with a read running", () => {
+  // Closing a session whose query is still running drops the socket, but
+  // Postgres keeps that connection counted until the query ends. The lock
+  // must wait for the reads' session's running reads before closing it, and
+  // allow the server a moment to free the slot.
+  it.each([0.5, 1.5])("takes the lock while a %s s read is running on the reads' session", async (seconds) => {
+    const { acquireLock, releaseLock } = await import("../../src/db/consolidation-lock.js");
+    const admin = await connectPostgres(liveUrl as string);
+    const role = "fh_two_connections";
+    const schema = uniq("fh_busy");
+    let db: Db | undefined;
+    try {
+      await admin.exec(
+        `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE ${role} LOGIN PASSWORD 'fh-two' CONNECTION LIMIT 2; END IF; END $$`,
+      );
+      await admin.exec(`CREATE SCHEMA ${schema} AUTHORIZATION ${role}`);
+      const url = new URL(liveUrl as string);
+      url.username = role;
+      url.password = "fh-two";
+      db = await connectPostgres(url.toString());
+      await db.exec(`SET search_path TO ${schema}`);
+      await applySchema(db);
+      await db.prepare("SELECT COUNT(*) AS n FROM facts").get();
+      const running = track(db.prepare(`SELECT pg_sleep(${seconds}) IS NULL AS slept`).get());
+      await quiesce();
+      const outcome = await acquireLock(db, "holder-a").then(
+        (taken) => ({ taken, error: null as string | null }),
+        (err: Error) => ({ taken: false, error: err.message }),
+      );
+      expect(outcome).toEqual({ taken: true, error: null });
+      // The running read still gets its answer.
+      expect((await running.done).error).toBeNull();
+      await releaseLock(db, "holder-a");
+    } finally {
+      if (db) await closeDatabase(db).catch(() => undefined);
+      await admin.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => undefined);
+      await closeDatabase(admin).catch(() => undefined);
+    }
+  }, 30_000);
+});
