@@ -206,8 +206,11 @@ type QueryResult = { rows: Record<string, unknown>[]; rowCount: number };
  * plain reads made outside a transaction. Under READ COMMITTED a read there
  * sees only committed rows and never waits for another caller's transaction
  * or for a write queued behind it. The exception is a table another caller's
- * open transaction has changed by DDL (DROP/CREATE/ALTER/TRUNCATE): Postgres
- * makes every reader of it wait for that transaction's lock.
+ * open transaction has changed by DDL (DROP/CREATE/ALTER/TRUNCATE, as the
+ * vector-index sidecar rebuild does): Postgres makes every reader of it wait
+ * for that transaction's lock, and because the second session runs one read
+ * at a time, every other plain read waits behind that one until the
+ * transaction ends (as every read did before there was a second session).
  */
 class PostgresDb implements Db {
   readonly dialect: Dialect = "postgres";

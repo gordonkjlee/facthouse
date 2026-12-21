@@ -29,15 +29,19 @@ class PgClientBackend implements PostgresBackend {
   constructor(
     private readonly client: Client,
     private readonly url: string,
+    /** The store's own connection (not a session opened beside it). */
+    private readonly primary: boolean,
   ) {
     // A connection the server or network ends while the client is idle
     // (an idle-session timeout, a killed backend) is an "error" event; with no
     // listener it would be an uncaught exception that ends the process. Later
-    // statements on this client reject instead.
+    // statements on this client reject instead. Only the store's own
+    // connection says so here; whoever opened another session says what
+    // losing it means.
     client.on("error", (err: unknown) => {
       if (this.lost) return;
       this.lost = true;
-      if (this.lostListeners.length === 0) {
+      if (this.primary) {
         const message = err instanceof Error ? err.message : String(err);
         console.error(`[facthouse] Lost the Postgres connection: ${message}`);
       }
@@ -65,7 +69,7 @@ class PgClientBackend implements PostgresBackend {
       await client.end().catch(() => undefined);
       throw err;
     }
-    return new PgClientBackend(client, this.url);
+    return new PgClientBackend(client, this.url, false);
   }
 
   async query(
@@ -112,5 +116,5 @@ export async function connectPostgres(url: string): Promise<Db> {
     await client.end().catch(() => undefined);
     throw err;
   }
-  return attachPostgres(new PgClientBackend(client, url));
+  return attachPostgres(new PgClientBackend(client, url, true));
 }

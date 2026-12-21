@@ -219,6 +219,11 @@ async function holdAdvisory(db: Db, holder: string): Promise<AdvisoryOutcome> {
     throw err;
   }
   advisoryByDb.set(db, { holder, session });
+  // The lock dies with its session; the store's own connection is not affected.
+  session.onLost?.((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[facthouse] Lost the Postgres session that held the consolidation lock: ${message}`);
+  });
   watchClose(db);
   return "acquired";
 }
