@@ -1,5 +1,5 @@
 /**
- * One connection, several callers (fix/concurrent-writes-rollback).
+ * One connection, several callers.
  *
  * The server opens one handle and shares it between the MCP tools and
  * background consolidation. `withTransaction` queues transactions against
@@ -232,11 +232,11 @@ describe("the server's one handle", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Related, from the disk-limit reviews (roadmap: transaction edge cases)
+// Transactions the engine ends, and transactions on two handles
 // ---------------------------------------------------------------------------
 
 describe("a transaction SQLite has already rolled back", () => {
-  // Issue (2): SQLite can end a transaction itself (a full disk, or a
+  // SQLite can end a transaction itself (a full disk, or a
   // RAISE(ROLLBACK)). A caller that catches that error and writes again is
   // then in autocommit: the write after the catch is kept, the one before it
   // is lost, and the caller is told the transaction failed.
@@ -272,10 +272,9 @@ describe("a transaction SQLite has already rolled back", () => {
 });
 
 describe("transactions on two handles", () => {
-  // Issue (1): "inside a transaction" is one flag for every handle, so a
-  // first transaction on handle B started inside one on handle A becomes a
-  // savepoint inside whatever B is doing on another stack, and B's rollback
-  // takes it away. (Moved from disk-limit-engine.test.ts, where it was skipped.)
+  // "Inside a transaction" must be known per handle: a first transaction on
+  // handle B started inside one on handle A must not become a savepoint inside
+  // whatever B is doing on another stack, where B's rollback would take it.
   it("a transaction on another handle is its own transaction, not part of whatever that handle is doing", async () => {
     const a = openDatabase(path.join(scratch, "a.db"));
     const b = openDatabase(path.join(scratch, "b.db"));
@@ -305,13 +304,13 @@ describe("transactions on two handles", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Challenge round 1 (design v2)
+// Session start, savepoints, Postgres commits, queue order
 // ---------------------------------------------------------------------------
 
 describe("the session a tool call writes under", () => {
-  // 1a-F1 / 1b-F1: the server starts its session after the handshake without
-  // waiting for it (server.ts), and a tool call that arrives first finds no
-  // session. It only worked because every statement used to finish at once.
+  // The server starts its session after the handshake without waiting for
+  // it, so a tool call can arrive before the session row is written. It must
+  // wait for that session, not fail with "No active session".
   it("a tool call made while the session is starting waits for it instead of failing", async () => {
     const inner = openDatabase(path.join(scratch, "start.db"));
     try {
@@ -339,7 +338,7 @@ describe("the session a tool call writes under", () => {
 });
 
 describe("a savepoint after the engine ended the transaction", () => {
-  // 1a-F2: a SAVEPOINT outside any transaction opens a new one, and RELEASE
+  // A SAVEPOINT outside any transaction opens a new one, and RELEASE
   // commits it: a nested block after an engine rollback is kept on its own.
   it("a nested block after SQLite rolled the transaction back is not kept", async () => {
     const db = openDatabase(path.join(scratch, "savepoint.db"));
@@ -377,7 +376,7 @@ describe("a savepoint after the engine ended the transaction", () => {
 });
 
 describe("Postgres: a transaction Postgres aborted", () => {
-  // 1a-F4 / 1b-F4: after a caught error Postgres refuses the rest, and COMMIT
+  // After a caught error Postgres refuses the rest, and COMMIT
   // of the aborted transaction answers ROLLBACK without an error, so the
   // caller is told it committed while nothing was kept.
   it("is reported as failed, not committed", async () => {
@@ -425,10 +424,10 @@ describe("Postgres: a transaction Postgres aborted", () => {
 const liveUrl = process.env.FACTHOUSE_TEST_POSTGRES_URL?.trim();
 
 describe.skipIf(!liveUrl)("Postgres (live): a statement outside another caller's transaction", () => {
-  // Decision revision 2026-12-19, narrowed by design v3: on Postgres a read
-  // outside a transaction neither waits for nor joins another caller's open
-  // transaction (waiting would cost a round trip per statement of the other
-  // commit, 1b-F3); a write outside waits its turn and never joins it.
+  // On Postgres a read outside a transaction neither waits for nor joins
+  // another caller's open transaction (waiting would cost a round trip per
+  // statement of the other commit); a write outside waits its turn and never
+  // joins it.
   // Needs two sessions, so a real server (PGlite has one session).
   it("does not see its rows and does not wait for it", async () => {
     const db = await connectPostgres(liveUrl as string);
@@ -441,7 +440,7 @@ describe.skipIf(!liveUrl)("Postgres (live): a statement outside another caller's
       await a.inside;
       // The read is awaited before the other transaction is released: if it
       // waited for that transaction, this test would time out. A write
-      // outside waits its turn (design v3) and is kept after the rollback.
+      // outside waits its turn and is kept after the rollback.
       const write = db.prepare(`INSERT INTO ${table} VALUES (2)`).run();
       const seen = (await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()) as { n: number | string };
       a.release();
@@ -522,13 +521,13 @@ describe("the queue on one handle", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Challenge round 2 (design v3)
+// Postgres: reads beside waiting writes, and when no second session opens
 // ---------------------------------------------------------------------------
 
 const uniq = (stem: string) => `${stem}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
 describe.skipIf(!liveUrl)("Postgres (live): a read while a write waits for another caller's commit", () => {
-  // 2a-F1: an outside write that touches a row the open transaction has
+  // An outside write that touches a row the open transaction has
   // locked waits for its commit (the lease heartbeat against integrate's
   // fence). A read made after it must not wait behind it, and must not see
   // the open transaction's rows.
@@ -565,7 +564,7 @@ describe.skipIf(!liveUrl)("Postgres (live): a read while a write waits for anoth
 });
 
 describe.skipIf(!liveUrl)("Postgres (live): a role allowed one connection", () => {
-  // 2a-F3: when a second session cannot be opened, a read outside another
+  // When a second session cannot be opened, a read outside another
   // caller's transaction waits for it on the one session instead of failing
   // (and still never sees its rows).
   it("a read outside another caller's transaction waits for it and sees only committed rows", async () => {
@@ -605,7 +604,7 @@ describe.skipIf(!liveUrl)("Postgres (live): a role allowed one connection", () =
 });
 
 describe("Postgres: a second session that cannot be opened", () => {
-  // 2a-F3 without a server: the backend offers a second session but opening
+  // The same without a server: the backend offers a second session but opening
   // it fails (as at a connection limit). An outside read falls back to
   // waiting on the one session; it neither fails nor sees unfinished rows.
   it("a read outside another caller's transaction waits on the one session instead of failing", async () => {
@@ -650,7 +649,7 @@ describe("Postgres: a second session that cannot be opened", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Challenge round 3 (design v4)
+// Postgres: a lost or refused second session, and a closed handle
 // ---------------------------------------------------------------------------
 
 /** A PGlite-backed handle whose backend offers a second session from `openSession`. */
@@ -680,10 +679,9 @@ async function pgliteWithSessions(openSession: () => Promise<{
 }
 
 describe("Postgres: the second session's retry window", () => {
-  // 3-F2: after the second session fails to open, reads go to the main
-  // session and no new open is tried until the window has passed (a role at
-  // its connection limit paid a refused connect per read: 50 reads took
-  // 3,732 ms instead of 17 ms).
+  // After the second session fails to open, reads go to the main
+  // session and no new open is tried until the window has passed, so a role
+  // at its connection limit does not pay a refused connect on every read.
   it("tries one open for many reads, and again only after the window", async () => {
     let opens = 0;
     const db = await pgliteWithSessions(async () => {
@@ -707,8 +705,8 @@ describe("Postgres: the second session's retry window", () => {
 });
 
 describe("a closed handle", () => {
-  // 3-F3: a read after close() reopened a second session nobody closed, and
-  // the process stayed up on it.
+  // A statement after close() is refused, and on Postgres it never opens a
+  // second session that nobody would close (it would keep the process up).
   const CLOSED = "This store connection is closed.";
 
   it("refuses a statement after close (SQLite)", async () => {
@@ -750,8 +748,8 @@ describe("a closed handle", () => {
 });
 
 describe.skipIf(!liveUrl)("Postgres (live): a session the server ends", () => {
-  // 3-F1: a pg client with no "error" listener turns a dropped connection
-  // into an uncaught exception, and a dead second session left reads broken.
+  // A pg client with no "error" listener turns a dropped connection into an
+  // uncaught exception; a dead second session must not leave reads broken.
   let uncaught: unknown[] = [];
   const onUncaught = (err: unknown) => uncaught.push(err);
   beforeEach(() => {
@@ -822,7 +820,7 @@ describe.skipIf(!liveUrl)("Postgres (live): a session the server ends", () => {
 });
 
 describe("Postgres: a second session lost under a read", () => {
-  // 3-F1 without a server: the connection drops while a read is on the
+  // Without a server: the connection drops while a read is on the
   // second session (no "error" event first). That read is answered by the
   // main session, the lost session is closed, and no new one is opened
   // within the retry window.
@@ -855,4 +853,235 @@ describe("Postgres: a second session lost under a read", () => {
       await closeDatabase(db);
     }
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// Guards on the connection, its owners and its sessions
+// ---------------------------------------------------------------------------
+
+/** Settles a flag when `p` settles, so a test can see that it has not yet. */
+function track<T>(p: Promise<T>) {
+  const state = { settled: false };
+  const done = p.then(
+    (value) => {
+      state.settled = true;
+      return { value, error: null as string | null };
+    },
+    (err: Error) => {
+      state.settled = true;
+      return { value: undefined as T | undefined, error: err.message };
+    },
+  );
+  return { state, done };
+}
+
+describe("tool calls that arrive while the session is starting", () => {
+  async function starting() {
+    const inner = openDatabase(path.join(scratch, "starting.db"));
+    await applySchema(inner);
+    const { db, arm } = holdable(inner);
+    const sessionManager = sessionMod.createSessionManager(db);
+    const factManager = factMod.createFactManager(db, sessionManager);
+    const hold = arm(/INSERT INTO sessions\b/);
+    const started = sessionManager.startSession("test-client", null);
+    await hold.reached;
+    return { inner, sessionManager, factManager, hold, started };
+  }
+
+  it("log_event waits for the session and writes under it", async () => {
+    const { inner, sessionManager, hold, started } = await starting();
+    try {
+      const call = track(
+        sessionManager.logEvent({ event_type: "message", role: "user", content: "Alex prefers tea" }),
+      );
+      await quiesce();
+      expect(call.state.settled).toBe(false);
+      hold.release();
+      await started;
+      const outcome = await call.done;
+      expect(outcome.error).toBeNull();
+      expect(outcome.value?.mcp_session_id).toBe(sessionManager.getActiveSession()?.id);
+    } finally {
+      await closeDatabase(inner);
+    }
+  });
+
+  it("get_session_context waits for the session instead of answering for none", async () => {
+    const { inner, factManager, hold, started } = await starting();
+    try {
+      const call = track(factManager.getSessionContext());
+      await quiesce();
+      expect(call.state.settled).toBe(false);
+      hold.release();
+      await started;
+      expect((await call.done).error).toBeNull();
+    } finally {
+      await closeDatabase(inner);
+    }
+  });
+});
+
+describe("owners inside owners", () => {
+  it("holdConnection inside a transaction runs inline, as part of that transaction", async () => {
+    const { holdConnection } = await import("../../src/db/connection.js");
+    const db = openDatabase(path.join(scratch, "hold-inside.db"));
+    try {
+      await db.exec("CREATE TABLE t (x TEXT)");
+      const outcome = await withTransaction(db, async () => {
+        await holdConnection(db, async () => {
+          await db.prepare("INSERT INTO t VALUES ('held')").run();
+        });
+        throw new Error("the transaction rolls back");
+      }).then(
+        () => "committed",
+        () => "rolled back",
+      );
+      expect(outcome).toBe("rolled back");
+      expect(await count(db, "t")).toBe(0);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 10_000);
+
+  it("inside a transaction on one handle, a transaction on another still owns the first handle's statements", async () => {
+    const a = openDatabase(path.join(scratch, "nest-a.db"));
+    const b = openDatabase(path.join(scratch, "nest-b.db"));
+    try {
+      await a.exec("CREATE TABLE t (x TEXT)");
+      await b.exec("CREATE TABLE t (x TEXT)");
+      const outcome = await withTransaction(a, async () => {
+        await a.prepare("INSERT INTO t VALUES ('a1')").run();
+        await withTransaction(b, async () => {
+          await b.prepare("INSERT INTO t VALUES ('b1')").run();
+          // Still this stack's transaction on handle a: runs now, inside it.
+          await a.prepare("INSERT INTO t VALUES ('a2')").run();
+        });
+        throw new Error("a rolls back");
+      }).then(
+        () => "committed",
+        () => "rolled back",
+      );
+      expect(outcome).toBe("rolled back");
+      expect(await count(a, "t")).toBe(0);
+      expect(await count(b, "t")).toBe(1);
+    } finally {
+      await closeDatabase(a);
+      await closeDatabase(b);
+    }
+  }, 10_000);
+});
+
+/**
+ * A fake second session: answers reads with one row and records the session
+ * settings (`SET …`) it was given. The engine's own per-session prelude is
+ * not a setting the handle recorded, so it is not listed.
+ */
+function fakeSide(opts: { failExec?: boolean } = {}) {
+  const ran: string[] = [];
+  let closes = 0;
+  const session = {
+    query: async () => ({ rows: [{ n: 1 }], rowCount: 1 }),
+    exec: async (sql: string) => {
+      if (!/^\s*SET\b/i.test(sql)) return;
+      ran.push(sql);
+      if (opts.failExec) throw new Error("permission denied to set parameter");
+    },
+    close: async () => {
+      closes += 1;
+    },
+  };
+  return { session, ran, closes: () => closes };
+}
+
+describe("Postgres: the second session's life", () => {
+  it("closing the handle while the second session is opening closes that session", async () => {
+    const side = fakeSide();
+    let letOpen!: () => void;
+    const opened = new Promise<void>((r) => (letOpen = r));
+    let asked!: () => void;
+    const askedToOpen = new Promise<void>((r) => (asked = r));
+    const db = await pgliteWithSessions(async () => {
+      asked();
+      await opened;
+      return side.session;
+    });
+    const read = track(db.prepare("SELECT 1 AS n").get());
+    await askedToOpen;
+    const closing = closeDatabase(db);
+    await quiesce();
+    letOpen();
+    await closing;
+    const outcome = await read.done;
+    expect(side.closes()).toBe(1);
+    expect(outcome.error).toBe("This store connection is closed.");
+  }, 60_000);
+
+  it("a second session whose settings cannot be replayed is closed, and the read goes to the main session", async () => {
+    const side = fakeSide({ failExec: true });
+    let opens = 0;
+    const db = await pgliteWithSessions(async () => {
+      opens += 1;
+      return side.session;
+    });
+    try {
+      await db.exec("SET application_name = 'facthouse-test'");
+      const row = (await db.prepare("SELECT 2 AS n").get()) as { n: number };
+      expect(row.n).toBe(2);
+      expect(opens).toBe(1);
+      expect(side.ran).toEqual(["SET application_name = 'facthouse-test'"]);
+      expect(side.closes()).toBe(1);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+
+  it("a session setting made after the second session opened is run on it too", async () => {
+    const side = fakeSide();
+    const db = await pgliteWithSessions(async () => side.session);
+    try {
+      expect(await db.prepare("SELECT 1 AS n").get()).toEqual({ n: 1 });
+      expect(side.ran).toEqual([]);
+      await db.exec("SET application_name = 'facthouse-test'");
+      expect(side.ran).toEqual(["SET application_name = 'facthouse-test'"]);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+});
+
+describe.skipIf(!liveUrl)("Postgres (live): losing the consolidation lock's session", () => {
+  it("says the lock's session was lost, not the store's connection", async () => {
+    const { acquireLock, releaseLock } = await import("../../src/db/consolidation-lock.js");
+    const admin = await connectPostgres(liveUrl as string);
+    const schema = uniq("fh_lock");
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(" "));
+    });
+    let db: Db | undefined;
+    try {
+      await admin.exec(`CREATE SCHEMA ${schema}`);
+      db = await connectPostgres(liveUrl as string);
+      await db.exec(`SET search_path TO ${schema}`);
+      await applySchema(db);
+      expect(await acquireLock(db, "holder-a")).toBe(true);
+      const row = (await admin
+        .prepare(
+          "SELECT pid FROM pg_stat_activity WHERE query ILIKE '%pg_try_advisory_lock%' AND pid <> pg_backend_pid() ORDER BY backend_start DESC LIMIT 1",
+        )
+        .get()) as { pid: number } | undefined;
+      expect(row).toBeDefined();
+      await admin.exec(`SELECT pg_terminate_backend(${Number(row!.pid)})`);
+      // The client learns of the closed connection from the server.
+      await new Promise((r) => setTimeout(r, 300));
+      expect(errors.some((e) => /consolidation lock/.test(e))).toBe(true);
+      expect(errors.filter((e) => /Lost the Postgres connection/.test(e))).toEqual([]);
+      await releaseLock(db, "holder-a").catch(() => undefined);
+    } finally {
+      spy.mockRestore();
+      if (db) await closeDatabase(db).catch(() => undefined);
+      await admin.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => undefined);
+      await closeDatabase(admin).catch(() => undefined);
+    }
+  }, 30_000);
 });

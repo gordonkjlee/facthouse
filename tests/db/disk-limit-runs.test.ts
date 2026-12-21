@@ -966,7 +966,7 @@ describe("what a client reads about the disk budget", () => {
 });
 
 describe("the clean-up's record of where it left the store", () => {
-  // 1b-F2: the clean-up reads its change token after COMMIT. A plain write
+  // The clean-up reads its change token after COMMIT. A plain write
   // from another caller must land neither inside the clean-up's transaction
   // nor between its COMMIT and that read, or the store is recorded as
   // cleaned while a line it could remove is there.
