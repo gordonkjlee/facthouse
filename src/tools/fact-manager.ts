@@ -257,7 +257,7 @@ export function createFactManager(
 
   const manager: FactManager = {
     async captureFact(input) {
-      const session = sessionManager.getActiveSession();
+      const session = await sessionManager.activeSession();
       if (!session) {
         throw new Error("No active session. Call startSession() first.");
       }
@@ -328,7 +328,7 @@ export function createFactManager(
     },
 
     async getSessionContext(sessionId) {
-      const id = sessionId ?? sessionManager.getActiveSession()?.id;
+      const id = sessionId ?? (await sessionManager.activeSession())?.id;
       if (!id) return [];
       return await getUnconsolidatedSessionFacts(db, id);
     },

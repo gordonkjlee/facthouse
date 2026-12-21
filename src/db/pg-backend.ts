@@ -8,7 +8,7 @@
 
 import { Client } from "pg";
 import { attachPostgres, type PostgresBackend } from "./postgres.js";
-import type { Db } from "./connection.js";
+import type { Db, ExecResult } from "./connection.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { POSTGRES_ENGINE_SETTING } from "./store-guard.js";
 
@@ -23,10 +23,31 @@ const ENGINE_OPTION = `-c ${POSTGRES_ENGINE_SETTING}=${SCHEMA_VERSION}`;
 const CONNECT_TIMEOUT_MS = 10_000;
 
 class PgClientBackend implements PostgresBackend {
+  private readonly lostListeners: Array<(err: unknown) => void> = [];
+  private lost = false;
+
   constructor(
     private readonly client: Client,
     private readonly url: string,
-  ) {}
+  ) {
+    // A connection the server or network ends while the client is idle
+    // (an idle-session timeout, a killed backend) is an "error" event; with no
+    // listener it would be an uncaught exception that ends the process. Later
+    // statements on this client reject instead.
+    client.on("error", (err: unknown) => {
+      if (this.lost) return;
+      this.lost = true;
+      if (this.lostListeners.length === 0) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(`[facthouse] Lost the Postgres connection: ${message}`);
+      }
+      for (const listener of this.lostListeners) listener(err);
+    });
+  }
+
+  onLost(listener: (err: unknown) => void): void {
+    this.lostListeners.push(listener);
+  }
 
   /**
    * A new TCP session. Advisory locks are per session; a pooled or shared
@@ -63,8 +84,11 @@ class PgClientBackend implements PostgresBackend {
     };
   }
 
-  async exec(sql: string): Promise<void> {
-    await this.client.query(sql);
+  async exec(sql: string): Promise<ExecResult> {
+    // Several statements in one string answer with one result each.
+    const result = (await this.client.query(sql)) as unknown;
+    const last = Array.isArray(result) ? result[result.length - 1] : result;
+    return { command: (last as { command?: string } | undefined)?.command };
   }
 
   async close(): Promise<void> {
