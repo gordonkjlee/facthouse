@@ -166,6 +166,7 @@ function holdable(inner: Db) {
     prepare: (sql) => wrap(sql, inner.prepare(sql)),
     close: () => inner.close(),
     transaction: (fn) => inner.transaction(fn),
+    hold: (fn) => inner.hold(fn),
   };
   const arm = (match: RegExp, thenThrow = false) => {
     const g = gate();
@@ -818,4 +819,40 @@ describe.skipIf(!liveUrl)("Postgres (live): a session the server ends", () => {
       await closeDatabase(admin).catch(() => undefined);
     }
   }, 30_000);
+});
+
+describe("Postgres: a second session lost under a read", () => {
+  // 3-F1 without a server: the connection drops while a read is on the
+  // second session (no "error" event first). That read is answered by the
+  // main session, the lost session is closed, and no new one is opened
+  // within the retry window.
+  it("answers the read on the main session, closes the lost one and does not reopen at once", async () => {
+    let opens = 0;
+    let closes = 0;
+    const db = await pgliteWithSessions(async () => {
+      opens += 1;
+      return {
+        query: async () => {
+          throw new Error("Connection terminated unexpectedly");
+        },
+        exec: async () => undefined,
+        close: async () => {
+          closes += 1;
+        },
+      };
+    });
+    try {
+      await db.exec("CREATE TABLE t (x INTEGER)");
+      await db.prepare("INSERT INTO t VALUES (1)").run();
+      const first = (await db.prepare("SELECT COUNT(*) AS n FROM t").get()) as { n: number | string };
+      expect(Number(first.n)).toBe(1);
+      expect(opens).toBe(1);
+      expect(closes).toBe(1);
+      const again = (await db.prepare("SELECT COUNT(*) AS n FROM t").get()) as { n: number | string };
+      expect(Number(again.n)).toBe(1);
+      expect(opens).toBe(1);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
 });
