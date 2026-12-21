@@ -123,6 +123,22 @@ function withEngineSetting(inner: PostgresBackend): PostgresBackend {
   return wrapped;
 }
 
+/**
+ * Close a Postgres handle's reads' session, if it has one open, so its
+ * connection is free. False for any other handle.
+ */
+export async function releaseReadSession(db: object): Promise<boolean> {
+  return db instanceof PostgresDb ? db.releaseReadSession() : false;
+}
+
+/** Postgres refused a new connection: the role's or the server's limit (53300). */
+export function isConnectionLimitError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === "53300") return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return /too many (connections|clients)/i.test(message);
+}
+
 /** Dedicated session factory, when this handle can open one. */
 export function postgresSessionOpener(
   db: object,
@@ -211,6 +227,9 @@ type QueryResult = { rows: Record<string, unknown>[]; rowCount: number };
  * for that transaction's lock, and because the second session runs one read
  * at a time, every other plain read waits behind that one until the
  * transaction ends (as every read did before there was a second session).
+ * A write that is started but not awaited can be overtaken by a plain read
+ * started after it: they run on different sessions. Await a write before
+ * reading what it wrote.
  */
 class PostgresDb implements Db {
   readonly dialect: Dialect = "postgres";
@@ -253,8 +272,10 @@ class PostgresDb implements Db {
   async exec(sql: string): Promise<ExecResult | void> {
     const q = rewriteToPostgres(sql);
     if (this.openSession && SESSION_SETTING.test(q) && !this.gate.inside()) {
-      this.settings.push(q);
       const result = await this.gate.statement(() => this.backend.exec(q));
+      // The handle's only once the main session took it: a refused setting
+      // is never replayed on a second session.
+      this.settings.push(q);
       const side = this.side;
       if (side) await side.exec(q).catch(() => this.dropSide(side));
       return result;
@@ -315,6 +336,21 @@ class PostgresDb implements Db {
       }
     })();
     return this.opening;
+  }
+
+  /**
+   * Give up the reads' session so its connection can be used for something
+   * else (the consolidation lock at a connection limit). Reads wait their turn
+   * on the main session until the retry window passes. True if one was open.
+   */
+  async releaseReadSession(): Promise<boolean> {
+    if (this.opening) await this.opening.catch(() => null);
+    const side = this.side;
+    if (!side) return false;
+    this.side = null;
+    this.retryAfter = Date.now() + SIDE_SESSION_RETRY_MS;
+    await side.close().catch(() => undefined);
+    return true;
   }
 
   /** Forget a lost second session and close it quietly; try again after the window. */

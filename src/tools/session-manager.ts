@@ -279,7 +279,7 @@ export function registerSessionReadTools(
     },
     async (args) => {
       await beforeRead?.();
-      const sessionId = args.session_id ?? manager.getActiveSession()?.id;
+      const sessionId = args.session_id ?? (await manager.activeSession())?.id;
       if (!sessionId) {
         return {
           content: [{ type: "text" as const, text: "No active session." }],

@@ -17,7 +17,7 @@
 
 import { onDatabaseClose, withTransaction } from "./connection.js";
 import type { Db } from "./connection.js";
-import { postgresSessionOpener } from "./postgres.js";
+import { isConnectionLimitError, postgresSessionOpener, releaseReadSession } from "./postgres.js";
 import type { PostgresBackend } from "./postgres.js";
 
 // ---------------------------------------------------------------------------
@@ -204,7 +204,16 @@ async function holdAdvisory(db: Db, holder: string): Promise<AdvisoryOutcome> {
   const open = postgresSessionOpener(db);
   if (!open) return "na";
 
-  const session = await open();
+  let session: PostgresBackend;
+  try {
+    session = await open();
+  } catch (err) {
+    // At a connection limit the reads' session may hold the last connection:
+    // give it up (reads wait on the store's connection meanwhile) and try once
+    // more. The lock's session is then held for the lease's whole life.
+    if (!isConnectionLimitError(err) || !(await releaseReadSession(db))) throw err;
+    session = await open();
+  }
   try {
     const result = await session.query(
       `SELECT pg_try_advisory_lock($1::bigint) AS locked`,

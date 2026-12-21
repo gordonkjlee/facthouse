@@ -507,7 +507,7 @@ export function createFactManager(
               factId: args.fact_id,
               answer: args.answer,
               when: args.when ?? null,
-              sessionId: sessionManager.getActiveSession()?.id ?? null,
+              sessionId: (await sessionManager.activeSession())?.id ?? null,
               retireSystemTime: serverConfig?.temporal?.mode === "bitemporal",
             });
             return {
@@ -552,7 +552,7 @@ export function createFactManager(
                 text: JSON.stringify({
                   session_id:
                     args.session_id ??
-                    sessionManager.getActiveSession()?.id ??
+                    (await sessionManager.activeSession())?.id ??
                     null,
                   briefing: await buildBriefing(
                     db,
