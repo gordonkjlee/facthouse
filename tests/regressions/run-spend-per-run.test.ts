@@ -47,7 +47,9 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const { evaluateTokenBudget } = await import("../../src/intelligence/token-budget.js");
 const { DEFAULT_CONFIG } = await import("../../src/types/config.js");
 const { startScheduler } = await import("../../src/scheduler.js");
-const { RunMeterMissingError } = await import("../../src/intelligence/usage.js");
+const { RunMeterMissingError, RunMeter } = await import("../../src/intelligence/usage.js");
+import { DatabaseSync } from "node:sqlite";
+import { inRun, ownedByOneRun } from "../helpers/run-meter.js";
 
 /** The context this module loaded in: no run is active here. */
 const outsideAnyRun = AsyncLocalStorage.snapshot();
@@ -630,16 +632,16 @@ describe("every exit after billing records the run's own spend once, and returns
   }, 120_000);
 
   it("a busy store at the run's last spend write is retried, and the run still ends normally", async () => {
-    // The first four writes of the run's row find the store busy: the write
-    // after its call and the closing write's three tries. The backstop write
-    // then lands. Without the retry, the backstop is only the third write and
-    // the run would end with no row.
+    // The first three writes of the run's row find the store busy: the write
+    // after its call and the closing write's first two tries. Its third try
+    // lands. With fewer tries the run ends with no row (the closing write is
+    // the run's last: nothing repeats it).
     await seedLines(1);
     const claude = claudeHarness({ extract: 1000 });
     await db.exec(`CREATE TEMP TABLE busy_writes (n INTEGER NOT NULL); INSERT INTO busy_writes VALUES (0);`);
     await db.exec(
       `CREATE TEMP TRIGGER busy_spend_row BEFORE INSERT ON intelligence_runs
-         WHEN (SELECT n FROM busy_writes) < 4
+         WHEN (SELECT n FROM busy_writes) < 3
        BEGIN UPDATE busy_writes SET n = n + 1; SELECT RAISE(FAIL, 'database is locked'); END;`,
     );
     const a = await consolidate(db, claude.provider() as never, cliConfig(), null, EXTRACT_ONLY, {
@@ -647,10 +649,82 @@ describe("every exit after billing records the run's own spend once, and returns
       extractLimit: null,
     });
     const busy = (await db.prepare(`SELECT n FROM busy_writes`).get()) as { n: number };
-    expect(busy.n).toBe(4);
+    expect(busy.n).toBe(3);
     expect(a.skipped).toBe(false);
     const rowA = await rowFor(a.consolidationId);
     expect(rowA.usage.input_tokens).toBe(1000);
+  }, 120_000);
+
+  it("while another connection holds the write lock, the closing write tries at most three times, and says the spend was not recorded", async () => {
+    // A file store with a short busy timeout, and a second connection that
+    // holds BEGIN IMMEDIATE from the run's last call until it ends. Every
+    // write the run makes in that time waits out the timeout and fails. The
+    // spend row may be written: after the call, then the closing write's
+    // three tries. A backstop that repeats the closing write doubles the stall.
+    const file = path.join(scratch, "locked.db");
+    const store = openDatabase(file);
+    await applySchema(store);
+    await store.exec("PRAGMA busy_timeout = 100");
+    try {
+      const session = await createSession(store, { source_tool: "test-client", project: "app" });
+      await insertSessionFact(store, { session_id: session.id, content: "Alex prefers oat milk in coffee", domain_hint: "preferences" });
+      const claude = claudeHarness({ summarise: 100 });
+      claude.hold("summarise", 1);
+      let spendWrites = 0;
+      const prepare = store.prepare.bind(store);
+      (store as { prepare: typeof store.prepare }).prepare = ((sql: string) => {
+        const stmt = prepare(sql);
+        if (!/INSERT INTO intelligence_runs/.test(sql)) return stmt;
+        return {
+          ...stmt,
+          run: (...args: unknown[]) => {
+            spendWrites += 1;
+            return (stmt.run as (...a: unknown[]) => unknown)(...args);
+          },
+        } as typeof stmt;
+      }) as typeof store.prepare;
+      const run = consolidate(store, claude.provider() as never, cliConfig(), null, INTEGRATE_ONLY, { trigger: "mcp" });
+      await claude.started("summarise", 1);
+      const before = spendWrites;
+      const locker = new DatabaseSync(file);
+      locker.exec("BEGIN IMMEDIATE");
+      try {
+        claude.release("summarise", 1);
+        await run;
+      } finally {
+        locker.exec("COMMIT");
+        locker.close();
+      }
+      expect(spendWrites - before, "the write after the call, then at most three closing tries").toBeLessThanOrEqual(4);
+      const said = vi.mocked(console.error).mock.calls.map((c) => c.map(String).join(" ")).filter((l) => /spend/.test(l));
+      expect(said.at(-1)).toMatch(/spend was not recorded/);
+      expect(said.at(-1)).not.toMatch(/\byet\b/);
+    } finally {
+      await closeDatabase(store);
+    }
+  }, 120_000);
+
+  it("when no write of the run's spend row lands, the person is told plainly", async () => {
+    await seedLines(1);
+    const claude = claudeHarness({ extract: 1000 });
+    await db.exec(`CREATE TEMP TRIGGER always_fail BEFORE INSERT ON intelligence_runs BEGIN SELECT RAISE(FAIL, 'synthetic insert failure'); END;`);
+    await consolidate(db, claude.provider() as never, cliConfig(), null, EXTRACT_ONLY, { trigger: "mcp", extractLimit: null });
+    expect(await listIntelligenceRuns(db)).toHaveLength(0);
+    const said = vi.mocked(console.error).mock.calls.map((c) => c.map(String).join(" ")).filter((l) => /spend/.test(l));
+    expect(said.at(-1)).toMatch(/spend was not recorded/);
+    expect(said.at(-1)).not.toMatch(/\byet\b/);
+  }, 120_000);
+
+  it("a test provider owned by one run still records on the consolidate run that calls it", async () => {
+    await seedLines(1);
+    const claude = claudeHarness({ extract: 1000 });
+    const wrapped = ownedByOneRun(claude.provider());
+    const a = await consolidate(db, wrapped as never, cliConfig(), null, EXTRACT_ONLY, { trigger: "mcp", extractLimit: null });
+    expect(claude.spawns("extract")).toBe(1);
+    const rowA = await rowFor(a.consolidationId);
+    expect(rowA.usage.input_tokens).toBe(1000);
+    expect(a.usage).toEqual(rowA.usage);
+    expect(wrapped.peekUsage(), "the helper's own meter saw nothing").toBeNull();
   }, 120_000);
 
   it("guard: an insert whose outcome is ambiguous never leaves two rows for one run", async () => {
@@ -853,5 +927,56 @@ describe("a billed call outside any run is refused before it is made", () => {
     );
     expect(out.degraded, JSON.stringify(out)).toBe(false);
     expect(out.facts.length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// What a run's meter records
+// ---------------------------------------------------------------------------
+
+describe("a run's meter", () => {
+  it("keeps a part's model only while every call names it", () => {
+    const meter = new RunMeter();
+    meter.record("extract", { provider: "cli", model: "haiku", elapsed_ms: 1, input_tokens: 10 });
+    meter.record("extract", { provider: "cli", model: "haiku", elapsed_ms: 1, input_tokens: 10 });
+    expect(meter.peek()!.stages.extract!.model).toBe("haiku");
+    meter.record("extract", { provider: "cli", model: "sonnet", elapsed_ms: 1, input_tokens: 10 });
+    meter.record("extract", { provider: "cli", model: "sonnet", elapsed_ms: 1, input_tokens: 10 });
+    expect(meter.peek()!.stages.extract!.model).toBeUndefined();
+    expect(meter.peek()!.stages.extract!.calls).toBe(4);
+  });
+
+  it("HTTP stage calls (not only extract) are recorded on the run", async () => {
+    const fetchImpl: HttpFetcher = async (_url, init) => {
+      const prompt: string = JSON.parse(init.body ?? "{}").messages?.[0]?.content ?? "";
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ summary: "Alex prefers oat milk.", openThreads: [] }) }, finish_reason: "stop" }],
+            usage: { prompt_tokens: Math.ceil(prompt.length / 4) + 30, completion_tokens: 7 },
+          }),
+      };
+    };
+    const provider = createHttpProvider({ model: "qwen2.5:7b", fetch: fetchImpl, sleep: async () => {} } as never);
+    const fact = { id: "f1", content: "Alex prefers oat milk", domain: "preferences", subdomain: null } as never;
+    const { value, usage } = await inRun(() => provider.summarise([fact], [fact], null, []));
+    expect(value.summary).toBe("Alex prefers oat milk.");
+    expect(usage?.stages.summarise?.provider).toBe("http");
+    expect(usage?.stages.summarise?.calls).toBe(1);
+    expect(usage?.stages.summarise?.output_tokens).toBe(7);
+  });
+
+  it("a sampling call that failed is still a recorded call (sampling reports no tokens: counted by calls)", async () => {
+    const createMessage = vi.fn().mockRejectedValue(new Error("transport error"));
+    const server = { getClientCapabilities: () => ({ sampling: {} }), createMessage };
+    const provider = createSamplingProvider(server as never, createHeuristicProvider(PERSONAL_VOCABULARY), PERSONAL_VOCABULARY);
+    const { usage } = await inRun(() =>
+      provider.reconcile({ id: "s1", content: "Alex prefers oat milk" } as never, [{ id: "f1", content: "Alex works at Acme" } as never]),
+    );
+    expect(createMessage).toHaveBeenCalledTimes(1);
+    expect(usage?.stages.reconcile?.provider).toBe("sampling");
+    expect(usage?.stages.reconcile?.calls).toBe(1);
   });
 });
