@@ -1085,3 +1085,61 @@ describe.skipIf(!liveUrl)("Postgres (live): losing the consolidation lock's sess
     }
   }, 30_000);
 });
+
+describe("Postgres: a session setting the main session refused", () => {
+  // A setting is the handle's only once the main session has taken it: one
+  // that failed there must not be replayed on a second session opened later.
+  it("is not replayed on the second session", async () => {
+    const side = fakeSide();
+    const db = await pgliteWithSessions(async () => side.session);
+    try {
+      await expect(db.exec("SET facthouse_no_such_setting TO 1")).rejects.toThrow();
+      await db.exec("SET application_name = 'facthouse-test'");
+      expect(await db.prepare("SELECT 1 AS n").get()).toEqual({ n: 1 });
+      expect(side.ran).toEqual(["SET application_name = 'facthouse-test'"]);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+});
+
+describe.skipIf(!liveUrl)("Postgres (live): a role allowed two connections", () => {
+  // The store's connection plus the session that answers reads is already
+  // two. Taking the consolidation lock needs one more; at the limit, the
+  // reads' session gives way so the lock can be taken, as it could before
+  // there was a second session.
+  it("still takes the consolidation lock after a read opened the reads' session", async () => {
+    const { acquireLock, releaseLock, getLockState } = await import("../../src/db/consolidation-lock.js");
+    const admin = await connectPostgres(liveUrl as string);
+    const role = "fh_two_connections";
+    const schema = uniq("fh_two");
+    let db: Db | undefined;
+    try {
+      await admin.exec(
+        `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE ${role} LOGIN PASSWORD 'fh-two' CONNECTION LIMIT 2; END IF; END $$`,
+      );
+      await admin.exec(`CREATE SCHEMA ${schema} AUTHORIZATION ${role}`);
+      const url = new URL(liveUrl as string);
+      url.username = role;
+      url.password = "fh-two";
+      db = await connectPostgres(url.toString());
+      await db.exec(`SET search_path TO ${schema}`);
+      await applySchema(db);
+      // A plain read opens the reads' session: two connections now.
+      await db.prepare("SELECT COUNT(*) AS n FROM facts").get();
+      const outcome = await acquireLock(db, "holder-a").then(
+        (taken) => ({ taken, error: null as string | null }),
+        (err: Error) => ({ taken: false, error: err.message }),
+      );
+      expect(outcome).toEqual({ taken: true, error: null });
+      expect((await getLockState(db))?.holder).toBe("holder-a");
+      // Reads still work while the lock's session holds the second connection.
+      expect(await db.prepare("SELECT 1 AS n").get()).toEqual({ n: 1 });
+      await releaseLock(db, "holder-a");
+    } finally {
+      if (db) await closeDatabase(db).catch(() => undefined);
+      await admin.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => undefined);
+      await closeDatabase(admin).catch(() => undefined);
+    }
+  }, 30_000);
+});
