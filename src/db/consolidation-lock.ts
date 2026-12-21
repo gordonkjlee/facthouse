@@ -192,6 +192,23 @@ async function releaseAdvisory(db: object, holder: string): Promise<void> {
   await hold.session.close().catch(() => undefined);
 }
 
+/** How long the lock's open is retried after giving up the reads' session. */
+const LOCK_OPEN_RETRY_MS = 1_000;
+const LOCK_OPEN_PAUSE_MS = 100;
+
+/** Open a session, retrying only connection-limit refusals, for at most `LOCK_OPEN_RETRY_MS`. */
+async function openWithinLimit(open: () => Promise<PostgresBackend>): Promise<PostgresBackend> {
+  const until = Date.now() + LOCK_OPEN_RETRY_MS;
+  for (;;) {
+    try {
+      return await open();
+    } catch (err) {
+      if (!isConnectionLimitError(err) || Date.now() >= until) throw err;
+      await new Promise((resolve) => setTimeout(resolve, LOCK_OPEN_PAUSE_MS));
+    }
+  }
+}
+
 /**
  * Take the advisory lock on a dedicated session before the row is touched.
  * `acquired` means this call opened that session and must release it if
@@ -209,10 +226,12 @@ async function holdAdvisory(db: Db, holder: string): Promise<AdvisoryOutcome> {
     session = await open();
   } catch (err) {
     // At a connection limit the reads' session may hold the last connection:
-    // give it up (reads wait on the store's connection meanwhile) and try once
-    // more. The lock's session is then held for the lease's whole life.
+    // give it up (reads wait on the store's connection meanwhile) and open
+    // again. Postgres frees a closed session's slot a moment after its last
+    // query ends, so the open is retried for a short, bounded while. The
+    // lock's session is then held for the lease's whole life.
     if (!isConnectionLimitError(err) || !(await releaseReadSession(db))) throw err;
-    session = await open();
+    session = await openWithinLimit(open);
   }
   try {
     const result = await session.query(

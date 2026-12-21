@@ -55,6 +55,13 @@ export function attachPostgres(rawBackend: PostgresBackend): Db {
 export const SIDE_SESSION_RETRY_MS = 60_000;
 
 /**
+ * How long giving up the reads' session waits for the reads still running on
+ * it. Bounded: a read stuck behind another caller's DDL lock must not hold
+ * up whoever needs the connection.
+ */
+export const SIDE_RELEASE_WAIT_MS = 5_000;
+
+/**
  * A plain read: sent with `get`/`all` and starting with SELECT or WITH. Outside
  * a transaction these go to the second session. Nothing in the engine writes
  * through `get`/`all`; side-effect SELECTs (`pg_advisory_xact_lock`) are sent
@@ -238,6 +245,8 @@ class PostgresDb implements Db {
   private opening: Promise<PostgresBackend | null> | null = null;
   private retryAfter = 0;
   private readonly settings: string[] = [];
+  /** Reads running on the second session now. */
+  private readonly sideRunning = new Set<Promise<QueryResult>>();
 
   constructor(
     private readonly backend: PostgresBackend,
@@ -258,13 +267,17 @@ class PostgresDb implements Db {
     return this.gate.statement(onMain, async () => {
       const side = await this.sideSession();
       if (!side) return this.gate.statement(onMain);
+      const running = side.query(sql, params);
+      this.sideRunning.add(running);
       try {
-        return await side.query(sql, params);
+        return await running;
       } catch (err) {
         if (this.side === side && !isLostConnection(err)) throw err;
         // The session is gone: this read goes to the main session.
         this.dropSide(side);
         return this.gate.statement(onMain);
+      } finally {
+        this.sideRunning.delete(running);
       }
     });
   }
@@ -340,8 +353,12 @@ class PostgresDb implements Db {
 
   /**
    * Give up the reads' session so its connection can be used for something
-   * else (the consolidation lock at a connection limit). Reads wait their turn
-   * on the main session until the retry window passes. True if one was open.
+   * else (the consolidation lock at a connection limit). New reads wait their
+   * turn on the main session until the retry window passes. Reads already
+   * running there are given up to `SIDE_RELEASE_WAIT_MS` to finish, because
+   * Postgres keeps a connection counted until its running query ends; one
+   * still running then (behind another caller's DDL lock) is cut off and
+   * retried on the main session. True if one was open.
    */
   async releaseReadSession(): Promise<boolean> {
     if (this.opening) await this.opening.catch(() => null);
@@ -349,6 +366,15 @@ class PostgresDb implements Db {
     if (!side) return false;
     this.side = null;
     this.retryAfter = Date.now() + SIDE_SESSION_RETRY_MS;
+    if (this.sideRunning.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bound = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, SIDE_RELEASE_WAIT_MS);
+        timer.unref?.();
+      });
+      await Promise.race([Promise.allSettled([...this.sideRunning]), bound]);
+      clearTimeout(timer);
+    }
     await side.close().catch(() => undefined);
     return true;
   }
