@@ -14,7 +14,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Db, Statement } from "../../src/db/connection.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { PGlite } from "@electric-sql/pglite";
@@ -646,4 +646,176 @@ describe("Postgres: a second session that cannot be opened", () => {
       await closeDatabase(db);
     }
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// Challenge round 3 (design v4)
+// ---------------------------------------------------------------------------
+
+/** A PGlite-backed handle whose backend offers a second session from `openSession`. */
+async function pgliteWithSessions(openSession: () => Promise<{
+  query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[]; rowCount: number }>;
+  exec: (sql: string) => Promise<void>;
+  close: () => Promise<void>;
+}>): Promise<Db> {
+  const pg = new PGlite();
+  await pg.waitReady;
+  return attachPostgres({
+    async query(sql, params) {
+      const result = await pg.query(sql, params ?? []);
+      return {
+        rows: result.rows as Record<string, unknown>[],
+        rowCount: result.affectedRows ?? result.rowCount ?? result.rows.length,
+      };
+    },
+    async exec(sql) {
+      await pg.exec(sql);
+    },
+    async close() {
+      await pg.close();
+    },
+    openSession,
+  });
+}
+
+describe("Postgres: the second session's retry window", () => {
+  // 3-F2: after the second session fails to open, reads go to the main
+  // session and no new open is tried until the window has passed (a role at
+  // its connection limit paid a refused connect per read: 50 reads took
+  // 3,732 ms instead of 17 ms).
+  it("tries one open for many reads, and again only after the window", async () => {
+    let opens = 0;
+    const db = await pgliteWithSessions(async () => {
+      opens += 1;
+      throw new Error("sorry, too many clients already");
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (let i = 0; i < 50; i++) {
+        expect(await db.prepare("SELECT 1 AS n").get()).toEqual({ n: 1 });
+      }
+      expect(opens).toBe(1);
+      vi.setSystemTime(Date.now() + 61_000);
+      await db.prepare("SELECT 1 AS n").get();
+      expect(opens).toBe(2);
+    } finally {
+      vi.useRealTimers();
+      await closeDatabase(db);
+    }
+  }, 60_000);
+});
+
+describe("a closed handle", () => {
+  // 3-F3: a read after close() reopened a second session nobody closed, and
+  // the process stayed up on it.
+  const CLOSED = "This store connection is closed.";
+
+  it("refuses a statement after close (SQLite)", async () => {
+    const db = openDatabase(path.join(scratch, "closed.db"));
+    await db.exec("CREATE TABLE t (x INTEGER)");
+    await closeDatabase(db);
+    await expect(db.prepare("SELECT COUNT(*) AS n FROM t").get()).rejects.toThrow(CLOSED);
+    await expect(db.exec("INSERT INTO t VALUES (1)")).rejects.toThrow(CLOSED);
+  });
+
+  it("refuses a statement after close and opens no second session (Postgres)", async () => {
+    let opens = 0;
+    let shared: Db | undefined;
+    const db = await pgliteWithSessions(async () => {
+      opens += 1;
+      // The test engine has one session: hand back a view of it.
+      return {
+        query: async (sql, params) => {
+          const r = (await shared!.prepare(sql).all(...((params ?? []) as never[]))) as Record<string, unknown>[];
+          return { rows: r, rowCount: r.length };
+        },
+        exec: async (sql) => {
+          await shared!.exec(sql);
+        },
+        close: async () => undefined,
+      };
+    });
+    shared = await openPgliteDatabase();
+    try {
+      await db.prepare("SELECT 1 AS n").get();
+      const before = opens;
+      await closeDatabase(db);
+      await expect(db.prepare("SELECT 1 AS n").get()).rejects.toThrow(CLOSED);
+      expect(opens).toBe(before);
+    } finally {
+      await closeDatabase(shared);
+    }
+  }, 60_000);
+});
+
+describe.skipIf(!liveUrl)("Postgres (live): a session the server ends", () => {
+  // 3-F1: a pg client with no "error" listener turns a dropped connection
+  // into an uncaught exception, and a dead second session left reads broken.
+  let uncaught: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  beforeEach(() => {
+    uncaught = [];
+    process.on("uncaughtException", onUncaught);
+  });
+  afterEach(() => {
+    process.off("uncaughtException", onUncaught);
+  });
+
+  it("after the session that answers reads is killed, the next read and a write succeed and nothing is thrown uncaught", async () => {
+    const db = await connectPostgres(liveUrl as string);
+    const admin = await connectPostgres(liveUrl as string);
+    const table = uniq("fh_killed");
+    try {
+      await db.exec(`CREATE TABLE ${table} (x INTEGER)`);
+      const reader = (await db.prepare("SELECT pg_backend_pid() AS pid").get()) as { pid: number };
+      await admin.exec(`SELECT pg_terminate_backend(${Number(reader.pid)})`);
+      // Let the client see its connection close (a server event, not a race
+      // this test orders).
+      await new Promise((r) => setTimeout(r, 300));
+      const read = (await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()) as { n: number | string };
+      expect(Number(read.n)).toBe(0);
+      await db.prepare(`INSERT INTO ${table} VALUES (1)`).run();
+      expect(uncaught).toEqual([]);
+    } finally {
+      await admin.exec(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+      await closeDatabase(admin).catch(() => undefined);
+      await closeDatabase(db).catch(() => undefined);
+    }
+  }, 30_000);
+
+  it("an idle-session timeout on the server's side does not crash the process, and the next statement settles", async () => {
+    const admin = await connectPostgres(liveUrl as string);
+    const role = "fh_idle_timeout";
+    const table = uniq("fh_idle");
+    let db: Db | undefined;
+    try {
+      await admin.exec(
+        `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE ${role} LOGIN PASSWORD 'fh-idle'; END IF; END $$`,
+      );
+      await admin.exec(`ALTER ROLE ${role} SET idle_session_timeout = '400ms'`);
+      await admin.exec(`CREATE TABLE ${table} (x INTEGER)`);
+      await admin.exec(`GRANT ALL ON ${table} TO ${role}`);
+      const url = new URL(liveUrl as string);
+      url.username = role;
+      url.password = "fh-idle";
+      db = await connectPostgres(url.toString());
+      await db.prepare(`INSERT INTO ${table} VALUES (1)`).run();
+      await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get();
+      // Past the server's idle timeout for every session this handle holds.
+      await new Promise((r) => setTimeout(r, 1200));
+      const settled = await db
+        .prepare(`SELECT COUNT(*) AS n FROM ${table}`)
+        .get()
+        .then(
+          () => "answered",
+          () => "refused",
+        );
+      expect(["answered", "refused"]).toContain(settled);
+      expect(uncaught).toEqual([]);
+    } finally {
+      if (db) await closeDatabase(db).catch(() => undefined);
+      await admin.exec(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+      await closeDatabase(admin).catch(() => undefined);
+    }
+  }, 30_000);
 });
