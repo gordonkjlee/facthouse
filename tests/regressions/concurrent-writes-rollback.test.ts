@@ -1253,3 +1253,71 @@ describe.skipIf(!liveUrl)("Postgres (live): the consolidation lock at two connec
     }
   }, 30_000);
 });
+
+describe("Postgres: giving up the reads' session while a read is stuck on it", () => {
+  // A read can wait indefinitely on the reads' session (behind another
+  // caller's DDL lock). Giving the session up waits for running reads only
+  // for a bounded time, then closes it; the cut-off read is answered on the
+  // main session.
+  it("does not wait for the stuck read for ever, and the read is still answered", async () => {
+    const { releaseReadSession } = await import("../../src/db/postgres.js");
+    let cut!: (err: Error) => void;
+    const stuck = new Promise<never>((_, reject) => (cut = reject));
+    let reached!: () => void;
+    const onSide = new Promise<void>((r) => (reached = r));
+    let opens = 0;
+    const db = await pgliteWithSessions(async () => {
+      opens += 1;
+      return {
+        query: async (sql: string) => {
+          if (/pg_sleep|stuck/i.test(sql)) {
+            reached();
+            return stuck;
+          }
+          return { rows: [{ n: 1 }], rowCount: 1 };
+        },
+        exec: async () => undefined,
+        close: async () => cut(new Error("Connection terminated")),
+      };
+    });
+    try {
+      expect(await db.prepare("SELECT 1 AS n").get()).toEqual({ n: 1 });
+      const read = track(db.prepare("SELECT 'stuck' AS s").get());
+      await onSide;
+      expect(await releaseReadSession(db)).toBe(true);
+      const outcome = await read.done;
+      expect(outcome.error).toBeNull();
+      expect(outcome.value).toEqual({ s: "stuck" });
+      expect(opens).toBe(1);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 20_000);
+});
+
+describe("Postgres: the lock's session while the server frees a slot", () => {
+  // After the reads' session is given up, Postgres can still count its
+  // connection for a moment. The lock's open is retried for a short, bounded
+  // while on a connection-limit refusal.
+  it("is opened on a later try when the first retry is still refused", async () => {
+    const { acquireLock, releaseLock } = await import("../../src/db/consolidation-lock.js");
+    const answers = { query: async () => ({ rows: [{ n: 0, locked: true }], rowCount: 1 }), exec: async () => undefined, close: async () => undefined };
+    const limit = () => Object.assign(new Error('too many connections for role "fh"'), { code: "53300" });
+    let opens = 0;
+    const db = await pgliteWithSessions(async () => {
+      opens += 1;
+      if (opens === 2 || opens === 3) throw limit();
+      return answers;
+    });
+    try {
+      await applySchema(db);
+      await db.prepare("SELECT 1 AS n").get();
+      expect(opens).toBe(1);
+      expect(await acquireLock(db, "holder-a")).toBe(true);
+      expect(opens).toBe(4);
+      await releaseLock(db, "holder-a");
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+});
