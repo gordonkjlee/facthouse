@@ -15,7 +15,7 @@ import { SCHEMA_VERSION } from "./schema-version.js";
 import { placeWatermarks } from "./watermarks.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
 import { afterGuardedStep, type ApplySchemaOptions, type ApplySchemaResult } from "./schema.js";
-import { olderMayHaveWritten, readStoreMeta } from "./store-guard.js";
+import { otherMayHaveUpgraded, readStoreMeta } from "./store-guard.js";
 
 export async function postgresSchemaVersion(db: Db): Promise<number> {
   const row = (await db
@@ -50,10 +50,10 @@ export async function applyPostgresSchema(
     // where it begins. There is no copy on Postgres, so the hook only says
     // the upgrade starts and may run inside the transaction.
     const run = { start: version, from: version };
-    const olderWrote = olderMayHaveWritten(await readStoreMeta(db), engine, run);
-    if (olderWrote && beforeOwnUpgrade) await beforeOwnUpgrade({ found: version, appliedSoFar: null });
+    const otherUpgraded = otherMayHaveUpgraded(await readStoreMeta(db), engine, run);
+    if (otherUpgraded && beforeOwnUpgrade) await beforeOwnUpgrade({ found: version, appliedSoFar: null });
     await applyPostgresSteps(db, version);
-    await afterGuardedStep(db, SCHEMA_VERSION, { from: version, olderWrote }, engine);
+    await afterGuardedStep(db, SCHEMA_VERSION, { from: version, otherUpgraded }, engine);
     return { applied: { from: version, to: SCHEMA_VERSION } };
   });
 }

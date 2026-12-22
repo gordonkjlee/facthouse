@@ -6,12 +6,18 @@
  * - A store whose stamps say this engine is too old to change it opens
  *   read-only (`PRAGMA query_only`, on every supported Node, switchable at
  *   runtime); the database's own write guard is the backstop.
- * - A store older than this engine is upgraded: a backup first (`VACUUM INTO`
- *   beside the store, newest two kept), then each step in its own write
- *   transaction (see `applySchema`). If the backup cannot be made, nothing is
- *   changed and the opener is refused with the way out.
+ * - A store older than this engine is upgraded, each step in its own write
+ *   transaction (see `applySchema`). When another release may have upgraded
+ *   the store before this process's own steps (decided inside the first
+ *   step's lock), the opener says the upgrade starts and copies the store
+ *   first (`VACUUM INTO` beside it, named by the format the copy holds; older
+ *   copies rotate out, newest two kept, only once this open applied a step);
+ *   a store only this release made is neither announced nor copied. If the
+ *   copy cannot be made, the opener is refused with the way out, and nothing
+ *   changes after the steps this open had already made (usually none).
  * - Openers that must not upgrade (doctor-style inspection, `record` from a
- *   hook) are told the store needs upgrading and change nothing.
+ *   hook on an existing store) are told the store needs upgrading and change
+ *   nothing. `record` never copies.
  */
 
 import { randomBytes } from "node:crypto";
@@ -134,21 +140,34 @@ export async function setReadOnly(db: Db): Promise<void> {
  */
 export class StoreBackupError extends Error {
   readonly stepsMade: AppliedSteps | null;
+  /** The store's format when the copy failed (read inside the step's lock), or null. */
+  readonly storeFormat: number | null;
   constructor(
     readonly dataDir: string,
     readonly reason: string,
-    options?: { cause?: unknown; stepsMade?: AppliedSteps | null },
+    options?: { cause?: unknown; stepsMade?: AppliedSteps | null; storeFormat?: number | null },
   ) {
-    super(backupFailedMessage(dataDir, reason, options?.stepsMade ?? null), { cause: options?.cause });
+    super(backupFailedMessage(dataDir, reason, options?.stepsMade ?? null, options?.storeFormat ?? null), {
+      cause: options?.cause,
+    });
     this.stepsMade = options?.stepsMade ?? null;
+    this.storeFormat = options?.storeFormat ?? null;
   }
 }
 
-/** What stands when a copy failed after this open had already made steps. */
-function stepsMadeSentence(steps: AppliedSteps): string {
-  return steps.from === 0
-    ? `The store it created (up to format ${steps.to}) stands; it changed nothing after that.`
-    : `The steps it already made (format ${steps.from} to ${steps.to}) stand; it changed nothing after them.`;
+/**
+ * What stands when a copy failed after this open had already made steps, and
+ * where the store is now (another process may have moved it on since). The
+ * terminal speaks of the command ("it"); a tool's answer names Facthouse.
+ */
+function stepsMadeSentence(steps: AppliedSteps, storeFormat: number | null, audience: "cli" | "app"): string {
+  const who = audience === "cli" ? "it" : "Facthouse";
+  if (steps.from === 0) {
+    const now = storeFormat === null ? "" : `, and ${audience === "cli" ? "the store" : "it"} is now at format ${storeFormat}`;
+    return `The store ${who} created (up to format ${steps.to}) stands${now}; ${who} changed nothing after that.`;
+  }
+  const now = storeFormat === null ? "" : `, and the store is now at format ${storeFormat}`;
+  return `The steps ${who} already made (format ${steps.from} to ${steps.to}) stand${now}; ${who} changed nothing after them.`;
 }
 
 /** Raised when an upgrade step failed. That step rolled back; earlier ones stand. */
@@ -204,10 +223,9 @@ export function mcpStoreMessage(err: unknown): string {
       ? `to free some disk space beside ${folder}`
       : `about this error (the copy goes to ${folder})`;
     if (err.stepsMade) {
-      const made = stepsMadeSentence(err.stepsMade);
       return (
         `Facthouse could not back up this store before upgrading it further (${err.reason}), so ` +
-        `memory is unavailable here for now; ${made.charAt(0).toLowerCase()}${made.slice(1, -1)}. ` +
+        `memory is unavailable here for now. ${stepsMadeSentence(err.stepsMade, err.storeFormat, "app")} ` +
         `Tell the person ${ask}, then restart this app.`
       );
     }
@@ -343,7 +361,7 @@ function storeUpgrade(outcome: UpgradeOutcome | null, formatNow: number): StoreU
  * Upgrade a store older than this engine. Whether to say an upgrade starts
  * and to copy the store first is decided inside the first step's lock, from
  * whether another release may have upgraded the store before this process's
- * own steps (`olderMayHaveWritten`): a store only this release made gets
+ * own steps (`otherMayHaveUpgraded`): a store only this release made gets
  * neither. The disk budget never refuses the steps: it is checked by
  * Facthouse for new lines and knowledge only, and sets no SQLite page limit.
  */
@@ -381,6 +399,7 @@ async function upgradeStore(
               throw new StoreBackupError(dataDir, humanPath(err instanceof Error ? err.message : String(err)), {
                 cause: err,
                 stepsMade: appliedSoFar,
+                storeFormat: found,
               });
             }
             backupsThisProcess.set(`${path.resolve(dataDir)}|${backupFormat(backup)}`, backup);
@@ -416,14 +435,18 @@ async function upgradeStore(
  *   retry that finds the store current says nothing: it may be this same
  *   server's own upgrade, finished on the attempt before.
  * `transition` is the line for older tools, when this open raised the stamp
- * over a store another release upgraded; the caller decides where it goes.
+ * over a store another release upgraded (a notice above where this open's
+ * upgrade started; an older one is not this open's to repeat); the caller
+ * decides where it goes.
  */
 export function upgradeOutcome(
   state: Pick<StoreState, "upgraded" | "format" | "meta">,
   voice: "upgrade" | "inline" | "server" | "server-deferred",
 ): { lines: string[]; transition: string | null } {
   const u = state.upgraded;
-  const transition = u?.applied && u.told && state.meta.transition ? transitionLine(state.meta.transition.engine) : null;
+  const notice = state.meta.transition;
+  const transition =
+    u?.applied && u.told && notice && notice.min_write > u.from ? transitionLine(notice.engine) : null;
   if (!u) {
     return {
       lines: voice === "upgrade" ? [`This store is already at format ${state.format}; nothing to upgrade.`] : [],
@@ -437,7 +460,7 @@ export function upgradeOutcome(
     if (server) {
       return {
         lines: [
-          `${LOG_PREFIX} Another app upgraded this store meanwhile` +
+          `${LOG_PREFIX} Another Facthouse upgraded this store to format ${u.to} meanwhile` +
             (copy ? `; a copy of it at format ${u.backupFormat} is at ${copy}.` : "."),
         ],
         transition,
@@ -623,6 +646,7 @@ export function backupFailedMessage(
   dataDir: string,
   reason: string,
   stepsMade: AppliedSteps | null = null,
+  storeFormat: number | null = null,
 ): string {
   const folder = humanPath(path.join(dataDir, BACKUPS_DIR));
   const fix = isNoSpace(reason)
@@ -631,7 +655,7 @@ export function backupFailedMessage(
   if (stepsMade) {
     return (
       `Facthouse could not back up this store before upgrading it further (${reason}). ` +
-      `${stepsMadeSentence(stepsMade)} ${fix}, or upgrade without a backup (there is then no way ` +
+      `${stepsMadeSentence(stepsMade, storeFormat, "cli")} ${fix}, or upgrade without a backup (there is then no way ` +
       `back to the old format): ${storeCommand("upgrade --no-backup", dataDir)}.`
     );
   }

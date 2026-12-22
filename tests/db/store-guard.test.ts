@@ -551,19 +551,19 @@ describe("who may have upgraded the store before this process's own steps", () =
   const meta = (upgradedBy: ReturnType<typeof rec>[]) => ({ minWrite: 0, minRead: 0, upgradedBy, transition: null });
 
   it("nobody, when this process's steps began on an empty store", () => {
-    expect(guard.olderMayHaveWritten(meta([]), "1.0.0", { start: 0, from: 0 })).toBe(false);
+    expect(guard.otherMayHaveUpgraded(meta([]), "1.0.0", { start: 0, from: 0 })).toBe(false);
   });
 
   it("below the guard, whoever made a store this process read as existing, and nobody when it read it empty", () => {
-    expect(guard.olderMayHaveWritten(meta([]), "1.0.0", { start: 35, from: 35 })).toBe(true);
-    expect(guard.olderMayHaveWritten(meta([]), "1.0.0", { start: 1, from: 19 })).toBe(true);
-    expect(guard.olderMayHaveWritten(meta([]), "1.0.0", { start: 0, from: 19 })).toBe(false);
+    expect(guard.otherMayHaveUpgraded(meta([]), "1.0.0", { start: 35, from: 35 })).toBe(true);
+    expect(guard.otherMayHaveUpgraded(meta([]), "1.0.0", { start: 1, from: 19 })).toBe(true);
+    expect(guard.otherMayHaveUpgraded(meta([]), "1.0.0", { start: 0, from: 19 })).toBe(false);
   });
 
   it("from the guard on, anyone the history names but this release", () => {
-    expect(guard.olderMayHaveWritten(meta([rec("1.0.0", 0, 36)]), "1.0.0", { start: 1, from: 36 })).toBe(false);
-    expect(guard.olderMayHaveWritten(meta([rec("0.9.0", 0, 36)]), "1.0.0", { start: 0, from: 36 })).toBe(true);
-    expect(guard.olderMayHaveWritten(meta([rec(null, 0, 36)]), null, { start: 0, from: 36 })).toBe(true);
+    expect(guard.otherMayHaveUpgraded(meta([rec("1.0.0", 0, 36)]), "1.0.0", { start: 1, from: 36 })).toBe(false);
+    expect(guard.otherMayHaveUpgraded(meta([rec("0.9.0", 0, 36)]), "1.0.0", { start: 0, from: 36 })).toBe(true);
+    expect(guard.otherMayHaveUpgraded(meta([rec(null, 0, 36)]), null, { start: 0, from: 36 })).toBe(true);
   });
 
   it("counts steps below the first record as this release's only when the store began empty or this process read it empty", () => {

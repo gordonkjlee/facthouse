@@ -18,7 +18,7 @@ import {
   META_MIN_WRITE,
   META_TRANSITION,
   ensureGuards,
-  olderMayHaveWritten,
+  otherMayHaveUpgraded,
   raiseStamp,
   readStoreMeta,
   recordUpgrade,
@@ -137,7 +137,7 @@ export interface ApplySchemaOptions {
   /**
    * Run at most once, outside any transaction, just before this process's
    * first step on a store another release may have upgraded (see
-   * `olderMayHaveWritten`): where the opener says an upgrade starts and
+   * `otherMayHaveUpgraded`): where the opener says an upgrade starts and
    * copies the store. `found` is the schema read inside the step's lock;
    * `appliedSoFar` is what this call had already applied. The step is
    * re-read inside its lock after the hook, so it may then find the work
@@ -167,7 +167,7 @@ interface SchemaRun {
   /** Where the current stretch began: `start`, then the schema a skipped step found. */
   from: number;
   /** Decided at the stretch's first applied step, inside its lock; null until then. */
-  olderWrote: boolean | null;
+  otherUpgraded: boolean | null;
   hook: ApplySchemaOptions["beforeOwnUpgrade"] | null;
   applied: AppliedSteps | null;
 }
@@ -189,7 +189,7 @@ type StepOutcome =
  *
  * At the first step of each run of consecutive steps this process applies,
  * it decides inside that step's lock whether another release may have
- * upgraded the store before (see `olderMayHaveWritten`): that decides the
+ * upgraded the store before (see `otherMayHaveUpgraded`): that decides the
  * notice for older engines and whether `beforeOwnUpgrade` runs first.
  *
  * A store newer than this engine is left alone. Backups and whether the store
@@ -199,15 +199,20 @@ export async function applySchema(db: Db, opts: ApplySchemaOptions = {}): Promis
   const engine = opts.engine === undefined ? packageVersion() : opts.engine;
   if (db.dialect === "postgres") return applyPostgresSchema(db, engine, opts.beforeOwnUpgrade);
   const start = await getSchemaVersion(db);
-  const run: SchemaRun = { start, from: start, olderWrote: null, hook: opts.beforeOwnUpgrade ?? null, applied: null };
+  const run: SchemaRun = { start, from: start, otherUpgraded: null, hook: opts.beforeOwnUpgrade ?? null, applied: null };
   for (const step of MIGRATIONS) {
     if (step.to <= start) continue;
+    // A step hands back for the hook at most once: a second hand-back would
+    // otherwise loop for ever, so it fails the upgrade instead.
+    let handedBack = false;
     for (;;) {
       const outcome = await runStep(db, step, run, engine);
       if (outcome.kind === "hook") {
+        if (handedBack || !run.hook) throw new Error(`step ${step.to} asked for the upgrade hook twice`);
+        handedBack = true;
         // Outside any transaction (a copy cannot be made inside one), then
         // the same step again: its lock re-reads where the store is.
-        const hook = run.hook!;
+        const hook = run.hook;
         await hook({ found: outcome.found, appliedSoFar: run.applied });
         run.hook = null;
         continue;
@@ -215,7 +220,7 @@ export async function applySchema(db: Db, opts: ApplySchemaOptions = {}): Promis
       if (outcome.kind === "skipped") {
         // Another process applied it: this process's next applied step starts a new stretch.
         run.from = outcome.found;
-        run.olderWrote = null;
+        run.otherUpgraded = null;
       } else {
         run.applied = { from: run.applied?.from ?? outcome.found, to: step.to };
       }
@@ -242,14 +247,14 @@ async function runStep(
       // Another process may have applied this step while we waited for the lock.
       const found = await getSchemaVersion(db);
       if (found >= step.to) return { kind: "skipped", found };
-      if (run.olderWrote === null) {
+      if (run.otherUpgraded === null) {
         // The first step of this stretch: decide, from the history as it
         // stands before this stretch adds to it, whether another release
         // may have upgraded the store.
         run.from = found;
-        const olderWrote = olderMayHaveWritten(await readStoreMeta(db), engine, run);
-        if (olderWrote && run.hook) return { kind: "hook", found };
-        run.olderWrote = olderWrote;
+        const otherUpgraded = otherMayHaveUpgraded(await readStoreMeta(db), engine, run);
+        if (otherUpgraded && run.hook) return { kind: "hook", found };
+        run.otherUpgraded = otherUpgraded;
       }
       await step.apply(db, run.start);
       // A rebuild with foreign keys off must leave none broken (SQLite's
@@ -264,7 +269,7 @@ async function runStep(
       }
       await pragmaWrite(db, `user_version = ${step.to}`);
       if (step.to >= GUARD_SINCE) {
-        await afterGuardedStep(db, step.to, { from: run.from, olderWrote: run.olderWrote ?? false }, engine);
+        await afterGuardedStep(db, step.to, { from: run.from, otherUpgraded: run.otherUpgraded ?? false }, engine);
       }
       return { kind: "applied", found };
     });
@@ -278,14 +283,14 @@ async function runStep(
  * the Postgres path so both dialects stamp from the same list.
  *
  * `run.from` is where this process's own consecutive steps began, which is
- * where its history record starts; `run.olderWrote` (decided inside the lock
- * at that stretch's first step, see `olderMayHaveWritten`) is whether there is
+ * where its history record starts; `run.otherUpgraded` (decided inside the lock
+ * at that stretch's first step, see `otherMayHaveUpgraded`) is whether there is
  * an older release to tell.
  */
 export async function afterGuardedStep(
   db: Db,
   to: number,
-  run: { from: number; olderWrote: boolean },
+  run: { from: number; otherUpgraded: boolean },
   engine: string | null,
 ): Promise<void> {
   const before = await readStoreMeta(db);
@@ -293,7 +298,7 @@ export async function afterGuardedStep(
   await raiseStamp(db, META_MIN_WRITE, stamps.minWrite);
   await raiseStamp(db, META_MIN_READ, stamps.minRead);
   await recordUpgrade(db, engine, run.from, to);
-  if (run.olderWrote && stamps.minWrite > before.minWrite) {
+  if (run.otherUpgraded && stamps.minWrite > before.minWrite) {
     // Another release may have upgraded this store, and this step stopped
     // older engines writing it. The briefing says so for a while (see
     // transitionNotice); a store only this release made has nobody to tell.

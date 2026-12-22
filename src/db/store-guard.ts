@@ -44,7 +44,7 @@ export const META_MIN_READ = "min_read_schema";
 export const META_UPGRADED_BY = "upgraded_by";
 /**
  * Set when an upgrade raised `min_write_schema` over a store another release
- * may have upgraded before (see {@link olderMayHaveWritten}).
+ * may have upgraded before (see {@link otherMayHaveUpgraded}).
  */
 export const META_TRANSITION = "min_write_raised";
 
@@ -348,7 +348,7 @@ export function upgradedOnlyBy(meta: StoreMeta, engine: string | null, run: OwnS
  * it read empty was being made beside it. From the guard on, the history
  * says.
  */
-export function olderMayHaveWritten(meta: StoreMeta, engine: string | null, run: OwnStretch): boolean {
+export function otherMayHaveUpgraded(meta: StoreMeta, engine: string | null, run: OwnStretch): boolean {
   if (run.from === 0) return false;
   if (run.from < GUARD_SINCE) return run.start > 0;
   return !upgradedOnlyBy(meta, engine, run);
@@ -394,8 +394,9 @@ export function storeTooNewMessage(
 
 /**
  * The briefing's transition line, while it is recent: for
- * {@link TRANSITION_NOTICE_DAYS} after an upgrade of an existing store stopped
- * older engines writing it. Null otherwise.
+ * {@link TRANSITION_NOTICE_DAYS} after an upgrade raised `min_write_schema`
+ * over a store another release may have upgraded before (see
+ * {@link otherMayHaveUpgraded}). Null otherwise.
  */
 export function transitionNotice(meta: StoreMeta, now: Date = new Date()): string | null {
   const t = meta.transition;
