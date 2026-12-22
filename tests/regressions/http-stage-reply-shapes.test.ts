@@ -54,11 +54,22 @@ const { createStageRouter } = await import("../../src/intelligence/stage-router.
 
 /** Integrated before the run under test, so reconcile and supersede have something to compare. */
 const ACME_FACT = "Alex works at Acme as a data engineer";
-/** Pending, hinted `work`: goes straight to reconcile and supersede. */
-const INITECH_FACT = "Alex now works at Initech as a data engineer";
+/**
+ * Pending, hinted `work`: goes straight to reconcile and supersede. Worded so
+ * the built-in rules (negation + word overlap) replace ACME_FACT, which makes
+ * a rules answer visible in a supersession count.
+ */
+const INITECH_FACT = "Alex no longer works at Acme as a data engineer";
 /** Pending, no hint: goes to classify. */
 const SAM_FACT = "Sam leads the platform team at Initech";
 const PRIOR_SUMMARY = "Alex works at Acme.";
+/** A third pending fact, no hint, for a mixed classify chunk. */
+const ROBIN_FACT = "Robin runs the Acme design studio";
+
+/** Which of the classify input's facts is Robin's (the prompt carries content). */
+function robinIndex(input: { facts?: Array<{ id: string; content?: string }> }): number {
+  return (input.facts ?? []).findIndex((f) => f.content === ROBIN_FACT);
+}
 
 type Stage = "classify" | "entities" | "reconcile" | "supersede" | "summarise" | "extract";
 
@@ -71,7 +82,7 @@ function stageOf(prompt: string): Stage {
   return "extract";
 }
 
-type Input = { facts?: Array<{ id: string }>; candidates?: Array<{ id: string }>; new?: Array<{ id: string }> };
+type Input = { facts?: Array<{ id: string; content?: string }>; candidates?: Array<{ id: string }>; new?: Array<{ id: string }> };
 
 /** Well-formed answers: work, no entities, add, no supersession, a summary. */
 const WELL_FORMED: Record<Stage, (input: Input) => unknown> = {
@@ -269,25 +280,47 @@ describe("integrate keeps its facts when a local model's stage reply has the wro
     });
   }
 
-  it("classify rows that are not usable are routed by the rules and counted, the usable ones keep the model's domain", async () => {
-    await seed(db);
+  it("one chunk, mixed rows: the usable row keeps the model's domain, the fact with no usable row goes to the rules, counted once", async () => {
+    const sessionId = await seed(db);
+    await insertSessionFact(db, {
+      session_id: sessionId,
+      content: ROBIN_FACT,
+      source_origin: "inferred",
+      consolidation_id: null,
+      source_quality: "http",
+    });
+    const asked: Stage[] = [];
     const result = await consolidate(
       db,
-      router({
-        classify: (input) => ({
-          classifications: [null, 7, "work", { domain: "work" }, ...(input.facts ?? []).map((f) => ({ id: f.id, domain: 7 }))],
-        }),
-      }) as never,
+      router(
+        {
+          classify: (input) => {
+            const ids = (input.facts ?? []).map((f) => f.id);
+            expect(ids, "precondition: both unhinted facts are in one chunk").toHaveLength(2);
+            return {
+              classifications: [
+                null,
+                7,
+                "work",
+                { domain: "work" },
+                // Robin's row is usable; Sam's only row is not.
+                ...ids.map((id, i) => (i === robinIndex(input) ? { id, domain: "studio" } : { id, domain: 7 })),
+              ],
+            };
+          },
+        },
+        asked,
+      ) as never,
       undefined,
       null,
       INTEGRATE,
     );
-    expect(result.factsIntegrated).toBe(2);
-    expect(result.rulesFallback, "the classify fact the model gave no usable row for is counted").toEqual({
-      classify: 1,
-      entities: 0,
-      timedOut: false,
-    });
+    expect(asked.filter((s) => s === "classify")).toHaveLength(1);
+    expect(result.factsIntegrated).toBe(3);
+    const state = await readState(db);
+    expect(state.facts.find((f) => f.content === ROBIN_FACT)?.domain).toBe("studio");
+    expect(state.facts.find((f) => f.content === SAM_FACT)?.domain).not.toBe(7);
+    expect(result.rulesFallback, "only Sam's fact is counted").toEqual({ classify: 1, entities: 0, timedOut: false });
   });
 
   it("well-formed replies (control): the model's domain, no rules fallback", async () => {
@@ -664,4 +697,380 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
     expectBothIntegrated(await withStore(s.dir, readState));
     expect(s.claudeAttempts()).toBe(0);
   }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// Design v2 (challenge round 1): a model's "none", hints under every
+// classify path, closed topics under the rules summary, CLI schemas frozen
+// ---------------------------------------------------------------------------
+
+const { insertSituationRow } = await import("../../src/db/consolidations.js");
+const { createCliProvider } = await import("../../src/intelligence/cli.js");
+const { inRun } = await import("../helpers/run-meter.js");
+
+async function acmeStatus(db: Db): Promise<string> {
+  const row = (await db.prepare(`SELECT status FROM facts WHERE content = ?`).get(ACME_FACT)) as { status: string };
+  return row.status;
+}
+
+/** The supersede input's one new fact id, so a reply can name it. */
+function askedNewId(input: Input): string {
+  const id = input.new?.[0]?.id;
+  expect(id, "precondition: the supersede call names its new fact").toBeTypeOf("string");
+  return id!;
+}
+
+describe("supersede: a model's 'none' is an answer; only a reply naming no new fact is no answer (SQLite)", () => {
+  let db: Db;
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+  });
+
+  it("precondition: the built-in rules replace Acme with Initech on this pair (so a rules answer is visible)", async () => {
+    await seed(db);
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, INTEGRATE);
+    expect(result.supersessions).toBe(1);
+    expect(await acmeStatus(db)).not.toBe("active");
+  });
+
+  it("[null] names no new fact: no answer, so the rules decide (and replace)", async () => {
+    await seed(db);
+    const asked: Stage[] = [];
+    const result = await consolidate(
+      db,
+      router({ supersede: () => ({ supersessions: [null] }) }, asked) as never,
+      undefined,
+      null,
+      INTEGRATE,
+    );
+    expect(asked).toContain("supersede");
+    expect(result.factsIntegrated).toBe(2);
+    expect(result.supersessions, "the rules answered").toBe(1);
+  });
+
+  for (const [name, row] of [
+    ["existing_id null", (id: string) => ({ new_id: id, existing_id: null, reason: "no supersession", basis: "coexists" })],
+    ["existing_id missing", (id: string) => ({ new_id: id, reason: "no supersession", basis: "coexists" })],
+    ["existing_id empty", (id: string) => ({ new_id: id, existing_id: "", reason: "no supersession", basis: "coexists" })],
+  ] as const) {
+    it(`a row naming the asked fact with ${name} is the model's 'none': nothing is replaced`, async () => {
+      await seed(db);
+      const result = await consolidate(
+        db,
+        router({ supersede: (input) => ({ supersessions: [row(askedNewId(input))] }) }) as never,
+        undefined,
+        null,
+        INTEGRATE,
+      );
+      expect(result.factsIntegrated).toBe(2);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+
+  it("unusable rows beside a row naming the asked fact: that row decides ('none'), the rules are not asked", async () => {
+    await seed(db);
+    const result = await consolidate(
+      db,
+      router({
+        supersede: (input) => ({
+          supersessions: [null, 7, { new_id: askedNewId(input), existing_id: null, reason: "no supersession", basis: "coexists" }],
+        }),
+      }) as never,
+      undefined,
+      null,
+      INTEGRATE,
+    );
+    expect(result.factsIntegrated).toBe(2);
+    expect(result.supersessions).toBe(0);
+    expect(await acmeStatus(db)).toBe("active");
+  });
+});
+
+describe("supersede on the CLI batch path: the same rule, per item", () => {
+  let scratch: string;
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    scratch = mkdtempSync(path.join(tmpdir(), "fh-stageshape-batch-"));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  /** A fake `claude` that answers every call with `reply` as structured output and counts calls. */
+  function fakeClaude(reply: unknown): { command: string[]; calls: () => number } {
+    const replyPath = path.join(scratch, "reply.json");
+    const log = path.join(scratch, "calls.txt");
+    writeFileSync(replyPath, JSON.stringify(reply));
+    const script = path.join(scratch, "claude.cjs");
+    writeFileSync(
+      script,
+      `const fs = require("fs");\n` +
+        `process.stdin.resume();\nprocess.stdin.on("data", () => {});\n` +
+        `process.stdin.on("end", () => {\n` +
+        `  fs.appendFileSync(${JSON.stringify(log)}, "call\\n");\n` +
+        `  const reply = JSON.parse(fs.readFileSync(${JSON.stringify(replyPath)}, "utf-8"));\n` +
+        `  process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: "", structured_output: reply }) + "\\n");\n` +
+        `  process.exit(0);\n` +
+        `});\n`,
+    );
+    return {
+      command: [process.execPath, script],
+      calls: () => (existsSync(log) ? readFileSync(log, "utf-8").split("\n").filter(Boolean).length : 0),
+    };
+  }
+
+  const fact = (id: string, content: string) =>
+    ({ id, content, domain: "profile", status: "active", is_latest: true }) as never;
+  const context = () => ({ project: "app", verdicts: new Map(), projects: new Map() }) as never;
+  const LISBON = fact("f1", "The user lives in Lisbon.");
+  const FIAT = fact("f2", "Robin drives a Fiat.");
+  const items = () => [
+    { newFact: { id: "s1", content: "The user moved to Porto.", domain: "profile" } as never, existingFacts: [LISBON, FIAT], context: context() },
+    { newFact: { id: "s2", content: "The user moved to Braga.", domain: "profile" } as never, existingFacts: [LISBON, FIAT], context: context() },
+    { newFact: { id: "s3", content: "Robin bought a Skoda.", domain: "profile" } as never, existingFacts: [LISBON, FIAT], context: context() },
+  ];
+
+  it("a 'none' row, an unusable row and a real row: each item takes its own row; no item is asked again", async () => {
+    const claude = fakeClaude({
+      supersessions: [
+        { new_id: "n1", existing_id: null, reason: "no supersession", basis: "coexists" },
+        null,
+        { new_id: "n3", existing_id: "e2", reason: "new car", basis: "change" },
+      ],
+    });
+    const provider = createCliProvider({ command: claude.command, timeoutMs: 30_000 }, createHeuristicProvider());
+    const batch = items();
+    const { value } = await inRun(() => provider.detectSupersessionBatch!(batch));
+    expect(claude.calls(), "one batch call, no per-item retries").toBe(1);
+    expect(value.map((r) => r?.existingFactId ?? null)).toEqual([null, null, "f2"]);
+    expect(batch.map((i) => (i.context as { answeredBy?: string }).answeredBy)).toEqual(["cli", "cli", "cli"]);
+  }, 60_000);
+
+  it("[null] names no new fact: every item is asked on its own, and the rules answer when that fails too", async () => {
+    const claude = fakeClaude({ supersessions: [null] });
+    const provider = createCliProvider({ command: claude.command, timeoutMs: 30_000 }, createHeuristicProvider());
+    const batch = items();
+    await inRun(() => provider.detectSupersessionBatch!(batch));
+    expect(claude.calls(), "the batch call, then one call per item").toBe(4);
+    expect(batch.map((i) => (i.context as { answeredBy?: string }).answeredBy)).toEqual([
+      "heuristic",
+      "heuristic",
+      "heuristic",
+    ]);
+  }, 60_000);
+});
+
+describe("the CLI stage schemas stay exactly as they are (claude enforces them; the usability rule is a separate subset)", () => {
+  let scratch: string;
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    scratch = mkdtempSync(path.join(tmpdir(), "fh-stageshape-schema-"));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  /** As sent to `claude --json-schema` on origin/main ff4354b (captured from the built CLI). */
+  const FROZEN = [
+    {"type":"object","properties":{"classifications":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"domain":{"type":"string"},"subdomain":{"type":["string","null"]}},"required":["id","domain"]}}},"required":["classifications"]},
+    {"type":"object","properties":{"decisions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"decision":{"type":"string","enum":["add","noop","enrich"]},"existingFactId":{"type":["string","null"]}},"required":["id","decision"]}}},"required":["decisions"]},
+    {"type":"object","properties":{"supersessions":{"type":"array","items":{"type":"object","properties":{"new_id":{"type":"string"},"existing_id":{"type":"string"},"reason":{"type":"string"},"basis":{"type":"string","enum":["correction","change","coexists","uncertain"]}},"required":["new_id","existing_id","reason","basis"]}}},"required":["supersessions"]},
+    {"type":"object","properties":{"summary":{"type":"string"},"openThreads":{"type":"array","items":{"type":"string"}}},"required":["summary","openThreads"]},
+  ];
+
+  it("classify, reconcile, supersede and summarise send the same schemas as before", async () => {
+    const log = path.join(scratch, "schemas.txt");
+    const script = path.join(scratch, "claude.cjs");
+    writeFileSync(
+      script,
+      `const a = process.argv.slice(2);\nprocess.stdin.resume();\nprocess.stdin.on("data", () => {});\n` +
+        `process.stdin.on("end", () => {\n` +
+        `  require("fs").appendFileSync(${JSON.stringify(log)}, a[a.indexOf("--json-schema") + 1] + "\\n");\n` +
+        `  process.exit(3);\n` +
+        `});\n`,
+    );
+    const provider = createCliProvider({ command: [process.execPath, script], timeoutMs: 30_000 }, createHeuristicProvider());
+    const f = { id: "s1", content: "x", domain_hint: null } as never;
+    const existing = [{ id: "f1", content: "y", domain: "work", status: "active", is_latest: true }] as never;
+    await inRun(async () => {
+      await provider.classifyFacts([f]);
+      await provider.reconcile(f, existing);
+      await provider.detectSupersession({ id: "s1", content: "x", domain: "work", subdomain: null } as never, existing);
+      await provider.summarise([f], [{ content: "x", domain: "work", subdomain: null }] as never, null, []);
+    });
+    const sent = readFileSync(log, "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(sent).toEqual(FROZEN);
+  }, 60_000);
+});
+
+describe("a stored hint never reaches the store unchecked, whoever classifies (PGlite)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  async function pendingWithHints(db: Db, hints: { domain: string | null; subdomain?: string | null }): Promise<void> {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: session.id,
+      content: SAM_FACT,
+      source_origin: "inferred",
+      domain_hint: hints.domain,
+      subdomain_hint: hints.subdomain ?? null,
+      consolidation_id: null,
+      source_quality: "http",
+    });
+  }
+
+  async function onPglite(fn: (db: Db) => Promise<void>): Promise<void> {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+    const db = await openPgliteDatabase();
+    try {
+      await fn(db);
+    } finally {
+      await closeDatabase(db);
+    }
+  }
+
+  function expectUsableDomains(state: StoreState): void {
+    expect(state.pending).toBe(0);
+    expect(state.facts).toHaveLength(1);
+    const [f] = state.facts;
+    expect(typeof f!.domain).toBe("string");
+    expect([...String(f!.domain)].length).toBeLessThanOrEqual(64);
+    expect(f!.subdomain === null || [...String(f!.subdomain)].length <= 64).toBe(true);
+  }
+
+  it("a 3000-character domain hint under the built-in rules only: the fact integrates under a usable domain", async () => {
+    await onPglite(async (db) => {
+      await pendingWithHints(db, { domain: varied(3000, 21) });
+      const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(1);
+      expectUsableDomains(await readState(db));
+    });
+  }, 60_000);
+
+  it("a 3000-character domain hint and a classify answer with no row: the rules route it under a usable domain", async () => {
+    await onPglite(async (db) => {
+      await pendingWithHints(db, { domain: varied(3000, 22) });
+      const result = await consolidate(db, router({ classify: () => ({ classifications: [] }) }) as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(1);
+      expectUsableDomains(await readState(db));
+    });
+  }, 60_000);
+
+  it("a 3000-character domain hint and the local host down: the rules route it under a usable domain", async () => {
+    await onPglite(async (db) => {
+      await pendingWithHints(db, { domain: varied(3000, 23) });
+      const down: HttpFetcher = async () => {
+        throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+      };
+      const provider = createStageRouter(ALL_HTTP, {
+        heuristic: createHeuristicProvider(PERSONAL_VOCABULARY),
+        vocabulary: PERSONAL_VOCABULARY,
+        fetch: down,
+        sleep: async () => {},
+        env: {},
+      });
+      const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(1);
+      expectUsableDomains(await readState(db));
+    });
+  }, 60_000);
+
+  it("an unusable domain hint is not sent to the model as the fact's hint", async () => {
+    await onPglite(async (db) => {
+      await pendingWithHints(db, { domain: varied(3000, 24), subdomain: varied(3000, 25) });
+      let sent: Array<{ domain_hint?: unknown }> = [];
+      await consolidate(
+        db,
+        router({
+          classify: (input) => {
+            sent = (input.facts ?? []) as Array<{ domain_hint?: unknown }>;
+            return WELL_FORMED.classify(input);
+          },
+        }) as never,
+        undefined,
+        null,
+        INTEGRATE,
+      );
+      expect(sent, "precondition: classify was asked").toHaveLength(1);
+      expect(sent[0]!.domain_hint ?? null).toBeNull();
+      expect((await readState(db)).facts.map((f) => f.domain)).toEqual(["work"]);
+    });
+  }, 60_000);
+
+  it("a usable domain hint with a 3000-character subdomain hint: the fact integrates under its domain, no subdomain", async () => {
+    await onPglite(async (db) => {
+      await pendingWithHints(db, { domain: "work", subdomain: varied(3000, 26) });
+      const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(1);
+      const state = await readState(db);
+      expect(state.facts.map((f) => [f.domain, f.subdomain])).toEqual([["work", null]]);
+    });
+  }, 60_000);
+});
+
+describe("a closed topic given to a summary the rules wrote is in that summary (SQLite)", () => {
+  let db: Db;
+  const GIST = "Planning the move to Initech";
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+  });
+
+  async function seedWithClosedTopic(): Promise<string> {
+    const sessionId = await seed(db);
+    await insertSituationRow(
+      db,
+      "situation-1",
+      sessionId,
+      {
+        now: null,
+        now_start_sequence: null,
+        referents: [],
+        segments: [{ start_sequence: 1, end_sequence: 2, gist: GIST, referents: [], closed_at_sequence: 3 }],
+      },
+      3,
+    );
+    return sessionId;
+  }
+
+  async function newestSummary(sessionId: string): Promise<{ summary: string | null; segments: string | null }> {
+    return (await db
+      .prepare(
+        `SELECT summary, segments FROM consolidations WHERE session_id = ? AND summary IS NOT NULL
+          ORDER BY created_at DESC, last_event_sequence DESC LIMIT 1`,
+      )
+      .get(sessionId)) as { summary: string | null; segments: string | null };
+  }
+
+  it("the local model's summary is unusable: the rules' summary carries the closed topic it is marked as given", async () => {
+    const sessionId = await seedWithClosedTopic();
+    await consolidate(db, router({ summarise: () => ({ summary: 7, openThreads: [] }) }) as never, undefined, null, INTEGRATE);
+    const row = await newestSummary(sessionId);
+    expect(JSON.parse(row.segments ?? "[]").some((s: { given?: boolean }) => s.given === true), "precondition: marked given").toBe(true);
+    expect(row.summary ?? "").toContain(GIST);
+    expect(row.summary ?? "").toContain(PRIOR_SUMMARY);
+  });
+
+  it("the built-in rules alone: the same", async () => {
+    const sessionId = await seedWithClosedTopic();
+    await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, INTEGRATE);
+    const row = await newestSummary(sessionId);
+    expect(JSON.parse(row.segments ?? "[]").some((s: { given?: boolean }) => s.given === true), "precondition: marked given").toBe(true);
+    expect(row.summary ?? "").toContain(GIST);
+  });
 });
