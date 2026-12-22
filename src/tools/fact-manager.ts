@@ -616,6 +616,12 @@ export function createFactManager(
             `lines wait, and fallback_blocked, when present, says why the fallback ` +
             `was not used. While switched_to is null, do not call consolidate ` +
             `again until the user has fixed the cause.\n\n` +
+            `rules_fallback is set (not null) when the model gave no answer for ` +
+            `some facts this run took in, so the built-in rules chose their domain ` +
+            `(classify) or they got no entities (entities); the numbers count ` +
+            `facts. Tell the user. When timed_out is true, tell them also that a ` +
+            `slow local host can be given longer with the ` +
+            `intelligence.http.timeout_ms setting.\n\n` +
             `steps_skipped lists steps the token budget refused in this run, with ` +
             `the reason and resets_at; those steps will be refused again until ` +
             `resets_at. Other steps run only if the budget does not refuse them ` +
@@ -743,6 +749,8 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     fallback_blocked?: string;
   } | null;
   extract_fit: { splits: number; cuts: number } | null;
+  /** Facts the built-in rules handled because the model gave no answer. */
+  rules_fallback: { classify: number; entities: number; timed_out: boolean } | null;
   /** The store's disk budget refused something this run: the one sentence. */
   disk_budget?: string;
 } {
@@ -813,6 +821,13 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
         }
       : null,
     extract_fit: result.extractFit ?? null,
+    rules_fallback: result.rulesFallback
+      ? {
+          classify: result.rulesFallback.classify,
+          entities: result.rulesFallback.entities,
+          timed_out: result.rulesFallback.timedOut,
+        }
+      : null,
     ...(result.diskBudget ? { disk_budget: diskBudgetRefusedMessage(result.diskBudget) } : {}),
   };
 }

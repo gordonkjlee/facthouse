@@ -58,6 +58,7 @@ export type AfterRunResult = Pick<
   | "quarantine"
   | "skippedByChoice"
   | "diskBudget"
+  | "rulesFallback"
 >;
 
 export interface AfterRunLine {
@@ -73,13 +74,20 @@ export interface AfterRunLine {
     | "scoped"
     | "quarantine"
     | "skipped"
-    | "disk-budget";
+    | "disk-budget"
+    | "rules-fallback";
   text: string;
   /**
    * A line said once per state, not once per text (the disk budget's numbers
    * move run to run): the moment log writes it only when its key changes.
    */
   key?: string;
+  /**
+   * Stands for the line's text in the moment log's comparison of the other
+   * lines: a line whose counts move run to run is written again only when
+   * what it says changes.
+   */
+  momentKey?: string;
 }
 
 /** The owner's wording (British English). Commands come from storeCommand. */
@@ -106,6 +114,15 @@ export const AFTER_RUN_PROMPTS = {
     `${count(n, "line")} skipped by choice (said before ${formatDayTime(Date.parse(before))}); kept in the store, not read.`,
   degraded:
     "Extraction could not run — lines were not examined and the watermark was held. A zero factsIntegrated here is not a successful empty extract.",
+  /** Counts only, each clause when its count is above 0; the hint only when a local call timed out. */
+  rulesFallback: (classify: number, entities: number, timedOut: boolean): string => {
+    const clauses = [
+      ...(classify > 0 ? [`domains: ${count(classify, "fact")} by the built-in rules`] : []),
+      ...(entities > 0 ? [`entities: ${count(entities, "fact")} by the built-in rules, which name none`] : []),
+    ];
+    const hint = timedOut ? " A slow host can be given longer with intelligence.http.timeout_ms." : "";
+    return `Without a model answer — ${clauses.join("; ")}.${hint}`;
+  },
 } as const;
 
 /**
@@ -186,6 +203,18 @@ export function afterRunLines(
     }
   }
 
+  // 4a. Facts the built-in rules routed, or gave no entities, because the
+  // model gave no answer. A statement: it names no command.
+  const fell = result.rulesFallback;
+  if (fell && (fell.classify > 0 || fell.entities > 0)) {
+    lines.push({
+      kind: "rules-fallback",
+      text: AFTER_RUN_PROMPTS.rulesFallback(fell.classify, fell.entities, fell.timedOut),
+      momentKey:
+        "rules-fallback:" + (fell.classify > 0 ? "c" : "") + (fell.entities > 0 ? "e" : "") + (fell.timedOut ? "t" : ""),
+    });
+  }
+
   // 5. At most one next step.
   const cmdSteps: ConsolidateSteps = {
     copy: scope.steps.copy,
@@ -240,8 +269,8 @@ export function afterRunLines(
 /**
  * The server's moment log: the owner's lines, each set written once. A
  * repeat is not written again; `waiting` and `next` lines are keyed by kind
- * only, so a count that changes run to run is not logged again. A run with
- * no lines resets the key.
+ * only, and a line with a `momentKey` by that key, so a count that changes
+ * run to run is not logged again. A run with no lines resets the key.
  *
  * A line with its own `key` (the disk budget) is outside that comparison: it
  * is written when its key differs from the last one written, and its key is
@@ -266,7 +295,13 @@ export function createMomentLog(write: (text: string) => void): (lines: AfterRun
       return;
     }
     const key = others
-      .map((l) => (l.kind === "waiting" || l.kind === "next" ? `\u0000${l.kind}` : l.text))
+      .map((l) =>
+        l.momentKey !== undefined
+          ? `\u0000${l.momentKey}`
+          : l.kind === "waiting" || l.kind === "next"
+            ? `\u0000${l.kind}`
+            : l.text,
+      )
       .join("\n");
     if (key === last) return;
     last = key;

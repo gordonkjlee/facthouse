@@ -28,6 +28,7 @@ import {
   type HttpFetcher,
 } from "./http.js";
 import { resolveProviderType } from "./provider-type.js";
+import { currentRunMeter, noteRulesFallback, type RunMeter } from "./usage.js";
 import type { DomainDef } from "../types/config.js";
 
 export const DEFAULT_HTTP_STAGES: Record<IntelligenceStageName, "http" | "cli"> = {
@@ -215,15 +216,28 @@ export function createStageRouter(
   const env = ctx.env ?? process.env;
   let resolvedModel = httpModelOf(config.http);
   let baseUrl = httpBaseUrlOf(config.http);
-  // One discovery per router. Concurrent callers share it, so a second caller
-  // waits for the answer rather than reading "already tried" as "no model".
-  let discovery: Promise<string | null> | null = null;
+  // The latest model discovery. Concurrent callers share one in flight, so a
+  // second caller waits for the answer rather than reading "already tried" as
+  // "no model". A model found is kept for the router's life; "none found" only
+  // for the run that asked (the server keeps one router across runs, and its
+  // host may start after the server did).
+  let discovery: { promise: Promise<string | null>; run: RunMeter | undefined; settled: boolean } | null =
+    null;
   const timeoutMs = config.http?.timeout_ms ?? HTTP_DEFAULT_TIMEOUT_MS;
   const fetchImpl = ctx.fetch;
 
   function ensureHttpModel(): Promise<string | null> {
     if (resolvedModel) return Promise.resolve(resolvedModel);
-    discovery ??= (async () => {
+    const run = currentRunMeter();
+    if (discovery && (!discovery.settled || (run !== undefined && discovery.run === run))) {
+      return discovery.promise;
+    }
+    const attempt: { promise: Promise<string | null>; run: RunMeter | undefined; settled: boolean } = {
+      promise: Promise.resolve(null),
+      run,
+      settled: false,
+    };
+    attempt.promise = (async () => {
       const found = await resolveHttpChatTarget({
         preferredBaseUrl: baseUrl,
         fetchImpl,
@@ -235,8 +249,21 @@ export function createStageRouter(
       baseUrl = found.baseUrl;
       resolvedModel = found.model;
       return resolvedModel;
-    })();
-    return discovery;
+    })().finally(() => {
+      attempt.settled = true;
+    });
+    discovery = attempt;
+    return attempt.promise;
+  }
+
+  /**
+   * Classify and entities follow the extract stage. On HTTP they find the
+   * model the way extract and summarise do (a configured model, else
+   * discovery); null means no model, so the rules answer.
+   */
+  async function httpFactTarget(): Promise<IntelligenceProvider | null> {
+    const model = config.stages?.extract?.model?.trim() || (await ensureHttpModel());
+    return model ? httpFor(model) : null;
   }
   const httpByModel = new Map<string, IntelligenceProvider>();
   const cliByModel = new Map<string, IntelligenceProvider>();
@@ -335,8 +362,26 @@ export function createStageRouter(
       console.error(`${LOG_PREFIX} extract failed — retrying on HTTP`);
       return httpFor(model).extractFactsFromEvents(...args);
     },
-    classifyFacts: (...args) => pick("classifyFacts").classifyFacts(...args),
-    extractEntities: (...args) => pick("extractEntities").extractEntities(...args),
+    async classifyFacts(facts, sessionContext) {
+      if (resolveStageProviderType(config, "extract", env) !== "http") {
+        return pick("classifyFacts").classifyFacts(facts, sessionContext);
+      }
+      if (facts.length === 0) return [];
+      const target = await httpFactTarget();
+      if (target) return target.classifyFacts(facts, sessionContext);
+      noteRulesFallback("classify", facts.length, false);
+      return heuristic.classifyFacts(facts, sessionContext);
+    },
+    async extractEntities(facts) {
+      if (resolveStageProviderType(config, "extract", env) !== "http") {
+        return pick("extractEntities").extractEntities(facts);
+      }
+      if (facts.length === 0) return new Map();
+      const target = await httpFactTarget();
+      if (target) return target.extractEntities(facts);
+      noteRulesFallback("entities", facts.length, false);
+      return heuristic.extractEntities(facts);
+    },
     reconcile: (...args) => pick("reconcile").reconcile(...args),
     detectSupersession: (...args) =>
       pick("detectSupersession").detectSupersession(...args),
