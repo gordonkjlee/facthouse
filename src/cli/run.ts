@@ -89,13 +89,13 @@ import { closeDatabase, pragmaRead, type Db } from "../db/connection.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
 import {
   afterRunRoom,
-  humanPath,
   prepareStore,
+  upgradeOutcome,
   upgradeStartLine,
   type StoreState,
 } from "../db/store-open.js";
 import { heldEventCounts, ingestHeldEvents } from "../db/held-events.js";
-import { ensureGuards, transitionLine, unguardedTables } from "../db/store-guard.js";
+import { ensureGuards, unguardedTables } from "../db/store-guard.js";
 import {
   consolidate,
   type ConsolidationResult,
@@ -860,9 +860,9 @@ export async function prepareForCli(
     console.error(errorMessage(err));
     process.exit(1);
   }
-  if (state.upgraded && state.meta.transition && process.stderr.isTTY) {
-    console.error(transitionLine(state.meta.transition.engine));
-  }
+  const said = upgradeOutcome(state, "inline");
+  for (const line of said.lines) console.error(line);
+  if (said.transition && process.stderr.isTTY) console.error(said.transition);
   if (state.mode === "refused" || (state.mode === "read" && purpose === "write")) {
     console.error(state.message ?? "This Facthouse cannot use this store.");
     process.exit(1);
@@ -1097,15 +1097,9 @@ async function runUpgradeCmd() {
     }
     const repaired = await unguardedTables(db);
     if (repaired.length > 0) await ensureGuards(db);
-    if (state.upgraded) {
-      console.log(`Upgraded this store to format ${state.upgraded.to}.`);
-      if (state.upgraded.backup) {
-        console.log(`The copy from before is at ${humanPath(state.upgraded.backup)}.`);
-      }
-      if (state.meta.transition) console.log(transitionLine(state.meta.transition.engine));
-    } else {
-      console.log(`This store is already at format ${state.storeSchema}; nothing to upgrade.`);
-    }
+    const said = upgradeOutcome(state, "upgrade");
+    for (const line of said.lines) console.log(line);
+    if (said.transition) console.log(said.transition);
     if (repaired.length > 0) {
       console.log(
         `Put back the write guard on ${repaired.length === 1 ? "1 table" : `${repaired.length} tables`}.`,

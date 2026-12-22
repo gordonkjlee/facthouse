@@ -14,7 +14,8 @@ import type { Db } from "./connection.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { placeWatermarks } from "./watermarks.js";
 import { seedExtractWatermarksFromConsolidations } from "./extract-watermarks.js";
-import { afterGuardedStep } from "./schema.js";
+import { afterGuardedStep, type ApplySchemaOptions, type ApplySchemaResult } from "./schema.js";
+import { otherMayHaveUpgraded, readStoreMeta } from "./store-guard.js";
 
 export async function postgresSchemaVersion(db: Db): Promise<number> {
   const row = (await db
@@ -35,14 +36,25 @@ export const STORE_MIGRATION_ADVISORY_KEY = 7_281_436_036;
  * list as SQLite (`afterGuardedStep`). No backup: the database is the
  * operator's.
  */
-export async function applyPostgresSchema(db: Db, engine: string | null = null): Promise<void> {
-  if ((await postgresSchemaVersionSafe(db)) >= SCHEMA_VERSION) return;
-  await db.transaction(async () => {
+export async function applyPostgresSchema(
+  db: Db,
+  engine: string | null = null,
+  beforeOwnUpgrade?: ApplySchemaOptions["beforeOwnUpgrade"],
+): Promise<ApplySchemaResult> {
+  if ((await postgresSchemaVersionSafe(db)) >= SCHEMA_VERSION) return { applied: null };
+  return db.transaction(async (): Promise<ApplySchemaResult> => {
     await db.exec(`SELECT pg_advisory_xact_lock(${STORE_MIGRATION_ADVISORY_KEY})`);
     const version = await postgresSchemaVersionSafe(db);
-    if (version >= SCHEMA_VERSION) return;
+    if (version >= SCHEMA_VERSION) return { applied: null };
+    // Decided inside the lock, as each SQLite step does: one stretch, read
+    // where it begins. There is no copy on Postgres, so the hook only says
+    // the upgrade starts and may run inside the transaction.
+    const run = { start: version, from: version };
+    const otherUpgraded = otherMayHaveUpgraded(await readStoreMeta(db), engine, run);
+    if (otherUpgraded && beforeOwnUpgrade) await beforeOwnUpgrade({ found: version, appliedSoFar: null });
     await applyPostgresSteps(db, version);
-    await afterGuardedStep(db, SCHEMA_VERSION, { start: version, from: version }, engine);
+    await afterGuardedStep(db, SCHEMA_VERSION, { from: version, otherUpgraded }, engine);
+    return { applied: { from: version, to: SCHEMA_VERSION } };
   });
 }
 
