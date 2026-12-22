@@ -39,7 +39,7 @@ import type {
   Referent,
   SupersessionCandidate,
 } from "./types.js";
-import { ENTITY_REQUIRED_KEYS, entityListsById, usableEntities } from "./entity-shape.js";
+import { ENTITY_REQUIRED_KEYS, entityListsById, entityRowIds, usableEntities } from "./entity-shape.js";
 import {
   SUPERSESSION_BATCH_INSTRUCTION,
   SUPERSESSION_CONTEXT_INSTRUCTION,
@@ -53,6 +53,7 @@ import {
   RunMeter,
   requireRunMeter,
   canonicalStage,
+  noteRulesFallback,
   parseEnvelopeUsage,
 } from "./usage.js";
 import { createHeuristicProvider } from "./heuristic.js";
@@ -1168,6 +1169,7 @@ export function createCliProvider(
       );
 
       if (!result || !Array.isArray(result.classifications)) {
+        noteRulesFallback("classify", facts.length, false);
         return fallback.classifyFacts(facts, sessionContext);
       }
 
@@ -1177,6 +1179,7 @@ export function createCliProvider(
       // rather than being invented here.
       const byId = new Map(result.classifications.map((c) => [c.id, c]));
       const missing = facts.filter((f) => !byId.has(f.id));
+      noteRulesFallback("classify", missing.length, false);
       const heuristicForMissing = missing.length
         ? await fallback.classifyFacts(missing, sessionContext)
         : [];
@@ -1219,9 +1222,22 @@ export function createCliProvider(
       );
 
       if (!result || !Array.isArray(result.facts)) {
+        noteRulesFallback("entities", facts.length, false);
         return fallback.extractEntities(facts);
       }
-      return entityListsById(result.facts);
+      // Raw lists, one per fact (consolidate checks each: a malformed entity
+      // is a counted skip, not a rules fallback).
+      const map = entityListsById(result.facts);
+      // The prompt asks for an entry for every fact: a fact with no row at all
+      // was not answered, so the rules take it, counted (any row, even an
+      // empty list, is an answer).
+      const answered = entityRowIds(result.facts);
+      const missing = facts.filter((f) => !answered.has(f.id));
+      if (missing.length > 0) {
+        noteRulesFallback("entities", missing.length, false);
+        for (const [id, entities] of await fallback.extractEntities(missing)) map.set(id, entities);
+      }
+      return map;
     },
 
     async reconcile(candidate, existingFacts) {

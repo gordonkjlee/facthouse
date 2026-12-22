@@ -168,6 +168,23 @@ export function entityListsById(rows: unknown): Map<string, unknown> {
 }
 
 /**
+ * The facts a provider's rows answered at all: every row that is an object
+ * with a string `id`, whatever its `entities` holds (an empty list, `null`
+ * or an unusable list is still the model's answer for that fact). A fact
+ * with no such row was not answered. Same row rule as `entityListsById`.
+ */
+export function entityRowIds(rows: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(rows)) return ids;
+  for (const row of rows) {
+    if (row === null || typeof row !== "object" || Array.isArray(row)) continue;
+    const { id } = row as { id?: unknown };
+    if (typeof id === "string") ids.add(id);
+  }
+  return ids;
+}
+
+/**
  * The run line for skipped entities, said once per integrate run. Counts
  * only, never entity text (it is memory content). The count is taken only
  * for facts the run wrote, so the clause after the semicolon is measured.

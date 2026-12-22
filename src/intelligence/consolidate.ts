@@ -200,6 +200,7 @@ import {
   RunMeterMissingError,
   withRunMeter,
   type IntelligenceUsage,
+  type RulesFallback,
   type StoredIntelligenceRun,
 } from "./usage.js";
 import {
@@ -417,6 +418,15 @@ export interface ConsolidationResult {
    * their failed chunks are to quarantine. Absent when none were paused.
    */
   extractPaused?: ExtractPaused;
+  /**
+   * Facts this run took in whose domain (classify) or entities came from the
+   * built-in rules because the model gave no answer for them. Counts every
+   * fact classify or entities saw, including ones the run then rejected (a
+   * twin, a no-op, an enrichment). `timedOut`: at least one was a local-host
+   * call that ran out of time. Absent when none, or when the run did not
+   * commit its integrate batch.
+   */
+  rulesFallback?: RulesFallback;
   /**
    * The store's disk budget refused something this run: the copy step's new
    * lines, or (kind `ceiling`) a model step, integrate's claim or an embed
@@ -704,6 +714,9 @@ async function consolidateRun(
   let prefixCommitted = false;
 
   let phaseDCommitted = false;
+  // Facts the rules classified or gave no entities, read once the integrate
+  // batch is committed: before then a stop sends those facts back to pending.
+  let committedFallback: RulesFallback | null = null;
   // Counts the committed consolidations row holds; a stop after the commit reports them.
   let committedCounts: Pick<
     ConsolidationResult,
@@ -802,6 +815,7 @@ async function consolidateRun(
     // A skipped run integrated nothing; its recovered facts are simply pending.
     if (recoveredClaims > 0 && !result.skipped) result.recoveredClaims = recoveredClaims;
     if (extractProviderStop) result.extractStop = extractProviderStop;
+    if (committedFallback && !result.skipped) result.rulesFallback = committedFallback;
     if (extractPaused && extractPaused.conversations > 0) result.extractPaused = extractPaused;
     if (extractFit && (extractFit.splits > 0 || extractFit.cuts > 0)) {
       result.extractFit = extractFit;
@@ -2288,6 +2302,8 @@ async function consolidateRun(
       return { entitiesCreated, entitiesLinked, entitiesSkipped, relations };
     });
     phaseDCommitted = true;
+    // Classify and entities ran before the commit (Phase C): the meter holds them all.
+    committedFallback = meter.rulesFallback();
     // What the consolidations row now holds: a stop after this point reports it.
     committedCounts = {
       factsIn: sessionFacts.length,

@@ -474,6 +474,23 @@ export class RunMeterMissingError extends Error {
 type MeterCall = Parameters<UsageAccumulator["record"]>[1] & { provider: string };
 
 /**
+ * Facts whose domain (classify) or entities came from the built-in rules
+ * because the model gave no answer for them. `timedOut`: at least one of
+ * those was an HTTP call that ran out of time (a longer timeout could help).
+ */
+export interface RulesFallback {
+  classify: number;
+  entities: number;
+  timedOut: boolean;
+}
+
+/**
+ * Why a local host was stopped for the rest of a run: it ran out of time, or
+ * a network error and a failed check of its model list.
+ */
+export type HostStopKind = "timeout" | "unreachable";
+
+/**
  * One run's spend. Each consolidate run owns one, in its async context, and
  * every provider call made for the run records here — never on the provider
  * object, which the server shares between runs. Parts are kept per (stage,
@@ -488,6 +505,8 @@ export class RunMeter {
   recordCount = 0;
   /** Called after every record (the run writes its spend row). */
   onRecord?: () => void;
+  private readonly fallback: RulesFallback = { classify: 0, entities: 0, timedOut: false };
+  private readonly stoppedHosts = new Map<string, HostStopKind>();
 
   constructor(
     private readonly configuredProvider: (stage: IntelligenceStageName) => string = () => "",
@@ -514,6 +533,44 @@ export class RunMeter {
       this.configuredProvider,
     );
     return usage && usage.calls >= 1 ? usage : null;
+  }
+
+  /** Count facts the built-in rules classified or gave no entities, this run. */
+  noteRulesFallback(stage: "classify" | "entities", facts: number, timedOut: boolean): void {
+    if (!(facts > 0)) return;
+    this.fallback[stage] += facts;
+    if (timedOut) this.fallback.timedOut = true;
+  }
+
+  /** What the rules handled so far this run; null when nothing. */
+  rulesFallback(): RulesFallback | null {
+    const f = this.fallback;
+    return f.classify > 0 || f.entities > 0 ? { ...f } : null;
+  }
+
+  /**
+   * Stop a local host (its normalised base URL) for the rest of this run.
+   * The first stop wins; later calls are ignored.
+   */
+  stopHost(baseUrl: string, kind: HostStopKind): void {
+    if (!this.stoppedHosts.has(baseUrl)) this.stoppedHosts.set(baseUrl, kind);
+  }
+
+  /** Why this run stopped the host, if it did. */
+  hostStopped(baseUrl: string): HostStopKind | undefined {
+    return this.stoppedHosts.get(baseUrl);
+  }
+}
+
+/**
+ * Count, on the current run if there is one, facts the built-in rules
+ * handled because the model gave no answer. Never throws; ignores 0.
+ */
+export function noteRulesFallback(stage: "classify" | "entities", facts: number, timedOut: boolean): void {
+  try {
+    currentRunMeter()?.noteRulesFallback(stage, facts, timedOut);
+  } catch {
+    // Counting is a report; it must never cost the run.
   }
 }
 

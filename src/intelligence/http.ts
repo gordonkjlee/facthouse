@@ -34,7 +34,7 @@ import {
 } from "./types.js";
 import type { Fact, SessionEvent } from "../types/data.js";
 import { parseExtractedIso } from "./extract-prompt.js";
-import { ENTITY_SHAPE_INSTRUCTION, entityListsById, usableEntities } from "./entity-shape.js";
+import { ENTITY_SHAPE_INSTRUCTION, entityListsById, entityRowIds, usableEntities } from "./entity-shape.js";
 import {
   EXTRACT_REREAD_CONFIDENCE,
   EXTRACT_START_CHARS_PER_TOKEN,
@@ -45,7 +45,7 @@ import {
   type ExtractPromptParts,
 } from "./extract-prompt.js";
 import { domainRoutingInstruction, normaliseDomainName } from "../schemas/domains.js";
-import { addOptional, currentRunMeter } from "./usage.js";
+import { addOptional, currentRunMeter, noteRulesFallback } from "./usage.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
   SUPERSESSION_CONTEXT_INSTRUCTION,
@@ -297,6 +297,23 @@ export const WINDOW_PROBE_TRIES = 3;
 /** Pause before retrying a host that timed out, reset, or refused (ms). */
 export const HTTP_RETRY_PAUSE_MS = 2000;
 
+/**
+ * Facts per classify or entities call to a local host. The call must finish
+ * inside the HTTP timeout, and its time follows the answer: one row per fact,
+ * each echoing the fact's id. Measured on a consumer GPU with the recommended
+ * model, 10 facts took 8.8 s to classify and 16.5 s for entities; 40 took 41 s
+ * and 99 s. So 10 leaves a host several times slower room inside the default
+ * timeout, where one call carrying a whole backlog did not fit at all.
+ */
+export const HTTP_FACT_STAGE_BATCH = 10;
+
+/**
+ * Calls in a row, in one classify or entities stage, that time out or find
+ * the host not answering before the rest of the stage goes to the built-in
+ * rules. Matches extract, which stops a host after it fails twice.
+ */
+export const HTTP_FACT_STAGE_STRIKES = 2;
+
 const realSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -325,6 +342,11 @@ export function parseHttpUsage(body: Record<string, unknown>): {
   };
 }
 
+/** One stage call (classify, entities, reconcile, supersede, summarise) as its caller sees it. */
+type StageCall =
+  | { ok: true; json: unknown }
+  | { ok: false; kind: "timeout" | "network" | "other"; message: string };
+
 /** One chat call, classified. Nothing here decides what a failure means for a run. */
 export type HttpCallOutcome =
   | {
@@ -336,7 +358,7 @@ export type HttpCallOutcome =
       elapsed_ms: number;
     }
   | { kind: "http-error"; status: number; body: string; elapsed_ms: number }
-  | { kind: "network"; unreachable: boolean; message: string; elapsed_ms: number }
+  | { kind: "network"; message: string; elapsed_ms: number }
   | { kind: "timeout"; elapsed_ms: number }
   | { kind: "aborted"; elapsed_ms: number }
   | { kind: "bad-envelope"; elapsed_ms: number };
@@ -347,7 +369,23 @@ export function bodySnippet(body: string, max = 300): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-const UNREACHABLE_NETWORK = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|fetch failed/i;
+/**
+ * After a network error: pause, then ask the host for its model list. true =
+ * worth one more try (a host restart or model reload answers again within the
+ * pause); false = this host is not answering. Every network error gets the
+ * same check: Node's fetch words a refused, unresolved and reset connection
+ * alike ("fetch failed"), so they cannot be told apart reliably. The one
+ * definition of "not answering after a network error", for extract and for
+ * the classify and entities stages.
+ */
+export async function hostAnswersAgain(
+  baseUrl: string,
+  fetchImpl: HttpFetcher,
+  sleep: (ms: number) => Promise<void>,
+): Promise<boolean> {
+  await sleep(HTTP_RETRY_PAUSE_MS);
+  return (await probeHttpModels(baseUrl, fetchImpl)).ok;
+}
 
 export async function httpChatCall(opts: {
   baseUrl: string;
@@ -393,7 +431,7 @@ export async function httpChatCall(opts: {
       `${err instanceof Error ? err.message : String(err)}${cause?.code ? ` (${cause.code})` : ""}`,
       [url, opts.baseUrl],
     );
-    return { kind: "network", unreachable: UNREACHABLE_NETWORK.test(message), message, elapsed_ms };
+    return { kind: "network", message, elapsed_ms };
   }
   const elapsed_ms = Date.now() - started;
   const text = await response.text();
@@ -431,30 +469,33 @@ export async function httpChatJson(
 ): Promise<HttpChatResult> {
   const out = await httpChatCall(opts);
   const elapsed_ms = out.elapsed_ms;
+  // Every error carries the call's outcome kind, so a caller can tell a
+  // timeout or a network error from a host that answered with something unusable.
   switch (out.kind) {
     case "aborted":
-      throw Object.assign(new Error("http aborted"), { elapsed_ms, aborted: true });
+      throw Object.assign(new Error("http aborted"), { elapsed_ms, aborted: true, kind: out.kind });
     case "timeout":
-      throw Object.assign(new Error("http timeout"), { elapsed_ms });
+      throw Object.assign(new Error("http timeout"), { elapsed_ms, kind: out.kind });
     case "network":
-      throw Object.assign(new Error(out.message), { elapsed_ms });
+      throw Object.assign(new Error(out.message), { elapsed_ms, kind: out.kind });
     case "http-error":
       throw Object.assign(new Error(`http ${out.status}: ${bodySnippet(out.body)}`), {
         elapsed_ms,
+        kind: out.kind,
       });
     case "bad-envelope":
-      throw Object.assign(new Error("http non-json envelope"), { elapsed_ms });
+      throw Object.assign(new Error("http non-json envelope"), { elapsed_ms, kind: out.kind });
     case "ok":
       break;
   }
   if (typeof out.content !== "string") {
-    throw Object.assign(new Error("http empty content"), { elapsed_ms });
+    throw Object.assign(new Error("http empty content"), { elapsed_ms, kind: "bad-content" });
   }
   let json: unknown;
   try {
     json = JSON.parse(out.content);
   } catch {
-    throw Object.assign(new Error("http non-json content"), { elapsed_ms });
+    throw Object.assign(new Error("http non-json content"), { elapsed_ms, kind: "bad-content" });
   }
   return {
     json,
@@ -1282,11 +1323,12 @@ export function createHttpProvider(
       if (out.kind === "network") {
         if (!retriedTransient) {
           retriedTransient = true;
-          await sleep(HTTP_RETRY_PAUSE_MS);
-          // A host restart or model reload answers again within the pause.
-          if (!out.unreachable || (await probeHttpModels(baseUrl, fetchImpl)).ok) continue;
+          if (await hostAnswersAgain(baseUrl, fetchImpl, sleep)) continue;
         }
         log(`unreachable — ${out.message}`);
+        // The run's other stages on this host read the stop (classify and
+        // entities check the host once more before trusting it).
+        meter?.stopHost(baseUrl, "unreachable");
         return fail("unreachable", {
           providerStop: true,
           degradedDetail: httpExtractFailHint(baseUrl),
@@ -1305,6 +1347,7 @@ export function createHttpProvider(
         }
         counts.timeouts += 1;
         log(`no answer within ${Math.round(timeoutMs / 1000)}s, twice`);
+        meter?.stopHost(baseUrl, "timeout");
         return fail("timeout", {
           providerStop: true,
           degradedDetail:
@@ -1564,7 +1607,12 @@ export function createHttpProvider(
     }
   }
 
-  async function runStage(stageName: string, prompt: string): Promise<unknown | null> {
+  /**
+   * One stage call, recorded on the run's meter. Ctrl+C throws; any other
+   * failure comes back with its kind (timeout, network, or anything else:
+   * an HTTP error status, an answer that is not JSON) and a printable message.
+   */
+  async function callStage(stageName: string, prompt: string): Promise<StageCall> {
     const meter = currentRunMeter();
     try {
       const result = await httpChatJson({
@@ -1582,7 +1630,7 @@ export function createHttpProvider(
         input_tokens: result.input_tokens,
         output_tokens: result.output_tokens,
       });
-      return result.json;
+      return { ok: true, json: result.json };
     } catch (err) {
       if (
         err &&
@@ -1597,12 +1645,100 @@ export function createHttpProvider(
           ? Number((err as { elapsed_ms: number }).elapsed_ms)
           : 0;
       meter?.record(stageName, { provider: "http", model, elapsed_ms });
-      console.error(
-        `${LOG_PREFIX} http ${stageName}:`,
-        withoutCredentials(err instanceof Error ? err.message : String(err), [baseUrl]),
-      );
-      return null;
+      const kind = err && typeof err === "object" ? (err as { kind?: unknown }).kind : undefined;
+      return {
+        ok: false,
+        kind: kind === "timeout" ? "timeout" : kind === "network" ? "network" : "other",
+        message: withoutCredentials(err instanceof Error ? err.message : String(err), [baseUrl]),
+      };
     }
+  }
+
+  /** A stage call that logs its failure and answers null (reconcile, supersede, summarise). */
+  async function runStage(stageName: string, prompt: string): Promise<unknown | null> {
+    const out = await callStage(stageName, prompt);
+    if (out.ok) return out.json;
+    console.error(`${LOG_PREFIX} http ${stageName}:`, out.message);
+    return null;
+  }
+
+  /**
+   * Classify or entities over any number of facts: chunks of
+   * HTTP_FACT_STAGE_BATCH in input order, each awaited before the next (one
+   * local host serves one request at a time). A chunk the model gave no
+   * usable answer for goes to the built-in rules and is counted on the run;
+   * the other chunks keep the model's answers.
+   *
+   * A network error gets extract's pause and check (`hostAnswersAgain`) and,
+   * if the host answers, one resend. A timeout, or a network error the check
+   * or the resend confirms, is a strike; any answer resets the count. After
+   * HTTP_FACT_STAGE_STRIKES in a row the rest of the call goes to the rules
+   * and the host is stopped for the run, so the run's next stage sends
+   * nothing. A host the run already stopped is not asked; a stop after a
+   * network error is first checked once per call, because a host that
+   * restarted for longer than extract's pause is back by now.
+   *
+   * Per-call state only: the provider object is shared between runs.
+   */
+  async function factStage<T, R>(
+    stage: "classify" | "entities",
+    facts: T[],
+    send: (chunk: T[]) => Promise<StageCall>,
+    answered: (chunk: T[], json: unknown) => Promise<R | null>,
+    rules: (chunk: T[]) => Promise<R>,
+  ): Promise<R[]> {
+    const stageName = `stage-${stage}`;
+    let logged = false;
+    // One stderr line per call (the first failure); the rest only when debugging.
+    const say = (what: string): void => {
+      if (logged && !extractDebugEnabled()) return;
+      logged = true;
+      console.error(`${LOG_PREFIX} http ${stageName}:`, what);
+    };
+    const stop = currentRunMeter()?.hostStopped(baseUrl);
+    let skipRest =
+      stop === "timeout" || (stop === "unreachable" && !(await probeHttpModels(baseUrl, fetchImpl)).ok);
+    let strikes = 0;
+    const out: R[] = [];
+    for (let i = 0; i < facts.length; i += HTTP_FACT_STAGE_BATCH) {
+      const chunk = facts.slice(i, i + HTTP_FACT_STAGE_BATCH);
+      if (skipRest) {
+        if (extractDebugEnabled()) say("not asked: the host is not answering this run");
+        noteRulesFallback(stage, chunk.length, false);
+        out.push(await rules(chunk));
+        continue;
+      }
+      let call = await send(chunk);
+      // The one resend: a network error on it is a strike at once.
+      if (!call.ok && call.kind === "network" && (await hostAnswersAgain(baseUrl, fetchImpl, sleep))) {
+        call = await send(chunk);
+      }
+      if (call.ok) {
+        // The host answered: alive, whatever the answer's shape.
+        strikes = 0;
+        const rows = await answered(chunk, call.json);
+        if (rows !== null) {
+          out.push(rows);
+          continue;
+        }
+        noteRulesFallback(stage, chunk.length, false);
+        out.push(await rules(chunk));
+        continue;
+      }
+      say(call.message);
+      if (call.kind === "timeout" || call.kind === "network") {
+        strikes += 1;
+        if (strikes >= HTTP_FACT_STAGE_STRIKES) {
+          currentRunMeter()?.stopHost(baseUrl, call.kind === "timeout" ? "timeout" : "unreachable");
+          skipRest = true;
+        }
+      } else {
+        strikes = 0;
+      }
+      noteRulesFallback(stage, chunk.length, call.kind === "timeout");
+      out.push(await rules(chunk));
+    }
+    return out;
   }
 
   function toOutcome(json: Record<string, unknown>, facts: FactItem[]): ExtractionOutcome {
@@ -1645,72 +1781,102 @@ export function createHttpProvider(
 
     async classifyFacts(facts, sessionContext) {
       if (facts.length === 0) return [];
-      const json = await runStage(
-        "stage-classify",
-        "You route already-extracted facts into domains. " +
-          `${domainRoutingInstruction(vocabulary)} ` +
-          "Also give an optional short lowercase subdomain where one is " +
-          "genuinely useful, or null. " +
-          "Return a classification for EVERY fact you are given, keyed by its " +
-          "id. Return strictly {classifications: [{id, domain, subdomain}]}." +
-          `\n\nINPUT:\n${JSON.stringify({
-            session_context: sessionContext ?? null,
-            facts: facts.map((f) => ({
+      const parts = await factStage(
+        "classify",
+        facts,
+        (chunk) =>
+          callStage(
+            "stage-classify",
+            "You route already-extracted facts into domains. " +
+              `${domainRoutingInstruction(vocabulary)} ` +
+              "Also give an optional short lowercase subdomain where one is " +
+              "genuinely useful, or null. " +
+              "Return a classification for EVERY fact you are given, keyed by its " +
+              "id. Return strictly {classifications: [{id, domain, subdomain}]}." +
+              `\n\nINPUT:\n${JSON.stringify({
+                session_context: sessionContext ?? null,
+                facts: chunk.map((f) => ({
+                  id: f.id,
+                  content: f.content,
+                  domain_hint: f.domain_hint ?? null,
+                })),
+              })}`,
+          ),
+        async (chunk, json) => {
+          const classifications = (json as { classifications?: unknown } | null)
+            ?.classifications;
+          if (!json || !Array.isArray(classifications)) return null;
+          const byId = new Map(
+            (classifications as Array<{ id: string; domain: string; subdomain?: string | null }>).map(
+              (c) => [c.id, c],
+            ),
+          );
+          // An id the answer skipped still comes back classified, by the rules.
+          const missing = chunk.filter((f) => !byId.has(f.id));
+          noteRulesFallback("classify", missing.length, false);
+          const heuristicForMissing = missing.length
+            ? await fallback.classifyFacts(missing, sessionContext)
+            : [];
+          const heuristicById = new Map(heuristicForMissing.map((c) => [c.id, c]));
+          return chunk.map((f) => {
+            const c = byId.get(f.id);
+            if (!c) return heuristicById.get(f.id)!;
+            return {
               id: f.id,
               content: f.content,
-              domain_hint: f.domain_hint ?? null,
-            })),
-          })}`,
+              domain: normaliseDomainName(c.domain),
+              subdomain: c.subdomain ?? null,
+            };
+          });
+        },
+        (chunk) => fallback.classifyFacts(chunk, sessionContext),
       );
-      const classifications = (json as { classifications?: unknown } | null)
-        ?.classifications;
-      if (!json || !Array.isArray(classifications)) {
-        return fallback.classifyFacts(facts, sessionContext);
-      }
-      const byId = new Map(
-        (classifications as Array<{ id: string; domain: string; subdomain?: string | null }>).map(
-          (c) => [c.id, c],
-        ),
-      );
-      const missing = facts.filter((f) => !byId.has(f.id));
-      const heuristicForMissing = missing.length
-        ? await fallback.classifyFacts(missing, sessionContext)
-        : [];
-      const heuristicById = new Map(heuristicForMissing.map((c) => [c.id, c]));
-      return facts.map((f) => {
-        const c = byId.get(f.id);
-        if (!c) return heuristicById.get(f.id)!;
-        return {
-          id: f.id,
-          content: f.content,
-          domain: normaliseDomainName(c.domain),
-          subdomain: c.subdomain ?? null,
-        };
-      });
+      return parts.flat();
     },
 
     async extractEntities(facts) {
       if (facts.length === 0) return new Map();
-      const json = await runStage(
-        "stage-entities",
-        "You identify the named things each fact concerns — people, " +
-          "organisations, places, projects, products, systems, concepts — " +
-          "whatever the fact is about, each with a short lowercase type. " +
-          SUBJECT_MARKING_CONTRACT +
-          " " +
-          ENTITY_SHAPE_INSTRUCTION +
-          " " +
-          "Return an entry for every fact, with an empty list where a fact " +
-          "names nothing. Return strictly {facts: [{id, entities}]}." +
-          `\n\nINPUT:\n${JSON.stringify({
-            facts: facts.map((f) => ({ id: f.id, content: f.content })),
-          })}`,
+      const parts = await factStage(
+        "entities",
+        facts,
+        (chunk) =>
+          callStage(
+            "stage-entities",
+            "You identify the named things each fact concerns — people, " +
+              "organisations, places, projects, products, systems, concepts — " +
+              "whatever the fact is about, each with a short lowercase type. " +
+              SUBJECT_MARKING_CONTRACT +
+              " " +
+              ENTITY_SHAPE_INSTRUCTION +
+              " " +
+              "Return an entry for every fact, with an empty list where a fact " +
+              "names nothing. Return strictly {facts: [{id, entities}]}." +
+              `\n\nINPUT:\n${JSON.stringify({
+                facts: chunk.map((f) => ({ id: f.id, content: f.content })),
+              })}`,
+          ),
+        async (chunk, json) => {
+          const rows = (json as { facts?: unknown } | null)?.facts;
+          if (!json || !Array.isArray(rows)) return null;
+          // Raw lists, one per fact: consolidate checks each with usableEntities,
+          // so a malformed entity is a counted skip there, not a rules fallback.
+          const map = entityListsById(rows);
+          // A fact with no row at all was not answered (the prompt asks for an
+          // entry for every fact): the rules take it, counted. Any row, even an
+          // empty or unusable list, is the model's answer.
+          const answered = entityRowIds(rows);
+          const missing = chunk.filter((f) => !answered.has(f.id));
+          if (missing.length > 0) {
+            noteRulesFallback("entities", missing.length, false);
+            for (const [id, entities] of await fallback.extractEntities(missing)) map.set(id, entities);
+          }
+          return map;
+        },
+        (chunk) => fallback.extractEntities(chunk),
       );
-      const rows = (json as { facts?: unknown } | null)?.facts;
-      if (!json || !Array.isArray(rows)) {
-        return fallback.extractEntities(facts);
-      }
-      return entityListsById(rows);
+      const map = new Map<string, unknown>();
+      for (const part of parts) for (const [id, entities] of part) map.set(id, entities);
+      return map;
     },
 
     async reconcile(candidate, existingFacts) {

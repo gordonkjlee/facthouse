@@ -22,7 +22,7 @@ import type {
   SessionSummary,
   Referent,
 } from "./types.js";
-import { RunMeterMissingError, requireRunMeter } from "./usage.js";
+import { RunMeterMissingError, noteRulesFallback, requireRunMeter } from "./usage.js";
 import { ENTITY_SHAPE_INSTRUCTION, entityListsById } from "./entity-shape.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
@@ -249,7 +249,10 @@ export function createSamplingProvider(
             };
           });
         },
-        () => fallback.classifyFacts(facts, sessionContext),
+        () => {
+          noteRulesFallback("classify", facts.length, false);
+          return fallback.classifyFacts(facts, sessionContext);
+        },
       );
     },
 
@@ -277,7 +280,11 @@ export function createSamplingProvider(
           // so the duplicate-row part of it never applies here).
           return entityListsById(Object.entries(parsed).map(([id, entities]) => ({ id, entities })));
         },
-        () => fallback.extractEntities(facts),
+        () => {
+          // An omitted key is not counted: the prompt says to omit facts with no entities.
+          noteRulesFallback("entities", facts.length, false);
+          return fallback.extractEntities(facts);
+        },
       );
     },
 
