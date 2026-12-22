@@ -27,6 +27,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { Db } from "../../src/db/connection.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 
@@ -37,7 +38,11 @@ const { insertSessionFact } = await import("../../src/db/session-facts.js");
 const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { STALE_LOCK_MS } = await import("../../src/db/consolidation-lock.js");
-const { afterRunLines } = await import("../../src/cli/after-run.js");
+const { STORE_GUARD_FUNCTION } = await import("../../src/db/store-guard.js");
+const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
+const { afterRunLines, createMomentLog } = await import("../../src/cli/after-run.js");
+const { formatConsolidate } = await import("../../src/cli/query.js");
+const { createTtyProgress } = await import("../../src/cli/tty-progress.js");
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
 const { formatDayTime } = await import("../../src/when.js");
 
@@ -213,7 +218,7 @@ async function legacyAcquire(db: Db, holder: string): Promise<boolean> {
   return taken.changes > 0;
 }
 
-type Busy = { step: string; by: string; since: string; handedOver?: boolean };
+type Busy = { step: string; by: string; since: string; reason?: string };
 const busyOf = (result: unknown): Busy[] => ((result as { stepsBusy?: Busy[] }).stepsBusy ?? []);
 
 /** Settle whichever comes first: the run, or the signal that it is waiting. */
@@ -329,7 +334,7 @@ describe("a second run of a held step", () => {
     // On 71b6696: no stepsBusy, only the generic "Another consolidation" reason.
     const busy = busyOf(refused);
     expect(busy).toHaveLength(1);
-    expect(busy[0]).toMatchObject({ step: "extract", by: "cli" });
+    expect(busy[0]).toMatchObject({ step: "extract", by: "cli", reason: "held" });
     const since = Date.parse(busy[0]!.since);
     expect(since).toBeGreaterThanOrEqual(before - 1000);
     expect(since).toBeLessThanOrEqual(Date.now());
@@ -363,7 +368,9 @@ describe("a second run of a held step", () => {
       await count(a, `SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NOT NULL`),
     ).toBe(2);
     // On 71b6696: no stepsBusy.
-    expect(busyOf(refused)).toEqual([expect.objectContaining({ step: "integrate", by: "cli" })]);
+    expect(busyOf(refused)).toEqual([
+      expect.objectContaining({ step: "integrate", by: "cli", reason: "held" }),
+    ]);
 
     held.release();
     expect((await firstRun).factsIntegrated).toBe(2);
@@ -412,6 +419,9 @@ describe("automatic runs while a run the person started holds a step", () => {
     const busy = busyOf(result);
     expect(busy.map((b) => b.step).sort()).toEqual(["extract", "integrate"]);
     expect(busy.every((b) => b.by === "cli")).toBe(true);
+    // Neither step is "being done by" the person's run (integrate is free):
+    // this run stood down from both, and says so (round 1, B2).
+    expect(busy.every((b) => b.reason === "stood-down")).toBe(true);
 
     held.release();
     await personRun;
@@ -457,7 +467,7 @@ describe("the person's run finds extract held by the server", () => {
       expect(server.calls.extract).toBe(1);
       expect(serverResult.eventsExamined).toBe(1);
       expect(busyOf(serverResult)).toEqual([
-        expect.objectContaining({ step: "extract", by: "cli", handedOver: true }),
+        expect.objectContaining({ step: "extract", by: "cli", reason: "handed-over" }),
       ]);
       // The person's run read the other two.
       expect(personResult.skipped).toBe(false);
@@ -537,7 +547,9 @@ describe("stale slots", () => {
       trigger: "cli",
     });
     expect(refused.skipped).toBe(true);
-    expect(busyOf(refused)).toEqual([expect.objectContaining({ step: "integrate", by: "cli" })]);
+    expect(busyOf(refused)).toEqual([
+      expect.objectContaining({ step: "integrate", by: "cli", reason: "held" }),
+    ]);
   });
 });
 
@@ -564,7 +576,7 @@ describe("a plain holder (an older engine, or import --from)", () => {
       expect(p.calls.extract + p.calls.classify).toBe(0);
       const step = steps.extract ? "extract" : "integrate";
       // On 71b6696: no stepsBusy.
-      expect(busyOf(result)).toEqual([expect.objectContaining({ step, by: "other" })]);
+      expect(busyOf(result)).toEqual([expect.objectContaining({ step, by: "other", reason: "held" })]);
     }
     expect(await count(a, `SELECT COUNT(*) AS n FROM facts`)).toBe(0);
     expect(
@@ -604,7 +616,7 @@ describe("what the person and the assistant are told", () => {
   const busyResult = {
     skipped: true,
     eventsRemaining: 40,
-    stepsBusy: [{ step: "extract", by: "cli", since }],
+    stepsBusy: [{ step: "extract", by: "cli", since, reason: "held" }],
   };
 
   it("after-run: says the busy step once, with who and since, and offers no command for it", () => {
@@ -639,10 +651,482 @@ describe("what the person and the assistant are told", () => {
       summary: null,
       openThreads: [],
       skipped: true,
-      stepsBusy: [{ step: "extract", by: "cli", since }],
+      stepsBusy: [{ step: "extract", by: "cli", since, reason: "held" }],
     } as never);
     const wire = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>;
     // On 71b6696: the key is absent.
-    expect(wire.steps_busy).toEqual([{ step: "extract", by: "cli", since }]);
+    expect(wire.steps_busy).toEqual([{ step: "extract", by: "cli", since, reason: "held" }]);
+  });
+});
+
+// ===========================================================================
+// Design v3: what challenge round 1 found (A1–A4, B1–B6). Each test fails on
+// 71b6696, and on the v2 shape, for the reason in its comment.
+// ===========================================================================
+
+/** One conversation with several user lines, in order. */
+async function longConversation(db: Db, lines: string[]): Promise<string> {
+  const session = await createSession(db, { source_tool: "test-client", project: "app" });
+  for (const content of lines) {
+    await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content });
+  }
+  return session.id;
+}
+
+const EXTRACT_AND_INTEGRATE = { copy: false, extract: true, integrate: true };
+
+// ---------------------------------------------------------------------------
+// 8. Situations belong to extract's commit (A1)
+// ---------------------------------------------------------------------------
+
+describe("a conversation's situation is saved with its facts", () => {
+  it("an extract-only run keeps the situation of a conversation it read while an older one still waits", async () => {
+    const a = open();
+    await longConversation(a, ["alpha line the provider cannot read"]);
+    const robin = await longConversation(a, ["Robin is planning a trip to Lisbon"]);
+    const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+    const provider = {
+      ...base,
+      async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+        const text = events.map((e) => String(e.content)).join(" ");
+        if (text.includes("alpha")) {
+          return { facts: [], degraded: true, degradedKind: "timeout", now: null };
+        }
+        return {
+          facts: [{ content: `The user said: ${text}` }],
+          degraded: false,
+          now: "Robin is planning a trip to Lisbon",
+        };
+      },
+    } as never;
+    await consolidate(a, provider, CONFIG, null, EXTRACT_ONLY, { trigger: "cli", extractLimit: null });
+    // Robin's facts and mark were committed ...
+    expect(await count(a, `SELECT COUNT(*) AS n FROM session_facts`)).toBe(1);
+    // ... and so was the situation the next chunk of Robin's conversation reads.
+    // On 71b6696: no row (the empty-run row and its situations are written only
+    // when the store-wide watermark moves, and the older conversation holds it).
+    const rows = (await a
+      .prepare(`SELECT session_id FROM consolidations WHERE now IS NOT NULL`)
+      .all()) as Array<{ session_id: string | null }>;
+    expect(rows.map((r) => r.session_id)).toContain(robin);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Slots match the step being done (A2, B2)
+// ---------------------------------------------------------------------------
+
+describe("an all-steps run holds each slot only while it does that step", () => {
+  it("the owner's two terminals: --integrate integrates while consolidate --all is still extracting", async () => {
+    const a = open();
+    const b = open();
+    await conversations(a, ["Alex moved to Leeds"]);
+    await pendingFacts(a, ["Alex prefers oat milk", "Robin is allergic to penicillin"]);
+
+    const t1 = gatedProvider();
+    const reading = t1.hold("extract#1");
+    const allRun = consolidate(a, t1.provider, CONFIG, null, EXTRACT_AND_INTEGRATE, {
+      trigger: "cli",
+      extractLimit: null,
+    });
+    await reading.started;
+
+    const t2 = gatedProvider();
+    const integrated = await consolidate(b, t2.provider, CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+    // On 71b6696 (and on v2, which takes the integrate slot at Phase A): skipped.
+    expect(integrated.skipped).toBe(false);
+    expect(integrated.factsIntegrated).toBe(2);
+
+    reading.release();
+    const all = await allRun;
+    // Integrate was free again by the time the --all run reached it.
+    expect(all.eventsExamined).toBe(1);
+    expect(all.factsIntegrated).toBe(1);
+    expect(busyOf(all)).toEqual([]);
+    expect(await count(a, `SELECT COUNT(*) AS n FROM facts`)).toBe(3);
+    expect(await lockRow(a)).toBeUndefined();
+  });
+
+  it("an all-steps run that reaches integrate while another run you started integrates says so; its facts wait", async () => {
+    const a = open();
+    const b = open();
+    await conversations(a, ["Alex moved to Leeds"]);
+    await pendingFacts(a, ["Alex prefers oat milk", "Robin is allergic to penicillin"]);
+
+    const t1 = gatedProvider();
+    const reading = t1.hold("extract#1");
+    const allRun = consolidate(a, t1.provider, CONFIG, null, EXTRACT_AND_INTEGRATE, {
+      trigger: "cli",
+      extractLimit: null,
+    });
+    await reading.started;
+
+    const t2 = gatedProvider();
+    const classifying = t2.hold("classify#1");
+    const integrateRun = consolidate(b, t2.provider, CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+    // On 71b6696 the --integrate run finishes first: refused by the one lease.
+    const first = await firstOf(integrateRun, classifying.started);
+    expect(first.kind).toBe("waiting");
+
+    reading.release();
+    const all = await allRun;
+    expect(all.eventsExamined).toBe(1);
+    expect(all.factsIn).toBe(0);
+    expect(t1.calls.classify).toBe(0);
+    expect(busyOf(all)).toEqual([
+      expect.objectContaining({ step: "integrate", by: "cli", reason: "held" }),
+    ]);
+    const waiting = (await sessionFacts(a)).filter((r) => r.consolidation_id === null);
+    expect(waiting.map((r) => r.content)).toEqual(["The user said: Alex moved to Leeds"]);
+
+    classifying.release();
+    expect((await integrateRun).factsIntegrated).toBe(2);
+  });
+
+  it("a person's --extract runs while an all-steps run is in integrate's model calls", async () => {
+    const a = open();
+    const b = open();
+    await conversations(a, ["Alex moved to Leeds"]);
+
+    const t1 = gatedProvider();
+    const classifying = t1.hold("classify#1");
+    const allRun = consolidate(a, t1.provider, CONFIG, null, EXTRACT_AND_INTEGRATE, {
+      trigger: "cli",
+      extractLimit: null,
+    });
+    await classifying.started;
+    // New lines arrive while the first run is integrating.
+    await conversations(b, ["Robin joined Acme"]);
+
+    const t2 = gatedProvider();
+    const extracted = await consolidate(b, t2.provider, CONFIG, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+    });
+    // On 71b6696 (and on v2, which keeps the extract slot to the end of Phase D): skipped.
+    expect(extracted.skipped).toBe(false);
+    expect(t2.calls.extract).toBe(1);
+    expect(extracted.eventsExamined).toBe(1);
+
+    classifying.release();
+    const all = await allRun;
+    expect(all.factsIntegrated).toBe(1);
+    const waiting = (await sessionFacts(a)).filter((r) => r.consolidation_id === null);
+    expect(waiting.map((r) => r.content)).toEqual(["The user said: Robin joined Acme"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 10. Handover at the next chunk, not the end of the conversation (B1)
+// ---------------------------------------------------------------------------
+
+describe("the assistant's consolidate (all: true) holds extract on a long conversation", () => {
+  it("hands extract over at the next chunk boundary; every line is read once", async () => {
+    const a = open();
+    const b = open();
+    // One line per chunk: batch_size 1, and two lines never fit max_content_length.
+    const chunked = { extraction: { enabled: true, batch_size: 1, max_content_length: 30 } } as never;
+    const lines = ["Alex moved to Leeds", "Robin joined Acme", "Alex adopted a cat", "Robin likes green tea"];
+    await longConversation(a, lines);
+
+    const assistant = gatedProvider();
+    const reading = assistant.hold("extract#1");
+    const assistantRun = consolidate(a, assistant.provider, chunked, null, ALL, {
+      trigger: "mcp",
+      extractLimit: null,
+      copy: async () => ({ events_inserted: 0 }),
+    });
+    await reading.started;
+
+    const person = gatedProvider();
+    const waiting = deferred<unknown>();
+    const personRun = consolidate(b, person.provider, chunked, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+      onStepWait: (holder: unknown) => waiting.resolve(holder),
+    } as never);
+    // On 71b6696 the person's run returns at once, refused.
+    const first = await firstOf(personRun, waiting.promise);
+    expect(first.kind).toBe("waiting");
+
+    reading.release();
+    const [assistantResult] = await Promise.all([assistantRun, personRun]);
+    // On v2 the assistant's run reads all four chunks before it commits and
+    // hands over: the person waits for the whole conversation.
+    expect(assistant.calls.extract).toBe(1);
+    expect(assistant.calls.classify).toBe(0);
+    expect(busyOf(assistantResult)).toEqual([
+      expect.objectContaining({ step: "extract", by: "cli", reason: "handed-over" }),
+    ]);
+    expect(person.calls.extract).toBe(3);
+    const contents = (await sessionFacts(a)).map((r) => r.content).sort();
+    expect(contents).toEqual(lines.map((l) => `The user said: ${l}`).sort());
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 11. The person's run is visible from its first moment (B5)
+// ---------------------------------------------------------------------------
+
+describe("a person's run that is still copying", () => {
+  it("an automatic moment stands down while the person's run copies", async () => {
+    const a = open();
+    const b = open();
+    await conversations(a, ["Alex moved to Leeds"]);
+    await pendingFacts(a, ["Alex prefers oat milk"]);
+
+    const copying = deferred();
+    const copyDone = deferred();
+    const person = gatedProvider();
+    const personRun = consolidate(a, person.provider, CONFIG, null, ALL, {
+      trigger: "cli",
+      extractLimit: null,
+      copy: async () => {
+        copying.resolve();
+        await copyDone.promise;
+        return { events_inserted: 0 };
+      },
+    });
+    await copying.promise;
+
+    const auto = gatedProvider();
+    const result = await consolidate(b, auto.provider, CONFIG, null, ALL, {
+      trigger: "scheduler",
+      copy: async () => ({ events_inserted: 0 }),
+    });
+    // On 71b6696: the moment takes the free lease and extracts and integrates
+    // everything, though the person's run started first.
+    expect(auto.calls.extract).toBe(0);
+    expect(auto.calls.classify).toBe(0);
+    const busy = busyOf(result);
+    expect(busy.map((x) => x.step).sort()).toEqual(["extract", "integrate"]);
+    expect(busy.every((x) => x.by === "cli" && x.reason === "stood-down")).toBe(true);
+
+    copyDone.resolve();
+    const mine = await personRun;
+    expect(mine.eventsExamined).toBe(1);
+    expect(mine.factsIntegrated).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 12. Every extract write is fenced inside its transaction (A4, v2 test 4)
+// ---------------------------------------------------------------------------
+
+/**
+ * The run's handle, with a thief: once the planner has read a conversation's
+ * mark, the next extract write (a transaction, or a plain write to an extract
+ * table) is preceded by another process replacing the lock row with its own
+ * plain holder. A write that still lands was not fenced inside its own
+ * transaction.
+ */
+function withThief(db: Db) {
+  const state = { armed: false, stolen: false };
+  const steal = () => {
+    if (!state.armed || state.stolen) return;
+    const raw = new DatabaseSync(file, { timeout: 0 });
+    // What every engine's connection registers, or the write guard refuses it.
+    raw.function(STORE_GUARD_FUNCTION, () => SCHEMA_VERSION);
+    try {
+      const now = new Date().toISOString();
+      const r = raw
+        .prepare(`UPDATE consolidation_lock SET holder = ?, heartbeat_at = ? WHERE id = 1`)
+        .run("7a1b2c3d-0000-4000-8000-0000000000ff", now);
+      state.stolen = Number(r.changes) > 0;
+    } catch (e) {
+      (state as Record<string, unknown>).err = String(e);
+      // The run holds the write lock: nothing could be taken at this moment.
+    } finally {
+      raw.close();
+    }
+  };
+  const extractWrite = /^\s*(INSERT|UPDATE|DELETE)\b[\s\S]*\b(session_facts|extract_\w+)\b/i;
+  const proxy = new Proxy(db, {
+    get(target, prop) {
+      if (prop === "transaction") {
+        return async <T>(fn: () => Promise<T>) => {
+          steal();
+          return target.transaction(fn);
+        };
+      }
+      if (prop === "prepare") {
+        return (sql: string) => {
+          if (/last_event_sequence AS seq/.test(sql)) state.armed = true;
+          const stmt = target.prepare(sql);
+          if (!extractWrite.test(sql)) return stmt;
+          return new Proxy(stmt, {
+            get(s, p) {
+              const v = Reflect.get(s, p, s) as unknown;
+              if (p === "run" && typeof v === "function") {
+                return (...args: unknown[]) => {
+                  steal();
+                  return (v as (...a: unknown[]) => unknown).apply(s, args);
+                };
+              }
+              return typeof v === "function" ? (v as () => unknown).bind(s) : v;
+            },
+          });
+        };
+      }
+      const v = Reflect.get(target, prop, target) as unknown;
+      return typeof v === "function" ? (v as () => unknown).bind(target) : v;
+    },
+  }) as Db;
+  return { db: proxy, state };
+}
+
+describe("extract writes nothing once its slot is gone", () => {
+  it.each([
+    ["a walked conversation's facts and mark", "Alex moved to Leeds", 0],
+    // Shorter than min_content_length: planned as a skip, no model call, only its mark moves.
+    ["a skipped conversation's mark", "ok", 10],
+  ] as const)("%s", async (_label, content, minLength) => {
+    const a = open();
+    const id = await longConversation(a, [content]);
+    const thief = withThief(a);
+    const ex = gatedProvider();
+    const config = { extraction: { enabled: true, min_content_length: minLength } } as never;
+    await consolidate(thief.db, ex.provider, config, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+    }).catch(() => undefined);
+    expect(thief.state).toEqual({ armed: true, stolen: true });
+    expect(ex.calls.extract).toBe(minLength === 0 ? 1 : 0);
+    // On 71b6696 the ownership check runs before the transaction (or, for a
+    // skipped conversation's mark, before a plain write), so the write lands
+    // after the row was taken.
+    expect(await count(a, `SELECT COUNT(*) AS n FROM session_facts`)).toBe(0);
+    expect(
+      await count(a, `SELECT COUNT(*) AS n FROM extract_watermarks WHERE conversation_id = '${id}'`),
+    ).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 13. A busy store does not kill an extract run (A3)
+// ---------------------------------------------------------------------------
+
+describe("another process's write transaction during an extract commit", () => {
+  it("retries the commit instead of failing the run", async () => {
+    const a = open();
+    await conversations(a, ["Alex moved to Leeds", "Robin joined Acme", "Alex adopted a cat"]);
+    // Stands in for integrate's Phase D in another process: it holds the
+    // write lock past one busy timeout, then commits.
+    const other = new DatabaseSync(file, { timeout: 0 });
+    let calls = 0;
+    const base = createHeuristicProvider(PERSONAL_VOCABULARY);
+    const provider = {
+      ...base,
+      async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+        calls += 1;
+        if (calls === 2) {
+          other.exec("BEGIN IMMEDIATE");
+          setTimeout(() => {
+            try {
+              other.exec("COMMIT");
+            } catch {
+              // already ended
+            }
+          }, 300);
+        }
+        return {
+          facts: events.map((e) => ({ content: `The user said: ${String(e.content)}` })),
+          degraded: false,
+          now: null,
+        };
+      },
+    } as never;
+    let error: unknown = null;
+    try {
+      await consolidate(a, provider, CONFIG, null, EXTRACT_ONLY, { trigger: "cli", extractLimit: null });
+    } catch (err) {
+      error = err;
+    } finally {
+      try {
+        other.exec("COMMIT");
+      } catch {
+        // already committed
+      }
+      other.close();
+    }
+    // On 71b6696: "database is locked", one conversation of three kept.
+    expect(error).toBeNull();
+    expect(await count(a, `SELECT COUNT(*) AS n FROM session_facts`)).toBe(3);
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 14. What each surface says (B2 copy, B3, B4, B6)
+// ---------------------------------------------------------------------------
+
+describe("busy and stood-down, said truly and once", () => {
+  const since = "2026-12-22T14:02:00.000Z";
+  const stoodDown = {
+    skipped: true,
+    eventsCopied: 0,
+    eventsRemaining: 40,
+    stepsBusy: [
+      { step: "extract", by: "cli", since, reason: "stood-down" },
+      { step: "integrate", by: "cli", since, reason: "stood-down" },
+    ],
+  };
+  const serverScope = { steps: { ...ALL }, extractLimit: undefined, choice: "run" as const };
+
+  it("after-run: a stood-down run says it left the steps to the person's run, in one line", () => {
+    const lines = afterRunLines(stoodDown as never, serverScope, "C:/Users/alex/.facthouse");
+    const busy = lines.filter((l) => l.kind === "busy");
+    // On 71b6696: no busy line. On v2: one line per step, each saying another
+    // run "is doing" it, though integrate was free.
+    expect(busy).toHaveLength(1);
+    expect(busy[0]!.text).toContain(formatDayTime(Date.parse(since)));
+    expect(busy[0]!.text).not.toMatch(/is (extracting|integrating|running)/i);
+    expect(lines.map((l) => l.text).filter((t) => /consolidate --/.test(t))).toEqual([]);
+  });
+
+  it("the card says busy once, pointing to the message above", () => {
+    const card = formatConsolidate(
+      {
+        ...stoodDown,
+        skipReason: "Left extract and integrate to the consolidate run you started.",
+        stepsBusy: [{ step: "extract", by: "cli", since, reason: "held" }],
+      } as never,
+      "C:/Users/alex/.facthouse",
+    );
+    // On 71b6696: the card repeats the skip reason the after-run line already said.
+    expect(card).toContain("busy — see the message above");
+    expect(card).not.toContain("Left extract and integrate");
+  });
+
+  it("the server's moment log says a busy state once and a new one again", () => {
+    const written: string[] = [];
+    const log = createMomentLog((t) => written.push(t));
+    log(afterRunLines(stoodDown as never, serverScope, "C:/Users/alex/.facthouse"));
+    log(afterRunLines(stoodDown as never, serverScope, "C:/Users/alex/.facthouse"));
+    // On 71b6696: nothing written (no busy line).
+    expect(written).toHaveLength(1);
+    const later = "2026-12-22T16:30:00.000Z";
+    const next = {
+      ...stoodDown,
+      stepsBusy: stoodDown.stepsBusy.map((b) => ({ ...b, since: later })),
+    };
+    log(afterRunLines(next as never, serverScope, "C:/Users/alex/.facthouse"));
+    expect(written).toHaveLength(2);
+    expect(written[1]).toContain(formatDayTime(Date.parse(later)));
+  });
+
+  it("a --json run that waits says so on stderr, once", () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const stream = (sink: string[]) =>
+      ({ isTTY: false, columns: 80, write: (t: string) => (sink.push(t), true), on() {}, off() {} }) as never;
+    const progress = createTtyProgress({ json: true, out: stream(out), err: stream(err), tickMs: 0 });
+    const holder = { step: "extract", by: "server", since, reason: "held" };
+    // On 71b6696: no wait signal on the progress owner (TypeError).
+    (progress as unknown as { onStepWait: (h: unknown) => void }).onStepWait(holder);
+    (progress as unknown as { onStepWait: (h: unknown) => void }).onStepWait(holder);
+    expect(out).toEqual([]);
+    expect(err.join("")).toMatch(/wait/i);
+    expect(err.filter((t) => /wait/i.test(t))).toHaveLength(1);
+    progress.stop();
   });
 });
