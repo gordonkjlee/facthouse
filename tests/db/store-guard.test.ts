@@ -611,8 +611,12 @@ describe("what an opener says after an upgrade", () => {
     const kept = `A copy of it at format 35 is at ${copy}.`;
     expect(upgradeOutcome(s, "upgrade")).toEqual({ lines: [finished, kept], transition: null });
     expect(upgradeOutcome(s, "inline").lines).toEqual([finished, kept]);
-    expect(upgradeOutcome(s, "server").lines).toEqual([`[facthouse] Another app upgraded this store meanwhile; a copy of it at format 35 is at ${copy}.`]);
-    expect(upgradeOutcome(state({ applied: false }), "server-deferred").lines).toEqual(["[facthouse] Another app upgraded this store meanwhile."]);
+    expect(upgradeOutcome(s, "server").lines).toEqual([
+      `[facthouse] Another Facthouse upgraded this store to format 37 meanwhile; a copy of it at format 35 is at ${copy}.`,
+    ]);
+    expect(upgradeOutcome(state({ applied: false }), "server-deferred").lines).toEqual([
+      "[facthouse] Another Facthouse upgraded this store to format 37 meanwhile.",
+    ]);
     for (const voice of ["upgrade", "inline", "server", "server-deferred"] as const) {
       expect(upgradeOutcome(s, voice).lines.join(" ")).not.toContain("from before");
     }
@@ -627,6 +631,21 @@ describe("what an opener says after an upgrade", () => {
     expect(upgradeOutcome(s, "server").lines).toEqual([`[facthouse] Store upgraded; a copy from before is at ${copy}.`]);
   });
 
+  it("repeats no notice this open could not have written", () => {
+    // Another release's earlier upgrade left a notice at 36; this open went
+    // from 36 to 37 and raised nothing older tools had not already been told.
+    const stale = {
+      ...state({ from: 36 }),
+      meta: { minWrite: 37, minRead: 0, upgradedBy: [], transition: { ...transition, min_write: 36 } },
+    };
+    expect(upgradeOutcome(stale, "upgrade").transition).toBeNull();
+    expect(upgradeOutcome(stale, "inline").transition).toBeNull();
+    // The notice this open raised (37 over a start at 36) is still said.
+    expect(upgradeOutcome({ ...stale, meta: { ...stale.meta, transition } }, "upgrade").transition).toContain(
+      "can no longer save",
+    );
+  });
+
   it("keeps a store this open made quiet, except for the deferred server and the upgrade verb", () => {
     const s = state({ told: false, from: 0 }, true);
     expect(upgradeOutcome(s, "server").lines).toEqual([]);
@@ -638,17 +657,51 @@ describe("what an opener says after an upgrade", () => {
 
 describe("a copy that cannot be made after this open already made steps", () => {
   it("says what stands instead of that nothing changed", () => {
-    const created = new StoreBackupError(dir, "EACCES: permission denied", { stepsMade: { from: 0, to: 1 } });
-    expect(created.message).toContain("The store it created (up to format 1) stands; it changed nothing after that.");
+    // This open created the store up to format 1; another release then took
+    // it to 36, where the copy failed.
+    const created = new StoreBackupError(dir, "EACCES: permission denied", {
+      stepsMade: { from: 0, to: 1 },
+      storeFormat: 36,
+    });
+    expect(created.message).toContain(
+      "The store it created (up to format 1) stands, and the store is now at format 36; it changed nothing after that.",
+    );
     expect(created.message).not.toContain("has not changed it");
     expect(created.message).toContain(`${CLI_NAME} upgrade --no-backup`);
-    expect(mcpStoreMessage(created)).toContain("the store it created (up to format 1) stands; it changed nothing after that.");
+    expect(mcpStoreMessage(created)).toContain(
+      "so memory is unavailable here for now. The store Facthouse created (up to format 1) stands, and it is now at " +
+        "format 36; Facthouse changed nothing after that. Tell the person",
+    );
     expect(mcpStoreMessage(created)).not.toContain("nothing changed");
-    const made = new StoreBackupError(dir, "EACCES: permission denied", { stepsMade: { from: 35, to: 36 } });
-    expect(made.message).toContain("The steps it already made (format 35 to 36) stand; it changed nothing after them.");
+    const made = new StoreBackupError(dir, "EACCES: permission denied", {
+      stepsMade: { from: 35, to: 36 },
+      storeFormat: 36,
+    });
+    expect(made.message).toContain(
+      "The steps it already made (format 35 to 36) stand, and the store is now at format 36; it changed nothing after them.",
+    );
+    expect(mcpStoreMessage(made)).toContain(
+      "for now. The steps Facthouse already made (format 35 to 36) stand, and the store is now at format 36; " +
+        "Facthouse changed nothing after them. Tell the person",
+    );
     expect(made.stepsMade).toEqual({ from: 35, to: 36 });
     // Without steps, the message is as before.
     expect(new StoreBackupError(dir, "EACCES").message).toContain("so it has not changed it");
+  });
+});
+
+describe("the hook before this process's own steps", () => {
+  it("runs once, with the format found in the lock, and the steps then go on", async () => {
+    const old = await storeAt(dbPath, 35);
+    const calls: Array<{ found: number; appliedSoFar: unknown }> = [];
+    const result = await applySchema(old, {
+      beforeOwnUpgrade: async (info) => {
+        calls.push(info);
+      },
+    });
+    expect(calls).toEqual([{ found: 35, appliedSoFar: null }]);
+    expect(result.applied).toEqual({ from: 35, to: SCHEMA_VERSION });
+    expect(await getSchemaVersion(old)).toBe(SCHEMA_VERSION);
   });
 });
 

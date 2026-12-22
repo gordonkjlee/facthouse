@@ -816,6 +816,8 @@ describe.skipIf(!haveDist)("what a racing opener says about an upgrade is decide
     const p = JSON.parse(raced.outs[0]!.out);
     expect(p.error, raced.outs[0]!.out).toBeTruthy();
     expect(p.error).not.toContain("has not changed it");
+    // This release created the store up to format 1; the older one took it to 36.
+    expect(p.error).toContain("The store it created (up to format 1) stands, and the store is now at format 36;");
     expect(p.mcp).not.toContain("nothing changed");
   }, 60_000);
 
@@ -880,6 +882,7 @@ describe.skipIf(!haveDist)("what a racing opener says about an upgrade is decide
     expect(existsSync(path.join(dir!, "peer-holds"))).toBe(true);
     const err = raced.outs[0]!.err;
     expect(err.match(/Store upgraded/g) ?? []).toHaveLength(1);
+    expect(err).not.toContain("Another Facthouse upgraded this store");
     expect(err).not.toContain("Another app upgraded this store");
     for (const copy of raced.backups) expect(err).toContain(copy);
   }, 60_000);
