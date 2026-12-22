@@ -227,6 +227,48 @@ describe("HTTP classify and entities: bounded serial chunks", () => {
   });
 });
 
+describe("entities: no row is a rules fallback, a malformed entity is not", () => {
+  it("counts only the fact with no row; malformed, empty and null lists are the model's answer, passed on raw", async () => {
+    const { entityRowIds } = await import("../../src/intelligence/entity-shape.js");
+    const untyped = [{ name: "Lark Labs", relationship: "works with" }];
+    const rows = [
+      { id: "f1", entities: untyped },
+      { id: "f2", entities: null },
+      { id: "f3", entities: [] },
+      { id: "f4", entities: "Lark Labs" },
+      null,
+      { entities: [MODEL_ENTITY] },
+      { id: 7, entities: [MODEL_ENTITY] },
+    ];
+    expect([...entityRowIds(rows)].sort(), "rows that answer a fact").toEqual(["f1", "f2", "f3", "f4"]);
+    expect(entityRowIds({ facts: rows }).size, "not a list").toBe(0);
+
+    const fetch: HttpFetcher = async (url) => {
+      if (!String(url).endsWith("/chat/completions")) return { ok: false, status: 404, async text() { return "{}"; } };
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ facts: rows }) }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 100, completion_tokens: 10 },
+          });
+        },
+      };
+    };
+    const provider = createHttpProvider(
+      { baseUrl: BASE_URL, model: "qwen2.5:7b", timeoutMs: 1_000, fetch, sleep: async () => {} },
+      createHeuristicProvider(),
+    );
+    const { value, meter } = await inRun(() => provider.extractEntities(facts(5)));
+    // f1's unusable list reaches consolidate as sent, where it is a counted skip.
+    expect(value.get("f1")).toEqual(untyped);
+    expect(value.get("f4")).toBe("Lark Labs");
+    expect(value.has("f2") || value.has("f3"), "null and empty lists say nothing").toBe(false);
+    expect(fallbackOf(meter), "only f5, which had no row").toEqual({ classify: 0, entities: 1, timedOut: false });
+  });
+});
+
 describe("the run meter's fallback counts and host stops", () => {
   it("counts facts, ignores zero, keeps the timeout flag once set; the first host stop wins", async () => {
     const { noteRulesFallback } = await import("../../src/intelligence/usage.js");
