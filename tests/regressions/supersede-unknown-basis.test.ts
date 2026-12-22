@@ -1,0 +1,470 @@
+/**
+ * fix/supersede-unknown-basis: a supersede reply whose `basis` is not one the
+ * engine knows must not retire a true fact.
+ *
+ * The owner's rule (code.md § Local models): when in doubt a supersede reply
+ * is "none" — a wrong supersession retires a true fact from current reads; a
+ * missed one leaves a stale fact current beside the new one.
+ *
+ * Measured on main (ffeeff1), through integrate, on every provider:
+ * - a basis outside the list (`"replace"`, `"maybe"`, a number) is read as no
+ *   basis, and integrate accepts a replacement with no basis whenever the
+ *   pair's project verdict is not `different` (and, when it is, whenever the
+ *   new fact contains a negation word) — doubt treated as yes;
+ * - bases match case-sensitively: `"Coexists"` and `"Uncertain"` are unknown,
+ *   so a model saying "keep both" in capitals retires the old fact, and
+ *   `"Change"` retires it with no basis recorded;
+ * - a row with no or an unknown basis reaches the first-row fallback, where
+ *   the "keeps this pair" check does not apply, so the answer depends on row
+ *   order.
+ *
+ * Synthetic store, a fake OpenAI-compatible host, a fake MCP client, a fake
+ * `claude` that never calls a model. Alex / Acme only.
+ */
+
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { Db } from "../../src/db/connection.js";
+import type { HttpFetcher } from "../../src/intelligence/http.js";
+import type { IntelligenceConfig } from "../../src/types/config.js";
+import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
+
+const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+const { applySchema } = await import("../../src/db/schema.js");
+const { createSession } = await import("../../src/db/sessions.js");
+const { insertSessionFact } = await import("../../src/db/session-facts.js");
+const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+const { createStageRouter } = await import("../../src/intelligence/stage-router.js");
+const { createSamplingProvider } = await import("../../src/intelligence/sampling.js");
+const { createCliProvider } = await import("../../src/intelligence/cli.js");
+
+// ---------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------
+
+const ACME_FACT = "Alex works at Acme as a data engineer";
+/** Worded so the built-in rules would replace ACME_FACT (negation + overlap). */
+const LEFT_FACT = "Alex no longer works at Acme as a data engineer";
+
+const INTEGRATE = { copy: false, extract: false, integrate: true } as const;
+
+/**
+ * ACME_FACT integrated by the rules, then LEFT_FACT pending. With `projects`,
+ * each is recorded in its own session and project (the pair's verdict is then
+ * `different` when the projects differ); without, one session, no project
+ * (verdict `not_comparable`).
+ */
+async function seed(db: Db, projects?: { acme: string; left: string }): Promise<void> {
+  const first = await createSession(db, { source_tool: "test", project: projects?.acme ?? null });
+  await insertSessionFact(db, {
+    session_id: first.id,
+    content: ACME_FACT,
+    source_origin: "inferred",
+    domain_hint: "work",
+    consolidation_id: null,
+    source_quality: "http",
+  });
+  const r = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, INTEGRATE);
+  expect(r.factsIntegrated, "precondition: Acme is integrated").toBe(1);
+  const second = projects ? await createSession(db, { source_tool: "test", project: projects.left }) : first;
+  await insertSessionFact(db, {
+    session_id: second.id,
+    content: LEFT_FACT,
+    source_origin: "inferred",
+    domain_hint: "work",
+    consolidation_id: null,
+    source_quality: "http",
+  });
+}
+
+async function acmeStatus(db: Db): Promise<string> {
+  const row = (await db.prepare(`SELECT status FROM facts WHERE content = ?`).get(ACME_FACT)) as { status: string };
+  return row.status;
+}
+
+/** The basis recorded on the supersedes relation that retired Acme. */
+async function supersedesBasis(db: Db): Promise<unknown> {
+  const rows = (await db
+    .prepare(
+      `SELECT r.basis FROM fact_relations r JOIN facts f ON f.id = r.related_fact_id
+        WHERE r.kind = 'supersedes' AND f.content = ?`,
+    )
+    .all(ACME_FACT)) as Array<{ basis: unknown }>;
+  expect(rows, "precondition: one supersedes relation names Acme").toHaveLength(1);
+  return rows[0]!.basis;
+}
+
+// ---------------------------------------------------------------------------
+// Rows the fakes send. `new` is the asked fact's id in the prompt, `acme` the
+// id the prompt gives ACME_FACT (an alias on the CLI batch path).
+// ---------------------------------------------------------------------------
+
+type Ids = { new: string; acme: string };
+type RowsOf = (ids: Ids) => unknown[];
+
+const row = (ids: Ids, basis?: unknown): Record<string, unknown> => {
+  const r: Record<string, unknown> = { new_id: ids.new, existing_id: ids.acme, reason: "Alex left Acme" };
+  if (basis !== undefined) r.basis = basis;
+  return r;
+};
+
+type Input = { new?: Array<{ id: string }>; existing?: Array<{ id: string; content?: string }> };
+
+function idsOf(input: Input): Ids {
+  const asked = input.new?.[0]?.id;
+  const acme = (input.existing ?? []).find((e) => (e.content ?? "").startsWith(ACME_FACT))?.id;
+  expect(asked, "precondition: the supersede call names its new fact").toBeTypeOf("string");
+  expect(acme, "precondition: Acme is a candidate").toBeTypeOf("string");
+  return { new: asked!, acme: acme! };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP: the real HTTP provider behind the stage router, a fake fetch
+// ---------------------------------------------------------------------------
+
+const ALL_HTTP: IntelligenceConfig = {
+  provider: "http",
+  api_key: null,
+  http: { base_url: "http://127.0.0.1:9/v1", model: "qwen2.5:7b", timeout_ms: 5_000 },
+  stages: {
+    extract: { provider: "http" },
+    summarise: { provider: "http" },
+    reconcile: { provider: "http" },
+    supersede: { provider: "http" },
+  },
+} as IntelligenceConfig;
+
+function httpRouter(rows: RowsOf, asked: string[]) {
+  const fetch: HttpFetcher = async (url, init) => {
+    if (!String(url).endsWith("/chat/completions")) {
+      return { ok: false, status: 404, async text() { return "{}"; } };
+    }
+    const prompt = String(JSON.parse(init.body ?? "{}").messages?.[0]?.content ?? "");
+    const at = prompt.indexOf("INPUT:");
+    const input = (at >= 0 ? JSON.parse(prompt.slice(at + "INPUT:".length)) : {}) as Record<string, unknown>;
+    let content: unknown;
+    if (prompt.startsWith("You detect whether a new fact supersedes")) {
+      asked.push("supersede");
+      content = { supersessions: rows(idsOf(input as Input)) };
+    } else if (prompt.startsWith("You identify the named things")) {
+      content = { facts: ((input.facts as Array<{ id: string }>) ?? []).map((f) => ({ id: f.id, entities: [] })) };
+    } else if (prompt.startsWith("You decide whether a candidate fact")) {
+      content = { decisions: ((input.candidates as Array<{ id: string }>) ?? []).map((c) => ({ id: c.id, decision: "add" })) };
+    } else if (prompt.startsWith("You route already-extracted facts")) {
+      content = { classifications: ((input.facts as Array<{ id: string }>) ?? []).map((f) => ({ id: f.id, domain: "work" })) };
+    } else if (prompt.startsWith("You summarise")) {
+      content = { summary: "Alex and Acme.", openThreads: [] };
+    } else {
+      content = { facts: [] };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          choices: [{ message: { content: JSON.stringify(content) }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 10 },
+        });
+      },
+    };
+  };
+  return createStageRouter(ALL_HTTP, {
+    heuristic: createHeuristicProvider(PERSONAL_VOCABULARY),
+    vocabulary: PERSONAL_VOCABULARY,
+    fetch,
+    sleep: async () => {},
+    env: {},
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Sampling: an MCP client's model, one object or null
+// ---------------------------------------------------------------------------
+
+function samplingProvider(reply: (ids: Ids) => unknown, asked: string[]) {
+  const client = {
+    getClientCapabilities: () => ({ sampling: {} }),
+    createMessage: async (req: { systemPrompt: string; messages: Array<{ content: { text: string } }> }) => {
+      const sp = req.systemPrompt;
+      const text = req.messages[0]?.content.text ?? "";
+      let content: unknown;
+      if (sp.startsWith("You detect whether")) {
+        asked.push("supersede");
+        const input = JSON.parse(text) as { new: { id: string }; existing: Array<{ id: string; content: string }> };
+        content = reply(idsOf({ new: [input.new], existing: input.existing }));
+      } else if (sp.startsWith("You decide whether")) {
+        content = { decision: "add" };
+      } else if (sp.startsWith("You maintain a rolling summary")) {
+        content = { summary: "Alex and Acme.", openThreads: [] };
+      } else if (sp.startsWith("You extract the named things")) {
+        content = {};
+      } else {
+        content = [];
+      }
+      return { content: { type: "text", text: JSON.stringify(content) } };
+    },
+  };
+  return createSamplingProvider(client as never, createHeuristicProvider(PERSONAL_VOCABULARY), PERSONAL_VOCABULARY);
+}
+
+// ---------------------------------------------------------------------------
+// CLI: a command standing in for `claude` that does not enforce the schema
+// (real `claude` does: its stage-3 schema requires `basis` from an enum)
+// ---------------------------------------------------------------------------
+
+function fakeClaude(scratch: string, rows: RowsOf): string[] {
+  // The rows are built here with placeholder ids; the script substitutes the prompt's.
+  const template = path.join(scratch, "rows.json");
+  writeFileSync(template, JSON.stringify(rows({ new: "__NEW__", acme: "__ACME__" })));
+  const script = path.join(scratch, "claude.cjs");
+  writeFileSync(
+    script,
+    `const fs = require("fs");
+const argv = process.argv;
+const schema = JSON.parse(argv[argv.indexOf("--json-schema") + 1]);
+let stdin = "";
+process.stdin.on("data", (d) => (stdin += d));
+process.stdin.on("end", () => {
+  const at = stdin.indexOf("INPUT:");
+  const input = at >= 0 ? JSON.parse(stdin.slice(at + 6)) : {};
+  const key = schema.required[0];
+  let out;
+  if (key === "supersessions") {
+    fs.appendFileSync(${JSON.stringify(path.join(scratch, "asked.txt"))}, "supersede\\n");
+    const asked = input.new[0].id;
+    const acme = input.existing.find((e) => String(e.content).startsWith(${JSON.stringify(ACME_FACT)})).id;
+    out = { supersessions: JSON.parse(fs.readFileSync(${JSON.stringify(template)}, "utf-8").split("__NEW__").join(asked).split("__ACME__").join(acme)) };
+  } else if (key === "decisions") {
+    out = { decisions: (input.candidates || []).map((c) => ({ id: c.id, decision: "add" })) };
+  } else if (key === "classifications") {
+    out = { classifications: (input.facts || []).map((f) => ({ id: f.id, domain: "work" })) };
+  } else if (key === "summary") {
+    out = { summary: "Alex and Acme.", openThreads: [] };
+  } else {
+    out = { facts: (input.facts || []).map((f) => ({ id: f.id, entities: [] })) };
+  }
+  process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: "", structured_output: out }) + "\\n");
+  process.exit(0);
+});
+`,
+  );
+  return [process.execPath, script];
+}
+
+// ---------------------------------------------------------------------------
+// The cases
+// ---------------------------------------------------------------------------
+
+/** Bases a model can send that the engine does not know. Each is doubt, never a yes. */
+const UNKNOWN_BASES: unknown[] = ["replace", "maybe", "yes", "supersedes", 7, true, { kind: "change" }, ["change"]];
+/** Keep-both bases in another case or with spaces: the model said keep both. */
+const KEEP_VARIANTS = ["Coexists", "UNCERTAIN", " coexists ", "Uncertain\n"];
+
+describe("supersede: an unknown basis is not a replacement (HTTP, through integrate)", () => {
+  let db: Db;
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+  });
+
+  async function runWith(rows: RowsOf, projects?: { acme: string; left: string }) {
+    await seed(db, projects);
+    const asked: string[] = [];
+    const result = await consolidate(db, httpRouter(rows, asked) as never, undefined, null, INTEGRATE);
+    expect(asked, "precondition: supersede was asked").toContain("supersede");
+    expect(result.factsIntegrated).toBe(1);
+    return result;
+  }
+
+  // Guards (green on main): today's correct replacements still retire Acme.
+  for (const basis of ["change", "correction", "update"]) {
+    it(`guard: basis ${JSON.stringify(basis)} replaces Acme and records that basis`, async () => {
+      const result = await runWith((ids) => [row(ids, basis)]);
+      expect(result.supersessions).toBe(1);
+      expect(await acmeStatus(db)).not.toBe("active");
+      expect(await supersedesBasis(db)).toBe(basis);
+    });
+  }
+  it("guard: basis \"change\" replaces Acme across different projects", async () => {
+    const result = await runWith((ids) => [row(ids, "change")], { acme: "c-dev-work", left: "c-dev-home" });
+    expect(result.supersessions).toBe(1);
+    expect(await acmeStatus(db)).not.toBe("active");
+    const v = (await db.prepare(`SELECT context_verdict FROM fact_relations WHERE kind = 'supersedes'`).get()) as {
+      context_verdict: string;
+    };
+    expect(v.context_verdict, "precondition: these projects give the pair a 'different' verdict").toBe("different");
+  });
+  for (const basis of ["coexists", "uncertain"]) {
+    it(`guard: basis ${JSON.stringify(basis)} keeps Acme`, async () => {
+      const result = await runWith((ids) => [row(ids, basis)]);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+
+  // Guards (green on main): a row with NO basis keeps its designed meaning —
+  // the pair's project verdict decides (supersession-context.test.ts). These
+  // change only if the owner chooses "a missing basis is none".
+  it("guard: no basis, no project on either fact: Acme is replaced, no basis recorded", async () => {
+    const result = await runWith((ids) => [row(ids)]);
+    expect(result.supersessions).toBe(1);
+    expect(await supersedesBasis(db)).toBeNull();
+  });
+  it("guard: no basis, different projects, a negation word: Acme is replaced", async () => {
+    const result = await runWith((ids) => [row(ids)], { acme: "c-dev-work", left: "c-dev-home" });
+    expect(result.supersessions).toBe(1);
+  });
+  for (const blank of [null, ""]) {
+    it(`guard: basis ${JSON.stringify(blank)} is no basis: Acme is replaced`, async () => {
+      const result = await runWith((ids) => [row(ids, blank)]);
+      expect(result.supersessions).toBe(1);
+    });
+  }
+  it("guard: a no-basis row, then a change row, same pair: the change row wins and its basis is recorded", async () => {
+    const result = await runWith((ids) => [row(ids), row(ids, "change")]);
+    expect(result.supersessions).toBe(1);
+    expect(await supersedesBasis(db)).toBe("change");
+  });
+
+  // (a) red on main: an unknown basis is accepted as a replacement.
+  for (const basis of UNKNOWN_BASES) {
+    it(`basis ${JSON.stringify(basis)}: 'none', Acme stays current`, async () => {
+      const result = await runWith((ids) => [row(ids, basis)]);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+  it("basis \"maybe\" across different projects (negation word in the new fact): 'none'", async () => {
+    const result = await runWith((ids) => [row(ids, "maybe")], { acme: "c-dev-work", left: "c-dev-home" });
+    expect(result.supersessions).toBe(0);
+    expect(await acmeStatus(db)).toBe("active");
+  });
+
+  // (b) red on main: case and spaces.
+  for (const basis of KEEP_VARIANTS) {
+    it(`basis ${JSON.stringify(basis)} means keep both: Acme stays current`, async () => {
+      const result = await runWith((ids) => [row(ids, basis)]);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+  for (const [basis, stored] of [["Change", "change"], [" CORRECTION ", "correction"]] as const) {
+    it(`basis ${JSON.stringify(basis)} is ${JSON.stringify(stored)}: Acme is replaced and the basis recorded`, async () => {
+      const result = await runWith((ids) => [row(ids, basis)]);
+      expect(result.supersessions).toBe(1);
+      expect(await supersedesBasis(db)).toBe(stored);
+    });
+  }
+
+  // (c) red on main in one order: the keep check must not depend on row order.
+  for (const [name, rows] of [
+    ["an unknown-basis row, then a coexists row", (ids: Ids) => [row(ids, "replace"), row(ids, "coexists")]],
+    ["a coexists row, then an unknown-basis row", (ids: Ids) => [row(ids, "coexists"), row(ids, "replace")]],
+    ["a row with no basis, then a coexists row", (ids: Ids) => [row(ids), row(ids, "coexists")]],
+    ["a coexists row, then a row with no basis", (ids: Ids) => [row(ids, "coexists"), row(ids)]],
+    ["a row with no basis, then an uncertain row", (ids: Ids) => [row(ids), row(ids, "uncertain")]],
+    ["a change row, then a Coexists row", (ids: Ids) => [row(ids, "change"), row(ids, "Coexists")]],
+    // An unknown basis about a pair is doubt about that pair, as coexists is.
+    ["an unknown-basis row, then a change row", (ids: Ids) => [row(ids, "maybe"), row(ids, "change")]],
+    ["a change row, then an unknown-basis row", (ids: Ids) => [row(ids, "change"), row(ids, "maybe")]],
+  ] as const) {
+    it(`${name} about the same pair: Acme stays current`, async () => {
+      const result = await runWith(rows);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+});
+
+describe("supersede: the same rule for an MCP client's model (sampling, through integrate)", () => {
+  let db: Db;
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+  });
+
+  async function runWith(reply: (ids: Ids) => unknown) {
+    await seed(db);
+    const asked: string[] = [];
+    const result = await consolidate(db, samplingProvider(reply, asked) as never, undefined, null, INTEGRATE);
+    expect(asked, "precondition: supersede was asked").toContain("supersede");
+    expect(result.factsIntegrated).toBe(1);
+    return result;
+  }
+  const one = (ids: Ids, basis?: unknown) => {
+    const r: Record<string, unknown> = { existingFactId: ids.acme, reason: "Alex left Acme" };
+    if (basis !== undefined) r.basis = basis;
+    return r;
+  };
+
+  it("guard: basis \"change\" replaces Acme", async () => {
+    const result = await runWith((ids) => one(ids, "change"));
+    expect(result.supersessions).toBe(1);
+    expect(await supersedesBasis(db)).toBe("change");
+  });
+  for (const basis of ["maybe", "replace", 7, ...KEEP_VARIANTS]) {
+    it(`basis ${JSON.stringify(basis)}: Acme stays current`, async () => {
+      const result = await runWith((ids) => one(ids, basis));
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+  it("basis \"Change\": Acme is replaced, recorded as \"change\"", async () => {
+    const result = await runWith((ids) => one(ids, "Change"));
+    expect(result.supersessions).toBe(1);
+    expect(await supersedesBasis(db)).toBe("change");
+  });
+});
+
+describe("supersede: the same rule on the CLI batch path (a command that skips the schema, through integrate)", () => {
+  let db: Db;
+  let scratch: string;
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    scratch = mkdtempSync(path.join(tmpdir(), "fh-basis-"));
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  async function runWith(rows: RowsOf) {
+    await seed(db);
+    const provider = createCliProvider(
+      { command: fakeClaude(scratch, rows), timeoutMs: 30_000 },
+      createHeuristicProvider(PERSONAL_VOCABULARY),
+    );
+    const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    expect(result.factsIntegrated).toBe(1);
+    return result;
+  }
+
+  it("guard: basis \"change\" replaces Acme", async () => {
+    const result = await runWith((ids) => [row(ids, "change")]);
+    expect(result.supersessions).toBe(1);
+    expect(await supersedesBasis(db)).toBe("change");
+  }, 60_000);
+  for (const basis of ["maybe", "Coexists"]) {
+    it(`basis ${JSON.stringify(basis)}: Acme stays current`, async () => {
+      const result = await runWith((ids) => [row(ids, basis)]);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    }, 60_000);
+  }
+});
