@@ -50,8 +50,10 @@ import {
 import {
   NEGATION_WORDS,
   SUPERSESSION_JACCARD_MIN,
+  carriedSummary,
   jaccardSimilarity,
 } from "./heuristic.js";
+import { knownDomainNames, usableDomain, usableSubdomain } from "./stage-shapes.js";
 import { getProjectsForSessions } from "../db/sessions.js";
 import { insertFactRelation } from "../db/fact-relations.js";
 import { projectKey, projectRelation } from "../sources/resolve.js";
@@ -1508,15 +1510,31 @@ async function consolidateRun(
     // from extraction (set by CLI/sampling providers via subdomain_hint etc.),
     // trust that directly and don't re-call the classifier. Falls through to
     // the heuristic (or configured provider) for explicit-capture facts.
-    const needsClassification = sessionFacts.filter((f) => !f.domain_hint);
-    const autoClassified: ClassifiedFact[] = sessionFacts
-      .filter((f) => f.domain_hint)
-      .map((f) => ({
+    //
+    // A stored hint is a model's or a client's reply, so it passes the same
+    // domain rule as a classify answer (stage-shapes.ts). A hint that fails it
+    // is cleared and the fact classified like an unhinted one: the hint is
+    // never re-sent to a model, nor honoured verbatim by the rules.
+    const knownDomains = knownDomainNames(storeVocabulary);
+    const needsClassification: SessionFact[] = [];
+    const autoClassified: ClassifiedFact[] = [];
+    for (const f of sessionFacts) {
+      if (!f.domain_hint) {
+        needsClassification.push(f);
+        continue;
+      }
+      const domain = usableDomain(f.domain_hint, knownDomains);
+      if (domain === null) {
+        needsClassification.push({ ...f, domain_hint: null, subdomain_hint: null });
+        continue;
+      }
+      autoClassified.push({
         id: f.id,
         content: f.content,
-        domain: f.domain_hint!,
-        subdomain: f.subdomain_hint ?? null,
-      }));
+        domain,
+        subdomain: usableSubdomain(f.subdomain_hint, domain),
+      });
+    }
     throwIfAborted(caller.abort);
     const explicitClassified = needsClassification.length
       ? await intelligence.classifyFacts(needsClassification)
@@ -2561,14 +2579,19 @@ async function consolidateRun(
       facts: SessionFact[],
       integrated: Fact[],
     ): Promise<{ summary: string; openThreads: string[]; given: TopicSegment[] }> => {
-      const prior = await latestSessionSummary(db, sessionId, consolidationId);
+      const prior = await latestSessionSummaryRow(db, sessionId, consolidationId);
       const given = await closedGistsSince(db, sessionId);
-      const result = await intelligence.summarise(
-        facts,
-        integrated,
-        prior,
-        given.map((s) => s.gist),
-      );
+      const gists = given.map((s) => s.gist);
+      // The one owner of a conversation that integrated nothing: no provider is
+      // asked; the prior summary, its open threads and the closed topics carry over.
+      if (integrated.length === 0) {
+        return {
+          summary: carriedSummary(prior?.summary ?? null, gists),
+          openThreads: prior?.openThreads ?? [],
+          given,
+        };
+      }
+      const result = await intelligence.summarise(facts, integrated, prior?.summary ?? null, gists);
       return { ...result, given };
     };
     let summaryText: string | null = null;
@@ -2804,24 +2827,42 @@ async function latestSessionSummary(
   sessionId: string,
   excludeId?: string,
 ): Promise<string | null> {
+  return (await latestSessionSummaryRow(db, sessionId, excludeId))?.summary ?? null;
+}
+
+/** The conversation's newest summary and that same row's open threads (strings only). */
+async function latestSessionSummaryRow(
+  db: Db,
+  sessionId: string,
+  excludeId?: string,
+): Promise<{ summary: string; openThreads: string[] } | null> {
+  type Row = { summary: string; open_threads: string | null };
   const row = excludeId
     ? ((await db
         .prepare(
-          `SELECT summary FROM consolidations
+          `SELECT summary, open_threads FROM consolidations
            WHERE session_id = ? AND id != ? AND summary IS NOT NULL
            ORDER BY ${NEWEST_CONSOLIDATION}
            LIMIT 1`,
         )
-        .get(sessionId, excludeId)) as { summary: string } | undefined)
+        .get(sessionId, excludeId)) as Row | undefined)
     : ((await db
         .prepare(
-          `SELECT summary FROM consolidations
+          `SELECT summary, open_threads FROM consolidations
            WHERE session_id = ? AND summary IS NOT NULL
            ORDER BY ${NEWEST_CONSOLIDATION}
            LIMIT 1`,
         )
-        .get(sessionId)) as { summary: string } | undefined);
-  return row?.summary ?? null;
+        .get(sessionId)) as Row | undefined);
+  if (!row) return null;
+  let openThreads: string[] = [];
+  try {
+    const parsed: unknown = row.open_threads ? JSON.parse(row.open_threads) : [];
+    if (Array.isArray(parsed)) openThreads = parsed.filter((t): t is string => typeof t === "string");
+  } catch {
+    // Malformed threads carry nothing forward.
+  }
+  return { summary: row.summary, openThreads };
 }
 
 type EventGroup = { ref: ConversationRef; events: SessionEvent[] };

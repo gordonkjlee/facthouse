@@ -58,7 +58,15 @@ import {
 } from "./usage.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import { ConsolidateAbortError } from "./abort.js";
-import { domainRoutingInstruction, normaliseDomainName } from "../schemas/domains.js";
+import { domainRoutingInstruction } from "../schemas/domains.js";
+import {
+  REPLY_SENTENCE,
+  classificationsById,
+  knownDomainNames,
+  reconcileDecisionOf,
+  supersessionVerdict,
+  usableSummary,
+} from "./stage-shapes.js";
 import {
   CLI_DEFAULT_MODEL,
   CLI_DEFAULT_TIMEOUT_MS,
@@ -233,7 +241,7 @@ const SUPERSEDE_INSTRUCTION =
   "'I moved to Porto' supersedes 'I live in Lisbon'; " +
   "'I no longer drink coffee' supersedes 'I prefer coffee'. " +
   "Paraphrase or additional detail is NOT supersession. " +
-  "Return strictly {supersessions: [{new_id, existing_id, reason, basis}]} — " +
+  `${REPLY_SENTENCE.supersede} — ` +
   "omit entries where no supersession applies. " +
   SUPERSESSION_CONTEXT_INSTRUCTION;
 
@@ -873,6 +881,8 @@ export function createCliProvider(
     debug: userOpts.debug ?? false,
     abort: userOpts.abort,
   };
+  // The names this store already routes to (stage-shapes.ts `usableDomain`).
+  const known = knownDomainNames(vocabulary);
 
   // Resolve the claude invocation lazily and cache it. Deferring resolution
   // until the first stage call keeps provider construction cheap and
@@ -1143,20 +1153,16 @@ export function createCliProvider(
       // landed in the default one.
       if (facts.length === 0) return [];
 
-      const result = await runStage<{
-        classifications: Array<{
-          id: string;
-          domain: string;
-          subdomain?: string | null;
-        }>;
-      }>(
+      // A reply is data, not a typed value: --json-schema makes `claude` keep
+      // the shape, but the rows still pass the one usability check.
+      const result = await runStage<{ classifications?: unknown }>(
         "stage-classify",
         "You route already-extracted facts into domains. " +
           `${domainRoutingInstruction(vocabulary)} ` +
           "Also give an optional short lowercase subdomain where one is " +
           "genuinely useful, or null. " +
           "Return a classification for EVERY fact you are given, keyed by its " +
-          "id. Return strictly {classifications: [{id, domain, subdomain}]}.",
+          `id. ${REPLY_SENTENCE.classify}`,
         {
           session_context: sessionContext ?? null,
           facts: facts.map((f) => ({
@@ -1173,11 +1179,11 @@ export function createCliProvider(
         return fallback.classifyFacts(facts, sessionContext);
       }
 
-      // Index the model's answers and reconcile against the input. A fact the
-      // model skipped still has to come back classified, or consolidation would
-      // silently drop it — so anything missing falls through to the heuristic
-      // rather than being invented here.
-      const byId = new Map(result.classifications.map((c) => [c.id, c]));
+      // Index the model's usable answers and reconcile against the input. A
+      // fact the model skipped, or answered unusably, still has to come back
+      // classified, or consolidation would silently drop it — so it falls
+      // through to the heuristic rather than being invented here.
+      const byId = classificationsById(result.classifications, known);
       const missing = facts.filter((f) => !byId.has(f.id));
       noteRulesFallback("classify", missing.length, false);
       const heuristicForMissing = missing.length
@@ -1188,12 +1194,7 @@ export function createCliProvider(
       return facts.map((f) => {
         const c = byId.get(f.id);
         if (!c) return heuristicById.get(f.id)!;
-        return {
-          id: f.id,
-          content: f.content,
-          domain: normaliseDomainName(c.domain),
-          subdomain: c.subdomain ?? null,
-        };
+        return { id: f.id, content: f.content, domain: c.domain, subdomain: c.subdomain };
       });
     },
 
@@ -1242,13 +1243,7 @@ export function createCliProvider(
 
     async reconcile(candidate, existingFacts) {
       if (existingFacts.length === 0) return { kind: "add" };
-      const result = await runStage<{
-        decisions: Array<{
-          id: string;
-          decision: "add" | "noop" | "enrich";
-          existingFactId?: string | null;
-        }>;
-      }>(
+      const result = await runStage<{ decisions?: unknown }>(
         "stage-2-reconcile",
         "You decide whether a candidate fact is already covered by an existing fact. " +
           "'noop' = the EXACT same information exists. " +
@@ -1256,7 +1251,7 @@ export function createCliProvider(
           "set existingFactId to that fact's id. " +
           "'add' = the candidate adds something new or stands alone. " +
           "Supersession (contradictions) is handled separately — treat contradictions as 'add'. " +
-          "Return strictly {decisions: [{id, decision, existingFactId?}]}.",
+          REPLY_SENTENCE.reconcile,
         {
           candidates: [{ id: candidate.id, content: candidate.content }],
           existing: existingFacts.map((f) => ({ id: f.id, content: f.content })),
@@ -1264,18 +1259,11 @@ export function createCliProvider(
         STAGE_2_SCHEMA,
       );
 
-      if (!result || !Array.isArray(result.decisions) || result.decisions.length === 0) {
-        return fallback.reconcile(candidate, existingFacts);
-      }
-      const decision = result.decisions[0];
-      if (decision.decision === "noop") return { kind: "noop" };
-      if (decision.decision === "enrich" && typeof decision.existingFactId === "string") {
-        const exists = existingFacts.some((f) => f.id === decision.existingFactId);
-        return exists
-          ? { kind: "enrich", existingFactId: decision.existingFactId }
-          : { kind: "add" };
-      }
-      return { kind: "add" };
+      // No usable decision is no answer: the rules decide, as when the call fails.
+      return (
+        reconcileDecisionOf(result?.decisions, new Set(existingFacts.map((f) => f.id))) ??
+        fallback.reconcile(candidate, existingFacts)
+      );
     },
 
     async detectSupersession(newFact, existingFacts, context) {
@@ -1283,14 +1271,7 @@ export function createCliProvider(
       if (candidates.length === 0) return null;
 
       const payload = supersessionPayload(newFact, candidates, context);
-      const result = await runStage<{
-        supersessions: Array<{
-          new_id: string;
-          existing_id: string;
-          reason: string;
-          basis?: string;
-        }>;
-      }>(
+      const result = await runStage<{ supersessions?: unknown }>(
         "stage-3-supersede",
         SUPERSEDE_INSTRUCTION,
         {
@@ -1300,17 +1281,17 @@ export function createCliProvider(
         STAGE_3_SCHEMA,
       );
 
-      if (!result || !Array.isArray(result.supersessions)) {
+      // Only a failed call (no parsed reply) goes to the rules.
+      if (!result) {
         return fallback.detectSupersession(newFact, existingFacts, context);
       }
 
+      // Any parsed reply is the model's answer: a usable replacement, or "none".
       noteSupersessionAnswer(context, "cli");
-      // Find the first supersession targeting our newFact.
-      const hit = result.supersessions.find((s) => s.new_id === newFact.id);
-      if (!hit) return null;
-      const exists = candidates.some((f) => f.id === hit.existing_id);
-      if (!exists) return null; // hallucinated id
-      return buildSupersessionCandidate(hit.existing_id, hit.reason, hit.basis, "cli");
+      const hit = supersessionVerdict(result.supersessions, newFact.id, (id) =>
+        candidates.some((f) => f.id === id),
+      );
+      return hit ? buildSupersessionCandidate(hit.existingId, hit.reason, hit.basis, "cli") : null;
     },
 
     supersessionBatchLimit() {
@@ -1321,14 +1302,7 @@ export function createCliProvider(
       const results: Array<SupersessionCandidate | null> = items.map(() => null);
       const built = supersessionBatchPayload(items);
       if (built.allowed.every((mine) => mine.size === 0)) return results;
-      const result = await runStage<{
-        supersessions: Array<{
-          new_id: string;
-          existing_id: string;
-          reason: string;
-          basis?: string;
-        }>;
-      }>(
+      const result = await runStage<{ supersessions?: unknown }>(
         "stage-3-supersede",
         `${SUPERSEDE_INSTRUCTION} ${SUPERSESSION_BATCH_INSTRUCTION}`,
         built.body,
@@ -1339,7 +1313,7 @@ export function createCliProvider(
         const mine = built.allowed[index]!;
         // Nothing to compare against: no call would have been made for it.
         if (mine.size === 0) continue;
-        if (!result || !Array.isArray(result.supersessions)) {
+        if (!result) {
           // One failed call must not hand six decisions to the no-model
           // check: each fact is asked on its own, and only a fact whose own
           // call fails too falls back.
@@ -1351,14 +1325,14 @@ export function createCliProvider(
           );
           continue;
         }
+        // A parsed reply answers every item: the same rule as the single call.
         noteSupersessionAnswer(item.context, "cli");
-        // The first entry for this new fact counts, as in the single call.
-        const hit = result.supersessions.find(
-          (s) => s.new_id === built.newAlias[index],
+        const hit = supersessionVerdict(result.supersessions, built.newAlias[index]!, (id) =>
+          mine.has(id),
         );
-        if (!hit || !mine.has(hit.existing_id)) continue; // none, or not in its list
+        if (!hit) continue; // none, or not in its list
         results[index] = buildSupersessionCandidate(
-          built.ids.get(hit.existing_id)!,
+          built.ids.get(hit.existingId)!,
           hit.reason,
           hit.basis,
           "cli",
@@ -1368,13 +1342,11 @@ export function createCliProvider(
     },
 
     async summarise(sessionFacts, integratedFacts, priorSummary, closedTopics) {
+      // Nothing integrated: the rules carry the prior summary and the closed topics.
       if (integratedFacts.length === 0) {
-        return { summary: "No facts integrated.", openThreads: [] };
+        return fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics);
       }
-      const result = await runStage<{
-        summary: string;
-        openThreads: string[];
-      }>(
+      const result = await runStage<unknown>(
         "stage-4-summarise",
         "You summarise a consolidation run. " +
           "prior_summary is the rolling summary of this session so far (may be null for the " +
@@ -1383,7 +1355,7 @@ export function createCliProvider(
           "(integrated) into prior_summary — one natural paragraph, not a diff — " +
           "and mentions closed topics without treating the paragraph as the topic log. " +
           "List up to 5 open threads — questions or follow-ups the user might want revisited. " +
-          "Return strictly {summary, openThreads}.",
+          REPLY_SENTENCE.summarise,
         {
           prior_summary: priorSummary ?? null,
           closed_topics: closedTopics ?? [],
@@ -1396,14 +1368,10 @@ export function createCliProvider(
         STAGE_4_SCHEMA,
       );
 
-      if (
-        !result ||
-        typeof result.summary !== "string" ||
-        !Array.isArray(result.openThreads)
-      ) {
-        return fallback.summarise(sessionFacts, integratedFacts, priorSummary);
-      }
-      return { summary: result.summary, openThreads: result.openThreads };
+      return (
+        usableSummary(result) ??
+        fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics)
+      );
     },
 
   };

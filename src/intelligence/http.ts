@@ -44,7 +44,15 @@ import {
   fitExtractPrompt,
   type ExtractPromptParts,
 } from "./extract-prompt.js";
-import { domainRoutingInstruction, normaliseDomainName } from "../schemas/domains.js";
+import { domainRoutingInstruction } from "../schemas/domains.js";
+import {
+  REPLY_SENTENCE,
+  classificationsById,
+  knownDomainNames,
+  reconcileDecisionOf,
+  supersessionVerdict,
+  usableSummary,
+} from "./stage-shapes.js";
 import { addOptional, currentRunMeter, noteRulesFallback } from "./usage.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
@@ -1084,6 +1092,8 @@ export function createHttpProvider(
   const timeoutMs = userOpts.timeoutMs ?? HTTP_DEFAULT_TIMEOUT_MS;
   const fetchImpl = userOpts.fetch ?? fetch;
   const sleep = userOpts.sleep ?? realSleep;
+  // The names this store already routes to (stage-shapes.ts `usableDomain`).
+  const known = knownDomainNames(vocabulary);
 
   /**
    * Learn the window the host serves this model.
@@ -1792,7 +1802,7 @@ export function createHttpProvider(
               "Also give an optional short lowercase subdomain where one is " +
               "genuinely useful, or null. " +
               "Return a classification for EVERY fact you are given, keyed by its " +
-              "id. Return strictly {classifications: [{id, domain, subdomain}]}." +
+              `id. ${REPLY_SENTENCE.classify}` +
               `\n\nINPUT:\n${JSON.stringify({
                 session_context: sessionContext ?? null,
                 facts: chunk.map((f) => ({
@@ -1803,15 +1813,14 @@ export function createHttpProvider(
               })}`,
           ),
         async (chunk, json) => {
-          const classifications = (json as { classifications?: unknown } | null)
-            ?.classifications;
-          if (!json || !Array.isArray(classifications)) return null;
-          const byId = new Map(
-            (classifications as Array<{ id: string; domain: string; subdomain?: string | null }>).map(
-              (c) => [c.id, c],
-            ),
-          );
-          // An id the answer skipped still comes back classified, by the rules.
+          const classifications =
+            json !== null && typeof json === "object"
+              ? (json as { classifications?: unknown }).classifications
+              : undefined;
+          if (!Array.isArray(classifications)) return null;
+          // Only usable rows count (stage-shapes.ts); a fact without one was not answered.
+          const byId = classificationsById(classifications, known);
+          // An id the answer skipped, or answered unusably, still comes back classified, by the rules.
           const missing = chunk.filter((f) => !byId.has(f.id));
           noteRulesFallback("classify", missing.length, false);
           const heuristicForMissing = missing.length
@@ -1821,12 +1830,7 @@ export function createHttpProvider(
           return chunk.map((f) => {
             const c = byId.get(f.id);
             if (!c) return heuristicById.get(f.id)!;
-            return {
-              id: f.id,
-              content: f.content,
-              domain: normaliseDomainName(c.domain),
-              subdomain: c.subdomain ?? null,
-            };
+            return { id: f.id, content: f.content, domain: c.domain, subdomain: c.subdomain };
           });
         },
         (chunk) => fallback.classifyFacts(chunk, sessionContext),
@@ -1889,40 +1893,31 @@ export function createHttpProvider(
           "set existingFactId to that fact's id. " +
           "'add' = the candidate adds something new or stands alone. " +
           "Supersession (contradictions) is handled separately — treat contradictions as 'add'. " +
-          "Return strictly {decisions: [{id, decision, existingFactId?}]}." +
+          REPLY_SENTENCE.reconcile +
           `\n\nINPUT:\n${JSON.stringify({
             candidates: [{ id: candidate.id, content: candidate.content }],
             existing: existingFacts.map((f) => ({ id: f.id, content: f.content })),
           })}`,
       );
-      const decisions = (json as { decisions?: unknown } | null)?.decisions;
-      if (!json || !Array.isArray(decisions) || decisions.length === 0) {
-        return fallback.reconcile(candidate, existingFacts);
-      }
-      const decision = decisions[0] as {
-        decision?: string;
-        existingFactId?: string | null;
-      };
-      if (decision.decision === "noop") return { kind: "noop" };
-      if (decision.decision === "enrich" && typeof decision.existingFactId === "string") {
-        const exists = existingFacts.some((f) => f.id === decision.existingFactId);
-        return exists
-          ? { kind: "enrich", existingFactId: decision.existingFactId }
-          : { kind: "add" };
-      }
-      return { kind: "add" };
+      const decisions =
+        json !== null && typeof json === "object" ? (json as { decisions?: unknown }).decisions : undefined;
+      // No usable decision is no answer: the rules decide, as when the call fails.
+      return (
+        reconcileDecisionOf(decisions, new Set(existingFacts.map((f) => f.id))) ??
+        fallback.reconcile(candidate, existingFacts)
+      );
     },
 
     async detectSupersession(newFact, existingFacts, context) {
       const candidates = supersessionCandidates(newFact, existingFacts);
       if (candidates.length === 0) return null;
       const payload = supersessionPayload(newFact, candidates, context);
-      const json = await runStage(
+      const out = await callStage(
         "stage-3-supersede",
         "You detect whether a new fact supersedes (invalidates and replaces) an existing one. " +
           "Supersession applies for negations, updates, or replacements. " +
           "Paraphrase or additional detail is NOT supersession. " +
-          "Return strictly {supersessions: [{new_id, existing_id, reason, basis}]} — " +
+          `${REPLY_SENTENCE.supersede} — ` +
           "omit entries where no supersession applies. " +
           SUPERSESSION_CONTEXT_INSTRUCTION +
           `\n\nINPUT:\n${JSON.stringify({
@@ -1930,37 +1925,32 @@ export function createHttpProvider(
             existing: payload.existing,
           })}`,
       );
-      const supersessions = (json as { supersessions?: unknown } | null)?.supersessions;
-      // A missing basis on an otherwise valid hit is not a failure. Only a
-      // missing or non-array list falls through to the heuristic.
-      if (!json || !Array.isArray(supersessions)) {
+      // Only a failed call, or text that is not JSON, goes to the rules.
+      if (!out.ok) {
+        console.error(`${LOG_PREFIX} http stage-3-supersede:`, out.message);
         return fallback.detectSupersession(newFact, existingFacts, context);
       }
+      // Any parsed reply is the model's answer: a usable replacement, or "none".
       noteSupersessionAnswer(context, "http");
-      const hit = (
-        supersessions as Array<{
-          new_id?: unknown;
-          existing_id?: unknown;
-          reason?: unknown;
-          basis?: unknown;
-        }>
-      ).find((s) => s.new_id === newFact.id);
-      if (!hit || typeof hit.existing_id !== "string") return null;
-      const exists = candidates.some((f) => f.id === hit.existing_id);
-      if (!exists) return null;
-      return buildSupersessionCandidate(hit.existing_id, hit.reason, hit.basis, "http");
+      const rows =
+        out.json !== null && typeof out.json === "object"
+          ? (out.json as { supersessions?: unknown }).supersessions
+          : undefined;
+      const hit = supersessionVerdict(rows, newFact.id, (id) => candidates.some((f) => f.id === id));
+      return hit ? buildSupersessionCandidate(hit.existingId, hit.reason, hit.basis, "http") : null;
     },
 
     async summarise(sessionFacts, integratedFacts, priorSummary, closedTopics) {
+      // Nothing integrated: the rules carry the prior summary and the closed topics.
       if (integratedFacts.length === 0) {
-        return { summary: "No facts integrated.", openThreads: [] };
+        return fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics);
       }
       const json = await runStage(
         "stage-4-summarise",
         "You summarise a consolidation run. " +
           "Produce a CUMULATIVE summary that folds what was just learned " +
           "into prior_summary — one natural paragraph — and list up to 5 open threads. " +
-          "Return strictly {summary, openThreads}." +
+          REPLY_SENTENCE.summarise +
           `\n\nINPUT:\n${JSON.stringify({
             prior_summary: priorSummary ?? null,
             closed_topics: closedTopics ?? [],
@@ -1971,18 +1961,10 @@ export function createHttpProvider(
             })),
           })}`,
       );
-      const result = json as { summary?: unknown; openThreads?: unknown } | null;
-      if (
-        !result ||
-        typeof result.summary !== "string" ||
-        !Array.isArray(result.openThreads)
-      ) {
-        return fallback.summarise(sessionFacts, integratedFacts, priorSummary);
-      }
-      return {
-        summary: result.summary,
-        openThreads: result.openThreads as string[],
-      };
+      return (
+        usableSummary(json) ??
+        fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics)
+      );
     },
 
   };

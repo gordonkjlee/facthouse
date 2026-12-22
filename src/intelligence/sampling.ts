@@ -15,7 +15,6 @@
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type {
   IntelligenceProvider,
-  ClassifiedFact,
   ExtractionOutcome,
   SupersessionCandidate,
   ReconcileDecision,
@@ -35,6 +34,14 @@ import {
 import { ConsolidateAbortError } from "./abort.js";
 import { domainRoutingInstruction } from "../schemas/domains.js";
 import type { DomainDef } from "../types/config.js";
+import {
+  SAMPLING_REPLY_SENTENCE,
+  classificationsById,
+  knownDomainNames,
+  reconcileDecisionOf,
+  samplingSupersessionVerdict,
+  usableSummary,
+} from "./stage-shapes.js";
 import {
   EXTRACT_CONTEXT_CONTRACT,
   EXTRACT_DURABLE_JOB,
@@ -174,6 +181,8 @@ export function createSamplingProvider(
   /** The store's configured vocabulary, named in the routing prompt. */
   vocabulary: DomainDef[] = [],
 ): IntelligenceProvider {
+  // The names this store already routes to (stage-shapes.ts `usableDomain`).
+  const known = knownDomainNames(vocabulary);
   // Capability is checked per call rather than at construction, because the
   // provider is instantiated before the MCP handshake completes.
   // getClientCapabilities() returns the client's advertised capabilities once
@@ -231,22 +240,24 @@ export function createSamplingProvider(
             "You classify user facts into memory domains. " +
               `${domainRoutingInstruction(vocabulary)} ` +
               "Choose the best domain per fact. Optional subdomain is a short tag. " +
-              "Respond with JSON only: an array of {id, domain, subdomain} objects. " +
+              `${SAMPLING_REPLY_SENTENCE.classify} ` +
               "subdomain may be null. No prose.",
             `Classify these facts:\n${JSON.stringify(payload)}${context}`,
             "classify",
           );
-          const parsed = parseJson<ClassifiedFact[]>(raw);
+          // Only usable rows count (stage-shapes.ts). A fact the model skipped,
+          // or answered unusably, goes to the rules, counted — never a made-up domain.
+          const byId = classificationsById(parseJson<unknown>(raw), known);
+          const missing = facts.filter((f) => !byId.has(f.id));
+          noteRulesFallback("classify", missing.length, false);
+          const ruled = new Map(
+            (missing.length ? await fallback.classifyFacts(missing, sessionContext) : []).map((c) => [c.id, c]),
+          );
           // Preserve input order and content — only trust the model's classification.
-          const byId = new Map(parsed.map((c) => [c.id, c]));
           return facts.map((f) => {
             const c = byId.get(f.id);
-            return {
-              id: f.id,
-              content: f.content,
-              domain: c?.domain ?? "general",
-              subdomain: c?.subdomain ?? null,
-            };
+            if (!c) return ruled.get(f.id)!;
+            return { id: f.id, content: f.content, domain: c.domain, subdomain: c.subdomain };
           });
         },
         () => {
@@ -362,34 +373,17 @@ export function createSamplingProvider(
               "(e.g. 'I moved to Porto' supersedes 'I live in Lisbon'; " +
               "'I no longer drink coffee' supersedes 'I prefer coffee'). " +
               "Paraphrase or additional detail is NOT supersession. " +
-              "Respond with JSON only: either {existingFactId: '...', reason: '...', basis: '...'} or null. No prose. " +
+              `${SAMPLING_REPLY_SENTENCE.supersede} ` +
               SUPERSESSION_CONTEXT_INSTRUCTION,
             JSON.stringify(payload),
             "supersede",
           );
+          // Only text that does not parse leaves this attempt (for the rules).
           const parsed = parseJson<unknown>(raw);
+          // Any parsed reply is the model's answer: a usable replacement, or "none".
           noteSupersessionAnswer(context, "sampling");
-          if (parsed == null || typeof parsed !== "object" || Array.isArray(parsed)) {
-            return null;
-          }
-          const row = parsed as {
-            existingFactId?: unknown;
-            reason?: unknown;
-            basis?: unknown;
-          };
-          // An omitted basis must not fail the call. Only a missing id, or
-          // JSON that does not parse, leaves this attempt.
-          if (typeof row.existingFactId !== "string" || row.existingFactId === "") {
-            return null;
-          }
-          const exists = candidates.some((f) => f.id === row.existingFactId);
-          if (!exists) return null;
-          return buildSupersessionCandidate(
-            row.existingFactId,
-            row.reason,
-            row.basis,
-            "sampling",
-          );
+          const hit = samplingSupersessionVerdict(parsed, (id) => candidates.some((f) => f.id === id));
+          return hit ? buildSupersessionCandidate(hit.existingId, hit.reason, hit.basis, "sampling") : null;
         },
         () => fallback.detectSupersession(newFact, existingFacts, context),
       );
@@ -409,31 +403,22 @@ export function createSamplingProvider(
               "'enrich' means a paraphrase or corroboration of a specific existing fact — boost its confidence, don't duplicate. " +
               "'add' means the candidate adds something new. " +
               "Supersession (contradictions/updates) is handled separately — treat contradictions as 'add'. " +
-              "Respond with JSON only: {decision: 'add'} | {decision: 'noop'} | {decision: 'enrich', existingFactId: '...'}. No prose.",
+              SAMPLING_REPLY_SENTENCE.reconcile,
             JSON.stringify(payload),
             "reconcile",
           );
-          const parsed = parseJson<
-            | { decision: "add" }
-            | { decision: "noop" }
-            | { decision: "enrich"; existingFactId: string }
-          >(raw);
-          if (parsed.decision === "noop") return { kind: "noop" };
-          if (parsed.decision === "enrich" && typeof parsed.existingFactId === "string") {
-            const exists = existingFacts.some((f) => f.id === parsed.existingFactId);
-            return exists
-              ? { kind: "enrich", existingFactId: parsed.existingFactId }
-              : { kind: "add" };
-          }
-          return { kind: "add" };
+          // One object, read by the same row rule; no usable decision is no answer (the rules).
+          const decision = reconcileDecisionOf([parseJson<unknown>(raw)], new Set(existingFacts.map((f) => f.id)));
+          return decision ?? fallback.reconcile(candidate, existingFacts);
         },
         () => fallback.reconcile(candidate, existingFacts),
       );
     },
 
     async summarise(sessionFacts, integratedFacts, priorSummary, closedTopics) {
-      if (integratedFacts.length === 0 && !priorSummary) {
-        return { summary: "No facts integrated.", openThreads: [] };
+      // Nothing integrated: the rules carry the prior summary and the closed topics.
+      if (integratedFacts.length === 0) {
+        return fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics);
       }
       return withFallback<SessionSummary>(
         async () => {
@@ -456,17 +441,14 @@ export function createSamplingProvider(
               "Keep it to one cohesive paragraph; don't accumulate redundantly. " +
               "If prior_summary is null, write a fresh summary of newly_integrated alone. " +
               "Then list up to 5 open threads — questions or follow-ups the user might want revisited. " +
-              "Respond with JSON only: {summary: string, openThreads: string[]}. No prose.",
+              SAMPLING_REPLY_SENTENCE.summarise,
             JSON.stringify(payload),
             "summarise",
           );
-          const parsed = parseJson<SessionSummary>(raw);
-          return {
-            summary: typeof parsed.summary === "string" ? parsed.summary : (priorSummary ?? ""),
-            openThreads: Array.isArray(parsed.openThreads) ? parsed.openThreads : [],
-          };
+          const usable = usableSummary(parseJson<unknown>(raw));
+          return usable ?? fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics);
         },
-        () => fallback.summarise(sessionFacts, integratedFacts, priorSummary),
+        () => fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics),
       );
     },
 
