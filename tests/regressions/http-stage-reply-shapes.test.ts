@@ -475,6 +475,38 @@ describe("the same replies on Postgres (PGlite)", () => {
       }
     }, 60_000);
   }
+
+  // The same domain rule for a domain an earlier extract stored as the fact's
+  // hint (integrate trusts a hint and does not classify the fact). A hint
+  // with a NUL never reaches a Postgres store (the extract write refuses it),
+  // so only length is tested here.
+  for (const [name, hint] of [["3000 characters", varied(3000, 11)]] as const) {
+    it(`a stored domain hint with ${name}: the fact is classified instead, and integrates`, async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+      const db = await openPgliteDatabase();
+      try {
+        const session = await createSession(db, { source_tool: "test", project: null });
+        await insertSessionFact(db, {
+          session_id: session.id,
+          content: SAM_FACT,
+          source_origin: "inferred",
+          domain_hint: hint,
+          consolidation_id: null,
+          source_quality: "http",
+        });
+        const asked: Stage[] = [];
+        const result = await consolidate(db, router({}, asked) as never, undefined, null, INTEGRATE);
+        expect(result.factsIntegrated).toBe(1);
+        expect(asked, "the fact went to classify").toContain("classify");
+        const state = await readState(db);
+        expect(state.pending).toBe(0);
+        expect(state.facts.map((f) => f.domain)).toEqual(["work"]);
+      } finally {
+        await closeDatabase(db);
+      }
+    }, 60_000);
+  }
 });
 
 const EXISTING_ID_PLACEHOLDER = "__existing_acme_id__";
