@@ -47,6 +47,56 @@ const STUB_RESULT = {
   examinedThrough: 0,
 };
 
+/**
+ * A stand-in store for the scheduler's two gate reads (data_version, the
+ * unexamined count), so a test can hold a read the way a Postgres round trip
+ * would hold it. Nothing else is read through it.
+ */
+function fakeGateDb() {
+  const state = {
+    dataVersion: 1,
+    unexamined: 20,
+    heldReads: 0,
+    holdNext: null as null | Promise<void>,
+  };
+  const db = {
+    prepare(sql: string) {
+      return {
+        async get() {
+          if (sql.includes("data_version")) {
+            if (state.holdNext) {
+              const wait = state.holdNext;
+              state.holdNext = null;
+              state.heldReads += 1;
+              await wait;
+            }
+            return { data_version: state.dataVersion };
+          }
+          return { n: state.unexamined };
+        },
+      };
+    },
+  } as unknown as Db;
+  return {
+    db,
+    get dataVersion() {
+      return state.dataVersion;
+    },
+    set dataVersion(v: number) {
+      state.dataVersion = v;
+    },
+    get heldReads() {
+      return state.heldReads;
+    },
+    /** Hold the next data_version read until the returned function is called. */
+    holdNextDataVersionRead(): () => void {
+      let release!: () => void;
+      state.holdNext = new Promise<void>((r) => (release = r));
+      return release;
+    },
+  };
+}
+
 describe("scheduler", () => {
   it("threshold is a no-op when the unexamined count is below threshold", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
@@ -220,6 +270,88 @@ describe("scheduler", () => {
         scheduler.stop();
       });
     }
+
+    it("a refused threshold and a compaction in the same turn: the compaction runs", async () => {
+      const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+      await seedEvents(20);
+      const scheduler = startScheduler({ db, runConsolidate, threshold: 5, minIntervalMs: 60_000 });
+      await scheduler.run("compaction"); // sets the throttle's clock
+
+      const [t, c] = await Promise.all([scheduler.run("threshold"), scheduler.run("compaction")]);
+      expect(t).toBeNull();
+      expect(c).toBe(STUB_RESULT);
+      expect(runConsolidate.mock.calls.map((call) => call[1])).toEqual(["compaction", "compaction"]);
+      scheduler.stop();
+    });
+
+    it("a due threshold and a compaction in the same turn: the compaction runs with its own steps", async () => {
+      const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+      await seedEvents(20);
+      const scheduler = startScheduler({ db, runConsolidate, threshold: 5 });
+
+      await Promise.all([scheduler.run("threshold"), scheduler.run("compaction")]);
+      expect(runConsolidate.mock.calls.map((call) => call[1])).toContain("compaction");
+      const call = runConsolidate.mock.calls.find((c) => c[1] === "compaction")!;
+      expect(call[0]).toEqual({ ...MOMENT_POLICY.compaction.steps });
+      scheduler.stop();
+    });
+
+    it("a threshold after the window still extracts", async () => {
+      const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+      const fake = fakeGateDb();
+      let now = 1_000_000;
+      const spy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const scheduler = startScheduler({
+          db: fake.db,
+          runConsolidate,
+          threshold: 5,
+          minIntervalMs: 1_000,
+        });
+        await scheduler.run("compaction");
+        expect(await scheduler.run("threshold")).toBeNull(); // inside the window
+
+        now += 2_000;
+        fake.dataVersion += 1; // another connection committed lines
+        expect(await scheduler.run("threshold")).toBe(STUB_RESULT);
+        expect(runConsolidate).toHaveBeenLastCalledWith(
+          { ...MOMENT_POLICY.threshold.steps },
+          "threshold",
+        );
+        scheduler.stop();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  // fix/compaction-after-threshold, challenge 1 (CA-1): a threshold whose gate
+  // reads are still on their way (a Postgres round trip) must not swallow a
+  // forced moment that arrives meanwhile. No run exists yet, so there is
+  // nothing to fold it into.
+  it("a forced moment arriving during a threshold's gate read runs at once", async () => {
+    const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+    const fake = fakeGateDb();
+    const release = fake.holdNextDataVersionRead();
+    const scheduler = startScheduler({ db: fake.db, runConsolidate, threshold: 5 });
+
+    const threshold = scheduler.run("threshold");
+    await new Promise((r) => setImmediate(r)); // the gate read is now pending
+    expect(fake.heldReads).toBe(1);
+
+    const compaction = scheduler.run("compaction");
+    await new Promise((r) => setImmediate(r));
+    // The gate is still held: the compaction did not wait for it.
+    expect(runConsolidate.mock.calls.map((c) => c[1])).toEqual(["compaction"]);
+    expect(runConsolidate).toHaveBeenLastCalledWith(
+      { ...MOMENT_POLICY.compaction.steps },
+      "compaction",
+    );
+    expect(await compaction).toBe(STUB_RESULT);
+
+    release();
+    await threshold;
+    scheduler.stop();
   });
 
   it("compaction bypasses the throttle", async () => {
