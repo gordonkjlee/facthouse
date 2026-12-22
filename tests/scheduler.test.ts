@@ -57,7 +57,9 @@ function fakeGateDb() {
     dataVersion: 1,
     unexamined: 20,
     heldReads: 0,
+    countReads: 0,
     holdNext: null as null | Promise<void>,
+    holdNextCount: null as null | Promise<void>,
   };
   const db = {
     prepare(sql: string) {
@@ -71,6 +73,12 @@ function fakeGateDb() {
               await wait;
             }
             return { data_version: state.dataVersion };
+          }
+          state.countReads += 1;
+          if (state.holdNextCount) {
+            const wait = state.holdNextCount;
+            state.holdNextCount = null;
+            await wait;
           }
           return { n: state.unexamined };
         },
@@ -87,6 +95,15 @@ function fakeGateDb() {
     },
     get heldReads() {
       return state.heldReads;
+    },
+    get countReads() {
+      return state.countReads;
+    },
+    /** Hold the next unexamined-count read until the returned function is called. */
+    holdNextCountRead(): () => void {
+      let release!: () => void;
+      state.holdNextCount = new Promise<void>((r) => (release = r));
+      return release;
     },
     /** Hold the next data_version read until the returned function is called. */
     holdNextDataVersionRead(): () => void {
@@ -296,6 +313,8 @@ describe("scheduler", () => {
       scheduler.stop();
     });
 
+    // Uses fakeGateDb, which answers PRAGMA data_version as SQLite does. On
+    // Postgres that PRAGMA throws and the gate never passes: a separate bug.
     it("a threshold after the window still extracts", async () => {
       const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
       const fake = fakeGateDb();
@@ -351,6 +370,47 @@ describe("scheduler", () => {
 
     release();
     await threshold;
+    scheduler.stop();
+  });
+
+  // Challenge 2 (C2-1): a run that ends while a threshold's gate reads are
+  // pending restarts the throttle; the threshold must not start a second run.
+  it("a threshold whose gate passes just after a run ended is refused by the throttle", async () => {
+    const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+    const fake = fakeGateDb();
+    const release = fake.holdNextCountRead();
+    const scheduler = startScheduler({ db: fake.db, runConsolidate, threshold: 5, minIntervalMs: 60_000 });
+
+    const threshold = scheduler.run("threshold");
+    await new Promise((r) => setImmediate(r));
+    expect(fake.countReads).toBe(1); // held
+
+    expect(await scheduler.run("compaction")).toBe(STUB_RESULT);
+    release();
+    expect(await threshold).toBeNull();
+    expect(runConsolidate.mock.calls.map((c) => c[1])).toEqual(["compaction"]);
+    scheduler.stop();
+  });
+
+  // Challenge 2 (C2-2): thresholds arriving while one is still reading its
+  // gate share it: one set of reads, one promise.
+  it("thresholds in one burst share one gate check", async () => {
+    const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+    const fake = fakeGateDb();
+    const release = fake.holdNextCountRead();
+    const scheduler = startScheduler({ db: fake.db, runConsolidate, threshold: 5 });
+
+    const first = scheduler.run("threshold");
+    await new Promise((r) => setImmediate(r));
+    const second = scheduler.run("threshold");
+    const third = scheduler.run("threshold");
+    expect(second).toBe(first);
+    expect(third).toBe(first);
+
+    release();
+    expect(await first).toBe(STUB_RESULT);
+    expect(fake.countReads).toBe(1);
+    expect(runConsolidate).toHaveBeenCalledTimes(1);
     scheduler.stop();
   });
 

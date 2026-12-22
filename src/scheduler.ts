@@ -69,57 +69,81 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
   // throttle to prevent threshold-driven runs from firing too often.
   let lastRunAt = 0;
 
-  // Serialises scheduler runs so overlapping moments don't start parallel
-  // consolidations. Assigned before the first await so two moments in one
-  // turn cannot both pass the check. The DB advisory lock is the
-  // authoritative guard; this just avoids the wasted call.
+  // Two slots, each holding one kind of thing, so a moment that is refused or
+  // still gated never hands its `null` to another moment:
+  //   inFlight — a run, and nothing else. Assigned before startRun returns,
+  //              so moments in one turn share one run. The DB lock is the
+  //              authoritative guard; this just avoids the wasted call.
+  //   gating   — a non-forced moment whose gate reads are pending (and the
+  //              run it may start), so a burst of them makes one set of reads.
+  // A forced moment never reads `gating`. Each slot is cleared by identity in
+  // a reaction attached after the assignment, so a body that settles at once
+  // cannot leave a slot set. A run started from inside runConsolidate's
+  // synchronous start is not guarded; nothing does that.
   let inFlight: Promise<ConsolidationResult | null> | null = null;
+  let gating: Promise<ConsolidationResult | null> | null = null;
 
-  function run(moment: Moment): Promise<ConsolidationResult | null> {
+  function startRun(moment: Moment): Promise<ConsolidationResult | null> {
+    // A moment arriving during a run gets that run's result.
     if (inFlight) return inFlight;
-    const policy = MOMENT_POLICY[moment];
-
-    inFlight = (async () => {
+    const current = (async () => {
       try {
-        if (!policy.force) {
-          if (Date.now() - lastRunAt < minIntervalMs) return null;
-
-          try {
-            const current = await readDataVersion(opts.db);
-            if (current === lastDataVersion) return null;
-            lastDataVersion = current;
-
-            const delta = await unexaminedEventCount(opts.db);
-            if (delta < opts.threshold) return null;
-          } catch {
-            // Schema not yet applied, DB closed, etc. Skip silently.
-            return null;
-          }
+        return await opts.runConsolidate({ ...MOMENT_POLICY[moment].steps }, moment);
+      } catch (err) {
+        // A billed call with no run to own it is a bug: say so. Other
+        // failures stay quiet (observable as no new consolidations row).
+        if (err instanceof RunMeterMissingError) {
+          console.error(`${LOG_PREFIX} consolidation stopped: ${err.name}: ${err.message}`);
         }
-
-        try {
-          return await opts.runConsolidate({ ...policy.steps }, moment);
-        } catch (err) {
-          // A billed call with no run to own it is a bug: say so. Other
-          // failures stay quiet (observable as no new consolidations row).
-          if (err instanceof RunMeterMissingError) {
-            console.error(`${LOG_PREFIX} consolidation stopped: ${err.name}: ${err.message}`);
-          }
-          // The scheduler must not crash the server.
-          return null;
-        } finally {
-          lastRunAt = Date.now();
-          try {
-            lastDataVersion = await readDataVersion(opts.db);
-          } catch {
-            /* ignore */
-          }
-        }
+        // The scheduler must not crash the server.
+        return null;
       } finally {
-        inFlight = null;
+        lastRunAt = Date.now();
+        try {
+          lastDataVersion = await readDataVersion(opts.db);
+        } catch {
+          /* ignore */
+        }
       }
     })();
-    return inFlight;
+    inFlight = current;
+    const clear = () => {
+      if (inFlight === current) inFlight = null;
+    };
+    current.then(clear, clear);
+    return current;
+  }
+
+  async function gateThenRun(moment: Moment): Promise<ConsolidationResult | null> {
+    try {
+      const current = await readDataVersion(opts.db);
+      if (current === lastDataVersion) return null;
+      lastDataVersion = current;
+
+      const delta = await unexaminedEventCount(opts.db);
+      if (delta < opts.threshold) return null;
+    } catch {
+      // Schema not yet applied, DB closed, etc. Skip silently.
+      return null;
+    }
+    // A run may have ended while the reads were pending.
+    if (Date.now() - lastRunAt < minIntervalMs) return null;
+    return startRun(moment);
+  }
+
+  function run(moment: Moment): Promise<ConsolidationResult | null> {
+    if (MOMENT_POLICY[moment].force) return startRun(moment);
+    if (inFlight) return inFlight;
+    // A refusal holds no slot.
+    if (Date.now() - lastRunAt < minIntervalMs) return Promise.resolve(null);
+    if (gating) return gating;
+    const current = gateThenRun(moment);
+    gating = current;
+    const clear = () => {
+      if (gating === current) gating = null;
+    };
+    current.then(clear, clear);
+    return current;
   }
 
   return {

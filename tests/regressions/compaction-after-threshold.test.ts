@@ -100,6 +100,12 @@ describe.skipIf(!runnable)("notify compaction after notify threshold (built serv
     });
     client = new Client({ name: "repro", version: "1.0.0" }, { capabilities: {} });
     await client.connect(transport);
+    // The row is written inside session_start's run, a moment before the run
+    // ends and starts the throttle window. The notify below is a fresh Node
+    // process (hundreds of ms) against that gap (microseconds), so the
+    // threshold lands inside the window. If the margin were ever lost, this
+    // test would pass on the buggy build, never fail on a good one; the unit
+    // tests in tests/scheduler.test.ts hold the behaviour deterministically.
     expect(await until(() => runs() >= 1, 20_000), "session_start ran").toBe(true);
     const runsAfterStart = runs();
 
