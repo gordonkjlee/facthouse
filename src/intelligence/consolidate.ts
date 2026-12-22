@@ -84,6 +84,7 @@ import {
 import {
   closedGistsSince,
   insertSituationRow,
+  summarySituation,
   latestConversationSituation,
   NEWEST_CONSOLIDATION,
   type ConversationSituation,
@@ -1319,11 +1320,16 @@ async function consolidateRun(
       holdsExtract = false;
       if (extractReturned?.yielded) {
         // This automatic run gave way to a run the person started: it says
-        // so, and does no integrate either while that run is active.
-        const why = released.handedTo ?? (await standingDownFor(db, consolidationId, "extract"));
+        // so, and does no integrate either while that run is active (said
+        // too, when it was asked to integrate).
+        const person = await standingDownFor(db, consolidationId, "integrate");
+        const why = released.handedTo ?? (person ? { ...person, step: "extract" as const } : null);
         if (why) {
           stepsBusy.push(why);
-          integrateNow = false;
+          if (integrateNow) {
+            stepsBusy.push(person ?? { step: "integrate", by: why.by, since: why.since, reason: "stood-down" });
+            integrateNow = false;
+          }
         }
       }
     }
@@ -1424,10 +1430,7 @@ async function consolidateRun(
         ? await embedIntegratedFacts(db, embeddingProvider, config, caller)
         : undefined;
 
-      // Facts this run took into integrate: none, when another run held it.
-      const extractedCount = stepsBusy.some((b) => b.step === "integrate")
-        ? 0
-        : extractPending.reduce((n, p) => n + p.facts.length, 0);
+      const extractedCount = extractPending.reduce((n, p) => n + p.facts.length, 0);
       const eventsRemaining = await remainingEvents();
       const budgetStop = budgetStopFor(
         eventsRemaining,
@@ -2515,9 +2518,12 @@ async function consolidateRun(
     // Still under the integrate step: a conversation's rolling summary has
     // one owner. Its prior is read, summarised and written while no other run
     // can summarise it, so the newest summary is always written from the one
-    // before it; another run's integrate waits these minutes. Each summary
-    // records the closed topics it was given (`segments`), so each reaches
-    // one summary. A summary written after the step was lost is dropped.
+    // before it; another run's integrate waits these minutes. A summary row
+    // also carries the conversation's whole current situation, read in the
+    // same write after extract's commit lock (so any version reads it as the
+    // situation, 0.60.x included), with the closed topics given so far marked
+    // `given`: each closed topic reaches a summary. A summary written after
+    // the step was lost is dropped.
     const summaryOf = async (
       sessionId: string,
       facts: SessionFact[],
@@ -2541,12 +2547,19 @@ async function consolidateRun(
         const summaryResult = await summaryOf(recordSessionId, sessionFacts, integratedFacts);
         caller.onIntegrateProgress?.(1, 1, "summarise");
         await fencedWrite(db, integrateFence, async () => {
+          await lockExtractCommit(db);
+          const situation = await summarySituation(db, recordSessionId, summaryResult.given);
           await db.prepare(
-            `UPDATE consolidations SET summary = ?, open_threads = ?, segments = ? WHERE id = ?`,
+            `UPDATE consolidations
+             SET summary = ?, open_threads = ?, now = ?, now_start_sequence = ?, now_referents = ?, segments = ?
+             WHERE id = ?`,
           ).run(
             summaryResult.summary,
             JSON.stringify(summaryResult.openThreads),
-            JSON.stringify(summaryResult.given),
+            situation?.now ?? null,
+            situation?.now_start_sequence ?? null,
+            situation?.now_referents ?? null,
+            situation?.segments ?? null,
             consolidationId,
           );
         });
@@ -2569,12 +2582,15 @@ async function consolidateRun(
         try {
           const summaryResult = await summaryOf(sessionId, factsFor, integratedFor);
           await fencedWrite(db, integrateFence, async () => {
+            await lockExtractCommit(db);
+            const situation = await summarySituation(db, sessionId, summaryResult.given);
             await db.prepare(
               `INSERT INTO consolidations
                (id, session_id, facts_in, facts_integrated, facts_rejected,
                 entities_created, entities_linked, supersessions,
-                summary, open_threads, last_event_sequence, created_at, segments)
-               VALUES (?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?)`,
+                summary, open_threads, last_event_sequence, created_at,
+                now, now_start_sequence, now_referents, segments)
+               VALUES (?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
             ).run(
               randomUUID(),
               sessionId,
@@ -2582,7 +2598,10 @@ async function consolidateRun(
               JSON.stringify(summaryResult.openThreads),
               effectiveWatermark,
               new Date().toISOString(),
-              JSON.stringify(summaryResult.given),
+              situation?.now ?? null,
+              situation?.now_start_sequence ?? null,
+              situation?.now_referents ?? null,
+              situation?.segments ?? null,
             );
           });
         } catch (err) {
@@ -3677,8 +3696,20 @@ async function extractFactsFromEvents(
     }
   }
   // Gave the step way before any conversation was planned: what the re-reads
-  // committed stands; the rest is the person's run's.
+  // committed stands; the rest is the person's run's. Failed re-reads this
+  // run marks only once a real chunk was read cleanly are marked here too,
+  // before the step goes, or they would be re-read automatically again.
   if (yielding) {
+    if (deferredMarks.length > 0 && cleanCalls > 0) {
+      try {
+        await write(async () => {
+          for (const m of deferredMarks) await markFitRetried(db, m.row, m.kind);
+        });
+      } catch (err) {
+        if (err instanceof SlotLostError) return partial();
+        throw err;
+      }
+    }
     return {
       ...empty,
       pending: retried,

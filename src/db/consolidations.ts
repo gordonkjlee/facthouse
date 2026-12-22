@@ -94,6 +94,7 @@ function parseSegments(raw: string | null): TopicSegment[] | null {
           gist: (item as TopicSegment).gist,
           referents,
           ...(typeof closedAt === "number" ? { closed_at_sequence: closedAt } : {}),
+          ...((item as TopicSegment).given === true ? { given: true as const } : {}),
         });
       }
     }
@@ -232,12 +233,12 @@ export async function briefingOpenThreads(
 }
 
 /**
- * A row that carries a conversation's situation. Every situation write sets
- * `now_referents` (a JSON list, `[]` when empty); a summary row records the
- * closed topics it was given in `segments` with neither, so it is never read
- * as a situation.
+ * A row that carries a conversation's situation: the condition earlier
+ * versions read with too, so older engines on this store pick the same row. A
+ * summary row carries the conversation's whole current situation (`summarySituation`),
+ * or none of these columns.
  */
-const SITUATION_ROW = "(now IS NOT NULL OR now_referents IS NOT NULL)";
+const SITUATION_ROW = "(now IS NOT NULL OR now_referents IS NOT NULL OR segments IS NOT NULL)";
 
 /**
  * Latest now / referents / segments for one conversation.
@@ -293,28 +294,78 @@ function closedAt(segment: TopicSegment): number {
 }
 
 /**
- * The closed topics of a conversation that no summary has been given yet,
- * oldest first: the closed segments of its newest situation row (they
- * accumulate) that closed after every topic its summary rows record. A
- * summary row records the topics it was given in `segments`, so each closed
- * topic reaches exactly one summary, whichever run extracted it. The caller
- * holds the integrate step, so no other summary is written between this read
- * and its own.
+ * How far a conversation's closed topics have been given to summaries: where
+ * the latest topic marked `given` on any of its summary rows closed. Rows
+ * without the mark (older versions' run rows list every closed topic, given
+ * or not) count as giving nothing: a topic may reach a summary twice, never
+ * none.
  */
-export async function closedGistsSince(db: Db, sessionId: string): Promise<TopicSegment[]> {
-  const situation = await latestConversationSituation(db, sessionId);
-  if (!situation || situation.segments.length === 0) return [];
+async function givenThrough(db: Db, sessionId: string): Promise<number> {
   const rows = (await db
     .prepare(
       `SELECT segments FROM consolidations
        WHERE session_id = ? AND summary IS NOT NULL AND segments IS NOT NULL`,
     )
     .all(sessionId)) as Array<{ segments: string | null }>;
-  let given = Number.NEGATIVE_INFINITY;
+  let through = Number.NEGATIVE_INFINITY;
   for (const row of rows) {
-    for (const segment of parseSegments(row.segments) ?? []) given = Math.max(given, closedAt(segment));
+    for (const segment of parseSegments(row.segments) ?? []) {
+      if (segment.given === true) through = Math.max(through, closedAt(segment));
+    }
   }
-  return situation.segments.filter((segment) => closedAt(segment) > given);
+  return through;
+}
+
+/**
+ * The closed topics of a conversation that no summary has been given yet,
+ * oldest first: the closed segments of its newest situation row (they
+ * accumulate) that closed after the last one a summary was given. The caller
+ * holds the integrate step, so no other summary is written between this read
+ * and its own.
+ */
+export async function closedGistsSince(db: Db, sessionId: string): Promise<TopicSegment[]> {
+  const situation = await latestConversationSituation(db, sessionId);
+  if (!situation || situation.segments.length === 0) return [];
+  const through = await givenThrough(db, sessionId);
+  return situation.segments.filter((segment) => closedAt(segment) > through);
+}
+
+/** The situation columns of a summary row, as stored (JSON text for the lists). */
+export interface SummarySituation {
+  now: string | null;
+  now_start_sequence: number | null;
+  now_referents: string;
+  segments: string;
+}
+
+/**
+ * What a summary row carries besides its summary: the conversation's whole
+ * current situation (its newest, so every reader, older versions included,
+ * finds the same situation whichever row is newest), with each closed topic
+ * given to this summary or an earlier one marked `given`. Null when the
+ * conversation has no situation. Read in the summary's own write transaction,
+ * after extract's commit lock, so no extract commit lands between the read
+ * and the row.
+ */
+export async function summarySituation(
+  db: Db,
+  sessionId: string,
+  given: readonly TopicSegment[],
+): Promise<SummarySituation | null> {
+  const situation = await latestConversationSituation(db, sessionId);
+  if (!situation) return null;
+  let through = await givenThrough(db, sessionId);
+  for (const segment of given) through = Math.max(through, closedAt(segment));
+  const segments = situation.segments.map((segment) => {
+    const { given: _was, ...rest } = segment;
+    return closedAt(segment) <= through ? { ...rest, given: true as const } : rest;
+  });
+  return {
+    now: situation.now,
+    now_start_sequence: situation.now_start_sequence,
+    now_referents: JSON.stringify(situation.referents),
+    segments: JSON.stringify(segments),
+  };
 }
 
 /**

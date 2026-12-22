@@ -43,7 +43,8 @@ export interface RunScope {
 }
 
 /** The fields of a run's result the after-run lines are told from. */
-export type AfterRunResult = Pick<
+export type AfterRunResult = Partial<Pick<ConsolidationResult, "factsIn">> &
+  Pick<
   ConsolidationResult,
   | "aborted"
   | "skipped"
@@ -173,7 +174,13 @@ export function afterRunLines(
   const busy = result.stepsBusy ?? [];
   const budgetSentence = result.diskBudget ? diskBudgetRefusedMessage(result.diskBudget) : null;
   if (busy.length > 0) {
-    for (const text of stepsBusyLines(busy)) lines.push({ kind: "busy", text });
+    // Facts this run's own extract found wait when integrate did not run.
+    const found = scope.steps.extract ? (result.factsIn ?? 0) : 0;
+    const counted = stepsBusyLines(busy, found);
+    // The moment log compares the wording without the count, so a count that
+    // moves run to run is not logged again.
+    const plain = stepsBusyLines(busy);
+    counted.forEach((text, i) => lines.push({ kind: "busy", text, momentKey: `busy:${plain[i] ?? text}` }));
   } else if (result.skipped && skips.length === 0 && result.skipReason && result.skipReason !== budgetSentence) {
     lines.push({ kind: "busy", text: result.skipReason });
   }

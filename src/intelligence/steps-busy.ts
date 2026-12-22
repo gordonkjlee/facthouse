@@ -12,6 +12,7 @@
  */
 
 import type { HolderBy, Step, StepBusy } from "../db/consolidation-lock.js";
+import { count } from "../cli/plural.js";
 import { formatDayTime } from "../when.js";
 
 /** Who holds a step, as a person reads it. */
@@ -22,7 +23,7 @@ export function holderName(by: HolderBy): string {
     case "server":
       return "the Facthouse server";
     case "assistant":
-      return "your assistant's consolidate";
+      return "a consolidate call from your assistant";
     default:
       return "another Facthouse run (an older version, or import)";
   }
@@ -42,15 +43,23 @@ function doesWhat(steps: Step[] | undefined): string | null {
   return verbs.length > 0 ? `it ${verbs.join(" and ")}` : null;
 }
 
-/** The lines for the steps a run did not do, each state said once. */
-export function stepsBusyLines(busy: readonly StepBusy[]): string[] {
+/**
+ * The lines for the steps a run did not do, each state said once. `found`:
+ * facts this run's own extract found, which wait for the next integrate when
+ * integrate did not run (0 when it extracted none, or did not extract).
+ */
+export function stepsBusyLines(busy: readonly StepBusy[], found = 0): string[] {
   const lines: string[] = [];
+  const waiting =
+    found > 0
+      ? `${count(found, "fact")} this run found ${found === 1 ? "waits" : "wait"} for the next integrate`
+      : "facts waiting stay for the next integrate";
   for (const b of busy) {
     if (!b.noConnection) continue;
     lines.push(
       b.step === "extract"
         ? "Extract did not start: the Postgres server has no free connection for this run's lock."
-        : "Integrate did not start: the Postgres server has no free connection for this run's lock; facts waiting stay for the next integrate.",
+        : `Integrate did not start: the Postgres server has no free connection for this run's lock; ${waiting}.`,
     );
   }
   const other = busy.find((b) => b.reason === "held" && b.by === "other" && !b.noConnection);
@@ -62,7 +71,7 @@ export function stepsBusyLines(busy: readonly StepBusy[]): string[] {
     lines.push(
       b.step === "extract"
         ? `Extract is running in ${holderName(b.by)} (since ${when(b.since)}).`
-        : `Integrate is running in ${holderName(b.by)} (since ${when(b.since)}); facts waiting stay for the next integrate.`,
+        : `Integrate is running in ${holderName(b.by)} (since ${when(b.since)}); ${waiting}.`,
     );
   }
   const stood = busy.find((b) => b.reason === "stood-down");

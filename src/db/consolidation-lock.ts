@@ -773,6 +773,27 @@ async function closeRunSession(db: object, runId: string): Promise<void> {
 
 const runBeats = new WeakMap<object, Map<string, ReturnType<typeof setInterval>>>();
 
+/**
+ * Steps a run has given back (or tried to: a busy store can refuse the
+ * write). Its heartbeat never refreshes them, so a give-back the store
+ * refused expires on its own unless `releaseRun` gives it back first.
+ */
+const givenUp = new WeakMap<object, Map<string, Set<Step>>>();
+
+function givenUpBy(db: object, runId: string): Set<Step> {
+  let map = givenUp.get(db);
+  if (!map) {
+    map = new Map();
+    givenUp.set(db, map);
+  }
+  let steps = map.get(runId);
+  if (!steps) {
+    steps = new Set();
+    map.set(runId, steps);
+  }
+  return steps;
+}
+
 function startRunHeartbeat(db: Db, runId: string): void {
   let map = runBeats.get(db);
   if (!map) {
@@ -805,10 +826,11 @@ export async function refreshRunEntries(db: Db, runId: string): Promise<void> {
     if (!view.written) return { result: undefined };
     const next = cloneDoc(view.doc);
     const at = new Date(view.now).toISOString();
+    const gaveUp = givenUp.get(db)?.get(runId);
     let mine = false;
     for (const step of STEPS) {
       const slot = view.written.steps[step];
-      if (slot?.id === runId) {
+      if (slot?.id === runId && !gaveUp?.has(step)) {
         next.steps[step] = { ...slot, at };
         mine = true;
       }
@@ -917,6 +939,7 @@ export async function takeStep(db: Db, runId: string, step: Step, by: RunBy): Pr
       if (next.wants[step]?.id === runId) delete next.wants[step];
       if (await writeDoc(db, view, next)) {
         wakeSlotWaiters();
+        givenUp.get(db)?.get(runId)?.delete(step);
         startRunHeartbeat(db, runId);
         return { held: true };
       }
@@ -970,7 +993,10 @@ export async function waitForStep(
     });
     if (outcome === "held") {
       const key = await takeStepKey(db, runId, step);
-      if (key === "ok" || key === "na") return { held: true };
+      if (key === "ok" || key === "na") {
+        givenUp.get(db)?.get(runId)?.delete(step);
+        return { held: true };
+      }
       // The holder has not let go of its key yet: a moment more, then busy.
       keyDeadline ??= Date.now() + LOCK_OPEN_RETRY_MS;
       if (key === "busy" && Date.now() < keyDeadline) {
@@ -1073,6 +1099,8 @@ export async function releaseStep(
   runId: string,
   step: Step,
 ): Promise<{ handedTo: StepBusy | null }> {
+  // From now on the heartbeat leaves this step alone, even if the write fails.
+  givenUpBy(db, runId).add(step);
   // The key goes first: the wanter takes it once it sees its id.
   await dropStepKey(db, runId, step);
   return updateSlots(db, (view) => {
@@ -1119,6 +1147,7 @@ export async function releaseRun(db: Db, runId: string): Promise<void> {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[facthouse] could not release this run's consolidation steps (they expire on their own): ${message}`);
   } finally {
+    givenUp.get(db)?.delete(runId);
     await closeRunSession(db, runId);
   }
 }

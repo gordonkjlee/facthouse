@@ -233,6 +233,14 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
     expect(consolidate?.description ?? "").not.toMatch(/facthouse/);
   });
 
+  it.skipIf(!runnable)("consolidate explains steps_busy: who `by` names, what stood-down means, and that no_connection is not another run", () => {
+    const consolidate = tools.find((t) => t.name === "consolidate")?.description ?? "";
+    expect(consolidate).toMatch(/by is cli for a run the user started, server for this MCP server's own runs, assistant for a consolidate call like this one, other for an older version or an import/);
+    expect(consolidate).toContain("this call ran no model step, and none will run while it is active");
+    expect(consolidate).toMatch(/no_connection: true means no Postgres connection was free for this run's lock: not another run; consolidate may be called again later/);
+    expect(consolidate).not.toMatch(/until it ends/);
+  });
+
   it("consolidate says where a budget stop happened and when skip_reason is set; get_stats says a refused fallback is not used", () => {
     const consolidate = tools.find((t) => t.name === "consolidate")?.description ?? "";
     expect(consolidate).toContain(

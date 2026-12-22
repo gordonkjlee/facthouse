@@ -51,6 +51,12 @@ export interface TopicSegment {
    * saved before it existed (read as `end_sequence + 1`). Never sent to a model.
    */
   closed_at_sequence?: number;
+  /**
+   * On a summary row's segments: this closed topic has been given to a
+   * summary (this one or an earlier one). Only summary rows written by this
+   * version carry it; older rows count as giving nothing. Never sent to a model.
+   */
+  given?: true;
 }
 
 /** Which intelligence path produced a fact. One CHECK list in the schema. */

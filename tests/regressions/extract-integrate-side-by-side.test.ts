@@ -658,6 +658,33 @@ describe("what the person and the assistant are told", () => {
     // On 71b6696: the key is absent.
     expect(wire.steps_busy).toEqual([{ step: "extract", by: "cli", since, reason: "held" }]);
   });
+
+  it("MCP: a step that found no free Postgres connection says so on the wire, not as another run", () => {
+    const payload = mcpConsolidatePayload({
+      consolidationId: "c1",
+      factsIn: 0,
+      factsIntegrated: 0,
+      factsRejected: 0,
+      entitiesCreated: 0,
+      entitiesLinked: 0,
+      supersessions: 0,
+      keptAlongside: 0,
+      corroborations: 0,
+      relations: [],
+      eventsCopied: 0,
+      eventsRemaining: 0,
+      examinedThrough: 0,
+      summary: null,
+      openThreads: [],
+      skipped: false,
+      stepsBusy: [{ step: "integrate", by: "other", since, reason: "held", noConnection: true }],
+    } as never);
+    const wire = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>;
+    // On bf91ba9 the serialiser dropped it: the assistant read "another run is doing it".
+    expect(wire.steps_busy).toEqual([
+      { step: "integrate", by: "other", since, reason: "held", no_connection: true },
+    ]);
+  });
 });
 
 // ===========================================================================
@@ -772,11 +799,17 @@ describe("an all-steps run holds each slot only while it does that step", () => 
     reading.release();
     const all = await allRun;
     expect(all.eventsExamined).toBe(1);
-    expect(all.factsIn).toBe(0);
+    // What this run found (review CC-2: the card said "Candidates in 0").
+    expect(all.factsIn).toBe(1);
     expect(t1.calls.classify).toBe(0);
     expect(busyOf(all)).toEqual([
       expect.objectContaining({ step: "integrate", by: "cli", reason: "held" }),
     ]);
+    // The held line says how many facts this run found wait for the next integrate.
+    const held = afterRunLines(all, { steps: { ...EXTRACT_AND_INTEGRATE }, extractLimit: null, choice: "run" }, "C:/Users/alex/.facthouse")
+      .filter((l) => l.kind === "busy")
+      .map((l) => l.text);
+    expect(held).toEqual([expect.stringContaining("1 fact this run found waits for the next integrate")]);
     const waiting = (await sessionFacts(a)).filter((r) => r.consolidation_id === null);
     expect(waiting.map((r) => r.content)).toEqual(["The user said: Alex moved to Leeds"]);
 
@@ -856,8 +889,11 @@ describe("the assistant's consolidate (all: true) holds extract on a long conver
     // hands over: the person waits for the whole conversation.
     expect(assistant.calls.extract).toBe(1);
     expect(assistant.calls.classify).toBe(0);
+    // It handed extract over and, with the person's run active, stood down
+    // from integrate: both said (review CC-3: integrate was skipped unsaid).
     expect(busyOf(assistantResult)).toEqual([
       expect.objectContaining({ step: "extract", by: "cli", reason: "handed-over" }),
+      expect.objectContaining({ step: "integrate", by: "cli", reason: "stood-down", holderSteps: ["extract"] }),
     ]);
     expect(person.calls.extract).toBe(3);
     const contents = (await sessionFacts(a)).map((r) => r.content).sort();
@@ -1310,6 +1346,75 @@ describe("an automatic run re-reading a parked range when a person's run wants e
   }, 20_000);
 });
 
+describe("an automatic run that yields after a failed re-read of a parked range", () => {
+  it("writes that range's re-read mark before it gives extract up, so it is not re-read automatically again", async () => {
+    const a = open();
+    const b = open();
+    const { listQuarantined, isFitRetried } = await import("../../src/db/extract-quarantine.js");
+    const { setConversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+    // Range A: one line the model answers in the wrong shape. Range B: two lines.
+    await insertEvent(a, { client_session_id: "sess-aaa", event_type: "message", role: "user", content: "Alex line one" });
+    for (const content of ["Robin is learning the cello", "Robin moved to a new flat"]) {
+      await insertEvent(a, { client_session_id: "sess-bbb", event_type: "message", role: "user", content });
+    }
+    const seqs = ((await a.prepare(`SELECT sequence FROM session_events ORDER BY sequence`).all()) as Array<{ sequence: number }>).map((r) => Number(r.sequence));
+    const now = new Date().toISOString();
+    const park = async (conv: string, from: number, to: number) => {
+      await a
+        .prepare(
+          `INSERT INTO extract_quarantine (kind, conversation_id, start_sequence, end_sequence, consecutive_runs, last_kind, first_failed_at, last_failed_at, quarantined_at)
+           VALUES ('client', ?, ?, ?, 3, 'other', ?, ?, ?)`,
+        )
+        .run(conv, from, to, now, now, now);
+      await setConversationExtractThrough(a, { kind: "client", id: conv } as never, to);
+    };
+    await park("sess-aaa", seqs[0]!, seqs[0]!);
+    await park("sess-bbb", seqs[1]!, seqs[2]!);
+
+    const parkedConfig = {
+      extraction: { enabled: true, batch_size: 1, max_content_length: 30 },
+      intelligence: { provider: "http", api_key: null },
+    } as never;
+    // Call 1 (range A) answers in the wrong shape: a failure counted only once
+    // the run reads a real chunk cleanly. Call 2 (range B, first chunk) is
+    // clean and held while the person's run asks for extract.
+    const server = gatedProvider();
+    const reading = server.hold("extract#2");
+    const base = server.provider as unknown as Record<string, (...args: never[]) => Promise<unknown>>;
+    let calls = 0;
+    const provider = {
+      ...base,
+      async extractFactsFromEvents(...args: never[]) {
+        calls += 1;
+        if (calls === 1) {
+          server.calls.extract += 1;
+          return { facts: [], degraded: true, degradedKind: "model-shape" };
+        }
+        return base.extractFactsFromEvents!(...args);
+      },
+    } as never;
+    const serverRun = consolidate(a, provider, parkedConfig, null, EXTRACT_ONLY, { trigger: "scheduler" });
+    await reading.started;
+
+    const waiting = deferred<unknown>();
+    const personRun = consolidate(b, gatedProvider().provider, CONFIG, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+      onStepWait: (holder: unknown) => waiting.resolve(holder),
+    } as never);
+    expect((await firstOf(personRun, waiting.promise)).kind).toBe("waiting");
+
+    reading.release();
+    const [serverResult] = await Promise.all([serverRun, personRun]);
+    expect(busyOf(serverResult)).toEqual([expect.objectContaining({ step: "extract", reason: "handed-over" })]);
+    // Range A's failed automatic re-read is marked: it is never re-read
+    // automatically again. On bf91ba9 the yield returned before the mark.
+    const rangeA = (await listQuarantined(a)).find((r) => r.conversation_id === "sess-aaa");
+    expect(rangeA).toBeDefined();
+    expect(isFitRetried(rangeA!)).toBe(true);
+  }, 20_000);
+});
+
 // ---------------------------------------------------------------------------
 // 18. An entry whose process has gone on this machine is stale (R2A-4)
 // ---------------------------------------------------------------------------
@@ -1680,6 +1785,170 @@ describe("a situation row written in extract's commit", () => {
     // A crashed integrate's claims are recovered only when no row carries
     // its id: a situation row under the run's id would make them look committed.
     expect(rows[0]!.id).not.toBe(result.consolidationId);
+  });
+});
+
+// ===========================================================================
+// The built-code review at bf91ba9: a store this version writes is read
+// correctly by 0.60.x (CR-1), and rows 0.60.x writes do not lose a topic here.
+// ===========================================================================
+
+/**
+ * 0.60.3's situation read, verbatim (origin/main befcafd,
+ * `latestConversationSituation`): the newest row with now, referents or
+ * segments; segments parsed to their four keys. A pinned older engine runs
+ * exactly this on a store this version writes.
+ */
+async function situationAs0603(db: Db, sessionId: string) {
+  const row = (await db
+    .prepare(
+      `SELECT now, now_start_sequence, now_referents, segments
+           FROM consolidations
+           WHERE session_id = ?
+             AND (now IS NOT NULL OR now_referents IS NOT NULL OR segments IS NOT NULL)
+           ORDER BY created_at DESC, last_event_sequence DESC, rowid DESC
+           LIMIT 1`,
+    )
+    .get(sessionId)) as { now: string | null; now_referents: string | null; segments: string | null } | undefined;
+  if (!row) return null;
+  const segments = (JSON.parse(row.segments ?? "[]") as Array<Record<string, unknown>>).map((s) => ({
+    start_sequence: s.start_sequence as number,
+    end_sequence: s.end_sequence as number,
+    gist: s.gist as string,
+    referents: (s.referents ?? []) as unknown[],
+  }));
+  return { now: row.now, referents: JSON.parse(row.now_referents ?? "[]") as unknown[], segments };
+}
+
+/**
+ * A row as 0.60.3 writes one for a conversation it extracted (its
+ * `persistSituations`): the situation, segments with their four keys only,
+ * optionally the summary its run row carries.
+ */
+async function rowAs0603(
+  db: Db,
+  sessionId: string,
+  situation: { now: string; segments: Array<{ start_sequence: number; end_sequence: number; gist: string }> },
+  summary: string | null = null,
+): Promise<void> {
+  const through = (await db.prepare(`SELECT MAX(sequence) AS s FROM session_events`).get()) as { s: number };
+  await db
+    .prepare(
+      `INSERT INTO consolidations
+       (id, session_id, facts_in, facts_integrated, facts_rejected,
+        entities_created, entities_linked, supersessions,
+        summary, open_threads, last_event_sequence, created_at,
+        now, now_start_sequence, now_referents, segments)
+       VALUES (?, ?, 0, 0, 0, 0, 0, 0, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      `old-${Math.random()}`,
+      sessionId,
+      summary,
+      Number(through.s),
+      new Date().toISOString(),
+      situation.now,
+      Number(through.s),
+      "[]",
+      JSON.stringify(situation.segments.map((s) => ({ ...s, referents: [] }))),
+    );
+}
+
+/** A provider whose extract answers with the given situation fields; it records the closed topics summarise is given. */
+function situated(closedSeen: string[][], outcome: () => Record<string, unknown>) {
+  return {
+    ...createHeuristicProvider(PERSONAL_VOCABULARY),
+    async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+      return {
+        facts: events.filter((e) => e.content).map((e) => ({ content: String(e.content), domain_hint: "preferences" })),
+        degraded: false,
+        ...outcome(),
+      };
+    },
+    async summarise(_f: unknown, _i: unknown, _p: unknown, closed?: string[]) {
+      closedSeen.push(closed ?? []);
+      return { summary: "summary", openThreads: [] };
+    },
+  } as never;
+}
+
+describe("a store this version writes, read by 0.60.x", () => {
+  it("0.60.3's situation read finds the conversation's current topic and every closed one", async () => {
+    const a = open();
+    const seen: string[][] = [];
+    const say = (content: string) =>
+      insertEvent(a, { client_session_id: "sess-aaa", event_type: "message", role: "user", content });
+    await say("Alex is trying oat milk.");
+    await consolidate(a, situated(seen, () => ({ now: "oat-milk work" })), CONFIG);
+    await say("Alex is allergic to shellfish.");
+    const shift = () => ({ now: "shellfish allergy", topic_shifted: true });
+    await consolidate(a, situated(seen, shift), CONFIG, null, EXTRACT_ONLY, { trigger: "cli", extractLimit: null });
+    await consolidate(a, situated(seen, shift), CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+
+    // On bf91ba9 the newest row is the summary row, read by 0.60.3 as the
+    // situation: now null and the closed topic's list only.
+    const old = await situationAs0603(a, "sess-aaa");
+    expect(old?.now).toBe("shellfish allergy");
+    expect(old?.segments.map((s) => s.gist)).toEqual(["oat-milk work"]);
+  });
+
+  it("branch, then 0.60.3, then branch: each closed topic reaches a summary; none is lost", async () => {
+    const a = open();
+    const seen: string[][] = [];
+    const say = (content: string) =>
+      insertEvent(a, { client_session_id: "sess-aaa", event_type: "message", role: "user", content });
+    await say("Alex is trying oat milk.");
+    await consolidate(a, situated(seen, () => ({ now: "oat-milk work" })), CONFIG);
+    await say("Alex is allergic to shellfish.");
+    await consolidate(a, situated(seen, () => ({ now: "shellfish allergy", topic_shifted: true })), CONFIG);
+    expect(seen.at(-1)).toEqual(["oat-milk work"]);
+
+    // 0.60.3 extracts the next line: it reads the situation this version
+    // left, closes "shellfish allergy" and saves its row (four-key segments).
+    await say("Alex is planning a trip to Lisbon.");
+    const before = await situationAs0603(a, "sess-aaa");
+    expect(before?.now).toBe("shellfish allergy");
+    const last = (await a.prepare(`SELECT MAX(sequence) AS s FROM session_events`).get()) as { s: number };
+    await rowAs0603(a, "sess-aaa", {
+      now: "trip planning",
+      segments: [
+        ...before!.segments,
+        { start_sequence: Number(last.s) - 1, end_sequence: Number(last.s) - 1, gist: "shellfish allergy" },
+      ],
+    });
+    await insertSessionFact(a, { session_id: "sess-aaa", content: "Alex is planning a trip to Lisbon" });
+
+    // This version integrates next: the topic 0.60.3 closed is given, once,
+    // and the one already given is not given again.
+    seen.length = 0;
+    await consolidate(a, situated(seen, () => ({ now: "trip planning" })), CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+    expect(seen).toEqual([["shellfish allergy"]]);
+  });
+
+  it("a topic an older extract closed is not taken as given because a 0.60.x run row lists it", async () => {
+    const a = open();
+    const seen: string[][] = [];
+    const say = (content: string) =>
+      insertEvent(a, { client_session_id: "sess-aaa", event_type: "message", role: "user", content });
+    await say("Alex is trying oat milk.");
+    await consolidate(a, situated(seen, () => ({ now: "oat-milk work" })), CONFIG);
+    // This version's extract-only run closes "oat-milk work"; no summary yet.
+    await say("Alex is allergic to shellfish.");
+    await consolidate(a, situated(seen, () => ({ now: "shellfish allergy", topic_shifted: true })), CONFIG, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+    });
+    // A 0.60.x all-steps run then writes its run row: summary plus the
+    // conversation's cumulative segments, though it gave its summary only the
+    // topics its own extract closed (none here).
+    const current = await situationAs0603(a, "sess-aaa");
+    await rowAs0603(a, "sess-aaa", { now: "shellfish allergy", segments: current!.segments }, "summary by 0.60.x");
+    await insertSessionFact(a, { session_id: "sess-aaa", content: "Alex is allergic to shellfish" });
+
+    seen.length = 0;
+    await consolidate(a, situated(seen, () => ({ now: "shellfish allergy" })), CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+    // On bf91ba9 every segment on a summary row counted as given: lost.
+    expect(seen).toEqual([["oat-milk work"]]);
   });
 });
 

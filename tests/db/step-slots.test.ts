@@ -324,6 +324,36 @@ describe("Postgres: no free connection for the run's lock", () => {
   }, 30_000);
 });
 
+describe("a give-back the busy store refused", () => {
+  it("is not kept alive by the run's heartbeat: the step expires unless the run gives it back later", async () => {
+    await takeStep(db, "a", "extract", "cli");
+    await takeStep(db, "a", "integrate", "cli");
+    // Another process holds the write lock: this give-back fails.
+    const prepare = db.prepare.bind(db);
+    (db as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      if (/^\s*(UPDATE|DELETE)\s+(FROM\s+)?consolidation_lock/i.test(sql)) {
+        return { run: () => Promise.reject(new Error("database is locked")) };
+      }
+      return prepare(sql);
+    }) as typeof db.prepare;
+    try {
+      await expect(releaseStep(db, "a", "extract")).rejects.toThrow(/database is locked/);
+    } finally {
+      (db as { prepare: typeof db.prepare }).prepare = prepare;
+    }
+    const before = await doc();
+    await new Promise((r) => setTimeout(r, 5));
+    await refreshRunEntries(db, "a");
+    const after = await doc();
+    // The step it gave up keeps its old heartbeat (so it expires); the one it holds is refreshed.
+    expect(after!.steps.extract!.at).toBe(before!.steps.extract!.at);
+    expect(Date.parse(after!.steps.integrate!.at)).toBeGreaterThan(Date.parse(before!.steps.integrate!.at));
+    // The run's end gives it back.
+    await releaseRun(db, "a");
+    expect(await getLockState(db)).toBeNull();
+  });
+});
+
 describe("the store-wide view", () => {
   it("a person's run with no step yet still makes the row fresh: import and prune --skipped are refused", async () => {
     await announceRun(db, "person", ["extract"]);
