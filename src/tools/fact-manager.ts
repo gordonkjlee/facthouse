@@ -595,6 +595,9 @@ export function createFactManager(
             `that have no vector for the working model. A result with ` +
             `facts_integrated: 0 can still have written vectors — read embedding ` +
             `(embedded, missing, error). Call get_stats for store-wide coverage.\n\n` +
+            `entities_skipped counts named things the model returned without a ` +
+            `usable name, type or relationship; they were not linked, and their ` +
+            `facts were still integrated.\n\n` +
             `quarantine is present when extract has set chunks aside: a chunk ` +
             `that failed in two consecutive runs while the model was otherwise ` +
             `answering is set aside so its conversation carries on, and its lines ` +
@@ -688,6 +691,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
   facts_rejected: number;
   entities_created: number;
   entities_linked: number;
+  entities_skipped: number;
   supersessions: number;
   kept_alongside: number;
   corroborations: number;
@@ -749,6 +753,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     facts_rejected: result.factsRejected,
     entities_created: result.entitiesCreated,
     entities_linked: result.entitiesLinked,
+    entities_skipped: result.entitiesSkipped,
     supersessions: result.supersessions,
     kept_alongside: result.keptAlongside,
     corroborations: result.corroborations,

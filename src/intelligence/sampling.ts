@@ -16,7 +16,6 @@ import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type {
   IntelligenceProvider,
   ClassifiedFact,
-  ExtractedEntity,
   ExtractionOutcome,
   SupersessionCandidate,
   ReconcileDecision,
@@ -24,6 +23,7 @@ import type {
   Referent,
 } from "./types.js";
 import { RunMeterMissingError, requireRunMeter } from "./usage.js";
+import { ENTITY_SHAPE_INSTRUCTION, entityListsById } from "./entity-shape.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
   SUPERSESSION_CONTEXT_INSTRUCTION,
@@ -264,20 +264,18 @@ export function createSamplingProvider(
               "project, product or system — whatever the facts concern. " +
               "Each has: name (as written); type (a short lowercase noun for what " +
               "it is — person, organisation, project, place, system, ...). " +
+              ENTITY_SHAPE_INSTRUCTION + " " +
               SUBJECT_MARKING_CONTRACT + " " +
               "Respond with JSON only: {factId: [{name, type, relationship}, ...]}. " +
               "Omit facts with no entities. No prose.",
             `Extract entities from:\n${JSON.stringify(payload)}`,
             "entities",
           );
-          const parsed = parseJson<Record<string, ExtractedEntity[]>>(raw);
-          const map = new Map<string, ExtractedEntity[]>();
-          for (const [id, entities] of Object.entries(parsed)) {
-            if (Array.isArray(entities) && entities.length > 0) {
-              map.set(id, entities);
-            }
-          }
-          return map;
+          const parsed = parseJson<unknown>(raw);
+          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return new Map();
+          // One rule for every provider's rows (a JSON object cannot repeat a key,
+          // so the duplicate-row part of it never applies here).
+          return entityListsById(Object.entries(parsed).map(([id, entities]) => ({ id, entities })));
         },
         () => fallback.extractEntities(facts),
       );

@@ -328,10 +328,13 @@ export interface IntelligenceProvider {
     sessionContext?: string,
   ): Promise<ClassifiedFact[]>;
 
-  /** Extract entities from facts holistically across the batch. */
+  /** Extract entities from facts holistically across the batch. Each fact's
+   *  entity list as the model returned it, one per fact by `entityListsById`
+   *  (entity-shape.ts): a reply is data, not a typed value, so consolidate
+   *  checks every list with `usableEntities` before anything reaches the graph. */
   extractEntities(
     facts: SessionFact[],
-  ): Promise<Map<string, ExtractedEntity[]>>;
+  ): Promise<Map<string, unknown>>;
 
   /** Extract facts from raw session events (D→I transition). */
   /** Extract durable facts from events since the last consolidation.

@@ -1450,6 +1450,7 @@ function abortFallback(eventsRemaining: number, err?: ConsolidateAbortError): Co
     factsRejected: 0,
     entitiesCreated: 0,
     entitiesLinked: 0,
+    entitiesSkipped: 0,
     supersessions: 0,
     keptAlongside: 0,
     corroborations: 0,

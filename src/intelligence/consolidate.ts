@@ -66,6 +66,7 @@ import { saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
 import { LOG_PREFIX } from "../identity.js";
 import { extractRunLines, totalCuts, wrapRunLines } from "./http.js";
+import { entitySkipLine, usableEntities } from "./entity-shape.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
   TOOL_RUN_LOOK_BACK,
@@ -314,6 +315,9 @@ export interface ConsolidationResult {
   factsRejected: number;
   entitiesCreated: number;
   entitiesLinked: number;
+  /** Entities the model returned without a usable name, type or relationship
+   *  (`usableEntities`), counted only for facts this run wrote. Not stored. */
+  entitiesSkipped: number;
   supersessions: number;
   /** Pairs kept active because the decision declined a supersession. */
   keptAlongside: number;
@@ -599,6 +603,7 @@ async function consolidateRun(
         factsRejected: 0,
         entitiesCreated: 0,
         entitiesLinked: 0,
+        entitiesSkipped: 0,
         supersessions: 0,
         keptAlongside: 0,
         corroborations: 0,
@@ -645,6 +650,7 @@ async function consolidateRun(
       factsRejected: 0,
       entitiesCreated: 0,
       entitiesLinked: 0,
+      entitiesSkipped: 0,
       supersessions: 0,
       keptAlongside: 0,
       corroborations: 0,
@@ -670,6 +676,7 @@ async function consolidateRun(
       factsRejected: 0,
       entitiesCreated: 0,
       entitiesLinked: 0,
+      entitiesSkipped: 0,
       supersessions: 0,
       keptAlongside: 0,
       corroborations: 0,
@@ -705,6 +712,7 @@ async function consolidateRun(
     | "factsRejected"
     | "entitiesCreated"
     | "entitiesLinked"
+    | "entitiesSkipped"
     | "supersessions"
     | "keptAlongside"
     | "corroborations"
@@ -881,6 +889,7 @@ async function consolidateRun(
         factsRejected: 0,
         entitiesCreated: 0,
         entitiesLinked: 0,
+        entitiesSkipped: 0,
         supersessions: 0,
         keptAlongside: 0,
         corroborations: 0,
@@ -962,6 +971,7 @@ async function consolidateRun(
       factsRejected: 0,
       entitiesCreated: 0,
       entitiesLinked: 0,
+      entitiesSkipped: 0,
       supersessions: 0,
       keptAlongside: 0,
       corroborations: 0,
@@ -1235,6 +1245,7 @@ async function consolidateRun(
         factsRejected: 0,
         entitiesCreated: 0,
         entitiesLinked: 0,
+        entitiesSkipped: 0,
         supersessions: 0,
         keptAlongside: 0,
         corroborations: 0,
@@ -1293,21 +1304,26 @@ async function consolidateRun(
     }));
 
     // Step 2: Build entity map. Prefer pre-extracted entities stored on the
-    // session_fact (populated by the CLI provider's holistic extraction) —
-    // saves an LLM call. Facts without entities_json go through the provider's
-    // extractEntities path.
-    const entityMap = new Map<string, ExtractedEntity[]>();
+    // session_fact (populated by stage 1's holistic extraction) — saves an LLM
+    // call. This is the one place entities enter integrate: every list, stored
+    // or from any provider, passes `usableEntities` here, so nothing past this
+    // point sees a malformed entity. A stored list with no usable entity
+    // (empty, unusable, not a list, not JSON) is asked again, and its drops are
+    // not counted: the stage's answer replaces it.
+    const entityMap = new Map<string, { entities: ExtractedEntity[]; skipped: number }>();
     const needsEntityExtraction: SessionFact[] = [];
     for (const sf of sessionFacts) {
       if (sf.entities_json) {
+        let stored: unknown;
         try {
-          const pre = JSON.parse(sf.entities_json) as ExtractedEntity[];
-          if (Array.isArray(pre) && pre.length > 0) {
-            entityMap.set(sf.id, pre);
-            continue;
-          }
+          stored = JSON.parse(sf.entities_json);
         } catch {
-          // Malformed JSON — fall through to provider extraction.
+          stored = undefined;
+        }
+        const usable = usableEntities(stored);
+        if (usable.entities.length > 0) {
+          entityMap.set(sf.id, { entities: usable.entities, skipped: usable.dropped });
+          continue;
         }
       }
       needsEntityExtraction.push(sf);
@@ -1315,8 +1331,9 @@ async function consolidateRun(
     throwIfAborted(caller.abort);
     if (needsEntityExtraction.length > 0) {
       const extracted = await intelligence.extractEntities(needsEntityExtraction);
-      for (const [id, ents] of extracted.entries()) {
-        entityMap.set(id, ents);
+      for (const [id, raw] of extracted.entries()) {
+        const usable = usableEntities(raw);
+        entityMap.set(id, { entities: usable.entities, skipped: usable.dropped });
       }
     }
 
@@ -1922,6 +1939,7 @@ async function consolidateRun(
       }
       let entitiesCreated = 0;
       let entitiesLinked = 0;
+      let entitiesSkipped = 0;
       const factIdBySessionFact = new Map<string, string>();
       // A fact of this run was named by its candidate id while the run
       // decided; it has a fact id once written. Said order guarantees the
@@ -2032,14 +2050,17 @@ async function consolidateRun(
         integratedFacts.push(integratedFact);
         factIdBySessionFact.set(item.sessionFactId, integratedFact.id);
 
-        // Link entities
-        const extractedEntities = entityMap.get(item.sessionFactId);
-        if (extractedEntities) {
+        // Link entities (already checked by `usableEntities` in Step 2). Skips
+        // are counted here, for a fact this run wrote, so a duplicate fact or
+        // a rolled-back run counts nothing.
+        const entityEntry = entityMap.get(item.sessionFactId);
+        if (entityEntry) {
+          entitiesSkipped += entityEntry.skipped;
           const factId = integratedFact.id;
           const resolvedIds: string[] = [];
           const resolvedEntities: Entity[] = [];
 
-          for (const entity of extractedEntities) {
+          for (const entity of entityEntry.entities) {
             let resolved: Entity | null = null;
 
             // LLM-resolved existing entity — validate the id, fall through if
@@ -2071,6 +2092,9 @@ async function consolidateRun(
           // rule just united: identity is not co-mention.
           for (let i = 0; i < resolvedIds.length; i++) {
             for (let j = i + 1; j < resolvedIds.length; j++) {
+              // Two mentions that resolved to one entity are not a co-mention
+              // of itself (a self-edge is invalid in the graph).
+              if (resolvedIds[i] === resolvedIds[j]) continue;
               if (isSaidFoldIdentityPair(resolvedEntities[i]!, resolvedEntities[j]!)) {
                 continue;
               }
@@ -2084,7 +2108,7 @@ async function consolidateRun(
 
         // Mark the subject, where it can be known without guessing.
         //
-        // Outside the `extractedEntities` branch above deliberately: a fact can
+        // Outside the `entityEntry` branch above deliberately: a fact can
         // be about the user and name nobody at all ("The user prefers dark
         // mode"), which is precisely the fact that most needs an anchor and the
         // one an extractor returns nothing for.
@@ -2261,7 +2285,7 @@ async function consolidateRun(
         new Date().toISOString(),
       );
 
-      return { entitiesCreated, entitiesLinked, relations };
+      return { entitiesCreated, entitiesLinked, entitiesSkipped, relations };
     });
     phaseDCommitted = true;
     // What the consolidations row now holds: a stop after this point reports it.
@@ -2271,11 +2295,17 @@ async function consolidateRun(
       factsRejected: rejected,
       entitiesCreated: writeResults.entitiesCreated,
       entitiesLinked: writeResults.entitiesLinked,
+      entitiesSkipped: writeResults.entitiesSkipped,
       supersessions: supersessionCount,
       keptAlongside,
       corroborations: writeResults.relations.filter((row) => row.kind === "corroborated_by").length,
       relations: writeResults.relations,
     };
+    // One counts-only line per run, from here so every surface (CLI, init,
+    // the server's moments, MCP) says it without a caller deciding.
+    if (writeResults.entitiesSkipped > 0) {
+      console.error(`${LOG_PREFIX} ${entitySkipLine(writeResults.entitiesSkipped)}`);
+    }
 
     // Phase E: embed the facts that just integrated, if semantic search is on.
     //
@@ -2416,6 +2446,7 @@ async function consolidateRun(
       factsRejected: rejected,
       entitiesCreated: writeResults.entitiesCreated,
       entitiesLinked: writeResults.entitiesLinked,
+      entitiesSkipped: writeResults.entitiesSkipped,
       supersessions: supersessionCount,
       keptAlongside,
       corroborations: writeResults.relations.filter((row) => row.kind === "corroborated_by")
@@ -2469,6 +2500,7 @@ async function consolidateRun(
             factsRejected: 0,
             entitiesCreated: 0,
             entitiesLinked: 0,
+            entitiesSkipped: 0,
             supersessions: 0,
             keptAlongside: 0,
             corroborations: 0,
