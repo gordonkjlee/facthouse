@@ -260,6 +260,7 @@ describe("init knobs — one definition", () => {
         "progressModels",
         "progressPerStep",
         "progressStep",
+        "progressStepWait",
         "progressStillWorking",
         "progressStopHint",
         "took",

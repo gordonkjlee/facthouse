@@ -626,6 +626,12 @@ export function createFactManager(
             `the reason and resets_at; those steps will be refused again until ` +
             `resets_at. Other steps run only if the budget does not refuse them ` +
             `as well. Tell the user the reason.\n\n` +
+            `steps_busy lists steps this call did not run, with the same news as ` +
+            `skip_reason when the whole call was skipped: held means another run ` +
+            `is doing that step now; stood-down means a consolidate run the user ` +
+            `started is active, and this call runs no model step until it ends; ` +
+            `handed-over means this call gave its step to that run. Do not call ` +
+            `consolidate again for them while that run is active.\n\n` +
             `budget_stop is present when the token budget stopped this run: step ` +
             `"extract" means extract stopped after the batch that reached the cap ` +
             `(events_unexamined wait); step "integrate" means integrate did not ` +
@@ -742,6 +748,13 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     reason: string;
     resets_at: string | null;
   }>;
+  /** Steps another consolidate run is doing, or this call left to a run the user started. */
+  steps_busy: Array<{
+    step: "extract" | "integrate";
+    by: "cli" | "server" | "assistant" | "other";
+    since: string;
+    reason: "held" | "stood-down" | "handed-over";
+  }>;
   extract_stop: {
     kind: ExtractDegradedKind;
     detail: string;
@@ -809,6 +822,12 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
       provider: s.provider,
       reason: s.reason,
       resets_at: s.resetsAt,
+    })),
+    steps_busy: (result.stepsBusy ?? []).map((b) => ({
+      step: b.step,
+      by: b.by,
+      since: b.since,
+      reason: b.reason,
     })),
     extract_stop: result.extractStop
       ? {

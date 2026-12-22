@@ -303,8 +303,13 @@ describe("consolidation pipeline", () => {
 
     const result = await consolidate(db, provider);
 
+    // A plain holder (an older engine, or import) holds every step.
     expect(result.skipped).toBe(true);
-    expect(result.skipReason).toContain("Another consolidation");
+    expect(result.skipReason).toMatch(/^Another Facthouse run \(an older version, or import\) holds this store/);
+    expect(result.stepsBusy?.map((b) => [b.step, b.by, b.reason])).toEqual([
+      ["extract", "other", "held"],
+      ["integrate", "other", "held"],
+    ]);
   });
 
   it("is idempotent: second consolidation on same data returns 0 facts_in", async () => {
@@ -838,7 +843,7 @@ describe("consolidation pipeline", () => {
     });
   });
 
-  it("serialises concurrent consolidate calls via advisory lock", async () => {
+  it("concurrent consolidate calls integrate each fact once", async () => {
     const sessionId = await setupSession();
 
     // Seed enough session_facts to make consolidation do real work
@@ -855,14 +860,13 @@ describe("consolidation pipeline", () => {
       consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY)),
     ]);
 
-    // Exactly one succeeds, one is skipped by the advisory lock
-    const succeeded = [r1, r2].filter((r: any) => !r.skipped);
-    const skipped = [r1, r2].filter((r: any) => r.skipped);
-    expect(succeeded).toHaveLength(1);
-    expect(skipped).toHaveLength(1);
-    expect(skipped[0].skipReason).toMatch(/in progress/i);
-    // The one that ran did process the facts
-    expect(succeeded[0].factsIn).toBe(3);
+    // Each step is one run at a time (one may extract while the other
+    // integrates): the three facts are taken in once, in total, and the
+    // store holds each once.
+    expect(r1.factsIn + r2.factsIn).toBe(3);
+    expect(r1.factsIntegrated + r2.factsIntegrated).toBe(3);
+    const facts = (await db.prepare(`SELECT COUNT(*) AS n FROM facts`).get()) as { n: number };
+    expect(Number(facts.n)).toBe(3);
   });
 
   it("upsertEntityEdge strengthens on repeated calls (saturating potentiation)", async () => {

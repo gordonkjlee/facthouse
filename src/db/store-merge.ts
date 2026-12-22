@@ -1143,7 +1143,10 @@ function parseList(raw: string | null): string[] {
   }
 }
 
-/** `segments[].start_sequence/end_sequence` through this conversation's lines. */
+/**
+ * `segments[].start_sequence/end_sequence/closed_at_sequence` through this
+ * conversation's lines (where a topic closed is the first line of the next).
+ */
 function translateSegments(raw: string | null, m: ConvMap | undefined): string | null {
   if (!raw) return raw;
   try {
@@ -1153,6 +1156,9 @@ function translateSegments(raw: string | null, m: ConvMap | undefined): string |
       const copy: Row = { ...s };
       if (typeof s.start_sequence === "number") copy.start_sequence = mapAtOrAbove(m, s.start_sequence) ?? s.start_sequence;
       if (typeof s.end_sequence === "number") copy.end_sequence = mapAtOrBelow(m, s.end_sequence) ?? s.end_sequence;
+      if (typeof s.closed_at_sequence === "number") {
+        copy.closed_at_sequence = mapAtOrAbove(m, s.closed_at_sequence) ?? s.closed_at_sequence;
+      }
       return copy;
     });
     return JSON.stringify(out);

@@ -147,7 +147,7 @@ async function seedSource(db: Db) {
   await session(db, "conv-a");
   for (let i = 1; i <= 6; i++) await lineRow(db, `la${i}`, "conv-a", i);
   await through(db, "conv-a", 4);
-  await consolidation(db, "c-a1", "conv-a", 4, { nowStart: 3, segments: [{ start_sequence: 1, end_sequence: 4, label: "Acme" }], summary: "Alex works on Acme", now: "planning Acme" });
+  await consolidation(db, "c-a1", "conv-a", 4, { nowStart: 3, segments: [{ start_sequence: 1, end_sequence: 4, closed_at_sequence: 5, label: "Acme" }], summary: "Alex works on Acme", now: "planning Acme" });
   await candidate(db, "sf1", "conv-a", "Alex works at Acme", "c-a1", "la2");
   await candidate(db, "sf-pending", "conv-a", "Alex flies to Leeds", null, "la5");
   await sourceRow(db, "s1", "sf1", "conv-a");
@@ -216,7 +216,7 @@ describe("merge into an empty store", () => {
     expect(situation?.now).toBe("planning Acme");
     const seg = (await b.db.prepare(`SELECT segments, now_start_sequence AS ns FROM consolidations WHERE id = 'c-a1'`).get()) as { segments: string; ns: number };
     const seqOf = async (id: string) => ((await b.db.prepare(`SELECT sequence AS s FROM session_events WHERE id = ?`).get(id)) as { s: number }).s;
-    expect(JSON.parse(seg.segments)[0]).toMatchObject({ start_sequence: await seqOf("la1"), end_sequence: await seqOf("la4") });
+    expect(JSON.parse(seg.segments)[0]).toMatchObject({ start_sequence: await seqOf("la1"), end_sequence: await seqOf("la4"), closed_at_sequence: await seqOf("la5") });
     expect(seg.ns).toBe(await seqOf("la3"));
   });
 

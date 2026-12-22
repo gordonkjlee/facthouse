@@ -45,6 +45,12 @@ export interface TopicSegment {
   end_sequence: number;
   gist: string;
   referents: Referent[];
+  /**
+   * The first line of the topic that closed this one: where it closed. A
+   * summary is given each closed topic once, by this key. Absent on segments
+   * saved before it existed (read as `end_sequence + 1`). Never sent to a model.
+   */
+  closed_at_sequence?: number;
 }
 
 /** Which intelligence path produced a fact. One CHECK list in the schema. */

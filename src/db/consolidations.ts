@@ -87,11 +87,13 @@ function parseSegments(raw: string | null): TopicSegment[] | null {
                 typeof r.binding === "string",
             )
           : [];
+        const closedAt = (item as TopicSegment).closed_at_sequence;
         out.push({
           start_sequence: (item as TopicSegment).start_sequence,
           end_sequence: (item as TopicSegment).end_sequence,
           gist: (item as TopicSegment).gist,
           referents,
+          ...(typeof closedAt === "number" ? { closed_at_sequence: closedAt } : {}),
         });
       }
     }
@@ -230,6 +232,14 @@ export async function briefingOpenThreads(
 }
 
 /**
+ * A row that carries a conversation's situation. Every situation write sets
+ * `now_referents` (a JSON list, `[]` when empty); a summary row records the
+ * closed topics it was given in `segments` with neither, so it is never read
+ * as a situation.
+ */
+const SITUATION_ROW = "(now IS NOT NULL OR now_referents IS NOT NULL)";
+
+/**
  * Latest now / referents / segments for one conversation.
  *
  * Same "newest row for this session_id" pattern as the rolling summary.
@@ -244,8 +254,7 @@ export async function latestConversationSituation(
         .prepare(
           `SELECT now, now_start_sequence, now_referents, segments
            FROM consolidations
-           WHERE session_id = ? AND id != ?
-             AND (now IS NOT NULL OR now_referents IS NOT NULL OR segments IS NOT NULL)
+           WHERE session_id = ? AND id != ? AND ${SITUATION_ROW}
            ORDER BY ${NEWEST_CONSOLIDATION}
            LIMIT 1`,
         )
@@ -259,8 +268,7 @@ export async function latestConversationSituation(
         .prepare(
           `SELECT now, now_start_sequence, now_referents, segments
            FROM consolidations
-           WHERE session_id = ?
-             AND (now IS NOT NULL OR now_referents IS NOT NULL OR segments IS NOT NULL)
+           WHERE session_id = ? AND ${SITUATION_ROW}
            ORDER BY ${NEWEST_CONSOLIDATION}
            LIMIT 1`,
         )
@@ -279,22 +287,65 @@ export async function latestConversationSituation(
   };
 }
 
-export async function applySituation(
+/** Where a closed topic closed: its own key, else the line after its last (older rows). */
+function closedAt(segment: TopicSegment): number {
+  return segment.closed_at_sequence ?? segment.end_sequence + 1;
+}
+
+/**
+ * The closed topics of a conversation that no summary has been given yet,
+ * oldest first: the closed segments of its newest situation row (they
+ * accumulate) that closed after every topic its summary rows record. A
+ * summary row records the topics it was given in `segments`, so each closed
+ * topic reaches exactly one summary, whichever run extracted it. The caller
+ * holds the integrate step, so no other summary is written between this read
+ * and its own.
+ */
+export async function closedGistsSince(db: Db, sessionId: string): Promise<TopicSegment[]> {
+  const situation = await latestConversationSituation(db, sessionId);
+  if (!situation || situation.segments.length === 0) return [];
+  const rows = (await db
+    .prepare(
+      `SELECT segments FROM consolidations
+       WHERE session_id = ? AND summary IS NOT NULL AND segments IS NOT NULL`,
+    )
+    .all(sessionId)) as Array<{ segments: string | null }>;
+  let given = Number.NEGATIVE_INFINITY;
+  for (const row of rows) {
+    for (const segment of parseSegments(row.segments) ?? []) given = Math.max(given, closedAt(segment));
+  }
+  return situation.segments.filter((segment) => closedAt(segment) > given);
+}
+
+/**
+ * One conversation's situation, saved with the facts extract read for it (in
+ * the same write transaction), in a row of its own: never the run's id, which
+ * marks the facts a run claimed.
+ */
+export async function insertSituationRow(
   db: Db,
-  consolidationId: string,
+  id: string,
+  sessionId: string,
   situation: ConversationSituation,
+  lastEventSequence: number,
 ): Promise<void> {
   await db
     .prepare(
-      `UPDATE consolidations
-     SET now = ?, now_start_sequence = ?, now_referents = ?, segments = ?
-     WHERE id = ?`,
+      `INSERT INTO consolidations
+       (id, session_id, facts_in, facts_integrated, facts_rejected,
+        entities_created, entities_linked, supersessions,
+        summary, open_threads, last_event_sequence, created_at,
+        now, now_start_sequence, now_referents, segments)
+       VALUES (?, ?, 0, 0, 0, 0, 0, 0, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
+      id,
+      sessionId,
+      lastEventSequence,
+      new Date().toISOString(),
       situation.now,
       situation.now_start_sequence,
       JSON.stringify(situation.referents),
       JSON.stringify(situation.segments),
-      consolidationId,
     );
 }

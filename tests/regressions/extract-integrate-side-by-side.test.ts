@@ -45,6 +45,7 @@ const { formatConsolidate } = await import("../../src/cli/query.js");
 const { createTtyProgress } = await import("../../src/cli/tty-progress.js");
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
 const { formatDayTime } = await import("../../src/when.js");
+const { ConsolidateAbortError } = await import("../../src/intelligence/abort.js");
 
 const EXTRACT_ONLY = { copy: false, extract: true, integrate: false };
 const INTEGRATE_ONLY = { copy: false, extract: false, integrate: true };
@@ -1318,13 +1319,15 @@ describe("a run that died without releasing (second Ctrl+C, closed terminal)", (
     const a = open();
     await conversations(a, ["Alex moved to Leeds"]);
     const { spawnSync } = await import("node:child_process");
-    const { hostname } = await import("node:os");
+    const { machineIdentity } = await import("../../src/process-identity.js");
     const gone = spawnSync(process.execPath, ["-e", ""]).pid;
     const now = new Date().toISOString();
+    // v5 (R3B-3): a pid is judged only for an entry of this machine identity.
+    const machine = machineIdentity();
     const holder = JSON.stringify({
       v: 1,
-      steps: { extract: { id: "dead-run", by: "cli", since: now, at: now, pid: gone, host: hostname() } },
-      people: { "dead-run": { since: now, at: now, pid: gone, host: hostname(), steps: ["extract"] } },
+      steps: { extract: { id: "dead-run", by: "cli", since: now, at: now, pid: gone, machine } },
+      people: { "dead-run": { since: now, at: now, pid: gone, machine, steps: ["extract"] } },
     });
     await a
       .prepare(`INSERT INTO consolidation_lock (id, holder, started_at, heartbeat_at) VALUES (1, ?, ?, ?)`)
@@ -1449,6 +1452,222 @@ describe("an automatic extract when a person's run starts a different step", () 
     classifying.release();
     await integrateRun;
   }, 20_000);
+});
+
+// ===========================================================================
+// Design v5: what challenge round 3 found (R3B-1, R3B-2) and the rest of
+// PR A's list (F3 for integrate, a stop while waiting, situation rows kept
+// off the run id). Each fails on the shape without its fix.
+// ===========================================================================
+
+/** A gated provider whose summarise call can be held, recording each prior it was given. */
+function summarising(label: string) {
+  const gp = gatedProvider();
+  const priors: Array<string | null> = [];
+  const closed: string[][] = [];
+  const summariseHold = { started: deferred(), go: deferred(), armed: false };
+  const provider = {
+    ...(gp.provider as unknown as Record<string, unknown>),
+    async summarise(_f: unknown, _i: unknown, prior?: string | null, closedTopics?: string[]) {
+      priors.push(prior ?? null);
+      closed.push(closedTopics ?? []);
+      if (summariseHold.armed) {
+        summariseHold.armed = false;
+        summariseHold.started.resolve();
+        await summariseHold.go.promise;
+      }
+      return { summary: `summary by ${label}`, openThreads: [] };
+    },
+  } as never;
+  const holdSummarise = () => {
+    summariseHold.armed = true;
+    return { started: summariseHold.started.promise, release: () => summariseHold.go.resolve() };
+  };
+  return { ...gp, provider, priors, closed, holdSummarise };
+}
+
+// ---------------------------------------------------------------------------
+// 23. A conversation's rolling summary has one owner (R3B-1)
+// ---------------------------------------------------------------------------
+
+describe("two integrate runs on one conversation", () => {
+  it("the second is refused until the first's summary is written; the next summary is written from it", async () => {
+    const a = open();
+    const b = open();
+    const alex = await longConversation(a, ["Alex moved to Leeds"]);
+    await insertSessionFact(a, { session_id: alex, content: "Alex prefers oat milk" });
+
+    const first = summarising("T1");
+    const writing = first.holdSummarise();
+    const firstRun = consolidate(a, first.provider, CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+    await writing.started;
+    // Facts committed; T1 is writing its summary. A new fact arrives.
+    await insertSessionFact(b, { session_id: alex, content: "Alex is allergic to shellfish" });
+
+    const second = summarising("T2");
+    const refused = await consolidate(b, second.provider, CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+    // On the shape that gives integrate back before the summaries, T2 claims
+    // the new fact now and summarises Alex's conversation from a prior that
+    // lacks T1's summary: two summaries, each missing the other's facts.
+    expect(refused.skipped).toBe(true);
+    expect(busyOf(refused)).toEqual([expect.objectContaining({ step: "integrate", by: "cli", reason: "held" })]);
+    expect(second.priors).toEqual([]);
+
+    writing.release();
+    expect((await firstRun).factsIntegrated).toBe(1);
+    expect(await newestSummaryOf(a, alex)).toBe("summary by T1");
+
+    const third = summarising("T3");
+    expect((await consolidate(b, third.provider, CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" })).factsIntegrated).toBe(1);
+    expect(third.priors).toEqual(["summary by T1"]);
+    expect(await newestSummaryOf(a, alex)).toBe("summary by T3");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 24. A closed topic reaches exactly one summary (R3B-2)
+// ---------------------------------------------------------------------------
+
+describe("a topic that closes right after a summary", () => {
+  it("is given to the next summary once, and never again", async () => {
+    const a = open();
+    const closedSeen: string[][] = [];
+    const provider = (outcome: () => Record<string, unknown>) =>
+      ({
+        ...createHeuristicProvider(PERSONAL_VOCABULARY),
+        async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+          return {
+            facts: events.filter((e) => e.content).map((e) => ({ content: String(e.content), domain_hint: "preferences" })),
+            degraded: false,
+            ...outcome(),
+          };
+        },
+        async summarise(_f: unknown, _i: unknown, _p: unknown, closed?: string[]) {
+          closedSeen.push(closed ?? []);
+          return { summary: "summary", openThreads: [] };
+        },
+      }) as never;
+    const say = (content: string) =>
+      insertEvent(a, { client_session_id: "sess-aaa", event_type: "message", role: "user", content });
+
+    // Run 1 reads the first line and summarises: the topic is open.
+    await say("Alex is trying oat milk.");
+    await consolidate(a, provider(() => ({ now: "oat-milk work" })), CONFIG);
+    // The previous summary's line is the closed topic's last line: a filter
+    // on "ended after the previous summary" drops this gist.
+    await say("Alex is allergic to shellfish.");
+    closedSeen.length = 0;
+    await consolidate(a, provider(() => ({ now: "shellfish allergy", topic_shifted: true })), CONFIG);
+    expect(closedSeen).toEqual([["oat-milk work"]]);
+
+    // The next summary of the conversation is not given it again.
+    await say("Alex booked a table at Acme Bistro.");
+    closedSeen.length = 0;
+    await consolidate(a, provider(() => ({ now: "shellfish allergy" })), CONFIG);
+    expect(closedSeen).toEqual([[]]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 25. F3 for integrate: the person's run waits for an automatic claimed pass
+// ---------------------------------------------------------------------------
+
+describe("the person's --integrate finds the server integrating", () => {
+  it("waits for the server's claimed pass to finish whole, then integrates what is pending", async () => {
+    const a = open();
+    const b = open();
+    await pendingFacts(a, ["Alex prefers oat milk"]);
+
+    const server = gatedProvider();
+    const classifying = server.hold("classify#1");
+    const serverRun = consolidate(a, server.provider, CONFIG, null, INTEGRATE_ONLY, { trigger: "scheduler" });
+    await classifying.started;
+    // A fact arrives after the server claimed its pass.
+    await pendingFacts(b, ["Robin joined Acme"]);
+
+    const person = gatedProvider();
+    const waiting = deferred<unknown>();
+    const personRun = consolidate(b, person.provider, CONFIG, null, INTEGRATE_ONLY, {
+      trigger: "cli",
+      onStepWait: (holder: unknown) => waiting.resolve(holder),
+    } as never);
+    // On the shape where a person's run is refused by any holder: finished first.
+    expect((await firstOf(personRun, waiting.promise)).kind).toBe("waiting");
+    expect(await waiting.promise).toMatchObject({ step: "integrate", by: "server" });
+
+    classifying.release();
+    const [serverResult, personResult] = await Promise.all([serverRun, personRun]);
+    // The server's claimed pass finished whole; the person's run took the rest.
+    expect(serverResult.factsIntegrated).toBe(1);
+    expect(personResult.skipped).toBe(false);
+    expect(personResult.factsIntegrated).toBe(1);
+    expect(await count(a, `SELECT COUNT(*) AS n FROM facts`)).toBe(2);
+    expect(await lockRow(a)).toBeUndefined();
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 26. A stop while waiting withdraws the want
+// ---------------------------------------------------------------------------
+
+describe("Ctrl+C while the person's run waits", () => {
+  it("withdraws the want: the automatic run keeps extract, reads on and integrates", async () => {
+    const a = open();
+    const b = open();
+    await conversations(a, ["Alex moved to Leeds", "Robin joined Acme"]);
+
+    const server = gatedProvider();
+    const reading = server.hold("extract#1");
+    const serverRun = consolidate(a, server.provider, CONFIG, null, EXTRACT_AND_INTEGRATE, { trigger: "scheduler" });
+    await reading.started;
+
+    const stop = new AbortController();
+    const waiting = deferred<unknown>();
+    const personRun = consolidate(b, gatedProvider().provider, CONFIG, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+      abort: stop.signal,
+      onStepWait: (holder: unknown) => waiting.resolve(holder),
+    } as never);
+    await waiting.promise;
+    stop.abort();
+    await expect(personRun).rejects.toBeInstanceOf(ConsolidateAbortError);
+
+    reading.release();
+    const serverResult = await serverRun;
+    // No want and no person's run left: the server neither yielded nor stood down.
+    expect(busyOf(serverResult)).toEqual([]);
+    expect(server.calls.extract).toBe(2);
+    expect(serverResult.factsIntegrated).toBe(2);
+    expect(await lockRow(a)).toBeUndefined();
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 27. Situation rows saved in extract's commit never carry the run's id
+// ---------------------------------------------------------------------------
+
+describe("a situation row written in extract's commit", () => {
+  it("has an id of its own: the run's id marks only what its integrate committed", async () => {
+    const a = open();
+    await longConversation(a, ["Robin is planning a trip to Lisbon"]);
+    const provider = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+        return {
+          facts: events.map((e) => ({ content: `The user said: ${String(e.content)}` })),
+          degraded: false,
+          now: "Robin's Lisbon trip",
+        };
+      },
+    } as never;
+    const result = await consolidate(a, provider, CONFIG, null, EXTRACT_ONLY, { trigger: "cli", extractLimit: null });
+    const rows = (await a.prepare(`SELECT id FROM consolidations WHERE now IS NOT NULL`).all()) as Array<{ id: string }>;
+    expect(rows).toHaveLength(1);
+    // A crashed integrate's claims are recovered only when no row carries
+    // its id: a situation row under the run's id would make them look committed.
+    expect(rows[0]!.id).not.toBe(result.consolidationId);
+  });
 });
 
 // ---------------------------------------------------------------------------

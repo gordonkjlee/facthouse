@@ -1,0 +1,84 @@
+/**
+ * What a run says about a model step it did not do because of another run:
+ * the one wording, used by the run's `skipReason`, the after-run owner
+ * (`afterRunLines`) and the progress screen's waiting line.
+ *
+ * `held`: another run is doing the step now (one line per step; a plain
+ * holder, an older engine or import, once). `stood-down`: an automatic run
+ * left every model step to a run the person started, said in one sentence
+ * built only from that run (when it started and what it does), so moments
+ * that asked for different steps say the same thing. `handed-over`: this run
+ * gave its step to the person's run after the chunk or pass in hand.
+ */
+
+import type { HolderBy, Step, StepBusy } from "../db/consolidation-lock.js";
+import { formatDayTime } from "../when.js";
+
+/** Who holds a step, as a person reads it. */
+export function holderName(by: HolderBy): string {
+  switch (by) {
+    case "cli":
+      return "another Facthouse run you started";
+    case "server":
+      return "the Facthouse server";
+    case "assistant":
+      return "your assistant's consolidate";
+    default:
+      return "another Facthouse run (an older version, or import)";
+  }
+}
+
+const when = (iso: string): string => {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? formatDayTime(ms) : iso;
+};
+
+/** "it extracts", "it integrates", "it extracts and integrates". */
+function doesWhat(steps: Step[] | undefined): string | null {
+  if (!steps || steps.length === 0) return null;
+  const verbs = (["extract", "integrate"] as const)
+    .filter((s) => steps.includes(s))
+    .map((s) => (s === "extract" ? "extracts" : "integrates"));
+  return verbs.length > 0 ? `it ${verbs.join(" and ")}` : null;
+}
+
+/** The lines for the steps a run did not do, each state said once. */
+export function stepsBusyLines(busy: readonly StepBusy[]): string[] {
+  const lines: string[] = [];
+  const other = busy.find((b) => b.reason === "held" && b.by === "other");
+  if (other) {
+    lines.push(`Another Facthouse run (an older version, or import) holds this store (since ${when(other.since)}).`);
+  }
+  for (const b of busy) {
+    if (b.reason !== "held" || b.by === "other") continue;
+    lines.push(
+      b.step === "extract"
+        ? `Extract is running in ${holderName(b.by)} (since ${when(b.since)}).`
+        : `Integrate is running in ${holderName(b.by)} (since ${when(b.since)}); facts waiting stay for the next integrate.`,
+    );
+  }
+  const stood = busy.find((b) => b.reason === "stood-down");
+  if (stood) {
+    const what = doesWhat(stood.holderSteps);
+    lines.push(
+      `Model steps wait while the consolidate run you started is active (${what ? `${what}; ` : ""}since ${when(stood.since)}).`,
+    );
+  }
+  for (const b of busy) {
+    if (b.reason !== "handed-over") continue;
+    lines.push(
+      b.step === "extract"
+        ? "Handed extract to the consolidate run you started, after the chunk in hand."
+        : "Handed integrate to the consolidate run you started, after the pass in hand.",
+    );
+  }
+  return lines;
+}
+
+/** The progress line while a person's run waits for an automatic run to hand a step over. */
+export function stepWaitLine(holder: Pick<StepBusy, "step" | "by">): string {
+  const who = holderName(holder.by);
+  return holder.step === "extract"
+    ? `Waiting for ${who} to finish the chunk it is reading…`
+    : `Waiting for ${who} to finish its integrate pass…`;
+}

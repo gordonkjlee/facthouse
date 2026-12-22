@@ -1,24 +1,41 @@
 /**
- * One consolidation writes the store at a time.
+ * Who is consolidating this store, step by step.
  *
- * The lease is a single row. `started_at` is when this run took it.
- * `heartbeat_at` is the last time the holder showed it was still alive.
- * A holder refreshes that timestamp on a timer, including across a long
- * model call, and again at each extract batch boundary. Another run may
- * take the row only when the lease is older than STALE_LOCK_MS, and only
- * by a compare-and-swap on the holder and the lease timestamp.
+ * One row (`consolidation_lock`, id 1) is the store's single "consolidation
+ * under way" marker; every engine honours it by its age (`heartbeat_at`, else
+ * `started_at`). Two kinds of holder write it:
  *
- * Postgres also takes a session advisory lock on a connection kept open
- * for the whole run. Session locks do not survive a pool, so this is not
- * a query on the shared client. The lock disappears when that connection
- * drops. SQLite, and an in-process Postgres with only one session, use
- * the lease alone.
+ * - **A plain holder** (a run id as the whole `holder` text): `import --from`
+ *   and every older engine. It holds every step. `acquireLock` /
+ *   `refreshLock` / `releaseLock` below are that path.
+ * - **Step slots** (`holder` is a small JSON document, `{"v":1,…}`): one slot
+ *   per model step, so one run can extract while another integrates. The
+ *   document also carries a person's run from its first moment (`people`, so
+ *   automatic runs stand down while it is active) and a person's run waiting
+ *   for a step an automatic run holds (`wants`, handed over at its next
+ *   release). Every entry has its own heartbeat (`at`); every write is one
+ *   compare-and-swap on the whole `holder` text and refreshes `heartbeat_at`,
+ *   so older engines see the row fresh while any entry lives. The document is
+ *   read only by engines that write it; older engines compare `holder` only
+ *   for equality with their own id.
+ *
+ * An entry is dead when its heartbeat is older than STALE_LOCK_MS, or at once
+ * when it was written on this machine (`machineIdentity`) and its process has
+ * gone (a reused pid holds it until its heartbeat ages). Dead entries are
+ * dropped by the next write.
+ *
+ * Postgres also takes session advisory locks on a connection kept open for
+ * the run: a plain holder takes `CONSOLIDATION_ADVISORY_LOCK_KEY` exclusively;
+ * a run with step slots takes it shared, plus one exclusive key per step it
+ * holds. So an older engine fails while any new run holds a step, and new
+ * runs fail while an older engine runs. SQLite uses the row alone.
  */
 
 import { onDatabaseClose, withTransaction } from "./connection.js";
 import type { Db } from "./connection.js";
 import { isConnectionLimitError, postgresSessionOpener, releaseReadSession } from "./postgres.js";
 import type { PostgresBackend } from "./postgres.js";
+import { machineIdentity, pidAlive } from "../process-identity.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -112,6 +129,8 @@ function watchClose(db: Db): void {
     }
     const hold = advisoryByDb.get(db);
     if (hold) await releaseAdvisory(db, hold.holder);
+    for (const runId of [...(runBeats.get(db)?.keys() ?? [])]) stopRunHeartbeat(db, runId);
+    for (const runId of [...(runSessions.get(db)?.keys() ?? [])]) await closeRunSession(db, runId);
   });
 }
 
@@ -367,4 +386,730 @@ export async function getLockState(db: Db): Promise<LockState | null> {
     )
     .get()) as LockState | undefined;
   return row ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Step slots
+// ---------------------------------------------------------------------------
+
+/** A model step a run can hold on its own. Copy needs no slot (an append). */
+export type Step = "extract" | "integrate";
+
+/** Who started a run: the person (CLI, init, a library call), the server's moments, the assistant's tool. */
+export type RunBy = "cli" | "server" | "assistant";
+
+/** Who holds a step: a run's `by`, or `other` for a plain holder (an older engine, or import). */
+export type HolderBy = RunBy | "other";
+
+/**
+ * A step this run did not do, and why: `held` another run is doing it now;
+ * `stood-down` a run the person started is active, so this automatic run does
+ * no model step; `handed-over` this run gave its step to that run.
+ */
+export interface StepBusy {
+  step: Step;
+  by: HolderBy;
+  /** When the holder took the step (held), or the person's run started. ISO. */
+  since: string;
+  reason: "held" | "stood-down" | "handed-over";
+  /** Stood down: the steps the person's run asked for (what it does). */
+  holderSteps?: Step[];
+}
+
+interface SlotEntry {
+  id: string;
+  by: RunBy;
+  since: string;
+  at: string;
+  pid: number;
+  machine: string;
+}
+
+interface PersonEntry {
+  since: string;
+  at: string;
+  pid: number;
+  machine: string;
+  steps: Step[];
+}
+
+interface SlotDoc {
+  steps: Partial<Record<Step, SlotEntry>>;
+  wants: Partial<Record<Step, SlotEntry>>;
+  people: Record<string, PersonEntry>;
+}
+
+/** How often a waiting run looks at the row again (an in-process write wakes it at once). */
+export const SLOT_WAIT_POLL_MS = 1_000;
+
+/** Compare-and-swap conflicts tolerated in one slot write before it gives up. */
+const SLOT_WRITE_ATTEMPTS = 8;
+
+/** Advisory key per step: `CONSOLIDATION_ADVISORY_LOCK_KEY` + 1 or + 2 (still safe integers). */
+const STEP_ADVISORY_KEY: Record<Step, number> = {
+  extract: CONSOLIDATION_ADVISORY_LOCK_KEY + 1,
+  integrate: CONSOLIDATION_ADVISORY_LOCK_KEY + 2,
+};
+
+const STEPS: Step[] = ["extract", "integrate"];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The document a new engine wrote, or null for a plain holder. */
+function parseDoc(holder: string): SlotDoc | null {
+  if (!holder.startsWith("{")) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(holder);
+  } catch {
+    return null;
+  }
+  if (!isRecord(raw) || raw.v !== 1 || !isRecord(raw.steps)) return null;
+  return {
+    steps: { ...(raw.steps as SlotDoc["steps"]) },
+    wants: isRecord(raw.wants) ? { ...(raw.wants as SlotDoc["wants"]) } : {},
+    people: isRecord(raw.people) ? { ...(raw.people as SlotDoc["people"]) } : {},
+  };
+}
+
+function serialiseDoc(doc: SlotDoc): string {
+  return JSON.stringify({
+    v: 1,
+    steps: doc.steps,
+    ...(Object.keys(doc.wants).length > 0 ? { wants: doc.wants } : {}),
+    ...(Object.keys(doc.people).length > 0 ? { people: doc.people } : {}),
+  });
+}
+
+function docEmpty(doc: SlotDoc): boolean {
+  return (
+    Object.keys(doc.steps).length === 0 &&
+    Object.keys(doc.wants).length === 0 &&
+    Object.keys(doc.people).length === 0
+  );
+}
+
+/**
+ * An entry is live while its own heartbeat is younger than STALE_LOCK_MS, and
+ * not when this machine wrote it and its process has gone.
+ */
+function entryLive(entry: { at?: unknown; pid?: unknown; machine?: unknown }, now: number): boolean {
+  if (
+    typeof entry.machine === "string" &&
+    entry.machine === machineIdentity() &&
+    typeof entry.pid === "number" &&
+    !pidAlive(entry.pid)
+  ) {
+    return false;
+  }
+  const at = Date.parse(String(entry.at));
+  return Number.isFinite(at) && now - at <= STALE_LOCK_MS;
+}
+
+/** The document with dead entries left out. */
+function pruneDoc(doc: SlotDoc, now: number): SlotDoc {
+  const out: SlotDoc = { steps: {}, wants: {}, people: {} };
+  for (const step of STEPS) {
+    const slot = doc.steps[step];
+    if (isRecord(slot) && entryLive(slot, now)) out.steps[step] = slot;
+    const want = doc.wants[step];
+    if (isRecord(want) && entryLive(want, now)) out.wants[step] = want;
+  }
+  for (const [id, person] of Object.entries(doc.people)) {
+    if (isRecord(person) && entryLive(person, now)) out.people[id] = person;
+  }
+  return out;
+}
+
+/** The row as a slot write sees it. */
+interface SlotView {
+  /** The row read, for the compare-and-swap; null when there is no row. */
+  raw: LeaseRow | null;
+  /** The document as written (dead entries included); null for no row or a plain holder. */
+  written: SlotDoc | null;
+  /** A fresh plain holder: every step is its. */
+  plain: { since: string } | null;
+  /** The live entries (empty for no row, or a plain holder gone stale). */
+  doc: SlotDoc;
+  now: number;
+}
+
+const emptyDoc = (): SlotDoc => ({ steps: {}, wants: {}, people: {} });
+
+async function readView(db: Db): Promise<SlotView> {
+  const now = Date.now();
+  const row = (await db
+    .prepare(`SELECT holder, started_at, heartbeat_at FROM consolidation_lock WHERE id = 1`)
+    .get()) as LeaseRow | undefined;
+  if (!row) return { raw: null, written: null, plain: null, doc: emptyDoc(), now };
+  const parsed = parseDoc(String(row.holder));
+  if (parsed) return { raw: row, written: parsed, plain: null, doc: pruneDoc(parsed, now), now };
+  const stamp = Date.parse(String(leaseAt(row)));
+  const fresh = Number.isFinite(stamp) && now - stamp <= STALE_LOCK_MS;
+  return {
+    raw: row,
+    written: null,
+    plain: fresh ? { since: String(row.started_at) } : null,
+    doc: emptyDoc(),
+    now,
+  };
+}
+
+/** Write `next` over the row `view` read, by compare-and-swap. False on a conflict. */
+async function writeDoc(db: Db, view: SlotView, next: SlotDoc): Promise<boolean> {
+  const now = new Date(view.now).toISOString();
+  const raw = view.raw;
+  if (!raw) {
+    if (docEmpty(next)) return true;
+    const inserted = await db
+      .prepare(
+        `INSERT OR IGNORE INTO consolidation_lock (id, holder, started_at, heartbeat_at)
+         VALUES (1, ?, ?, ?)`,
+      )
+      .run(serialiseDoc(next), now, now);
+    return inserted.changes > 0;
+  }
+  if (view.written === null) {
+    // A plain holder gone stale: taken over exactly as the lease is.
+    const stamp = leaseAt(raw);
+    const changed = docEmpty(next)
+      ? await db
+          .prepare(
+            `DELETE FROM consolidation_lock
+             WHERE id = 1 AND holder = ? AND COALESCE(heartbeat_at, started_at) = ?`,
+          )
+          .run(raw.holder, stamp)
+      : await db
+          .prepare(
+            `UPDATE consolidation_lock SET holder = ?, started_at = ?, heartbeat_at = ?
+             WHERE id = 1 AND holder = ? AND COALESCE(heartbeat_at, started_at) = ?`,
+          )
+          .run(serialiseDoc(next), now, now, raw.holder, stamp);
+    return changed.changes > 0;
+  }
+  const changed = docEmpty(next)
+    ? await db.prepare(`DELETE FROM consolidation_lock WHERE id = 1 AND holder = ?`).run(raw.holder)
+    : await db
+        .prepare(`UPDATE consolidation_lock SET holder = ?, heartbeat_at = ? WHERE id = 1 AND holder = ?`)
+        .run(serialiseDoc(next), now, raw.holder);
+  return changed.changes > 0;
+}
+
+const ROW_KEPT_CHANGING = "The consolidation lock row kept changing; try again.";
+
+/**
+ * Read the row, decide, write by compare-and-swap; on a conflict read again.
+ * `decide` returns `next` to write (a copy of `view.doc`, changed), or no
+ * `next` to leave the row as it is.
+ */
+async function updateSlots<T>(
+  db: Db,
+  decide: (view: SlotView) => { next?: SlotDoc; result: T },
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    const view = await readView(db);
+    const { next, result } = decide(view);
+    if (next === undefined) return result;
+    if (await writeDoc(db, view, next)) {
+      wakeSlotWaiters();
+      return result;
+    }
+    if (attempt >= SLOT_WRITE_ATTEMPTS) throw new Error(ROW_KEPT_CHANGING);
+  }
+}
+
+function cloneDoc(doc: SlotDoc): SlotDoc {
+  return { steps: { ...doc.steps }, wants: { ...doc.wants }, people: { ...doc.people } };
+}
+
+function entryFor(runId: string, by: RunBy, now: number): SlotEntry {
+  const iso = new Date(now).toISOString();
+  return { id: runId, by, since: iso, at: iso, pid: process.pid, machine: machineIdentity() };
+}
+
+/** The oldest live person's run other than `runId`. */
+function otherPerson(doc: SlotDoc, runId: string): PersonEntry | null {
+  const others = Object.entries(doc.people)
+    .filter(([id]) => id !== runId)
+    .map(([, p]) => p)
+    .sort((a, b) => String(a.since).localeCompare(String(b.since)));
+  return others[0] ?? null;
+}
+
+function standDown(step: Step, person: PersonEntry): StepBusy {
+  return {
+    step,
+    by: "cli",
+    since: person.since,
+    reason: "stood-down",
+    ...(Array.isArray(person.steps) ? { holderSteps: [...person.steps] } : {}),
+  };
+}
+
+function heldBy(step: Step, entry: { by: HolderBy; since: string }): StepBusy {
+  return { step, by: entry.by, since: entry.since, reason: "held" };
+}
+
+// In-process waiters: any slot write in this process wakes them to look again.
+const slotWaiters = new Set<() => void>();
+
+function wakeSlotWaiters(): void {
+  for (const wake of [...slotWaiters]) wake();
+}
+
+// ---------------------------------------------------------------------------
+// Postgres: one advisory session per run
+// ---------------------------------------------------------------------------
+
+interface RunSession {
+  session: PostgresBackend;
+  steps: Set<Step>;
+}
+
+/**
+ * One advisory session per run, keyed by run id, never shared between runs on
+ * one handle: advisory locks re-enter within a session, so two runs on one
+ * session could each "take" a step's key and the key would mean nothing.
+ */
+const runSessions = new WeakMap<object, Map<string, RunSession>>();
+
+function runSessionsFor(db: object): Map<string, RunSession> {
+  let map = runSessions.get(db);
+  if (!map) {
+    map = new Map();
+    runSessions.set(db, map);
+  }
+  return map;
+}
+
+type KeyOutcome = "na" | "ok" | "busy" | "other" | "limit";
+
+/**
+ * The run's session, opened at its first step and held until `releaseRun`,
+ * with the store's key taken shared. `other`: an older engine or import holds
+ * that key; `limit`: no connection is free.
+ */
+async function ensureRunSession(db: Db, runId: string): Promise<KeyOutcome> {
+  if (runSessionsFor(db).has(runId)) return "ok";
+  const open = postgresSessionOpener(db);
+  if (!open) return "na";
+  let session: PostgresBackend;
+  try {
+    try {
+      session = await open();
+    } catch (err) {
+      if (!isConnectionLimitError(err) || !(await releaseReadSession(db))) throw err;
+      session = await openWithinLimit(open);
+    }
+  } catch (err) {
+    if (isConnectionLimitError(err)) return "limit";
+    throw err;
+  }
+  try {
+    const result = await session.query(`SELECT pg_try_advisory_lock_shared($1::bigint) AS locked`, [
+      CONSOLIDATION_ADVISORY_LOCK_KEY,
+    ]);
+    if (!isPgTrue(result.rows[0]?.locked)) {
+      await session.close().catch(() => undefined);
+      return "other";
+    }
+  } catch (err) {
+    await session.close().catch(() => undefined);
+    throw err;
+  }
+  runSessionsFor(db).set(runId, { session, steps: new Set() });
+  session.onLost?.((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[facthouse] Lost the Postgres session that held a consolidation step: ${message}`);
+  });
+  watchClose(db);
+  return "ok";
+}
+
+/** Take the step's key on the run's own session (before the row names the run). */
+async function takeStepKey(db: Db, runId: string, step: Step): Promise<KeyOutcome> {
+  const opened = await ensureRunSession(db, runId);
+  if (opened !== "ok") return opened;
+  const run = runSessionsFor(db).get(runId)!;
+  if (run.steps.has(step)) return "ok";
+  const result = await run.session.query(`SELECT pg_try_advisory_lock($1::bigint) AS locked`, [
+    STEP_ADVISORY_KEY[step],
+  ]);
+  if (!isPgTrue(result.rows[0]?.locked)) return "busy";
+  run.steps.add(step);
+  return "ok";
+}
+
+async function dropStepKey(db: object, runId: string, step: Step): Promise<void> {
+  const run = runSessions.get(db)?.get(runId);
+  if (!run || !run.steps.has(step)) return;
+  run.steps.delete(step);
+  try {
+    await run.session.query(`SELECT pg_advisory_unlock($1::bigint)`, [STEP_ADVISORY_KEY[step]]);
+  } catch {
+    // Dropping the session releases a session lock either way.
+  }
+}
+
+async function closeRunSession(db: object, runId: string): Promise<void> {
+  const map = runSessions.get(db);
+  const run = map?.get(runId);
+  if (!run) return;
+  map!.delete(runId);
+  await run.session.close().catch(() => undefined);
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat: one timer per run refreshes every entry it holds
+// ---------------------------------------------------------------------------
+
+const runBeats = new WeakMap<object, Map<string, ReturnType<typeof setInterval>>>();
+
+function startRunHeartbeat(db: Db, runId: string): void {
+  let map = runBeats.get(db);
+  if (!map) {
+    map = new Map();
+    runBeats.set(db, map);
+  }
+  if (map.has(runId)) return;
+  watchClose(db);
+  const timer = setInterval(() => {
+    void refreshRunEntries(db, runId).catch(() => {
+      // A busy or closed store skips this beat; the next one tries again,
+      // and a commit's fence reads the row itself.
+    });
+  }, LOCK_HEARTBEAT_MS);
+  if (typeof timer.unref === "function") timer.unref();
+  map.set(runId, timer);
+}
+
+function stopRunHeartbeat(db: object, runId: string): void {
+  const map = runBeats.get(db);
+  const timer = map?.get(runId);
+  if (timer === undefined) return;
+  clearInterval(timer);
+  map!.delete(runId);
+}
+
+/** Every entry carrying `runId` gets a new `at`, in one write. Never another run's. */
+export async function refreshRunEntries(db: Db, runId: string): Promise<void> {
+  await updateSlots(db, (view) => {
+    if (!view.written) return { result: undefined };
+    const next = cloneDoc(view.doc);
+    const at = new Date(view.now).toISOString();
+    let mine = false;
+    for (const step of STEPS) {
+      const slot = view.written.steps[step];
+      if (slot?.id === runId) {
+        next.steps[step] = { ...slot, at };
+        mine = true;
+      }
+      const want = view.written.wants[step];
+      if (want?.id === runId) {
+        next.wants[step] = { ...want, at };
+        mine = true;
+      }
+    }
+    const person = view.written.people[runId];
+    if (person) {
+      next.people[runId] = { ...person, at };
+      mine = true;
+    }
+    return mine ? { next, result: undefined } : { result: undefined };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The API: the one owner of who holds which step
+// ---------------------------------------------------------------------------
+
+/**
+ * A run the person started posts itself before copy, with the model steps it
+ * asked for, so automatic runs stand down from its first moment. Never
+ * written into a plain holder (every step is busy then anyway).
+ */
+export async function announceRun(db: Db, runId: string, steps: Step[]): Promise<void> {
+  const posted = await updateSlots(db, (view) => {
+    if (view.plain) return { result: false };
+    const next = cloneDoc(view.doc);
+    const iso = new Date(view.now).toISOString();
+    next.people[runId] = {
+      since: iso,
+      at: iso,
+      pid: process.pid,
+      machine: machineIdentity(),
+      steps: [...steps],
+    };
+    return { next, result: true };
+  });
+  if (posted) startRunHeartbeat(db, runId);
+}
+
+export type TakeStep =
+  | { held: true }
+  | { held: false; busy: StepBusy }
+  | { held: false; wait: StepBusy };
+
+/** What a run asking for `step` meets in the row, before any key is taken. */
+type Verdict = { kind: "busy"; busy: StepBusy } | { kind: "free" } | { kind: "want"; holder: SlotEntry };
+
+function verdictFor(view: SlotView, runId: string, step: Step, by: RunBy): Verdict {
+  if (view.plain) return { kind: "busy", busy: heldBy(step, { by: "other", since: view.plain.since }) };
+  const doc = view.doc;
+  if (by !== "cli") {
+    const person = otherPerson(doc, runId);
+    if (person) return { kind: "busy", busy: standDown(step, person) };
+  }
+  const slot = doc.steps[step];
+  const want = doc.wants[step];
+  const wantedByOther = want !== undefined && want.id !== runId;
+  if (slot && slot.id !== runId) {
+    // A person's run waits for an automatic holder; never for another person's.
+    if (by === "cli" && slot.by !== "cli" && !wantedByOther) return { kind: "want", holder: slot };
+    return { kind: "busy", busy: heldBy(step, wantedByOther ? want : slot) };
+  }
+  if (wantedByOther) return { kind: "busy", busy: heldBy(step, want) };
+  return { kind: "free" };
+}
+
+/**
+ * Ask for a step. Free (or dead) → this run holds it. An automatic run while
+ * a person's run is active → stood down. A person's run meeting an automatic
+ * holder → its want is posted and `wait` names the holder (`waitForStep`
+ * next). Anything else → `held`, naming who and since. On Postgres the
+ * step's key is taken before the row names this run, so a live holder the
+ * row was wrongly stripped of still keeps its step.
+ */
+export async function takeStep(db: Db, runId: string, step: Step, by: RunBy): Promise<TakeStep> {
+  for (let attempt = 1; ; attempt++) {
+    const view = await readView(db);
+    const verdict = verdictFor(view, runId, step, by);
+    if (verdict.kind === "busy") return { held: false, busy: verdict.busy };
+    const next = cloneDoc(view.doc);
+    if (verdict.kind === "want") {
+      next.wants[step] = entryFor(runId, by, view.now);
+      if (await writeDoc(db, view, next)) {
+        wakeSlotWaiters();
+        startRunHeartbeat(db, runId);
+        return { held: false, wait: heldBy(step, verdict.holder) };
+      }
+    } else {
+      const nowIso = new Date(view.now).toISOString();
+      const key = await takeStepKey(db, runId, step);
+      if (key === "other" || key === "limit") {
+        return { held: false, busy: heldBy(step, { by: "other", since: nowIso }) };
+      }
+      if (key === "busy") {
+        return { held: false, busy: heldBy(step, view.doc.steps[step] ?? { by: "other", since: nowIso }) };
+      }
+      next.steps[step] = entryFor(runId, by, view.now);
+      if (next.wants[step]?.id === runId) delete next.wants[step];
+      if (await writeDoc(db, view, next)) {
+        wakeSlotWaiters();
+        startRunHeartbeat(db, runId);
+        return { held: true };
+      }
+      await dropStepKey(db, runId, step);
+    }
+    if (attempt >= SLOT_WRITE_ATTEMPTS) throw new Error(ROW_KEPT_CHANGING);
+  }
+}
+
+export type WaitForStep = { held: true } | { held: false; busy: StepBusy } | { held: false; aborted: true };
+
+/**
+ * A person's run waits for a step an automatic run holds: the holder hands it
+ * over at its next release (after the chunk in hand, or its claimed pass).
+ * Also taken when the holder dies (its entry goes stale, or its process is
+ * gone on this machine). An abort withdraws the want and returns.
+ */
+export async function waitForStep(
+  db: Db,
+  runId: string,
+  step: Step,
+  abort?: AbortSignal,
+): Promise<WaitForStep> {
+  let keyDeadline: number | null = null;
+  for (;;) {
+    if (abort?.aborted) {
+      await withdrawWant(db, runId, step);
+      // Handed over while stopping: give it up (or hand it on).
+      await releaseStep(db, runId, step);
+      return { held: false, aborted: true };
+    }
+    const outcome = await updateSlots<"held" | "waiting" | StepBusy>(db, (view) => {
+      if (view.plain) return { result: heldBy(step, { by: "other", since: view.plain.since }) };
+      const next = cloneDoc(view.doc);
+      const slot = next.steps[step];
+      const want = next.wants[step];
+      if (slot?.id === runId) return { result: "held" };
+      if (want && want.id !== runId) return { result: heldBy(step, want) };
+      if (!slot) {
+        next.steps[step] = entryFor(runId, "cli", view.now);
+        delete next.wants[step];
+        return { next, result: "held" };
+      }
+      if (slot.by === "cli") return { result: heldBy(step, slot) };
+      if (!want) {
+        // Our want went stale (a starved heartbeat): post it again.
+        next.wants[step] = entryFor(runId, "cli", view.now);
+        return { next, result: "waiting" };
+      }
+      return { result: "waiting" };
+    });
+    if (outcome === "held") {
+      const key = await takeStepKey(db, runId, step);
+      if (key === "ok" || key === "na") return { held: true };
+      // The holder has not let go of its key yet: a moment more, then busy.
+      keyDeadline ??= Date.now() + LOCK_OPEN_RETRY_MS;
+      if (key === "busy" && Date.now() < keyDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, LOCK_OPEN_PAUSE_MS));
+        continue;
+      }
+      await releaseStep(db, runId, step);
+      return { held: false, busy: heldBy(step, { by: "other", since: new Date().toISOString() }) };
+    }
+    if (outcome !== "waiting") {
+      await withdrawWant(db, runId, step);
+      return { held: false, busy: outcome };
+    }
+    await new Promise<void>((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        slotWaiters.delete(done);
+        abort?.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, SLOT_WAIT_POLL_MS);
+      slotWaiters.add(done);
+      abort?.addEventListener("abort", done, { once: true });
+    });
+  }
+}
+
+async function withdrawWant(db: Db, runId: string, step: Step): Promise<void> {
+  await updateSlots(db, (view) => {
+    if (view.written?.wants[step]?.id !== runId) return { result: undefined };
+    const next = cloneDoc(view.doc);
+    delete next.wants[step];
+    return { next, result: undefined };
+  });
+}
+
+export type SlotState = "own" | "yield" | "lost";
+
+/**
+ * Read only: does this run still hold `step`, and should it yield it? `yield`:
+ * a person's run wants it, or this automatic run sees a person's run active;
+ * a yielding run finishes the chunk (or claimed pass) in hand, commits it and
+ * releases. `lost`: another run, or a plain holder, has the step.
+ */
+export async function slotState(db: Db, runId: string, step: Step, by: RunBy): Promise<SlotState> {
+  const view = await readView(db);
+  // Our own slot is never judged dead by us: we are running.
+  if (view.written?.steps[step]?.id !== runId) return "lost";
+  const want = view.doc.wants[step];
+  if (want && want.id !== runId) return "yield";
+  if (by !== "cli" && otherPerson(view.doc, runId)) return "yield";
+  return "own";
+}
+
+/**
+ * Read only: the person's run an automatic run stands down for (when it
+ * started, what it does), or null when none is active.
+ */
+export async function standingDownFor(db: Db, runId: string, step: Step): Promise<StepBusy | null> {
+  const view = await readView(db);
+  const person = otherPerson(view.doc, runId);
+  return person ? standDown(step, person) : null;
+}
+
+/**
+ * The fence, first inside a write transaction: true while this run still
+ * holds `step` (its heartbeat is refreshed in the same write); false means
+ * the transaction must write nothing.
+ */
+export async function fenceStep(db: Db, runId: string, step: Step): Promise<boolean> {
+  return updateSlots(db, (view) => {
+    const own = view.written?.steps[step];
+    if (!own || own.id !== runId) return { result: false };
+    const next = cloneDoc(view.doc);
+    next.steps[step] = { ...own, at: new Date(view.now).toISOString() };
+    return { next, result: true };
+  });
+}
+
+/** One release of a slot: handed to a live want of another run, else removed. */
+function releaseInto(next: SlotDoc, runId: string, step: Step, now: number): StepBusy | null {
+  const want = next.wants[step];
+  if (want && want.id !== runId) {
+    const iso = new Date(now).toISOString();
+    next.steps[step] = { ...want, since: iso, at: iso };
+    delete next.wants[step];
+    return { step, by: want.by, since: iso, reason: "handed-over" };
+  }
+  delete next.steps[step];
+  return null;
+}
+
+/**
+ * Give up `step`. With a live want from another run this is a handover: the
+ * wanter becomes the holder (`since` now), so no third run slips in between.
+ * Otherwise the slot goes; the last entry out deletes the row.
+ */
+export async function releaseStep(
+  db: Db,
+  runId: string,
+  step: Step,
+): Promise<{ handedTo: StepBusy | null }> {
+  // The key goes first: the wanter takes it once it sees its id.
+  await dropStepKey(db, runId, step);
+  return updateSlots(db, (view) => {
+    if (view.written?.steps[step]?.id !== runId) return { result: { handedTo: null } };
+    const next = cloneDoc(view.doc);
+    const handedTo = releaseInto(next, runId, step, view.now);
+    return { next, result: { handedTo } };
+  });
+}
+
+/**
+ * Everything this run holds goes: its slots (each handed over when wanted),
+ * its wants, its person entry, its heartbeat and its Postgres session. Called
+ * in every run's `finally`; a slot handed to this run while it was stopping
+ * is released (or handed on) the same way. Never throws: a failure is logged
+ * and the entries go stale by their own heartbeat.
+ */
+export async function releaseRun(db: Db, runId: string): Promise<void> {
+  stopRunHeartbeat(db, runId);
+  try {
+    for (const step of STEPS) await dropStepKey(db, runId, step);
+    await updateSlots(db, (view) => {
+      const written = view.written;
+      if (!written) return { result: undefined };
+      const next = cloneDoc(view.doc);
+      let changed = false;
+      for (const step of STEPS) {
+        if (written.steps[step]?.id === runId) {
+          releaseInto(next, runId, step, view.now);
+          changed = true;
+        }
+        if (written.wants[step]?.id === runId) {
+          delete next.wants[step];
+          changed = true;
+        }
+      }
+      if (written.people[runId]) {
+        delete next.people[runId];
+        changed = true;
+      }
+      return changed ? { next, result: undefined } : { result: undefined };
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[facthouse] could not release this run's consolidation steps (they expire on their own): ${message}`);
+  } finally {
+    await closeRunSession(db, runId);
+  }
 }

@@ -8,6 +8,7 @@
  */
 
 import { requestUrl } from "../redact-url.js";
+import { stepWaitLine } from "../intelligence/steps-busy.js";
 import {
   DEFAULT_CONFIG,
   captureSourceKindsList,
@@ -839,6 +840,12 @@ export const INIT_PROMPTS = {
     embedCheck: "Checking embeddings",
     embed: "Embedding facts",
   },
+  /**
+   * A run you started waits for an automatic run to hand a step over (the
+   * chunk or pass in hand). The live line on a terminal; one stderr line
+   * when piped or `--json`. Wording: the busy-step owner (`steps-busy.ts`).
+   */
+  progressStepWait: stepWaitLine,
   progressEstimating: "estimating…",
   progressLeft: (etaMs: number) => `~${formatEta(etaMs)} left in this step`,
   /** Piped output with no milestone for a while: the run is alive. */
