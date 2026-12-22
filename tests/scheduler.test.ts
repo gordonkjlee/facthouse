@@ -183,6 +183,45 @@ describe("scheduler", () => {
     scheduler.stop();
   });
 
+  // fix/compaction-after-threshold: a threshold moment the throttle refused
+  // returned before the run's first await, so the in-flight slot was cleared
+  // before it was assigned and kept a settled promise for ever. Every later
+  // moment — compaction, shutdown, threshold — was handed that `null`.
+  describe("a moment the throttle refuses leaves the scheduler free", () => {
+    const later = ["compaction", "shutdown", "session_start", "manual"] as const;
+    for (const moment of later) {
+      it(`${moment} still runs after a throttled threshold`, async () => {
+        const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+        await seedEvents(20);
+        const scheduler = startScheduler({
+          db,
+          runConsolidate,
+          threshold: 5,
+          minIntervalMs: 60_000, // the whole test sits inside the window
+        });
+
+        // A forced run sets the throttle's clock, as session_start does when
+        // the server starts.
+        await scheduler.run("compaction");
+        expect(runConsolidate).toHaveBeenCalledTimes(1);
+
+        // Inside the window: refused, no run.
+        expect(await scheduler.run("threshold")).toBeNull();
+        expect(runConsolidate).toHaveBeenCalledTimes(1);
+
+        // The next moment is its own run, with its own steps.
+        const result = await scheduler.run(moment);
+        expect(result).toBe(STUB_RESULT);
+        expect(runConsolidate).toHaveBeenCalledTimes(2);
+        expect(runConsolidate).toHaveBeenLastCalledWith(
+          { ...MOMENT_POLICY[moment].steps },
+          moment,
+        );
+        scheduler.stop();
+      });
+    }
+  });
+
   it("compaction bypasses the throttle", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
 
