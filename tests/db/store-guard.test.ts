@@ -612,10 +612,10 @@ describe("what an opener says after an upgrade", () => {
     expect(upgradeOutcome(s, "upgrade")).toEqual({ lines: [finished, kept], transition: null });
     expect(upgradeOutcome(s, "inline").lines).toEqual([finished, kept]);
     expect(upgradeOutcome(s, "server").lines).toEqual([
-      `[facthouse] Another Facthouse upgraded this store to format 37 meanwhile; a copy of it at format 35 is at ${copy}.`,
+      `[facthouse] Another Facthouse finished upgrading this store to format 37 meanwhile; a copy of it at format 35 is at ${copy}.`,
     ]);
     expect(upgradeOutcome(state({ applied: false }), "server-deferred").lines).toEqual([
-      "[facthouse] Another Facthouse upgraded this store to format 37 meanwhile.",
+      "[facthouse] Another Facthouse finished upgrading this store to format 37 meanwhile.",
     ]);
     for (const voice of ["upgrade", "inline", "server", "server-deferred"] as const) {
       expect(upgradeOutcome(s, voice).lines.join(" ")).not.toContain("from before");
@@ -664,27 +664,44 @@ describe("a copy that cannot be made after this open already made steps", () => 
       storeFormat: 36,
     });
     expect(created.message).toContain(
-      "The store it created (up to format 1) stands, and the store is now at format 36; it changed nothing after that.",
+      "The store it created (up to format 1) stands; it changed nothing after that, and another Facthouse has " +
+        "since taken the store to format 36.",
     );
     expect(created.message).not.toContain("has not changed it");
     expect(created.message).toContain(`${CLI_NAME} upgrade --no-backup`);
     expect(mcpStoreMessage(created)).toContain(
-      "so memory is unavailable here for now. The store Facthouse created (up to format 1) stands, and it is now at " +
-        "format 36; Facthouse changed nothing after that. Tell the person",
+      "so memory is unavailable here for now. The store Facthouse created (up to format 1) stands; this Facthouse " +
+        "changed nothing after that, and another Facthouse has since taken the store to format 36. Tell the person",
     );
     expect(mcpStoreMessage(created)).not.toContain("nothing changed");
+    // This open made 35 to 36; another release then took the store to 37.
     const made = new StoreBackupError(dir, "EACCES: permission denied", {
       stepsMade: { from: 35, to: 36 },
-      storeFormat: 36,
+      storeFormat: 37,
     });
     expect(made.message).toContain(
-      "The steps it already made (format 35 to 36) stand, and the store is now at format 36; it changed nothing after them.",
+      "The steps it already made (format 35 to 36) stand; it changed nothing after them, and another Facthouse " +
+        "has since taken the store to format 37.",
     );
     expect(mcpStoreMessage(made)).toContain(
-      "for now. The steps Facthouse already made (format 35 to 36) stand, and the store is now at format 36; " +
-        "Facthouse changed nothing after them. Tell the person",
+      "for now. The steps this Facthouse already made (format 35 to 36) stand; it changed nothing after them, and " +
+        "another Facthouse has since taken the store to format 37. Tell the person",
     );
     expect(made.stepsMade).toEqual({ from: 35, to: 36 });
+    // Nobody moved the store past this open's last step (or the format is unknown): no clause about another Facthouse.
+    for (const storeFormat of [36, null]) {
+      const still = new StoreBackupError(dir, "EACCES: permission denied", { stepsMade: { from: 35, to: 36 }, storeFormat });
+      expect(still.message).toContain("The steps it already made (format 35 to 36) stand; it changed nothing after them.");
+      expect(mcpStoreMessage(still)).toContain(
+        "The steps this Facthouse already made (format 35 to 36) stand; it changed nothing after them. Tell the person",
+      );
+      expect(still.message + mcpStoreMessage(still)).not.toContain("another Facthouse");
+    }
+    const alone = new StoreBackupError(dir, "EACCES: permission denied", { stepsMade: { from: 0, to: 1 } });
+    expect(alone.message).toContain("The store it created (up to format 1) stands; it changed nothing after that.");
+    expect(mcpStoreMessage(alone)).toContain(
+      "The store Facthouse created (up to format 1) stands; this Facthouse changed nothing after that. Tell the person",
+    );
     // Without steps, the message is as before.
     expect(new StoreBackupError(dir, "EACCES").message).toContain("so it has not changed it");
   });
