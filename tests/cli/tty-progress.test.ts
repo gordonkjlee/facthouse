@@ -401,3 +401,30 @@ describe("run wiring", () => {
     );
   });
 });
+
+describe("the waiting line on a terminal", () => {
+  it("is painted as the live line while the run waits, then replaced by the step that starts", () => {
+    const o = fakeOut(true);
+    const c = clock();
+    const p = createTtyProgress({ out: o.out, now: c.now, tickMs: 0 });
+    p.start({ models: MODELS, dataDir: STORE });
+    const holder = { step: "extract" as const, by: "server" as const, since: "2026-12-22T14:02:00.000Z", reason: "held" as const };
+    p.onStepWait(holder);
+    const waiting = INIT_PROMPTS.progressStepWait(holder);
+    expect(waiting).toBe("Waiting for a Facthouse server on this store to finish the chunk it is reading…");
+    const during = screen(o.text()).filter((r) => r.trim().length > 0);
+    expect(during.some((r) => r.startsWith(waiting.slice(0, 30)))).toBe(true);
+
+    // The server hands extract over: the live line becomes the reading line, in place.
+    p.onExtractProgress(1, 6);
+    const after = screen(o.text()).filter((r) => r.trim().length > 0);
+    expect(after.some((r) => r.startsWith("Reading lines"))).toBe(true);
+    expect(after.some((r) => r.startsWith("Waiting for"))).toBe(false);
+    p.stop();
+  });
+
+  it("names the assistant's run as a consolidate call", () => {
+    const line = INIT_PROMPTS.progressStepWait({ step: "integrate", by: "assistant" });
+    expect(line).toBe("Waiting for a consolidate call from your assistant to finish its integrate pass…");
+  });
+});

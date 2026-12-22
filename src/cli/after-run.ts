@@ -19,6 +19,7 @@ import {
   type ConsolidateSteps,
 } from "../intelligence/steps.js";
 import { budgetSkipLines, formatBudgetStopLine } from "../intelligence/token-budget.js";
+import { stepsBusyLines } from "../intelligence/steps-busy.js";
 import { INIT_PROMPTS } from "./init-knobs.js";
 import { retryQuarantineCommand } from "./query.js";
 import { count } from "./plural.js";
@@ -42,11 +43,13 @@ export interface RunScope {
 }
 
 /** The fields of a run's result the after-run lines are told from. */
-export type AfterRunResult = Pick<
+export type AfterRunResult = Partial<Pick<ConsolidationResult, "waitingFound">> &
+  Pick<
   ConsolidationResult,
   | "aborted"
   | "skipped"
   | "skipReason"
+  | "stepsBusy"
   | "eventsRemaining"
   | "eventsExamined"
   | "pendingFacts"
@@ -164,12 +167,26 @@ export function afterRunLines(
     lines.push({ kind: "stopped", text: AFTER_RUN_PROMPTS.stopped(waiting, pending) });
   }
 
-  // 2. Another run held the store (a budget skip says its own reason below).
-  // The disk budget's skip reason is its own line above.
+  // 2. Steps another run is doing, or this run left to the person's run:
+  // each state said once, never with a command for those steps. Otherwise a
+  // whole skip's reason (a budget skip says its own reason below; the disk
+  // budget's is its own line above).
+  const busy = result.stepsBusy ?? [];
   const budgetSentence = result.diskBudget ? diskBudgetRefusedMessage(result.diskBudget) : null;
-  if (result.skipped && skips.length === 0 && result.skipReason && result.skipReason !== budgetSentence) {
+  if (busy.length > 0) {
+    // Facts this run's own extract found wait when integrate did not run.
+    // Only what still waits: another run's integrate may have taken some of
+    // what this run found. Unknown or none: the count-free sentence.
+    const found = result.waitingFound ?? 0;
+    const counted = stepsBusyLines(busy, found);
+    // The moment log compares the wording without the count, so a count that
+    // moves run to run is not logged again.
+    const plain = stepsBusyLines(busy);
+    counted.forEach((text, i) => lines.push({ kind: "busy", text, momentKey: `busy:${plain[i] ?? text}` }));
+  } else if (result.skipped && skips.length === 0 && result.skipReason && result.skipReason !== budgetSentence) {
     lines.push({ kind: "busy", text: result.skipReason });
   }
+  const busySteps = new Set(busy.map((b) => b.step));
 
   // 2a. Lines this run's history window skipped: kept, not read.
   const chosen = result.skippedByChoice;
@@ -218,8 +235,8 @@ export function afterRunLines(
   // 5. At most one next step.
   const cmdSteps: ConsolidateSteps = {
     copy: scope.steps.copy,
-    extract: scope.steps.extract && !extractRefused,
-    integrate: scope.steps.integrate && !refused.has("integrate"),
+    extract: scope.steps.extract && !extractRefused && !busySteps.has("extract"),
+    integrate: scope.steps.integrate && !refused.has("integrate") && !busySteps.has("integrate"),
   };
   const examined = result.eventsExamined ?? 0;
   const left = typeof scope.extractLimit === "number" ? scope.extractLimit - examined : Number.POSITIVE_INFINITY;

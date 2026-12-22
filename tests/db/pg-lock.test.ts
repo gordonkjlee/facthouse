@@ -19,6 +19,8 @@ const {
   acquireLock,
   getLockState,
   releaseLock,
+  releaseRun,
+  takeStep,
   CONSOLIDATION_ADVISORY_LOCK_KEY,
   STALE_LOCK_MS,
 } = await import("../../src/db/consolidation-lock.js");
@@ -77,9 +79,109 @@ describe("postgres consolidation advisory lock", () => {
 
       const result = await consolidate(other, {} as never);
       expect(result.skipped).toBe(true);
-      expect(result.skipReason).toContain("Another consolidation is in progress");
+      expect(result.skipReason).toContain("Another Facthouse run (an older version, or import) holds this store");
       expect((await getLockState(holder))?.holder).toBe("holder-a");
       await releaseLock(holder, "holder-a");
+    }, 20_000);
+
+    it("step slots take the store key shared and one key per step, on one session per run", async () => {
+      schema = `lh_${randomUUID().replace(/-/g, "")}`;
+      const setup = await connectPostgres(liveUrl as string);
+      open.push(setup);
+      await setup.exec(`CREATE SCHEMA ${schema}`);
+      await setup.exec(`SET search_path TO ${schema}`);
+      await applySchema(setup);
+
+      // Two runs on one handle (the server's scheduler and the assistant's tool).
+      const shared = await connected();
+      expect(await takeStep(shared, "run-1", "integrate", "server")).toEqual({ held: true });
+      expect(await takeStep(shared, "run-2", "extract", "assistant")).toEqual({ held: true });
+
+      const probe = await connected();
+      const tryKey = async (key: number): Promise<boolean> => {
+        const row = (await probe
+          .prepare(`SELECT pg_try_advisory_lock(?::bigint) AS locked`)
+          .get(key)) as { locked: boolean };
+        if (row.locked) await probe.prepare(`SELECT pg_advisory_unlock(?::bigint)`).run(key);
+        return row.locked;
+      };
+      // An older engine (or import) takes the store key exclusively: refused.
+      expect(await tryKey(CONSOLIDATION_ADVISORY_LOCK_KEY)).toBe(false);
+      // Run 1 ends: run 2's extract key is still held, on its own session.
+      await releaseRun(shared, "run-1");
+      expect(await tryKey(CONSOLIDATION_ADVISORY_LOCK_KEY + 1)).toBe(false);
+      expect(await tryKey(CONSOLIDATION_ADVISORY_LOCK_KEY + 2)).toBe(true);
+      // A live holder the row was wrongly stripped of keeps its step: the key
+      // is taken before the row names a run, so another process is refused.
+      const row = await getLockState(shared);
+      const stripped = JSON.parse(row!.holder) as { steps: Record<string, unknown> };
+      delete stripped.steps.extract;
+      await shared.prepare(`UPDATE consolidation_lock SET holder = ? WHERE id = 1`).run(JSON.stringify(stripped));
+      const other = await connected();
+      expect(await takeStep(other, "run-3", "extract", "cli")).toMatchObject({
+        held: false,
+        busy: { step: "extract", reason: "held" },
+      });
+      await releaseRun(other, "run-3");
+
+      await releaseRun(shared, "run-2");
+      expect(await tryKey(CONSOLIDATION_ADVISORY_LOCK_KEY + 1)).toBe(true);
+      expect(await tryKey(CONSOLIDATION_ADVISORY_LOCK_KEY)).toBe(true);
+    }, 20_000);
+
+    it("no free connection for the run's lock at integrate's gate: a busy step said plainly, not an error", async () => {
+      schema = `lh_${randomUUID().replace(/-/g, "")}`;
+      const setup = await connectPostgres(liveUrl as string);
+      open.push(setup);
+      await setup.exec(`CREATE SCHEMA ${schema}`);
+      await setup.exec(`SET search_path TO ${schema}`);
+      await applySchema(setup);
+
+      // The store's own connection is live; every second session is refused
+      // as at the role's connection limit (53300).
+      const { Client } = await import("pg");
+      const { attachPostgres } = await import("../../src/db/index.js");
+      const client = new Client({ connectionString: liveUrl as string });
+      await client.connect();
+      await client.query(`SET search_path TO ${schema}`);
+      let opens = 0;
+      const store = attachPostgres({
+        async query(sql, params) {
+          const r = await client.query(sql, params ?? []);
+          return { rows: r.rows as Record<string, unknown>[], rowCount: r.rowCount ?? r.rows.length };
+        },
+        async exec(sql) {
+          const r = await client.query(sql);
+          return { command: (Array.isArray(r) ? r.at(-1)?.command : r.command) as string | undefined };
+        },
+        async close() {
+          await client.end();
+        },
+        async openSession() {
+          opens += 1;
+          throw Object.assign(new Error('too many connections for role "fh"'), { code: "53300" });
+        },
+      });
+      open.push(store);
+      const { createSession } = await import("../../src/db/sessions.js");
+      const { insertSessionFact } = await import("../../src/db/session-facts.js");
+      const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+      const { afterRunLines } = await import("../../src/cli/after-run.js");
+      const session = await createSession(store, { source_tool: "test-client", project: "app" });
+      await insertSessionFact(store, { session_id: session.id, content: "Alex prefers oat milk" });
+
+      const steps = { copy: false, extract: false, integrate: true };
+      const result = await consolidate(store, createHeuristicProvider(), undefined, null, steps, { trigger: "cli" });
+      expect(opens).toBeGreaterThan(0);
+      expect(result.skipped).toBe(true);
+      expect(result.stepsBusy).toEqual([
+        expect.objectContaining({ step: "integrate", by: "other", reason: "held", noConnection: true }),
+      ]);
+      const busy = afterRunLines(result, { steps, extractLimit: undefined, choice: "run" }, "C:/Users/alex/.facthouse").filter(
+        (l) => l.kind === "busy",
+      );
+      expect(busy.map((l) => l.text)).toEqual([expect.stringMatching(/no free connection/i)]);
+      expect(await getLockState(store)).toBeNull();
     }, 20_000);
 
     it("frees the advisory lock when the holder's connection closes", async () => {

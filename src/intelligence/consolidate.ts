@@ -82,8 +82,10 @@ import {
   type ToolNames,
 } from "./read-scope.js";
 import {
+  closedGistsSince,
+  insertSituationRow,
+  summarySituation,
   latestConversationSituation,
-  applySituation,
   NEWEST_CONSOLIDATION,
   type ConversationSituation,
 } from "../db/consolidations.js";
@@ -169,12 +171,21 @@ import { conditionsFor, withCondition } from "../db/fact-checks.js";
 import { ensureDomain, loadStoreVocabulary } from "../db/domains.js";
 import { DEFAULT_DOMAIN, importanceDefaults, normaliseDomainName } from "../schemas/domains.js";
 import {
-  acquireLock,
-  refreshLock,
-  releaseLock,
-  startLockHeartbeat,
+  announceRun,
+  fenceStep,
+  releaseRun,
+  releaseStep,
+  slotState,
+  standingDownFor,
+  takeStep,
+  waitForStep,
   LOCK_LOST_REASON,
+  type RunBy,
+  type SlotState,
+  type Step,
+  type StepBusy,
 } from "../db/consolidation-lock.js";
+import { stepsBusyLines } from "./steps-busy.js";
 import {
   advanceExtractMarksToCurrentMax,
   conversationExtractThrough,
@@ -289,6 +300,11 @@ export interface ConsolidateCaller {
   ) => void;
   /** Fired only when extract degraded because the CLI subprocess timed out. */
   onExtractTimeout?: () => void;
+  /**
+   * A run the person started is waiting for an automatic run to hand a step
+   * over (after the chunk or pass in hand). Once per wait; observation only.
+   */
+  onStepWait?: (holder: StepBusy) => void;
   onEmbedStart?: () => void;
   onEmbedProgress?: (
     done: number,
@@ -347,6 +363,20 @@ export interface ConsolidationResult {
   openThreads: string[];
   skipped: boolean;
   skipReason?: string;
+  /**
+   * Model steps this run asked for and did not do because of another run:
+   * another run is doing it (`held`), a run the person started is active so
+   * this automatic run stood down, or this run handed its step to that run.
+   * Absent when none. `skipped` is true when no asked model step ran.
+   */
+  stepsBusy?: StepBusy[];
+  /**
+   * When integrate did not run (it is in `stepsBusy`): the facts this run's
+   * extract committed that no run had taken when the result was built, i.e.
+   * what waits for the next integrate. Absent when this run committed none.
+   * `factsIn` stays the extracted count.
+   */
+  waitingFound?: number;
   /**
    * A configured extract call failed, so some events were not examined.
    * A prefix of earlier events may still have been kept; examinedThrough is
@@ -525,13 +555,87 @@ export function consolidate(
   // provider object the server shares between runs.
   const intel: IntelligenceConfig = config?.intelligence ?? { provider: "cli", api_key: null };
   const meter = new RunMeter((stage) => resolveStageProviderType(intel, stage));
-  return withRunMeter(meter, () =>
-    consolidateRun(meter, db, intelligence, config, embeddingProvider, steps, caller),
-  );
+  const consolidationId = randomUUID();
+  return withRunMeter(meter, async () => {
+    try {
+      return await consolidateRun(
+        meter,
+        consolidationId,
+        db,
+        intelligence,
+        config,
+        embeddingProvider,
+        steps,
+        caller,
+      );
+    } finally {
+      // Every exit (a finish, a skip, a stop, a throw) gives back every step,
+      // want and person entry this run holds; a held step is handed to a run
+      // that wants it.
+      await releaseRun(db, consolidationId);
+    }
+  });
+}
+
+/** Who started a run, as the step slots name it. A library call with no trigger is the person's. */
+function runByOf(trigger: ConsolidateCaller["trigger"]): RunBy {
+  return trigger === "scheduler" ? "server" : trigger === "mcp" ? "assistant" : "cli";
+}
+
+/** Of these session facts, how many no run has claimed (read in chunks of 500 ids). */
+async function countUnclaimed(db: Db, ids: readonly string[]): Promise<number> {
+  let n = 0;
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const row = (await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM session_facts
+         WHERE consolidation_id IS NULL AND id IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .get(...chunk)) as { n: number | bigint | string } | undefined;
+    n += Number(row?.n ?? 0);
+  }
+  return n;
+}
+
+/** A fenced write found its step held by another run: it wrote nothing. */
+class SlotLostError extends Error {
+  constructor() {
+    super(LOCK_LOST_REASON);
+    this.name = "SlotLostError";
+  }
+}
+
+/** Tries of a fenced write while another process holds the store's write lock. */
+const FENCED_WRITE_ATTEMPTS = 3;
+/** Pause between those tries: a timer, so the event loop runs between them. */
+const FENCED_WRITE_PAUSE_MS = 100;
+
+/**
+ * One write transaction that starts with the step's fence: everything in it
+ * is written while this run holds the step, or nothing is (`SlotLostError`).
+ * A store busy past its busy timeout (another process's write transaction,
+ * e.g. integrate's commit) is tried again, up to FENCED_WRITE_ATTEMPTS: each
+ * try waits at most one busy timeout, so a write survives another writer
+ * holding the lock for about three of them.
+ */
+async function fencedWrite<T>(db: Db, fence: () => Promise<boolean>, fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await withTransaction(db, async () => {
+        if (!(await fence())) throw new SlotLostError();
+        return fn();
+      });
+    } catch (err) {
+      if (attempt >= FENCED_WRITE_ATTEMPTS || !isStoreBusyError(err)) throw err;
+      await new Promise((resolve) => setTimeout(resolve, FENCED_WRITE_PAUSE_MS));
+    }
+  }
 }
 
 async function consolidateRun(
   meter: RunMeter,
+  consolidationId: string,
   db: Db,
   intelligence: IntelligenceProvider,
   config?: Partial<ServerConfig>,
@@ -544,9 +648,22 @@ async function consolidateRun(
   steps: ConsolidateSteps = ALL_STEPS,
   caller: ConsolidateCaller = {},
 ): Promise<ConsolidationResult> {
-  const consolidationId = randomUUID();
   const doExtract = steps.extract;
   const doIntegrate = steps.integrate;
+  const by = runByOf(caller.trigger);
+  // Model steps this run did not do because of another run (stepsBusy).
+  const stepsBusy: StepBusy[] = [];
+  // Session facts this run's extract committed (ids), for what still waits.
+  const insertedIds: string[] = [];
+  const askedSteps: Step[] = [
+    ...(doExtract ? (["extract"] as const) : []),
+    ...(doIntegrate ? (["integrate"] as const) : []),
+  ];
+  // A run the person started is visible from its first moment, copy
+  // included: automatic runs stand down from model steps while it lives.
+  if (by === "cli" && askedSteps.length > 0) {
+    await announceRun(db, consolidationId, askedSteps);
+  }
   // Extract is bounded per run unless the caller lifted the cap (null).
   const extractLimit =
     caller.extractLimit === undefined ? EXTRACT_CAP_EVENTS : caller.extractLimit;
@@ -598,6 +715,7 @@ async function consolidateRun(
     ...r,
     ...(skipped ? { skippedByChoice: skipped } : {}),
     ...(diskBudget ? { diskBudget } : {}),
+    ...(stepsBusy.length > 0 ? { stepsBusy: [...stepsBusy] } : {}),
   });
   // The one stop before the lock: no lock was held, so none is released and
   // no usage row is written. The partial is built in a try: a read that
@@ -676,30 +794,9 @@ async function consolidateRun(
     });
   }
 
-  // Phase A: Acquire lock
-  const locked = await acquireLock(db, consolidationId);
-  if (!locked) {
-    return withSkip({
-      consolidationId,
-      factsIn: 0,
-      factsIntegrated: 0,
-      factsRejected: 0,
-      entitiesCreated: 0,
-      entitiesLinked: 0,
-      entitiesSkipped: 0,
-      supersessions: 0,
-      keptAlongside: 0,
-      corroborations: 0,
-      relations: [],
-      summary: null,
-      openThreads: [],
-      skipped: true,
-      skipReason: "Another consolidation is in progress",
-      eventsCopied,
-      eventsRemaining: await remainingEvents(),
-      examinedThrough: await extractWatermark(db),
-    });
-  }
+  // No lock for the whole run: each model step takes its own slot when it
+  // starts (extract below, integrate at its gate) and gives it back when it
+  // ends, so another run can do the other step meanwhile.
 
   // Live extract clock, not MAX(consolidations.last_event_sequence).
   // An empty run that does not advance this number is not worth a row.
@@ -808,6 +905,13 @@ async function consolidateRun(
   };
   const finish = async (result: ConsolidationResult, persist = true) => {
     if (skipped) result.skippedByChoice = skipped;
+    if (stepsBusy.length > 0) result.stepsBusy = [...stepsBusy];
+    // Integrate did not run here: of the facts this run's extract committed,
+    // how many no run has taken yet (another run's integrate may already
+    // have claimed some of them while this run read on).
+    if (insertedIds.length > 0 && stepsBusy.some((b) => b.step === "integrate")) {
+      result.waitingFound = await countUnclaimed(db, insertedIds);
+    }
     if (result.embedding?.refused === "disk-budget" && !diskBudget) diskBudget = await ceilingFacts();
     if (diskBudget) result.diskBudget = diskBudget;
     if (extractReturned) result.eventsExamined = extractReturned.committed ?? 0;
@@ -895,7 +999,6 @@ async function consolidateRun(
     const extractWillRun = doExtract && !skipExtract;
     const integrateWillRun = doIntegrate && !skipIntegrate;
     if (!extractWillRun && !integrateWillRun && (skipExtract || skipIntegrate)) {
-      await releaseLock(db, consolidationId);
       return withSkip({
         consolidationId,
         factsIn: 0,
@@ -921,7 +1024,7 @@ async function consolidateRun(
     }
   }
 
-  const extractNow = doExtract && !skipExtract;
+  let extractNow = doExtract && !skipExtract;
   let integrateNow = doIntegrate && !skipIntegrate;
 
   // Every other run's spend as stored now (re-read on every check: other runs
@@ -972,12 +1075,11 @@ async function consolidateRun(
     };
   };
 
-  // Lost the lease. Not a thrown error: the caller sees a skip, and
-  // nothing past the last finished extract batch is written.
+  // Lost a step to another run. Not a thrown error: the caller sees a skip,
+  // and nothing past the last finished extract batch is written.
   const skipLost = async (): Promise<ConsolidationResult> => {
     const examinedThrough = await extractWatermark(db);
     const factsIn = extractPending.reduce((n, p) => n + p.facts.length, 0);
-    await releaseLock(db, consolidationId);
     return withSkip({
       consolidationId,
       factsIn,
@@ -1002,13 +1104,87 @@ async function consolidateRun(
     });
   };
 
+  /**
+   * Take `step` for this run. A person's run that meets an automatic holder
+   * waits for the hand-over (saying so once); anything else that is busy is
+   * recorded in `stepsBusy`, and false comes back.
+   */
+  const takeOwnStep = async (step: Step): Promise<boolean> => {
+    const asked = await takeStep(db, consolidationId, step, by);
+    if (asked.held) return true;
+    if ("busy" in asked) {
+      stepsBusy.push(asked.busy);
+      return false;
+    }
+    caller.onStepWait?.(asked.wait);
+    const waited = await waitForStep(db, consolidationId, step, caller.abort);
+    if (waited.held) return true;
+    if ("aborted" in waited) throw new ConsolidateAbortError();
+    stepsBusy.push(waited.busy);
+    return false;
+  };
+  // No asked model step could run: the whole run is a skip, its reason the
+  // first busy sentence (the after-run owner says each once).
+  const busySkip = async (): Promise<ConsolidationResult> =>
+    withSkip({
+      consolidationId,
+      factsIn: 0,
+      factsIntegrated: 0,
+      factsRejected: 0,
+      entitiesCreated: 0,
+      entitiesLinked: 0,
+      entitiesSkipped: 0,
+      supersessions: 0,
+      keptAlongside: 0,
+      corroborations: 0,
+      relations: [],
+      summary: null,
+      openThreads: [],
+      skipped: true,
+      skipReason: stepsBusyLines(stepsBusy)[0] ?? "Another consolidation is in progress",
+      eventsCopied,
+      eventsRemaining: await remainingEvents(),
+      examinedThrough: prevWatermark,
+      ...(budgetSkipped.length ? { budgetSkipped } : {}),
+    });
+  const extractSlot: ExtractSlot = {
+    state: () => slotState(db, consolidationId, "extract", by),
+    fence: () => fenceStep(db, consolidationId, "extract"),
+  };
+  const integrateFence = (): Promise<boolean> => fenceStep(db, consolidationId, "integrate");
+  /**
+   * Give a step back when this run is done with it. A store busy past its
+   * timeout must not cost a run whose work is committed: the step is given
+   * back again when the run ends (`releaseRun`), or expires on its own.
+   */
+  const giveBack = async (step: Step): Promise<{ handedTo: StepBusy | null }> => {
+    try {
+      return await releaseStep(db, consolidationId, step);
+    } catch (err) {
+      if (!isStoreBusyError(err)) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`${LOG_PREFIX} could not give ${step} back yet (the store is busy): ${message}`);
+      return { handedTo: null };
+    }
+  };
+  let holdsExtract = false;
+  let holdsIntegrate = false;
+  // Extract ran under this run's slot (a skip is whole only when no step ran).
+  let extractTook = false;
+
   try {
-    // Heartbeat for the whole run, including a single long model call.
-    // releaseLock stops the timer. It is unref'd, so it cannot hold the process.
-    startLockHeartbeat(db, consolidationId);
-    // Phase B: D→I event extraction (if this run examines events).
-    // Session facts land unclaimed so a later run that includes integrate
-    // can claim them; which moments run which steps is MOMENT_POLICY.
+    // Phase B: D→I event extraction (if this run examines events), under
+    // this run's extract slot. Session facts land unclaimed so a later run
+    // that includes integrate can claim them; which moments run which steps
+    // is MOMENT_POLICY.
+    if (extractNow) {
+      holdsExtract = await takeOwnStep("extract");
+      extractTook = holdsExtract;
+      if (!holdsExtract) {
+        extractNow = false;
+        if (!integrateNow) return await busySkip();
+      }
+    }
     if (extractNow && extractionEnabled) {
       const extractStartedAt = Date.now();
       const extracted = await extractFactsFromEvents(
@@ -1038,7 +1214,7 @@ async function consolidateRun(
           : extractFallback.allowed && extractCapped(parsedBudget, "cli")
             ? async () => liveBreach("cli")
             : undefined,
-        () => refreshLock(db, consolidationId),
+        extractSlot,
         caller.retryQuarantine ?? false,
         {
           fallback: extractFallback,
@@ -1049,6 +1225,7 @@ async function consolidateRun(
             caller.retryQuarantine !== true &&
             resolveStageProviderType(intel, "extract") === "http",
           factsAllowed: (pendingBytes) => factsAllowed(db, { pendingBytes }),
+          inserted: insertedIds,
         },
       );
       extractReturned = extracted;
@@ -1088,60 +1265,69 @@ async function consolidateRun(
       extractPending = extracted.pending;
       prefixCommitted = extracted.prefixCommitted;
       if (extracted.lockLost) return await finish(await skipLost());
-      // The backlog as this finished walk leaves it: how many lines wait and
-      // when the oldest was said. Display only; a read never scans for it.
-      const oldest = await scanOldestWaiting(db);
-      await writeExtractBacklog(db, {
-        oldest_waiting_at: oldest.oldestAt,
-        oldest_waiting_id: oldest.oldestId,
-        waiting_at_scan: oldest.waiting,
-        at: new Date().toISOString(),
-      });
-      if (extracted.calls && extracted.calls.made > 0 && !extracted.lockLost) {
-        // The last run's facts: display, estimates and doctor only — never
-        // read by the fit (the window is the host's, each run).
-        const ev = runSession?.events ?? newExtractEventCounts();
-        const readBy = extracted.readBy ?? { primary: false, fallback: false };
-        await writeExtractLastRun(db, {
-          model: stageModelLabel(intel, "extract"),
-          // Who read the lines: the extract model, the CLI fallback after a
-          // provider stop, or both ("mixed"). An estimate holds only for one.
-          read_by:
-            readBy.primary && readBy.fallback
-              ? "mixed"
-              : readBy.fallback
-                ? extractFallbackLabel(intel)
-                : stageModelLabel(intel, "extract"),
-          window: runSession?.window ?? null,
-          window_source: runSession?.windowSource ?? null,
-          lines: extracted.examined ?? 0,
-          ms: Date.now() - extractStartedAt,
-          calls: extracted.calls.made,
-          clean: extracted.calls.clean,
-          cuts_by_rule: { ...ev.cuts },
-          loops: ev.penaltyRereads,
+      // Extract's closing writes, fenced like every extract write: a run
+      // that lost the step at the very end leaves them to the new holder.
+      const writeExtractEnd = async (): Promise<void> => {
+        // The backlog as this finished walk leaves it: how many lines wait and
+        // when the oldest was said. Display only; a read never scans for it.
+        const oldest = await scanOldestWaiting(db);
+        await writeExtractBacklog(db, {
+          oldest_waiting_at: oldest.oldestAt,
+          oldest_waiting_id: oldest.oldestId,
+          waiting_at_scan: oldest.waiting,
           at: new Date().toISOString(),
-          ...(extracted.read
-            ? {
-                read: extracted.read.scope,
-                repeats: extracted.read.repeats,
-                left_out: extracted.read.leftOut,
-                shortened: extracted.read.shortened,
-              }
-            : {}),
         });
-      }
-      if (extracted.calls) {
-        // Whether extract keeps failing run after run (stats, get_stats and
-        // the session briefing report a streak of two or more).
-        await noteExtractRun(db, {
-          calls: extracted.calls.made,
-          cleanCalls: extracted.calls.clean,
-          providerAnswered: extracted.calls.providerAnswered === true,
-          onlyReReads: extracted.calls.onlyReReads === true,
-          provider: resolveStageProviderType(intel, "extract"),
-          ...(extracted.providerStop ? { providerStop: extracted.providerStop } : {}),
-        });
+        if (extracted.calls && extracted.calls.made > 0 && !extracted.lockLost) {
+          // The last run's facts: display, estimates and doctor only — never
+          // read by the fit (the window is the host's, each run).
+          const ev = runSession?.events ?? newExtractEventCounts();
+          const readBy = extracted.readBy ?? { primary: false, fallback: false };
+          await writeExtractLastRun(db, {
+            model: stageModelLabel(intel, "extract"),
+            // Who read the lines: the extract model, the CLI fallback after a
+            // provider stop, or both ("mixed"). An estimate holds only for one.
+            read_by:
+              readBy.primary && readBy.fallback
+                ? "mixed"
+                : readBy.fallback
+                  ? extractFallbackLabel(intel)
+                  : stageModelLabel(intel, "extract"),
+            window: runSession?.window ?? null,
+            window_source: runSession?.windowSource ?? null,
+            lines: extracted.examined ?? 0,
+            ms: Date.now() - extractStartedAt,
+            calls: extracted.calls.made,
+            clean: extracted.calls.clean,
+            cuts_by_rule: { ...ev.cuts },
+            loops: ev.penaltyRereads,
+            at: new Date().toISOString(),
+            ...(extracted.read
+              ? {
+                  read: extracted.read.scope,
+                  repeats: extracted.read.repeats,
+                  left_out: extracted.read.leftOut,
+                  shortened: extracted.read.shortened,
+                }
+              : {}),
+          });
+        }
+        if (extracted.calls) {
+          // Whether extract keeps failing run after run (stats, get_stats and
+          // the session briefing report a streak of two or more).
+          await noteExtractRun(db, {
+            calls: extracted.calls.made,
+            cleanCalls: extracted.calls.clean,
+            providerAnswered: extracted.calls.providerAnswered === true,
+            onlyReReads: extracted.calls.onlyReReads === true,
+            provider: resolveStageProviderType(intel, "extract"),
+            ...(extracted.providerStop ? { providerStop: extracted.providerStop } : {}),
+          });
+        }
+      };
+      try {
+        await fencedWrite(db, extractSlot.fence, writeExtractEnd);
+      } catch (err) {
+        if (!(err instanceof SlotLostError)) throw err;
       }
       if (extracted.extractStopped && extracted.tokenBreach) {
         tokenBreach = extracted.tokenBreach;
@@ -1149,8 +1335,35 @@ async function consolidateRun(
       }
     } else if (extractNow && !extractionEnabled) {
       // Policy decline, not provider-down: every conversation is examined
-      // as empty through its current max sequence.
-      await advanceExtractMarksToCurrentMax(db);
+      // as empty through its current max sequence. An extract write: under
+      // the slot, fenced.
+      try {
+        await fencedWrite(db, extractSlot.fence, () => advanceExtractMarksToCurrentMax(db));
+      } catch (err) {
+        if (!(err instanceof SlotLostError)) throw err;
+        return await finish(await skipLost());
+      }
+    }
+
+    // Extract is done: its step goes now, before integrate, so another run
+    // can extract while this one integrates; a run that wants it gets it.
+    if (holdsExtract) {
+      const released = await giveBack("extract");
+      holdsExtract = false;
+      if (extractReturned?.yielded) {
+        // This automatic run gave way to a run the person started: it says
+        // so, and does no integrate either while that run is active (said
+        // too, when it was asked to integrate).
+        const person = await standingDownFor(db, consolidationId, "integrate");
+        const why = released.handedTo ?? (person ? { ...person, step: "extract" as const } : null);
+        if (why) {
+          stepsBusy.push(why);
+          if (integrateNow) {
+            stepsBusy.push(person ?? { step: "integrate", by: why.by, since: why.since, reason: "stood-down" });
+            integrateNow = false;
+          }
+        }
+      }
     }
 
     // Integrate-only leaves extract marks untouched. Extract writes per-id
@@ -1182,6 +1395,17 @@ async function consolidateRun(
       diskBudget = await ceilingFacts();
     }
 
+    // Integrate takes its step here, at its gate, never at the run's start: a
+    // run still extracting does not refuse another run's integrate.
+    if (integrateNow) {
+      throwIfAborted(caller.abort);
+      holdsIntegrate = await takeOwnStep("integrate");
+      if (!holdsIntegrate) {
+        integrateNow = false;
+        if (!extractTook) return await busySkip();
+      }
+    }
+
     if (integrateNow) {
       throwIfAborted(caller.abort);
       // Last check before integrate. Once integrate starts it is not split.
@@ -1189,7 +1413,7 @@ async function consolidateRun(
       // between them must not release a live run's claims and take them.
       // Recovery first, so a crashed run's claims are this run's work.
       const claimed = await withTransaction(db, async () => {
-        if (!(await refreshLock(db, consolidationId))) return null;
+        if (!(await integrateFence())) return null;
         recoveredClaims = await releaseStrandedClaims(db, consolidationId);
         return await claimForConsolidation(db, consolidationId);
       });
@@ -1219,32 +1443,26 @@ async function consolidateRun(
           effectiveWatermark,
           new Date().toISOString(),
         );
-        await persistSituations(
-          db,
-          consolidationId,
-          onlyId,
-          extractPending,
-          effectiveWatermark,
-        );
+      }
+      // Repeats of a denied statement stored before that rule must be caught
+      // on a quiet store too (a write to K: under the integrate step).
+      if (integrateNow) await recomputeDeniedRepeats(db);
+      if (holdsIntegrate) {
+        await giveBack("integrate");
+        holdsIntegrate = false;
       }
       // Backfill on the empty path too. This branch is "nothing new integrated",
       // which is exactly the state a store is in when it has a backlog and no
       // fresh input — semantic search switched on over an existing store, or a
       // previous run whose provider was down. Returning here without embedding
       // would mean the backlog only ever drains on runs that happen to have new
-      // facts, which for a quiet store is never.
+      // facts, which for a quiet store is never. Embeddings need no step: a
+      // fact without a vector is its own queue.
       const embedding = integrateNow
         ? await embedIntegratedFacts(db, embeddingProvider, config, caller)
         : undefined;
-      // Same reason: repeats of a denied statement stored before that rule
-      // must be caught on a quiet store too.
-      if (integrateNow) await recomputeDeniedRepeats(db);
 
-      await releaseLock(db, consolidationId);
-      const extractedCount = extractPending.reduce(
-        (n, p) => n + p.facts.length,
-        0,
-      );
+      const extractedCount = extractPending.reduce((n, p) => n + p.facts.length, 0);
       const eventsRemaining = await remainingEvents();
       const budgetStop = budgetStopFor(
         eventsRemaining,
@@ -1946,7 +2164,7 @@ async function consolidateRun(
       // duplicate facts or fork a supersession chain. Checked first, inside
       // the transaction, so the batch is written whole or not at all.
       if (
-        !(await refreshLock(db, consolidationId)) ||
+        !(await integrateFence()) ||
         (await countClaimedFacts(db, consolidationId)) !== sessionFacts.length
       ) {
         throw new IntegrateLockLostError();
@@ -2323,76 +2541,68 @@ async function consolidateRun(
       console.error(`${LOG_PREFIX} ${entitySkipLine(writeResults.entitiesSkipped)}`);
     }
 
-    // Phase E: embed the facts that just integrated, if semantic search is on.
-    //
-    // After the commit, deliberately. An embedding is derived data, and no
-    // failure here may cost a fact: the provider is a network call or a local
-    // service, and both fail in ways consolidation must survive. Facts are
-    // already durable at this point, so the worst case is that they carry no
-    // vector until the next run picks them up.
-    //
-    // Also outside the lock — like summarise() below, and for the same reason.
-    const embedding = await embedIntegratedFacts(
-      db,
-      embeddingProvider,
-      config,
-      caller,
-    );
-
-    // Release lock before summary generation. summarise() is async on the
-    // IntelligenceProvider interface — LLM-based providers make calls that
-    // should not hold the advisory lock. If the process crashes between release
-    // and the summary UPDATE, the consolidation record has summary=NULL, which
-    // is acceptable (all facts are already integrated).
-    await releaseLock(db, consolidationId);
-
     // Generate summaries (non-critical — don't lose a successful consolidation
     // on failure). One conversation updates the run row. Several conversations
-    // leave the run row as the watermark clock and write a satellite row per
-    // session so the next extract of that id still has a rolling summary.
+    // leave the run row as the watermark clock and insert a summary row per
+    // conversation, stamped when it is written, so the next extract of that
+    // conversation reads the newest summary.
+    //
+    // Still under the integrate step: a conversation's rolling summary has
+    // one owner. Its prior is read, summarised and written while no other run
+    // can summarise it, so the newest summary is always written from the one
+    // before it; another run's integrate waits these minutes. A summary row
+    // also carries the conversation's whole current situation, read in the
+    // same write after extract's commit lock (so any version reads it as the
+    // situation, 0.60.x included), with the closed topics given so far marked
+    // `given`: each closed topic reaches a summary. A summary written after
+    // the step was lost is dropped.
+    const summaryOf = async (
+      sessionId: string,
+      facts: SessionFact[],
+      integrated: Fact[],
+    ): Promise<{ summary: string; openThreads: string[]; given: TopicSegment[] }> => {
+      const prior = await latestSessionSummary(db, sessionId, consolidationId);
+      const given = await closedGistsSince(db, sessionId);
+      const result = await intelligence.summarise(
+        facts,
+        integrated,
+        prior,
+        given.map((s) => s.gist),
+      );
+      return { ...result, given };
+    };
     let summaryText: string | null = null;
     let threads: string[] = [];
     if (recordSessionId) {
-      const priorSessionSummary = await latestSessionSummary(
-        db,
-        recordSessionId,
-        consolidationId,
-      );
       try {
-        await persistSituations(
-          db,
-          consolidationId,
-          recordSessionId,
-          extractPending,
-          effectiveWatermark,
-        );
-        const closed = closedGistsFor(extractPending, recordSessionId);
         caller.onIntegrateProgress?.(0, 1, "summarise");
-        const summaryResult = await intelligence.summarise(
-          sessionFacts,
-          integratedFacts,
-          priorSessionSummary,
-          closed,
-        );
+        const summaryResult = await summaryOf(recordSessionId, sessionFacts, integratedFacts);
         caller.onIntegrateProgress?.(1, 1, "summarise");
+        await fencedWrite(db, integrateFence, async () => {
+          await lockExtractCommit(db);
+          const situation = await summarySituation(db, recordSessionId, summaryResult.given);
+          await db.prepare(
+            `UPDATE consolidations
+             SET summary = ?, open_threads = ?, now = ?, now_start_sequence = ?, now_referents = ?, segments = ?
+             WHERE id = ?`,
+          ).run(
+            summaryResult.summary,
+            JSON.stringify(summaryResult.openThreads),
+            situation?.now ?? null,
+            situation?.now_start_sequence ?? null,
+            situation?.now_referents ?? null,
+            situation?.segments ?? null,
+            consolidationId,
+          );
+        });
         summaryText = summaryResult.summary;
         threads = summaryResult.openThreads;
-        await db.prepare(
-          `UPDATE consolidations SET summary = ?, open_threads = ? WHERE id = ?`,
-        ).run(summaryText, JSON.stringify(threads), consolidationId);
       } catch (err) {
         // A billed call with no run is a bug, not a missing summary.
         if (err instanceof RunMeterMissingError) throw err;
         // Non-critical: the run stands without its summary.
       }
     } else {
-      const situationRows = await persistSituations(
-        db,
-        consolidationId,
-        null,
-        extractPending,
-        effectiveWatermark,
-      );
       let summarised = 0;
       for (const sessionId of uniqueSessionIds) {
         caller.onIntegrateProgress?.(summarised, uniqueSessionIds.size, "summarise");
@@ -2401,45 +2611,35 @@ async function consolidateRun(
         const integratedFor = integratedFacts.filter(
           (f) => f.session_id === sessionId,
         );
-        const prior = await latestSessionSummary(db, sessionId, consolidationId);
-        const closed = closedGistsFor(extractPending, sessionId);
         try {
-          const summaryResult = await intelligence.summarise(
-            factsFor,
-            integratedFor,
-            prior,
-            closed,
-          );
-          const sessionThreads = summaryResult.openThreads;
-          const existingId = situationRows.get(sessionId);
-          if (existingId) {
-            await db.prepare(
-              `UPDATE consolidations SET summary = ?, open_threads = ? WHERE id = ?`,
-            ).run(
-              summaryResult.summary,
-              JSON.stringify(sessionThreads),
-              existingId,
-            );
-          } else {
+          const summaryResult = await summaryOf(sessionId, factsFor, integratedFor);
+          await fencedWrite(db, integrateFence, async () => {
+            await lockExtractCommit(db);
+            const situation = await summarySituation(db, sessionId, summaryResult.given);
             await db.prepare(
               `INSERT INTO consolidations
                (id, session_id, facts_in, facts_integrated, facts_rejected,
                 entities_created, entities_linked, supersessions,
-                summary, open_threads, last_event_sequence, created_at)
-               VALUES (?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?)`,
+                summary, open_threads, last_event_sequence, created_at,
+                now, now_start_sequence, now_referents, segments)
+               VALUES (?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
             ).run(
               randomUUID(),
               sessionId,
               summaryResult.summary,
-              JSON.stringify(sessionThreads),
+              JSON.stringify(summaryResult.openThreads),
               effectiveWatermark,
               new Date().toISOString(),
+              situation?.now ?? null,
+              situation?.now_start_sequence ?? null,
+              situation?.now_referents ?? null,
+              situation?.segments ?? null,
             );
-          }
+          });
         } catch (err) {
           // A billed call with no run is a bug, not a missing summary.
           if (err instanceof RunMeterMissingError) throw err;
-          // Satellite summary is non-critical — the run row already advanced
+          // A summary row is non-critical — the run row already advanced
           // the watermark and the facts are integrated.
         }
       }
@@ -2447,6 +2647,30 @@ async function consolidateRun(
         caller.onIntegrateProgress?.(uniqueSessionIds.size, uniqueSessionIds.size, "summarise");
       }
     }
+
+    // The summaries are written: integrate's step goes (to a run that wants
+    // it, when one does).
+    if (holdsIntegrate) {
+      await giveBack("integrate");
+      holdsIntegrate = false;
+    }
+
+    // Phase E: embed the facts that just integrated, if semantic search is on.
+    //
+    // After the commit, deliberately. An embedding is derived data, and no
+    // failure here may cost a fact: the provider is a network call or a local
+    // service, and both fail in ways consolidation must survive. Facts are
+    // already durable at this point, so the worst case is that they carry no
+    // vector until the next run picks them up.
+    //
+    // Outside the integrate step: a fact without a vector is its own queue,
+    // and two runs embedding one fact write the same row.
+    const embedding = await embedIntegratedFacts(
+      db,
+      embeddingProvider,
+      config,
+      caller,
+    );
 
     const eventsRemaining = await remainingEvents();
     const budgetStop = budgetStopFor(
@@ -2495,8 +2719,7 @@ async function consolidateRun(
         `UPDATE session_facts SET consolidation_id = NULL WHERE consolidation_id = ?`,
       ).run(consolidationId);
     }
-    // Release lock on error if not already released
-    await releaseLock(db, consolidationId);
+    // Every step this run holds is given back by consolidate()'s finally.
     // Spend first and unconditionally: a read below may throw.
     const settled = await settleSpend();
     if (err instanceof ConsolidateAbortError) {
@@ -2762,8 +2985,8 @@ async function linkExtractedFactToEvents(
 type ExtractPending = {
   group: EventGroup;
   facts: ExtractedFact[];
+  /** The conversation's situation after these lines, when it changed: saved in the commit. */
   situation: ConversationSituation | null;
-  closedGist: string | null;
 };
 
 function needsReread(outcome: ExtractionOutcome): boolean {
@@ -2803,12 +3026,12 @@ function buildSituation(
   outcome: ExtractionOutcome,
   watermark: number,
   firstCandidateSeq: number,
-): { situation: ConversationSituation | null; closedGist: string | null } {
+): { situation: ConversationSituation | null } {
   const hasNow = outcome.now !== undefined;
   const hasReferents = outcome.referents !== undefined;
   const shifted = outcome.topic_shifted === true;
   if (!hasNow && !hasReferents && !shifted) {
-    return { situation: null, closedGist: null };
+    return { situation: null };
   }
 
   const prevReferents = prev?.referents ?? [];
@@ -2824,6 +3047,8 @@ function buildSituation(
       end_sequence: watermark,
       gist: prevNow ?? "",
       referents: prevReferents,
+      // Where it closed: the first line of the topic that replaced it.
+      closed_at_sequence: firstCandidateSeq,
     };
     return {
       situation: {
@@ -2832,7 +3057,6 @@ function buildSituation(
         referents,
         segments: [...prevSegments, closed],
       },
-      closedGist: closed.gist,
     };
   }
 
@@ -2843,7 +3067,6 @@ function buildSituation(
       referents,
       segments: prevSegments,
     },
-    closedGist: null,
   };
 }
 
@@ -2855,57 +3078,33 @@ function situationChanged(
   return JSON.stringify(prev) !== JSON.stringify(next);
 }
 
-function closedGistsFor(pending: ExtractPending[], sessionId: string): string[] {
-  return pending
-    .filter((p) => p.group.ref.id === sessionId && p.closedGist)
-    .map((p) => p.closedGist as string);
+/** Closed topics as a model is shown them: where each closed is bookkeeping, never prompt text. */
+function promptSegments(segments: TopicSegment[] | undefined): TopicSegment[] {
+  return (segments ?? []).map(({ start_sequence, end_sequence, gist, referents }) => ({
+    start_sequence,
+    end_sequence,
+    gist,
+    referents,
+  }));
 }
 
-async function persistSituations(
-  db: Db,
-  runId: string,
-  recordSessionId: string | null,
-  pending: ExtractPending[],
-  watermark: number,
-): Promise<Map<string, string>> {
-  const rows = new Map<string, string>();
-  const withState = pending.filter(
-    (p): p is ExtractPending & { situation: ConversationSituation } =>
-      p.situation != null,
-  );
-  if (withState.length === 0) return rows;
-
-  if (recordSessionId) {
-    const match = withState.find((p) => p.group.ref.id === recordSessionId);
-    if (match) {
-      await applySituation(db, runId, match.situation);
-      rows.set(recordSessionId, runId);
-    }
-    return rows;
+/**
+ * Each conversation's situation after this commit, saved beside its facts
+ * and mark in the same transaction: the next chunk of the conversation reads
+ * it, whichever run reads it, and whatever an older conversation still waits
+ * for. A row of its own per conversation, never the run's id.
+ */
+async function saveSituations(db: Db, pending: ExtractPending[]): Promise<void> {
+  const latest = new Map<string, { sessionId: string; situation: ConversationSituation }>();
+  for (const item of pending) {
+    if (item.situation) latest.set(item.group.ref.id, { sessionId: item.group.ref.id, situation: item.situation });
   }
-
-  for (const item of withState) {
-    const id = randomUUID();
-    await db.prepare(
-      `INSERT INTO consolidations
-       (id, session_id, facts_in, facts_integrated, facts_rejected,
-        entities_created, entities_linked, supersessions,
-        summary, open_threads, last_event_sequence, created_at,
-        now, now_start_sequence, now_referents, segments)
-       VALUES (?, ?, 0, 0, 0, 0, 0, 0, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      item.group.ref.id,
-      watermark,
-      new Date().toISOString(),
-      item.situation.now,
-      item.situation.now_start_sequence,
-      JSON.stringify(item.situation.referents),
-      JSON.stringify(item.situation.segments),
-    );
-    rows.set(item.group.ref.id, id);
+  if (latest.size === 0) return;
+  // Read inside the commit, after the marks moved: the clock this row audits.
+  const through = await extractWatermark(db);
+  for (const { sessionId, situation } of latest.values()) {
+    await insertSituationRow(db, randomUUID(), sessionId, situation, through);
   }
-  return rows;
 }
 
 type ExtractResult = {
@@ -2950,6 +3149,11 @@ type ExtractResult = {
   readBy?: { primary: boolean; fallback: boolean };
   /** The disk budget halted planning: conversations not planned stay waiting. */
   diskBudgetHalt?: boolean;
+  /**
+   * Gave the step way to a run the person started: the chunks in hand were
+   * committed, nothing more was planned. Not a stop (no `extractStopped`).
+   */
+  yielded?: boolean;
 };
 
 /** The read scope a run used, and the tool lines it did not send whole. */
@@ -3072,10 +3276,11 @@ function mergeChunk(pending: ExtractPending[], chunk: ExtractPending): void {
   last.group.events.push(...chunk.group.events);
   last.facts.push(...chunk.facts);
   if (chunk.situation) last.situation = chunk.situation;
-  if (chunk.closedGist) last.closedGist = chunk.closedGist;
 }
 
-async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> {
+/** Writes the facts of `pending` as unclaimed session facts; returns the ids it inserted. */
+async function persistPending(db: Db, pending: ExtractPending[]): Promise<string[]> {
+  const inserted: string[] = [];
   // Clear first: a walk planned before a choice can send a line the choice
   // then recorded. A sent line never keeps a skip, and the backing loader
   // below must see it to link the facts read from it.
@@ -3125,6 +3330,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
       });
 
       if (fact) {
+        inserted.push(fact.id);
         // Assent lines are shorter than min_content_length, so they are not
         // extract candidates. Backing still needs the whole conversation.
         // Only lines the store holds now: a line deleted while the run was
@@ -3134,6 +3340,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
       }
     }
   }
+  return inserted;
 }
 
 function isEligibleEvent(
@@ -3147,6 +3354,16 @@ function isEligibleEvent(
   return (event.content?.length ?? 0) >= minContentLength;
 }
 
+/**
+ * The run's extract step, as the walk sees it. `state` is a read (own, yield,
+ * lost), made before every chunk; `fence` opens every extract write
+ * transaction, so nothing is written once another run holds the step.
+ */
+interface ExtractSlot {
+  state: () => Promise<SlotState>;
+  fence: () => Promise<boolean>;
+}
+
 async function extractFactsFromEvents(
   db: Db,
   intelligence: IntelligenceProvider,
@@ -3158,13 +3375,15 @@ async function extractFactsFromEvents(
   progressTotal?: number,
   onModelChunk?: (lines: number, durationMs: number) => void,
   onTokenBudget?: () => Promise<TokenBudgetBreach | null>,
-  ownsLock?: () => Promise<boolean>,
+  slot?: ExtractSlot,
   retryQuarantine = false,
   opts: {
     fallback?: ExtractFallback;
     autoRetryParked?: boolean;
     /** The disk budget's facts check, with the bytes planned and not yet committed. */
     factsAllowed?: (pendingBytes: number) => Promise<boolean>;
+    /** Receives the ids of the session facts this run committed, as each write commits. */
+    inserted?: string[];
   } = {},
 ): Promise<ExtractResult> {
   const fallback: ExtractFallback = opts.fallback ?? { allowed: false };
@@ -3281,8 +3500,20 @@ async function extractFactsFromEvents(
   const shapeWindow = (lines: readonly RawLine[], pairing: ToolNames | undefined): CutLine[] =>
     shapeContext(lines, [], scope, maxContentLength, pairing);
 
-  const quarantineLeaseLost = async (): Promise<boolean> =>
-    !!ownsLock && !(await ownsLock());
+  // A run the person started wants this step, or (for an automatic run) is
+  // active: the walk finishes the chunk in hand, commits what it read, and
+  // plans nothing more. Not a budget cut: finished walks still commit.
+  let yielding = false;
+  /** The step's state, read before each chunk and plan. */
+  const slotNow = async (): Promise<SlotState> => {
+    if (!slot) return "own";
+    const state = await slot.state();
+    if (state === "yield") yielding = true;
+    return state;
+  };
+  /** Every extract write: one transaction opened by the step's fence. */
+  const write = <T>(fn: () => Promise<T>): Promise<T> =>
+    fencedWrite(db, slot ? slot.fence : async () => true, fn);
   // Every model call this run is numbered. A failure counts towards a
   // quarantine streak only when a clean call came after it, so the provider
   // was answering at that point; failures after the last clean call need the
@@ -3312,7 +3543,9 @@ async function extractFactsFromEvents(
       const retryTypes = await listEntityTypes(db);
       retryRows: for (const row of rows) {
         throwIfAborted(abort);
-        if (await quarantineLeaseLost()) return partial();
+        const rowState = await slotNow();
+        if (rowState === "lost") return partial();
+        if (rowState === "yield") break retryRows;
         const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
         const lines = asRawLines(
           await loadConversationEventsBetween(db, ref, row.start_sequence, row.end_sequence),
@@ -3324,8 +3557,12 @@ async function extractFactsFromEvents(
           // No line left to read (skipped by choice since, or none eligible):
           // the row goes, counted in neither retried nor cleared, so
           // `cleared <= retried` always holds.
-          if (await quarantineLeaseLost()) return partial();
-          await deleteQuarantineRow(db, row);
+          try {
+            await write(() => deleteQuarantineRow(db, row));
+          } catch (err) {
+            if (err instanceof SlotLostError) return partial();
+            throw err;
+          }
           continue;
         }
         read.repeats += prepared.repeats;
@@ -3351,12 +3588,18 @@ async function extractFactsFromEvents(
             haltForDiskBudget = true;
             break retryRows;
           }
+          // The step, before each chunk: a run that wants it waits at most
+          // one chunk. Cut short like a token stop: the row stays set aside,
+          // the chunks read in it are dropped, it is not marked re-read.
+          const chunkState = await slotNow();
+          if (chunkState === "lost") return partial();
+          if (chunkState === "yield") break retryRows;
           const chunk = work.shift()!;
           const relatedFacts = await relatedFactsForExtract(db, chunk);
           const extras = {
             now: situation?.now ?? null,
             referents: situation?.referents ?? [],
-            segments: situation?.segments ?? [],
+            segments: promptSegments(situation?.segments),
             relatedFacts,
             vocabulary: retryVocabulary,
             entityTypes: retryTypes,
@@ -3426,34 +3669,38 @@ async function extractFactsFromEvents(
             group: { ref, events: [...chunk] },
             facts: needsReread(outcome) ? [] : outcome.facts,
             situation: null,
-            closedGist: null,
           });
           // Retry spends model calls under the same token budget as the walk.
           // A row cut short stays quarantined, unread.
           if (onTokenBudget && (await onTokenBudget())) break retryRows;
         }
         retriedRows += 1;
-        if (ok) {
-          if (await quarantineLeaseLost()) return partial();
-          // One write transaction, as a walk's commit: skips cleared, facts
-          // linked and the row gone together.
-          await withTransaction(db, async () => {
-            await lockExtractCommit(db);
-            await persistPending(db, got);
-            await deleteQuarantineRow(db, row);
-          });
-          retried.push(...got);
-          cleared += 1;
-        } else if (!retryQuarantine && !providerStop) {
-          // Its automatic re-read failed on a working provider: it stays held,
-          // marked with this re-read's own failure, and is never re-read
-          // automatically again.
-          if (failedCleanOnly) {
-            deferredMarks.push({ row, kind: failedKind });
-          } else {
-            if (await quarantineLeaseLost()) return partial();
-            await markFitRetried(db, row, failedKind);
+        try {
+          if (ok) {
+            // One write transaction, as a walk's commit: skips cleared, facts
+            // linked and the row gone together.
+            const ids = await write(async () => {
+              await lockExtractCommit(db);
+              const written = await persistPending(db, got);
+              await deleteQuarantineRow(db, row);
+              return written;
+            });
+            opts.inserted?.push(...ids);
+            retried.push(...got);
+            cleared += 1;
+          } else if (!retryQuarantine && !providerStop) {
+            // Its automatic re-read failed on a working provider: it stays held,
+            // marked with this re-read's own failure, and is never re-read
+            // automatically again.
+            if (failedCleanOnly) {
+              deferredMarks.push({ row, kind: failedKind });
+            } else {
+              await write(() => markFitRetried(db, row, failedKind));
+            }
           }
+        } catch (err) {
+          if (err instanceof SlotLostError) return partial();
+          throw err;
         }
         if (providerStop) break;
       }
@@ -3466,17 +3713,57 @@ async function extractFactsFromEvents(
   // past is held, from the first after the old mark. A streak the
   // conversation has already passed is stale and dropped.
   let newlyQuarantined = 0;
-  for (const row of await streaksDue(db)) {
-    if (await quarantineLeaseLost()) return partial();
+  for (const row of yielding ? [] : await streaksDue(db)) {
+    const rowState = await slotNow();
+    if (rowState === "lost") return partial();
+    if (rowState === "yield") break;
     const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
-    const markNow = await conversationExtractThrough(db, ref);
-    if (markNow < row.start_sequence) {
-      await markQuarantined(db, row, markNow + 1);
-      await setConversationExtractThrough(db, ref, row.end_sequence);
-      newlyQuarantined += 1;
-    } else {
-      await deleteQuarantineRow(db, row);
+    try {
+      // Each move is one fenced write: the mark and the set-aside row together.
+      newlyQuarantined += await write(async () => {
+        const markNow = await conversationExtractThrough(db, ref);
+        if (markNow < row.start_sequence) {
+          await markQuarantined(db, row, markNow + 1);
+          await setConversationExtractThrough(db, ref, row.end_sequence);
+          return 1;
+        }
+        await deleteQuarantineRow(db, row);
+        return 0;
+      });
+    } catch (err) {
+      if (err instanceof SlotLostError) return partial();
+      throw err;
     }
+  }
+  // Gave the step way before any conversation was planned: what the re-reads
+  // committed stands; the rest is the person's run's. Failed re-reads this
+  // run marks only once a real chunk was read cleanly are marked here too,
+  // before the step goes, or they would be re-read automatically again.
+  if (yielding) {
+    if (deferredMarks.length > 0 && cleanCalls > 0) {
+      try {
+        await write(async () => {
+          for (const m of deferredMarks) await markFitRetried(db, m.row, m.kind);
+        });
+      } catch (err) {
+        if (err instanceof SlotLostError) return partial();
+        throw err;
+      }
+    }
+    return {
+      ...empty,
+      pending: retried,
+      newlyQuarantined,
+      retried: retriedRows,
+      cleared,
+      providerStop,
+      fit,
+      calls: { made: calls, clean: cleanCalls, onlyReReads: true },
+      read,
+      readBy,
+      yielded: true,
+      committed: 0,
+    };
   }
   const failures: Array<{
     ref: QuarantineRef;
@@ -3541,10 +3828,6 @@ async function extractFactsFromEvents(
   let tokenBreach: TokenBudgetBreach | null = null;
   let extractStopped = false;
 
-  const leaseLost = async (): Promise<boolean> => {
-    if (!ownsLock) return false;
-    return !(await ownsLock());
-  };
   const lostExtract = (): ExtractResult => ({
     degraded,
     pending,
@@ -3610,6 +3893,12 @@ async function extractFactsFromEvents(
     refund?: number;
     /** The token budget cut this conversation short: the run stops after it. */
     budgetCut: boolean;
+    /**
+     * Gave the step way before its next chunk (a person's run wants it): kept
+     * up to the chunk in hand. Unlike a budget cut, later finished walks still
+     * commit.
+     */
+    yielded?: boolean;
     lockLost: boolean;
     /** Domains this conversation's facts named, in the order they appeared. */
     domains: string[];
@@ -3779,10 +4068,15 @@ async function extractFactsFromEvents(
         domains: ownDomains,
       };
     };
+    // A person's run wants the step: kept up to the chunk in hand, committed
+    // like a cut, and the run plans nothing more.
+    const yieldWalk = (): ConversationWalk => ({ ...cutWalk(), budgetCut: false, yielded: true });
 
     while (work.length > 0) {
       throwIfAborted(walkAbort);
-      if (await leaseLost()) return lost;
+      const state = await slotNow();
+      if (state === "lost") return lost;
+      if (state === "yield") return yieldWalk();
       refreshSeen();
       const chunk = work.shift()!;
       const evidence =
@@ -3793,7 +4087,7 @@ async function extractFactsFromEvents(
       const extras = {
         now: prior?.now ?? null,
         referents: prior?.referents ?? [],
-        segments: prior?.segments ?? [],
+        segments: promptSegments(prior?.segments),
         relatedFacts,
         vocabulary: walkVocabulary,
         entityTypes,
@@ -3811,7 +4105,9 @@ async function extractFactsFromEvents(
       );
       throwIfAborted(walkAbort);
       if (outcome.aborted) throw new ConsolidateAbortError();
-      if (await leaseLost()) return lost;
+      // Lost while the call ran: nothing to keep. A yield keeps this chunk
+      // (the loop's next turn ends the walk).
+      if ((await slotNow()) === "lost") return lost;
       calls += 1;
       if (outcome.cut) fit.cuts += 1;
       if (!outcome.degraded) {
@@ -3881,7 +4177,7 @@ async function extractFactsFromEvents(
         );
         throwIfAborted(walkAbort);
         if (outcome.aborted) throw new ConsolidateAbortError();
-        if (await leaseLost()) return lost;
+        if ((await slotNow()) === "lost") return lost;
         calls += 1;
         if (outcome.cut) fit.cuts += 1;
         if (!outcome.degraded) {
@@ -3913,7 +4209,6 @@ async function extractFactsFromEvents(
             group: { ref, events: [...chunk] },
             facts: [],
             situation: null,
-            closedGist: null,
           });
           earlierThisRun.push(...chunk.map(rawOf));
           examinedLines += chunk.length;
@@ -3950,7 +4245,6 @@ async function extractFactsFromEvents(
         group: { ref, events: [...chunk] },
         facts: outcome.facts,
         situation,
-        closedGist: built.closedGist,
       });
       earlierThisRun.push(...chunk.map(rawOf));
       examinedLines += chunk.length;
@@ -4000,7 +4294,7 @@ async function extractFactsFromEvents(
 
   async function planNext(): Promise<{ index: number; plan: ConversationPlan } | null> {
     while (nextPlan < conversations.length) {
-      if (stopped || haltForProvider || haltForDiskBudget) return null;
+      if (stopped || yielding || haltForProvider || haltForDiskBudget) return null;
       throwIfAborted(abort);
       if (opts.factsAllowed) {
         let planned = 0;
@@ -4011,12 +4305,15 @@ async function extractFactsFromEvents(
           return null;
         }
       }
-      if (await leaseLost()) {
+      const state = await slotNow();
+      if (state === "lost") {
         lockLost = true;
         stopped = true;
         stopper.abort();
         return null;
       }
+      // Giving the step way: walks in flight finish their chunk and commit.
+      if (state === "yield") return null;
       if (budget <= 0) return null;
       const index = nextPlan++;
       const conv = conversations[index]!;
@@ -4069,11 +4366,14 @@ async function extractFactsFromEvents(
     return null;
   }
 
-  /** The writes the one-at-a-time loop made for one conversation. */
+  /**
+   * The writes the one-at-a-time loop made for one conversation, each in one
+   * transaction opened by the step's fence (`SlotLostError`: nothing written).
+   */
   async function commitOne(index: number, plan: ConversationPlan, walk: ConversationWalk | null): Promise<void> {
-    plannedLines.delete(index);
     if (plan.kind === "unkeyed") {
-      await setConversationExtractThrough(db, plan.conv, plan.conv.minSequence);
+      await write(() => setConversationExtractThrough(db, plan.conv, plan.conv.minSequence));
+      plannedLines.delete(index);
       advanced = true;
       committedLines += 1;
       examinedLines += 1;
@@ -4082,9 +4382,11 @@ async function extractFactsFromEvents(
     }
     if (plan.kind === "skip") {
       if (plan.maxLoaded != null) {
-        await setConversationExtractThrough(db, plan.ref, plan.maxLoaded);
+        const through = plan.maxLoaded;
+        await write(() => setConversationExtractThrough(db, plan.ref, through));
         advanced = true;
       }
+      plannedLines.delete(index);
       if (plan.chosen > 0) {
         committedLines += plan.chosen;
         examinedLines += plan.chosen;
@@ -4092,26 +4394,38 @@ async function extractFactsFromEvents(
       }
       return;
     }
-    if (!walk) return;
-    committedDomains.set(index, walk.keep ? walk.domains : []);
-    if (walk.degraded) degraded = true;
-    // Serial and in order: lands before the next plan at any concurrency.
-    if ((walk.refund ?? 0) > 0) budget += walk.refund!;
-    if (!walk.degraded && !walk.budgetCut) conversationsRead += 1;
+    if (!walk) {
+      plannedLines.delete(index);
+      return;
+    }
     if (walk.keep) {
       // One write transaction per conversation: its lines' skips cleared, its
-      // facts and their links written, and its mark moved together, so a
-      // history choice recorded by another run sees either none of it or all
-      // of it (never a sent line that is still waiting). Store writes only:
-      // no model or embedding call, no await on anything but the store.
-      await withTransaction(db, async () => {
+      // facts and their links written, its mark moved and its situation
+      // saved together, so a history choice recorded by another run sees
+      // either none of it or all of it (never a sent line that is still
+      // waiting), and the next chunk of the conversation (in any run) reads
+      // the situation these lines left. Store writes only: no model or
+      // embedding call, no await on anything but the store.
+      const ids = await write(async () => {
         await lockExtractCommit(db);
-        await persistPending(db, walk.thisPending);
+        const written = await persistPending(db, walk.thisPending);
         if (walk.mark != null) {
           await setConversationExtractThrough(db, plan.ref, walk.mark);
           if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
         }
+        await saveSituations(db, walk.thisPending);
+        return written;
       });
+      // Only once the write has committed (a retried write runs again).
+      opts.inserted?.push(...ids);
+    }
+    plannedLines.delete(index);
+    committedDomains.set(index, walk.keep ? walk.domains : []);
+    if (walk.degraded) degraded = true;
+    // Serial and in order: lands before the next plan at any concurrency.
+    if ((walk.refund ?? 0) > 0) budget += walk.refund!;
+    if (!walk.degraded && !walk.budgetCut && !walk.yielded) conversationsRead += 1;
+    if (walk.keep) {
       committedLines +=
         walk.thisPending.reduce((n, p) => n + p.group.events.length, 0) + walk.remainder;
       if (walk.mark != null) advanced = true;
@@ -4141,15 +4455,16 @@ async function extractFactsFromEvents(
   async function drainInOrder(): Promise<void> {
     while (!stopped && finished.has(nextCommit)) {
       const done = finished.get(nextCommit)!;
-      const needsLease =
-        done.plan.kind !== "walk" || (done.walk !== null && done.walk.keep);
-      if (needsLease && (await leaseLost())) {
+      try {
+        await commitOne(nextCommit, done.plan, done.walk);
+      } catch (err) {
+        if (!(err instanceof SlotLostError)) throw err;
+        // Another run holds the step now: this conversation was not written.
         lockLost = true;
         stopped = true;
         stopper.abort();
-        return;
+        break;
       }
-      await commitOne(nextCommit, done.plan, done.walk);
       finished.delete(nextCommit);
       nextCommit += 1;
     }
@@ -4200,12 +4515,15 @@ async function extractFactsFromEvents(
   if (firstError !== null) {
     if (abort?.aborted || isConsolidateAbort(firstError)) {
       // Stopped by the user. Conversations that finished are kept, each up to
-      // its own mark; one still in flight keeps its old mark.
-      if (!(await leaseLost())) {
+      // its own mark; one still in flight keeps its old mark. Each commit is
+      // fenced: once another run holds the step, nothing more is written.
+      try {
         for (const index of [...finished.keys()].sort((a, b) => a - b)) {
           const done = finished.get(index)!;
           await commitOne(index, done.plan, done.walk);
         }
+      } catch (err) {
+        if (!(err instanceof SlotLostError)) throw err;
       }
       if (firstError instanceof ConsolidateAbortError) throw stopWith(firstError);
       // A sibling failed before the stop arrived. The run still ends as a
@@ -4219,8 +4537,14 @@ async function extractFactsFromEvents(
   }
 
   if (deferredMarks.length > 0 && cleanCalls > 0) {
-    if (await leaseLost()) return lostExtract();
-    for (const m of deferredMarks) await markFitRetried(db, m.row, m.kind);
+    try {
+      await write(async () => {
+        for (const m of deferredMarks) await markFitRetried(db, m.row, m.kind);
+      });
+    } catch (err) {
+      if (err instanceof SlotLostError) return lostExtract();
+      throw err;
+    }
   }
 
   // Failures recorded toward quarantine this run → consecutive failed runs.
@@ -4248,6 +4572,8 @@ async function extractFactsFromEvents(
       trailing.length > 0 &&
       !extractStopped &&
       !providerStop &&
+      // Giving the step way: no model call beyond the chunks in hand.
+      !yielding &&
       !(onTokenBudget && (await onTokenBudget()))
     ) {
       const probe = await intelligence.extractFactsFromEvents(
@@ -4277,9 +4603,15 @@ async function extractFactsFromEvents(
       }
     }
     if (confirmed.length > 0) {
-      if (await leaseLost()) return lostExtract();
-      for (const f of confirmed) {
-        recorded.set(f, await recordExtractFailure(db, f.ref, f.start, f.end, f.kind));
+      try {
+        await write(async () => {
+          for (const f of confirmed) {
+            recorded.set(f, await recordExtractFailure(db, f.ref, f.start, f.end, f.kind));
+          }
+        });
+      } catch (err) {
+        if (err instanceof SlotLostError) return lostExtract();
+        throw err;
       }
     }
   }
@@ -4322,6 +4654,7 @@ async function extractFactsFromEvents(
     read,
     readBy,
     ...(haltForDiskBudget ? { diskBudgetHalt: true } : {}),
+    ...(yielding ? { yielded: true } : {}),
   };
 }
 

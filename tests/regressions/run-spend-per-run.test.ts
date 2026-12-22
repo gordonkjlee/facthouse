@@ -559,13 +559,16 @@ describe("every exit after billing records the run's own spend once, and returns
   it("lease lost after extract committed, at integrate's claim: the row is written and returned", async () => {
     await seedLines(1);
     const claude = claudeHarness({ extract: 1000 });
-    // The lease goes when extract records its last run: after its commit,
-    // before integrate claims.
-    await db.exec(
-      `CREATE TEMP TRIGGER lose_lease AFTER UPDATE ON store_meta
-         WHEN NEW.key = 'extract_last_run'
-       BEGIN DELETE FROM consolidation_lock; END;`,
-    );
+    // Integrate's step is taken by another holder the moment this run takes
+    // it: after extract committed, before integrate claims.
+    const thief = "7a1b2c3d-0000-4000-8000-0000000000ee";
+    for (const on of ["INSERT", "UPDATE"]) {
+      await db.exec(
+        `CREATE TEMP TRIGGER lose_integrate_${on.toLowerCase()} AFTER ${on} ON consolidation_lock
+           WHEN NEW.holder LIKE '%"integrate":%'
+         BEGIN UPDATE consolidation_lock SET holder = '${thief}' WHERE id = 1; END;`,
+      );
+    }
     const a = await consolidate(db, claude.provider() as never, cliConfig(), null, EXTRACT_INTEGRATE, {
       trigger: "mcp",
       extractLimit: null,

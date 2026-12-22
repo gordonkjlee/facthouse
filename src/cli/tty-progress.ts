@@ -18,6 +18,7 @@ import {
   type LiveRegion,
 } from "./progress-screen.js";
 import type { IntegrateProgressStep } from "../intelligence/consolidate.js";
+import type { StepBusy } from "../db/consolidation-lock.js";
 import { stageModelLabel } from "../intelligence/stage-router.js";
 import type { ConsolidateSteps } from "../intelligence/steps.js";
 import type { IntelligenceConfig } from "../types/config.js";
@@ -34,7 +35,8 @@ type StepKey =
   | "prepare"
   | IntegrateProgressStep
   | "embedCheck"
-  | "embed";
+  | "embed"
+  | "wait";
 
 export interface ProgressStart {
   /** Model label per step this run uses (`cli/haiku`); omitted steps do not run. */
@@ -60,6 +62,12 @@ export interface TtyProgress {
     batch?: { durationMs: number; factCount: number },
   ) => void;
   onEmbedEnd: () => void;
+  /**
+   * The run waits for an automatic run to hand a step over. Terminal: the
+   * live line says so until the step starts. Piped or `--json`: one line on
+   * stderr per holder (stdout stays the result).
+   */
+  onStepWait: (holder: StepBusy) => void;
   /** A finished message during the run, printed above the live line. */
   log: (text: string) => void;
   /** Milliseconds since `start`; undefined when the run was never started. */
@@ -111,6 +119,7 @@ export function progressCallbacks(progress: TtyProgress) {
     onEmbedStart: progress.onEmbedStart,
     onEmbedProgress: progress.onEmbedProgress,
     onEmbedEnd: progress.onEmbedEnd,
+    onStepWait: progress.onStepWait,
   };
 }
 
@@ -139,6 +148,8 @@ export function createTtyProgress(
   const tickMs = opts.tickMs ?? TICK_MS;
 
   let startedAt: number | null = null;
+  // Holders a plain (piped or --json) wait line has named: said once each.
+  const waitsSaid = new Set<string>();
   let tips: string[] = [];
   let region: LiveRegion | null = null;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -334,6 +345,18 @@ export function createTtyProgress(
     },
     onEmbedEnd() {
       repaint();
+    },
+    onStepWait(holder) {
+      const text = INIT_PROMPTS.progressStepWait(holder);
+      if (tty) {
+        enterStep("wait", text, 0);
+        repaint();
+        return;
+      }
+      const key = `${holder.step}\u0000${holder.by}\u0000${holder.since}`;
+      if (waitsSaid.has(key)) return;
+      waitsSaid.add(key);
+      err.write(`${text}\n`);
     },
     log(text) {
       if (silent) return;

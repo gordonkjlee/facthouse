@@ -251,7 +251,11 @@ describe("consolidation lock heartbeat", () => {
           const beforeBeat = await getLockState(db);
           await vi.advanceTimersByTimeAsync(STALE_LOCK_MS + LOCK_HEARTBEAT_MS);
           const afterBeat = await getLockState(db);
-          expect(afterBeat?.holder).toBe(beforeBeat?.holder);
+          // The same run holds extract, and its own heartbeat moved with the row's.
+          const slot = (state: typeof beforeBeat) =>
+            (JSON.parse(state!.holder) as { steps: { extract: { id: string; at: string } } }).steps.extract;
+          expect(slot(afterBeat).id).toBe(slot(beforeBeat).id);
+          expect(Date.parse(slot(afterBeat).at)).toBeGreaterThan(Date.parse(slot(beforeBeat).at));
           expect(Date.parse(afterBeat!.heartbeat_at!)).toBeGreaterThan(
             Date.parse(beforeBeat!.heartbeat_at!),
           );

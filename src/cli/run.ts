@@ -130,7 +130,7 @@ import { ConsolidateAbortError } from "../intelligence/abort.js";
 import { measureHistoricSelection } from "../intelligence/historic-selection.js";
 import { readScopeOf } from "../intelligence/read-scope.js";
 import { stageModelLabel } from "../intelligence/stage-router.js";
-import { leaseHeld } from "../db/consolidation-lock.js";
+import { leaseHeld, type StepBusy } from "../db/consolidation-lock.js";
 import { parseSinceInstant, SINCE_PROMPTS } from "./history-days.js";
 import type { SkipOrigin } from "../db/extract-skips.js";
 import {
@@ -1371,6 +1371,8 @@ interface ConsolidateStoreOpts {
     batch?: { durationMs: number; factCount: number },
   ) => void;
   onEmbedEnd?: () => void;
+  /** Waiting for an automatic run to hand a step over. See ConsolidateCaller.onStepWait. */
+  onStepWait?: (holder: StepBusy) => void;
   /** Run time so far, for the closing summary's "Took" row. */
   elapsedMs?: () => number | undefined;
   /** Called once before anything is printed after the run (ends a live line). */
@@ -1504,6 +1506,7 @@ export async function consolidateInProcess(
       onEmbedStart: opts.onEmbedStart,
       onEmbedProgress: opts.onEmbedProgress,
       onEmbedEnd: opts.onEmbedEnd,
+      onStepWait: opts.onStepWait,
     });
     // Room after the run: clean-up, held lines, and the limit as it now stands.
     await afterRunRoom(db, dataDir, result);

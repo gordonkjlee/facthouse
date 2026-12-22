@@ -220,11 +220,13 @@ export function formatConsolidate(
     // Copy runs before the lock, so a skipped run may still have copied.
     lines.push(`  Lines copied       ${r.eventsCopied}`);
     const why =
-      (r.budgetSkipped ?? []).length > 0
-        ? "token budget — see the message above"
-        : r.diskBudget && r.skipReason
-          ? "disk budget — see the message above"
-          : (r.skipReason ?? "nothing to do");
+      (r.stepsBusy ?? []).length > 0
+        ? "busy — see the message above"
+        : (r.budgetSkipped ?? []).length > 0
+          ? "token budget — see the message above"
+          : r.diskBudget && r.skipReason
+            ? "disk budget — see the message above"
+            : (r.skipReason ?? "nothing to do");
     lines.push(`  Skipped            ${why}`);
     lines.push(`  Lines remaining    ${r.eventsRemaining}`);
     return lines.join("\n");
