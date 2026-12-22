@@ -157,3 +157,147 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
     }
   }, 60_000);
 });
+
+// Child for the ordered races. "a" knows the steps only up to `aLast` and,
+// inside step `hold`'s transaction, waits until "b" has read where the store
+// starts; then it applies the rest of its steps and says it is done. "b" knows
+// every step: it reads the store's schema while a holds step `hold`, then
+// waits (before its own first transaction) until a is done, so b finds a's
+// steps applied and applies only the rest. Files in the store's folder order
+// the two processes; no timing decides the interleaving. With `hold` 0 neither
+// waits: the test runs a, then b, one after the other.
+const ORDERED_CHILD = `
+import { existsSync, writeFileSync } from "node:fs";
+import path from "node:path";
+const [dir, distDb, me, holdArg, aLastArg] = process.argv.slice(2);
+const hold = Number(holdArg);
+const aLast = Number(aLastArg);
+const { openDatabase, closeDatabase } = await import(new URL("connection.js", distDb));
+const { prepareStore } = await import(new URL("store-open.js", distDb));
+const { MIGRATIONS } = await import(new URL("schema.js", distDb));
+const until = Date.now() + 20000;
+const has = (name) => existsSync(path.join(dir, name));
+function check(name) {
+  if (has("failed")) { console.error("sibling failed"); process.exit(3); }
+  if (Date.now() > until) { console.error("timed out waiting for " + name); process.exit(2); }
+}
+async function waitFor(name) {
+  while (!has(name)) { check(name); await new Promise((r) => setTimeout(r, 5)); }
+}
+function waitForSync(name) {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  while (!has(name)) { check(name); Atomics.wait(cell, 0, 0, 5); }
+}
+const step = MIGRATIONS.find((m) => m.to === hold);
+if (me === "a") MIGRATIONS.splice(MIGRATIONS.findIndex((m) => m.to === aLast) + 1);
+if (hold === 0) {
+  // One after the other: no ordering files.
+} else if (me === "a") {
+  const apply = step.apply;
+  step.apply = async (db, from) => {
+    writeFileSync(path.join(dir, "a-holds"), "");
+    await waitFor("b-read-start");
+    return apply(db, from);
+  };
+} else {
+  // runStep reads foreignKeysOff first: after applySchema has read where the
+  // store starts, before the step's transaction begins.
+  let told = false;
+  Object.defineProperty(step, "foreignKeysOff", {
+    get() {
+      if (!told) {
+        told = true;
+        writeFileSync(path.join(dir, "b-read-start"), "");
+        waitForSync("a-done");
+      }
+      return undefined;
+    },
+  });
+  await waitFor("a-holds");
+}
+let db;
+try {
+  db = openDatabase(path.join(dir, "memory.db"));
+  await prepareStore(db, dir, { purpose: "write", engine: "child-" + me });
+} catch (err) {
+  writeFileSync(path.join(dir, "failed"), "");
+  console.error(err);
+  process.exit(1);
+}
+await closeDatabase(db);
+if (me === "a") writeFileSync(path.join(dir, "a-done"), "");
+`;
+
+/**
+ * Run child a (steps up to `aLast`) and child b (every step) on one store:
+ * raced, with b reading the store while a holds step `hold`, or, with `hold`
+ * 0, one after the other.
+ */
+async function orderedRace(hold: number, start: number, aLast = 36) {
+  // A test may run more than one: each leaves the previous store behind.
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  dir = mkdtempSync(path.join(tmpdir(), "fh-upgrade-order-"));
+  const file = path.join(dir, "memory.db");
+  if (start > 0) await storeAt35(file);
+  const script = path.join(dir, "ordered-child.mjs");
+  writeFileSync(script, ORDERED_CHILD);
+  const distDb = pathToFileURL(path.dirname(DIST) + path.sep).href;
+  const args = (me: string) => [dir!, distDb, me, String(hold), String(aLast)];
+  if (hold === 0) {
+    const a = await runChild(script, args("a"));
+    expect(a.code, `a: ${a.err}`).toBe(0);
+    const b = await runChild(script, args("b"));
+    expect(b.code, `b: ${b.err}`).toBe(0);
+  } else {
+    const [a, b] = await Promise.all([runChild(script, args("a")), runChild(script, args("b"))]);
+    expect([a.code, b.code], `a: ${a.err}\nb: ${b.err}`).toEqual([0, 0]);
+    // The ordering held: b read the store while a was inside step `hold`.
+    expect(existsSync(path.join(dir, "b-read-start"))).toBe(true);
+  }
+  const db = openDatabase(file);
+  try {
+    expect(await getSchemaVersion(db)).toBe(37);
+    expect(await unguardedTables(db)).toEqual([]);
+    const meta = await readStoreMeta(db);
+    return {
+      history: meta.upgradedBy.map(({ engine, from, to }) => ({ engine, from, to })),
+      transition: meta.transition,
+    };
+  } finally {
+    await closeDatabase(db);
+  }
+}
+
+describe.skipIf(!haveDist)("two processes upgrading one store, one step each", () => {
+  it("records each step under the process that applied it, from the schema it found", async () => {
+    const { history, transition } = await orderedRace(36, 35);
+    expect(history).toEqual([
+      { engine: "child-a", from: 35, to: 36 },
+      { engine: "child-b", from: 36, to: 37 },
+    ]);
+    // An existing store: older writers were stopped, and the briefing says so.
+    expect(transition?.min_write).toBe(37);
+  }, 60_000);
+
+  it("on a new store, records the same", async () => {
+    // Both read an empty store (0); a creates it up to 36, b applies 37.
+    const { history } = await orderedRace(1, 0);
+    expect(history).toEqual([
+      { engine: "child-a", from: 0, to: 36 },
+      { engine: "child-b", from: 36, to: 37 },
+    ]);
+    // Whether this race announces the transition is not pinned here: the
+    // notice is still decided from the version each process read before the
+    // lock (b read an empty store), a known gap fixed separately.
+  }, 60_000);
+
+  it("records from the version it found when the other process took only steps before the history", async () => {
+    // a knows the steps up to 20 (none of them records history); b reads an
+    // empty store while a holds step 1, then finds 20 and applies 21 to 37.
+    const raced = await orderedRace(1, 0, 20);
+    expect(raced.history).toEqual([{ engine: "child-b", from: 20, to: 37 }]);
+    // The same two engines one after the other give the same history.
+    const inTurn = await orderedRace(0, 0, 20);
+    expect(inTurn.history).toEqual(raced.history);
+  }, 60_000);
+});

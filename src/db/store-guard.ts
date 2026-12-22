@@ -52,7 +52,7 @@ export const TRANSITION_NOTICE_DAYS = 30;
 export interface UpgradeRecord {
   /** Facthouse package version that ran the step, or null when unknown. */
   engine: string | null;
-  /** Schema the run started from. */
+  /** Schema this run's own consecutive steps began from. */
   from: number;
   /** Schema the run reached. */
   to: number;
@@ -264,7 +264,8 @@ export async function raiseStamp(db: Db, key: string, value: number): Promise<vo
 
 /**
  * Append (or extend) the upgrade history. Consecutive steps of one run by one
- * engine extend the same record, so a fresh store reads as one upgrade.
+ * engine extend the same record, so a run that takes every step reads as one
+ * upgrade; racing runs each record the steps they took.
  */
 export async function recordUpgrade(
   db: Db,

@@ -42,7 +42,7 @@ export async function applyPostgresSchema(db: Db, engine: string | null = null):
     const version = await postgresSchemaVersionSafe(db);
     if (version >= SCHEMA_VERSION) return;
     await applyPostgresSteps(db, version);
-    await afterGuardedStep(db, SCHEMA_VERSION, version, engine);
+    await afterGuardedStep(db, SCHEMA_VERSION, { start: version, from: version }, engine);
   });
 }
 
