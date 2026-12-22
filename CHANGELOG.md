@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.61.1](https://github.com/gordonkjlee/facthouse/compare/v0.61.0...v0.61.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **intelligence:** check local model stage replies before they reach the store ([#460](https://github.com/gordonkjlee/facthouse/issues/460)) ([a88dceb](https://github.com/gordonkjlee/facthouse/commit/a88dcebd16a9497b8aed32d7682de38be4446685))
+* **scheduler:** keep refused and gated moments out of the run slot ([#458](https://github.com/gordonkjlee/facthouse/issues/458)) ([ddba0d5](https://github.com/gordonkjlee/facthouse/commit/ddba0d58ac60fe6c4fd3586800631988d0a70206))
+* **store:** decide the upgrade notice, start line and copy inside the step lock ([#461](https://github.com/gordonkjlee/facthouse/issues/461)) ([614f3c7](https://github.com/gordonkjlee/facthouse/commit/614f3c7318a1c5533afe5045de9ac49b79880693))
+
 ## [0.61.0](https://github.com/gordonkjlee/facthouse/compare/v0.60.3...v0.61.0) (2026-12-22)
 
 
