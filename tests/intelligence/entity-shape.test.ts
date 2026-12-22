@@ -294,5 +294,7 @@ describe("the shape every model-facing prompt states", () => {
     await inRun(() => provider.extractEntities([fact("f1", "Alex works at Acme")]));
     expect(systemPrompts).toHaveLength(1);
     expect(systemPrompts[0]).toContain(ENTITY_SHAPE_INSTRUCTION);
+    // Appended, not replacing: the prompt's only type examples stay.
+    expect(systemPrompts[0]).toContain("person, organisation, project, place, system");
   });
 });
