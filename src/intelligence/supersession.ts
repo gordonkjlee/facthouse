@@ -44,8 +44,9 @@ export function buildSupersessionCandidate(
 ): SupersessionCandidate {
   return {
     existingFactId,
+    // A NUL cannot be stored on Postgres: such a reason is no reason.
     reason:
-      typeof reason === "string" && reason.trim() !== ""
+      typeof reason === "string" && reason.trim() !== "" && !reason.includes("\u0000")
         ? reason
         : "no reason returned",
     basis: supersessionBasis(basis),

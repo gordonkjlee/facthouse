@@ -486,15 +486,20 @@ describe("sampling: counted where the rules answer, and only there", () => {
     expect(fallbackOf(meter)).toEqual({ classify: 2, entities: 0, timedOut: false });
   });
 
-  it("does not count a skipped classify id (filled with general, not by the rules) or an omitted entities key", async () => {
+  it("counts a skipped or unusable classify id: the rules route it, never a made-up domain", async () => {
     const classifier = createSamplingProvider(
-      server(text([{ id: "f1", domain: MODEL_DOMAIN, subdomain: null }])),
+      server(text([{ id: "f1", domain: MODEL_DOMAIN, subdomain: null }, { id: "f3", domain: 7 }])),
       createHeuristicProvider(),
     );
+    const { value, meter } = await inRun(() => classifier.classifyFacts(facts(3)));
+    expect(value.map((c) => c.id)).toEqual(["f1", "f2", "f3"]);
+    expect(value.find((c) => c.id === "f1")!.domain).toBe(MODEL_DOMAIN);
+    expect(fallbackOf(meter)).toEqual({ classify: 2, entities: 0, timedOut: false });
+  });
+
+  it("does not count an omitted entities key", async () => {
     const entities = createSamplingProvider(server(text({})), createHeuristicProvider());
     const { meter } = await inRun(async () => {
-      const classified = await classifier.classifyFacts(facts(2));
-      expect(classified.find((c) => c.id === "f2")!.domain).toBe("general");
       const map = await entities.extractEntities(facts(2));
       expect(map.size).toBe(0);
     });
