@@ -36,10 +36,10 @@ import path from "node:path";
 import type {
   IntelligenceProvider,
   ExtractedFact,
-  ExtractedEntity,
   Referent,
   SupersessionCandidate,
 } from "./types.js";
+import { ENTITY_REQUIRED_KEYS, entityListsById, usableEntities } from "./entity-shape.js";
 import {
   SUPERSESSION_BATCH_INSTRUCTION,
   SUPERSESSION_CONTEXT_INSTRUCTION,
@@ -716,7 +716,7 @@ const STAGE_1_SCHEMA = {
                 },
                 existing_id: { type: ["string", "null"] },
               },
-              required: ["name", "type", "relationship"],
+              required: [...ENTITY_REQUIRED_KEYS],
             },
           },
         },
@@ -785,7 +785,7 @@ const STAGE_ENTITIES_SCHEMA = {
                     "merely mentions.",
                 },
               },
-              required: ["name", "type", "relationship"],
+              required: [...ENTITY_REQUIRED_KEYS],
             },
           },
         },
@@ -1113,14 +1113,9 @@ export function createCliProvider(
         capture_context: f.capture_context ?? null,
         valid_from: parseExtractedIso(f.valid_from),
         valid_until: parseExtractedIso(f.valid_until),
-        entities: Array.isArray(f.entities)
-          ? f.entities.map((e) => ({
-              name: e.name,
-              type: e.type,
-              relationship: e.relationship,
-              existing_id: e.existing_id ?? undefined,
-            }))
-          : [],
+        // The host enforces the schema's keys; the shape rule still decides
+        // what is usable (blank, NUL, over-long). Drops here are not counted.
+        entities: usableEntities(f.entities).entities,
         source_quality: "cli",
       }));
       return {
@@ -1226,20 +1221,7 @@ export function createCliProvider(
       if (!result || !Array.isArray(result.facts)) {
         return fallback.extractEntities(facts);
       }
-
-      const map = new Map<string, ExtractedEntity[]>();
-      for (const f of result.facts) {
-        if (!Array.isArray(f.entities) || f.entities.length === 0) continue;
-        map.set(
-          f.id,
-          f.entities.map((e) => ({
-            name: e.name,
-            type: e.type,
-            relationship: e.relationship,
-          })),
-        );
-      }
-      return map;
+      return entityListsById(result.facts);
     },
 
     async reconcile(candidate, existingFacts) {

@@ -12,6 +12,7 @@ import type { Referent, TopicSegment } from "../types/data.js";
 import type { DomainDef } from "../types/config.js";
 import { domainRoutingInstruction } from "../schemas/domains.js";
 import { SUBJECT_OF } from "../db/entities.js";
+import { ENTITY_SHAPE_INSTRUCTION } from "./entity-shape.js";
 import { DEFAULT_CONFIG } from "../types/config.js";
 
 /**
@@ -239,6 +240,8 @@ export function buildExtractPrompt(parts: ExtractPromptParts): string {
     "things mentioned (people, organisations, places, projects, products, " +
     "systems, concepts — whatever the fact concerns), each with a short lowercase type. " +
     `${entityTypeInstruction(parts.entityTypes)} ` +
+    ENTITY_SHAPE_INSTRUCTION +
+    " " +
     SUBJECT_MARKING_CONTRACT +
     " " +
     EXTRACT_CONTEXT_CONTRACT +

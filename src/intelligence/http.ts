@@ -34,6 +34,7 @@ import {
 } from "./types.js";
 import type { Fact, SessionEvent } from "../types/data.js";
 import { parseExtractedIso } from "./extract-prompt.js";
+import { ENTITY_SHAPE_INSTRUCTION, entityListsById, usableEntities } from "./entity-shape.js";
 import {
   EXTRACT_REREAD_CONFIDENCE,
   EXTRACT_START_CHARS_PER_TOKEN,
@@ -898,7 +899,8 @@ interface FactItem {
   capture_context?: string | null;
   valid_from?: unknown;
   valid_until?: unknown;
-  entities?: Array<{ name: string; type: string; relationship: string; existing_id?: string | null }>;
+  /** Already checked by `usableEntities` (entity-shape.ts). */
+  entities?: ExtractedEntity[];
 }
 
 /**
@@ -934,17 +936,13 @@ export function normaliseFactItems(facts: unknown[]): { items: FactItem[]; dropp
     if (typeof f.capture_context === "string") item.capture_context = f.capture_context;
     if (f.valid_from != null) item.valid_from = f.valid_from;
     if (f.valid_until != null) item.valid_until = f.valid_until;
-    if (Array.isArray(f.entities)) {
-      const all = f.entities as unknown[];
-      item.entities = all.filter(
-        (e): e is { name: string; type: string; relationship: string; existing_id?: string | null } =>
-          !!e &&
-          typeof e === "object" &&
-          typeof (e as { name?: unknown }).name === "string" &&
-          typeof (e as { type?: unknown }).type === "string" &&
-          typeof (e as { relationship?: unknown }).relationship === "string",
-      );
-      dropped += all.length - item.entities.length;
+    if (f.entities !== undefined) {
+      // The one rule for a usable entity. A value that is not a list counts as
+      // one skipped entity and leaves `entities` unset: the fact is stored with
+      // `[]` and integrate asks the entity stage for it.
+      const usable = usableEntities(f.entities);
+      dropped += usable.dropped;
+      if (Array.isArray(f.entities)) item.entities = usable.entities;
     }
     items.push(item);
   }
@@ -1618,14 +1616,7 @@ export function createHttpProvider(
           capture_context: f.capture_context ?? null,
           valid_from: parseExtractedIso(f.valid_from),
           valid_until: parseExtractedIso(f.valid_until),
-          entities: Array.isArray(f.entities)
-            ? f.entities.map((e) => ({
-                name: e.name,
-                type: e.type,
-                relationship: e.relationship,
-                existing_id: e.existing_id ?? undefined,
-              }))
-            : [],
+          entities: Array.isArray(f.entities) ? f.entities.map((e) => ({ ...e })) : [],
           source_quality: "http",
         };
       });
@@ -1707,6 +1698,8 @@ export function createHttpProvider(
           "whatever the fact is about, each with a short lowercase type. " +
           SUBJECT_MARKING_CONTRACT +
           " " +
+          ENTITY_SHAPE_INSTRUCTION +
+          " " +
           "Return an entry for every fact, with an empty list where a fact " +
           "names nothing. Return strictly {facts: [{id, entities}]}." +
           `\n\nINPUT:\n${JSON.stringify({
@@ -1717,15 +1710,7 @@ export function createHttpProvider(
       if (!json || !Array.isArray(rows)) {
         return fallback.extractEntities(facts);
       }
-      const map = new Map<string, ExtractedEntity[]>();
-      for (const row of rows as Array<{
-        id: string;
-        entities?: ExtractedEntity[];
-      }>) {
-        if (!Array.isArray(row.entities) || row.entities.length === 0) continue;
-        map.set(row.id, row.entities);
-      }
-      return map;
+      return entityListsById(rows);
     },
 
     async reconcile(candidate, existingFacts) {

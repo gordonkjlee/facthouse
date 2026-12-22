@@ -236,8 +236,10 @@ export function formatConsolidate(
     lines.push(`  Recovered          ${r.recoveredClaims} fact(s) from an interrupted run`);
   }
   if (r.factsRejected > 0) lines.push(`  Rejected           ${r.factsRejected}`);
+  // Skipped entities: counts only, and only when there were some.
+  const skipped = r.entitiesSkipped > 0 ? `, ${r.entitiesSkipped} skipped` : "";
   lines.push(
-    `  Entities           ${r.entitiesCreated} created, ${r.entitiesLinked} linked`,
+    `  Entities           ${r.entitiesCreated} created, ${r.entitiesLinked} linked${skipped}`,
   );
   // Same word as the progress screen's "Checking for replaced facts".
   if (r.supersessions > 0) lines.push(`  Replaced           ${r.supersessions}`);

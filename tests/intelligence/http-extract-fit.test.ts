@@ -852,7 +852,9 @@ describe("answer format (H1)", () => {
     ]);
     expect(items[2]!.domain).toBeUndefined();
     expect(items[2]!.entities).toBeUndefined();
-    expect(dropped).toBe(2);
+    // `entities: "Alex"` is not a list: one skipped entity, counted with the
+    // unusable items (the same rule integrate applies), so 2 items + 1.
+    expect(dropped).toBe(3);
   });
 
   it("reads an answer whose facts have no domain (rejected as the wrong format before)", async () => {
