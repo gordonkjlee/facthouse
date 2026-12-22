@@ -26,6 +26,7 @@ import {
 import { createHeuristicProvider } from "../../src/intelligence/heuristic.js";
 import { resetUrlCredentialWarning } from "../../src/redact-url.js";
 import { ConsolidateAbortError } from "../../src/intelligence/abort.js";
+import { inRun } from "../helpers/run-meter.js";
 import type { IntelligenceConfig } from "../../src/types/config.js";
 import type { SessionEvent } from "../../src/types/data.js";
 
@@ -266,15 +267,16 @@ describe("HTTP extract", () => {
         ],
       }),
     });
-    const out = await provider.extractFactsFromEvents(
-      [event("Alex keeps a brass kaleidoscope on the desk at Acme.")],
-      [],
+    const { value: out, usage } = await inRun(() =>
+      provider.extractFactsFromEvents(
+        [event("Alex keeps a brass kaleidoscope on the desk at Acme.")],
+        [],
+      ),
     );
     expect(out.degraded).toBe(false);
     expect(out.facts).toHaveLength(1);
     expect(out.facts[0].source_quality).toBe("http");
     expect(out.facts[0].content).toMatch(/kaleidoscope/);
-    const usage = provider.takeUsage?.();
     expect(usage?.stages.extract.provider).toBe("http");
     expect(usage?.stages.extract.model).toBe("qwen2.5:7b");
     expect(usage?.input_tokens).toBeGreaterThan(100);
@@ -364,13 +366,12 @@ describe("createIntelligenceProvider with HTTP", () => {
         },
       },
     );
-    const out = await provider.extractFactsFromEvents(
-      [event("The user prefers tea.")],
-      [],
+    const { value: out, usage } = await inRun(() =>
+      provider.extractFactsFromEvents([event("The user prefers tea.")], []),
     );
     expect(out.degraded).toBe(false);
     expect(out.facts[0].source_quality).toBe("http");
-    expect(provider.takeUsage?.()?.stages.extract.model).toBe("qwen2.5vl:7b");
+    expect(usage?.stages.extract.model).toBe("qwen2.5vl:7b");
   });
 
   it("refuses to guess when the host lists several chat models", async () => {

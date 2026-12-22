@@ -23,7 +23,7 @@ import type {
   SessionSummary,
   Referent,
 } from "./types.js";
-import { UsageAccumulator, type IntelligenceUsage } from "./usage.js";
+import { RunMeterMissingError, requireRunMeter } from "./usage.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
   SUPERSESSION_CONTEXT_INSTRUCTION,
@@ -162,6 +162,8 @@ async function withFallback<T>(
     return await attempt();
   } catch (err) {
     if (err instanceof ConsolidateAbortError) throw err;
+    // A billed call with no run is a bug, not a degraded answer.
+    if (err instanceof RunMeterMissingError) throw err;
     return fallbackFn();
   }
 }
@@ -176,7 +178,6 @@ export function createSamplingProvider(
   // provider is instantiated before the MCP handshake completes.
   // getClientCapabilities() returns the client's advertised capabilities once
   // initialize has been processed.
-  const usageAcc = new UsageAccumulator({ provider: "sampling" });
 
   async function ask(
     systemPrompt: string,
@@ -185,6 +186,8 @@ export function createSamplingProvider(
   ): Promise<string> {
     const capabilities = server.getClientCapabilities();
     if (!capabilities?.sampling) throw new Error("Sampling unavailable");
+    // The run that owns this call, taken before anything is spent: no run, no call.
+    const meter = requireRunMeter();
     const started = Date.now();
     try {
       const result = await server.createMessage({
@@ -198,14 +201,14 @@ export function createSamplingProvider(
         typeof (result as { model?: unknown }).model === "string"
           ? (result as { model: string }).model
           : undefined;
-      usageAcc.record(stage, {
+      meter.record(stage, {
         provider: "sampling",
         model,
         elapsed_ms: Date.now() - started,
       });
       return readText(result);
     } catch (err) {
-      usageAcc.record(stage, {
+      meter.record(stage, {
         provider: "sampling",
         elapsed_ms: Date.now() - started,
       });
@@ -462,13 +465,6 @@ export function createSamplingProvider(
       );
     },
 
-    takeUsage(): IntelligenceUsage | null {
-      return usageAcc.take();
-    },
-
-    peekUsage(): IntelligenceUsage | null {
-      return usageAcc.peek();
-    },
   };
 }
 

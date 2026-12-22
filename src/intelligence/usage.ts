@@ -9,6 +9,9 @@
  * `get_stats` / `facthouse stats` so those surfaces cannot disagree.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { IntelligenceStageName } from "../types/config.js";
+
 export const INTELLIGENCE_STATS_LAST_N = 10;
 
 export type IntelligenceRunKind = "consolidate" | "capture";
@@ -213,7 +216,10 @@ export class UsageAccumulator {
       calls: (prev?.calls ?? 0) + 1,
       elapsed_ms: (prev?.elapsed_ms ?? 0) + Math.max(0, call.elapsed_ms),
     };
-    if (model) next.model = model;
+    // Same model on every call, or none recorded: a part never names a model
+    // some of its calls did not use (what summing two per-model parts gives).
+    const agreedModel = prev ? (prev.model === model ? model : undefined) : model;
+    if (agreedModel) next.model = agreedModel;
     // Same requested effort on every call, or none recorded: a stage line must
     // not name a level some of its calls did not ask for.
     const effort = prev ? (prev.effort === call.effort ? prev.effort : undefined) : call.effort;
@@ -392,16 +398,140 @@ export function parseStoredUsage(raw: string): IntelligenceUsage | null {
   return usage;
 }
 
-export interface UsageTaking {
-  takeUsage?(): IntelligenceUsage | null;
-  /** Usage so far, without draining. Absent when the provider does not meter. */
-  peekUsage?(): IntelligenceUsage | null;
+/** The configured stage a usage key belongs to (classify and entities follow extract). */
+function configStageOfUsageKey(key: string): IntelligenceStageName {
+  if (key === "summarise" || key === "reconcile" || key === "supersede") return key;
+  return "extract";
 }
 
-export function takeProviderUsage(provider: UsageTaking): IntelligenceUsage | null {
-  return provider.takeUsage?.() ?? null;
+
+/**
+ * One run's usage across the router's providers. A stage two providers ran
+ * (HTTP extract, then the CLI after a provider stop) keeps both: the stage's
+ * configured provider under the plain key, any other as `<stage>@<provider>`.
+ * The token cap reads every entry by its provider, so no billed call is lost.
+ */
+export function mergeUsage(
+  parts: Array<IntelligenceUsage | null | undefined>,
+  configuredProvider: (stage: IntelligenceStageName) => string = () => "",
+): IntelligenceUsage | null {
+  const present = parts.filter((p): p is IntelligenceUsage => Boolean(p));
+  if (present.length === 0) return null;
+  const stages: IntelligenceUsage["stages"] = {};
+  let calls = 0;
+  let elapsed = 0;
+  let input: number | undefined;
+  let output: number | undefined;
+  for (const part of present) {
+    calls += part.calls;
+    elapsed += part.elapsed_ms;
+    input = addOptional(input, part.input_tokens);
+    output = addOptional(output, part.output_tokens);
+    for (const [key, stage] of Object.entries(part.stages)) {
+      const plain = usageStageName(key);
+      const own = stage.provider === configuredProvider(configStageOfUsageKey(plain));
+      const existing = stages[plain];
+      let target: string;
+      if (!existing || existing.provider === stage.provider) {
+        target = plain;
+      } else if (own) {
+        // The configured provider takes the plain key; the other moves aside.
+        const moved = `${plain}${STAGE_PROVIDER_SEPARATOR}${existing.provider}`;
+        stages[moved] = stages[moved] ? sumStageUsage(stages[moved]!, existing) : existing;
+        delete stages[plain];
+        target = plain;
+      } else {
+        target = `${plain}${STAGE_PROVIDER_SEPARATOR}${stage.provider}`;
+      }
+      stages[target] = stages[target] ? sumStageUsage(stages[target]!, stage) : { ...stage };
+    }
+  }
+  return {
+    calls,
+    elapsed_ms: elapsed,
+    stages,
+    ...(input != null ? { input_tokens: input } : {}),
+    ...(output != null ? { output_tokens: output } : {}),
+  };
 }
 
-export function peekProviderUsage(provider: UsageTaking): IntelligenceUsage | null {
-  return provider.peekUsage?.() ?? null;
+// ---------------------------------------------------------------------------
+// The run's meter: who owns a billed call
+// ---------------------------------------------------------------------------
+
+/**
+ * A billed model call was about to be made with no run to own its spend.
+ * A bug, never a degraded answer: every catch between a billed call and the
+ * caller of consolidate rethrows it, and nothing was spent.
+ */
+export class RunMeterMissingError extends Error {
+  constructor() {
+    super("a billed model call was about to be made outside any consolidate run");
+    this.name = "RunMeterMissingError";
+  }
+}
+
+type MeterCall = Parameters<UsageAccumulator["record"]>[1] & { provider: string };
+
+/**
+ * One run's spend. Each consolidate run owns one, in its async context, and
+ * every provider call made for the run records here — never on the provider
+ * object, which the server shares between runs. Parts are kept per (stage,
+ * provider), so two providers on one stage (HTTP extract, then the CLI
+ * fallback) stay apart for the token cap.
+ */
+export class RunMeter {
+  private readonly parts = new Map<string, UsageAccumulator>();
+  /** When the latest call was recorded: the time the run's spend row carries. */
+  latestCallAt: Date | null = null;
+  /** Calls recorded so far (a write of the row knows whether anything is new). */
+  recordCount = 0;
+  /** Called after every record (the run writes its spend row). */
+  onRecord?: () => void;
+
+  constructor(
+    private readonly configuredProvider: (stage: IntelligenceStageName) => string = () => "",
+  ) {}
+
+  record(stageName: string, call: MeterCall): void {
+    const stage = canonicalStage(stageName);
+    const key = `${stage}${STAGE_PROVIDER_SEPARATOR}${call.provider}`;
+    let part = this.parts.get(key);
+    if (!part) {
+      part = new UsageAccumulator({ provider: call.provider });
+      this.parts.set(key, part);
+    }
+    part.record(stage, call);
+    this.recordCount += 1;
+    this.latestCallAt = new Date();
+    this.onRecord?.();
+  }
+
+  /** The run's usage so far; null before its first call. Never drains. */
+  peek(): IntelligenceUsage | null {
+    const usage = mergeUsage(
+      [...this.parts.values()].map((part) => part.peek()),
+      this.configuredProvider,
+    );
+    return usage && usage.calls >= 1 ? usage : null;
+  }
+}
+
+const runMeterContext = new AsyncLocalStorage<RunMeter>();
+
+/** Run `fn` as the owner of every call it makes (consolidate, and tests). */
+export function withRunMeter<T>(meter: RunMeter, fn: () => T): T {
+  return runMeterContext.run(meter, fn);
+}
+
+/** The current run's meter, if any. Unbilled providers record only when present. */
+export function currentRunMeter(): RunMeter | undefined {
+  return runMeterContext.getStore();
+}
+
+/** Billed providers call this before spending: no run, no call. */
+export function requireRunMeter(): RunMeter {
+  const meter = runMeterContext.getStore();
+  if (!meter) throw new RunMeterMissingError();
+  return meter;
 }

@@ -14,7 +14,6 @@ import type {
   ContextVerdict,
   SupersessionBasis,
 } from "../types/data.js";
-import type { IntelligenceUsage } from "./usage.js";
 
 export type { Referent, TopicSegment };
 
@@ -408,18 +407,6 @@ export interface IntelligenceProvider {
     priorSummary?: string | null,
     closedTopics?: string[],
   ): Promise<SessionSummary>;
-
-  /**
-   * Drain billed usage recorded since the last take. Absent on the heuristic
-   * provider (no subprocess). Null when nothing was billed — not a zero blob.
-   */
-  takeUsage?(): IntelligenceUsage | null;
-
-  /**
-   * Billed usage so far, without draining. Mid-run budget checks read this
-   * and still persist the same envelope at the end of the run.
-   */
-  peekUsage?(): IntelligenceUsage | null;
 
   /**
    * How many conversations' extract calls this provider can run side by side.

@@ -392,7 +392,7 @@ describe("extract runs conversations side by side", () => {
 
   it("runs one conversation at a time under a billed token budget", async () => {
     const three = gatedProvider({ concurrency: 3 });
-    const withUsage = { ...three.provider, peekUsage: () => null, takeUsage: () => null };
+    const withUsage = { ...three.provider };
     const db = await freshStore();
     const run = start(db, withUsage, {}, {
       ...CONFIG,
@@ -407,7 +407,7 @@ describe("extract runs conversations side by side", () => {
 
   it("a cap on a provider extract does not use leaves extract side by side", async () => {
     const three = gatedProvider({ concurrency: 3 });
-    const withUsage = { ...three.provider, peekUsage: () => null, takeUsage: () => null };
+    const withUsage = { ...three.provider };
     const db = await freshStore();
     const run = start(db, withUsage, {}, {
       ...CONFIG,

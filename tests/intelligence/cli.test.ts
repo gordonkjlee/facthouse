@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
+import { ownedByOneRun } from "../helpers/run-meter.js";
 
 // ---------------------------------------------------------------------------
 // Mock child_process.spawn before importing the module under test
@@ -68,13 +69,16 @@ vi.mock("node:child_process", async () => {
 });
 
 const {
-  createCliProvider,
+  createCliProvider: rawCreateCliProvider,
   CLI_TIMEOUT_JOIN_MS,
   CLI_HARD_TIMEOUT_MS,
   CLI_SUPERSEDE_BATCH,
   parseClaudeCliStdout,
   readAttemptReach,
 } = await import("../../src/intelligence/cli.js");
+// Direct provider calls run inside one test run (billed calls need a run).
+const createCliProvider = (...args: Parameters<typeof rawCreateCliProvider>) =>
+  ownedByOneRun(rawCreateCliProvider(...args));
 const {
   STAGE1_STDIN_CEILING,
   EXTRACT_EVIDENCE_SLICE,
