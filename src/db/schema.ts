@@ -18,6 +18,7 @@ import {
   META_MIN_WRITE,
   META_TRANSITION,
   ensureGuards,
+  olderMayHaveWritten,
   raiseStamp,
   readStoreMeta,
   recordUpgrade,
@@ -133,7 +134,48 @@ export interface ApplySchemaOptions {
    * this package's version.
    */
   engine?: string | null;
+  /**
+   * Run at most once, outside any transaction, just before this process's
+   * first step on a store another release may have upgraded (see
+   * `olderMayHaveWritten`): where the opener says an upgrade starts and
+   * copies the store. `found` is the schema read inside the step's lock;
+   * `appliedSoFar` is what this call had already applied. The step is
+   * re-read inside its lock after the hook, so it may then find the work
+   * done.
+   */
+  beforeOwnUpgrade?: (info: { found: number; appliedSoFar: AppliedSteps | null }) => Promise<void>;
 }
+
+/** Steps this process applied: from the schema its first step found, to the last it reached. */
+export interface AppliedSteps {
+  from: number;
+  to: number;
+}
+
+export interface ApplySchemaResult {
+  /** What this call applied; null when another process had applied every step. */
+  applied: AppliedSteps | null;
+}
+
+/**
+ * One applySchema call's state. A stretch is a run of consecutive steps this
+ * process applies; another process applying a step ends it.
+ */
+interface SchemaRun {
+  /** Schema read before any lock (0 = an empty store). Feeds `step.apply`. */
+  start: number;
+  /** Where the current stretch began: `start`, then the schema a skipped step found. */
+  from: number;
+  /** Decided at the stretch's first applied step, inside its lock; null until then. */
+  olderWrote: boolean | null;
+  hook: ApplySchemaOptions["beforeOwnUpgrade"] | null;
+  applied: AppliedSteps | null;
+}
+
+type StepOutcome =
+  | { kind: "applied"; found: number }
+  | { kind: "skipped"; found: number }
+  | { kind: "hook"; found: number };
 
 /**
  * Apply any pending schema migrations.
@@ -145,43 +187,70 @@ export interface ApplySchemaOptions {
  * store's stamps, extends its upgrade history and re-asserts the guard
  * triggers (a rebuilt table loses them) in the same transaction.
  *
+ * At the first step of each run of consecutive steps this process applies,
+ * it decides inside that step's lock whether another release may have
+ * upgraded the store before (see `olderMayHaveWritten`): that decides the
+ * notice for older engines and whether `beforeOwnUpgrade` runs first.
+ *
  * A store newer than this engine is left alone. Backups and whether the store
  * may be written at all are the caller's (see store-open.ts).
  */
-export async function applySchema(db: Db, opts: ApplySchemaOptions = {}): Promise<void> {
+export async function applySchema(db: Db, opts: ApplySchemaOptions = {}): Promise<ApplySchemaResult> {
   const engine = opts.engine === undefined ? packageVersion() : opts.engine;
-  if (db.dialect === "postgres") {
-    await applyPostgresSchema(db, engine);
-    return;
-  }
+  if (db.dialect === "postgres") return applyPostgresSchema(db, engine, opts.beforeOwnUpgrade);
   const start = await getSchemaVersion(db);
-  // Where this run's own consecutive steps began: the run's start, until a
-  // step finds another process already took it; then the version found there.
-  let from = start;
+  const run: SchemaRun = { start, from: start, olderWrote: null, hook: opts.beforeOwnUpgrade ?? null, applied: null };
   for (const step of MIGRATIONS) {
     if (step.to <= start) continue;
-    const found = await runStep(db, step, { start, from }, engine);
-    if (found !== null) from = found;
+    for (;;) {
+      const outcome = await runStep(db, step, run, engine);
+      if (outcome.kind === "hook") {
+        // Outside any transaction (a copy cannot be made inside one), then
+        // the same step again: its lock re-reads where the store is.
+        const hook = run.hook!;
+        await hook({ found: outcome.found, appliedSoFar: run.applied });
+        run.hook = null;
+        continue;
+      }
+      if (outcome.kind === "skipped") {
+        // Another process applied it: this process's next applied step starts a new stretch.
+        run.from = outcome.found;
+        run.olderWrote = null;
+      } else {
+        run.applied = { from: run.applied?.from ?? outcome.found, to: step.to };
+      }
+      break;
+    }
   }
+  return { applied: run.applied };
 }
 
 /**
- * Run one step in its own write transaction. Returns null when this process
- * applied it, or the schema found inside the transaction when another process
- * already had.
+ * Run one step in its own write transaction: skipped when another process
+ * already applied it, or handed back unapplied (nothing written) when the
+ * hook must run first.
  */
 async function runStep(
   db: Db,
   step: Migration,
-  run: { start: number; from: number },
+  run: SchemaRun,
   engine: string | null,
-): Promise<number | null> {
+): Promise<StepOutcome> {
   if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = OFF");
   try {
-    return await db.transaction(async () => {
+    return await db.transaction(async (): Promise<StepOutcome> => {
       // Another process may have applied this step while we waited for the lock.
       const found = await getSchemaVersion(db);
-      if (found >= step.to) return found;
+      if (found >= step.to) return { kind: "skipped", found };
+      if (run.olderWrote === null) {
+        // The first step of this stretch: decide, from the history as it
+        // stands before this stretch adds to it, whether another release
+        // may have upgraded the store.
+        run.from = found;
+        const olderWrote = olderMayHaveWritten(await readStoreMeta(db), engine, run);
+        if (olderWrote && run.hook) return { kind: "hook", found };
+        run.olderWrote = olderWrote;
+      }
       await step.apply(db, run.start);
       // A rebuild with foreign keys off must leave none broken (SQLite's
       // table-alter procedure). The historic steps never checked, and a new
@@ -194,8 +263,10 @@ async function runStep(
         }
       }
       await pragmaWrite(db, `user_version = ${step.to}`);
-      if (step.to >= GUARD_SINCE) await afterGuardedStep(db, step.to, run, engine);
-      return null;
+      if (step.to >= GUARD_SINCE) {
+        await afterGuardedStep(db, step.to, { from: run.from, olderWrote: run.olderWrote ?? false }, engine);
+      }
+      return { kind: "applied", found };
     });
   } finally {
     if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = ON");
@@ -206,14 +277,15 @@ async function runStep(
  * Stamps, history and guards for a step at or after the guard. Shared with
  * the Postgres path so both dialects stamp from the same list.
  *
- * `run.start` is the schema the whole run started at (0 = new store), which
- * decides whether there is anyone to tell; `run.from` is where this run's own
- * consecutive steps began, which is where its history record starts.
+ * `run.from` is where this process's own consecutive steps began, which is
+ * where its history record starts; `run.olderWrote` (decided inside the lock
+ * at that stretch's first step, see `olderMayHaveWritten`) is whether there is
+ * an older release to tell.
  */
 export async function afterGuardedStep(
   db: Db,
   to: number,
-  run: { start: number; from: number },
+  run: { from: number; olderWrote: boolean },
   engine: string | null,
 ): Promise<void> {
   const before = await readStoreMeta(db);
@@ -221,9 +293,10 @@ export async function afterGuardedStep(
   await raiseStamp(db, META_MIN_WRITE, stamps.minWrite);
   await raiseStamp(db, META_MIN_READ, stamps.minRead);
   await recordUpgrade(db, engine, run.from, to);
-  if (run.start > 0 && stamps.minWrite > before.minWrite) {
-    // An existing store just stopped older engines writing. The briefing says
-    // so for a while (see transitionNotice); a new store has nobody to tell.
+  if (run.olderWrote && stamps.minWrite > before.minWrite) {
+    // Another release may have upgraded this store, and this step stopped
+    // older engines writing it. The briefing says so for a while (see
+    // transitionNotice); a store only this release made has nobody to tell.
     await db
       .prepare(`INSERT OR IGNORE INTO store_meta (key, value) VALUES (?, '')`)
       .run(META_TRANSITION);

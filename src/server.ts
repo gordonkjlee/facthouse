@@ -22,12 +22,13 @@ import { closeDatabase, type Db } from "./db/connection.js";
 import { openStore } from "./db/store.js";
 import {
   afterRunRoom,
-  humanPath,
   inspectStore,
   isBusyError,
   mcpStoreMessage,
   prepareStore,
   setReadOnly,
+  upgradeOutcome,
+  upgradeStartLine,
 } from "./db/store-open.js";
 import { isStoreGuardError, readStoreMeta, storeTooNewMessage } from "./db/store-guard.js";
 import { ingestHeldEvents } from "./db/held-events.js";
@@ -134,7 +135,14 @@ async function main() {
     gate = createStoreGate("upgrading");
   } else {
     try {
-      const state = await prepareStore(database, dataDir, { purpose: "write" });
+      // A store read empty here can still turn out to be one another
+      // release upgraded (it made the store meanwhile): then this open says
+      // the upgrade starts, copies it first, and says how it ended.
+      const state = await prepareStore(database, dataDir, {
+        purpose: "write",
+        onUpgradeStart: (info) => console.error(`[facthouse] ${upgradeStartLine(info)}`),
+      });
+      for (const line of upgradeOutcome(state, "server").lines) console.error(line);
       gate = createStoreGate(state.mode, state.message);
     } catch (err) {
       // The terminal form (with its command) for stderr; the tool form names none.
@@ -371,18 +379,18 @@ async function main() {
     console.error("[facthouse] Upgrading this store; tools wait until it is done.");
     const started = Date.now();
     let pause = 250;
+    // Said once, as soon as an open returns, so a retry for a later busy
+    // write (the self entity) neither repeats nor contradicts it.
+    let reported = false;
     for (;;) {
       try {
         const state = await prepareStore(database, dataDir, { purpose: "write" });
+        if (!reported) {
+          reported = true;
+          for (const line of upgradeOutcome(state, "server-deferred").lines) console.error(line);
+        }
         if (state.mode === "write") await ensureSelfEntity(database);
         gate.settle(state.mode, state.message);
-        if (state.upgraded?.backup) {
-          console.error(
-            `[facthouse] Store upgraded; a copy from before is at ${humanPath(state.upgraded.backup)}.`,
-          );
-        } else if (state.upgraded) {
-          console.error("[facthouse] Store upgraded.");
-        }
         return;
       } catch (err) {
         if (isBusyError(err) && Date.now() - started < UPGRADE_BUSY_RETRY_MS) {

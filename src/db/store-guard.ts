@@ -42,7 +42,10 @@ export const GUARD_SINCE = 36;
 export const META_MIN_WRITE = "min_write_schema";
 export const META_MIN_READ = "min_read_schema";
 export const META_UPGRADED_BY = "upgraded_by";
-/** Set when an upgrade of an existing store raised `min_write_schema`. */
+/**
+ * Set when an upgrade raised `min_write_schema` over a store another release
+ * may have upgraded before (see {@link olderMayHaveWritten}).
+ */
 export const META_TRANSITION = "min_write_raised";
 
 /** How long the briefing says older tools can no longer save here. */
@@ -64,7 +67,7 @@ export interface StoreMeta {
   minWrite: number;
   minRead: number;
   upgradedBy: UpgradeRecord[];
-  /** The last upgrade of an existing store that stopped older writers. */
+  /** The last upgrade that stopped older writers of a store another release had upgraded. */
   transition: { engine: string | null; at: string; min_write: number } | null;
 }
 
@@ -306,6 +309,49 @@ export function modeFor(
     return { mode: "write", needsUpgrade: false };
   }
   return { mode: storeSchema < engineSchema ? "upgrading" : "write", needsUpgrade: storeSchema < engineSchema };
+}
+
+/**
+ * Where one process's own run of consecutive migration steps stands: the
+ * schema it read before taking any lock (`start`, 0 = it found an empty
+ * store) and the schema the run of steps it is about to apply begins from
+ * (`from`, read inside the step's lock).
+ */
+export interface OwnStretch {
+  start: number;
+  from: number;
+}
+
+/**
+ * True when the upgrade history up to `run.from` names only `engine`: every
+ * record is that release's, the records are contiguous and end at
+ * `run.from`, and the steps below the first record were made on an empty
+ * store (from 0) or one this process itself read empty. The history names
+ * the releases that upgraded the store, not every release that wrote to it.
+ */
+export function upgradedOnlyBy(meta: StoreMeta, engine: string | null, run: OwnStretch): boolean {
+  const history = meta.upgradedBy;
+  if (engine === null || history.length === 0) return false;
+  for (let i = 0; i < history.length; i += 1) {
+    if (history[i]!.engine !== engine) return false;
+    if (i > 0 && history[i]!.from !== history[i - 1]!.to) return false;
+  }
+  if (history.at(-1)!.to !== run.from) return false;
+  return history[0]!.from === 0 || run.start === 0;
+}
+
+/**
+ * Whether a release other than this one may have upgraded the store before
+ * this process's own run of steps, which decides whether that run announces
+ * the stamp it raises and copies the store first. Below the guard nothing
+ * names who made a step: a store this process read as existing counts, one
+ * it read empty was being made beside it. From the guard on, the history
+ * says.
+ */
+export function olderMayHaveWritten(meta: StoreMeta, engine: string | null, run: OwnStretch): boolean {
+  if (run.from === 0) return false;
+  if (run.from < GUARD_SINCE) return run.start > 0;
+  return !upgradedOnlyBy(meta, engine, run);
 }
 
 /**
