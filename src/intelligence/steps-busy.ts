@@ -45,7 +45,15 @@ function doesWhat(steps: Step[] | undefined): string | null {
 /** The lines for the steps a run did not do, each state said once. */
 export function stepsBusyLines(busy: readonly StepBusy[]): string[] {
   const lines: string[] = [];
-  const other = busy.find((b) => b.reason === "held" && b.by === "other");
+  for (const b of busy) {
+    if (!b.noConnection) continue;
+    lines.push(
+      b.step === "extract"
+        ? "Extract did not start: the Postgres server has no free connection for this run's lock."
+        : "Integrate did not start: the Postgres server has no free connection for this run's lock; facts waiting stay for the next integrate.",
+    );
+  }
+  const other = busy.find((b) => b.reason === "held" && b.by === "other" && !b.noConnection);
   if (other) {
     lines.push(`Another Facthouse run (an older version, or import) holds this store (since ${when(other.since)}).`);
   }

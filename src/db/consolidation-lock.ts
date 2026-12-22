@@ -414,6 +414,12 @@ export interface StepBusy {
   reason: "held" | "stood-down" | "handed-over";
   /** Stood down: the steps the person's run asked for (what it does). */
   holderSteps?: Step[];
+  /**
+   * Postgres: no connection was free for this run's lock session (the
+   * server's or the role's connection limit). Nobody holds the step; it did
+   * not start. `by` is `other`.
+   */
+  noConnection?: true;
 }
 
 interface SlotEntry {
@@ -898,7 +904,10 @@ export async function takeStep(db: Db, runId: string, step: Step, by: RunBy): Pr
     } else {
       const nowIso = new Date(view.now).toISOString();
       const key = await takeStepKey(db, runId, step);
-      if (key === "other" || key === "limit") {
+      if (key === "limit") {
+        return { held: false, busy: { ...heldBy(step, { by: "other", since: nowIso }), noConnection: true } };
+      }
+      if (key === "other") {
         return { held: false, busy: heldBy(step, { by: "other", since: nowIso }) };
       }
       if (key === "busy") {
