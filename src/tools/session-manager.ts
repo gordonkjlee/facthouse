@@ -24,6 +24,13 @@ export interface SessionManager {
   /** The currently active session, or null if not yet started. */
   getActiveSession(): Session | null;
 
+  /**
+   * The active session, waiting for one that is starting. A tool call can
+   * arrive before the session the server started after the handshake is
+   * written; it waits for it rather than failing.
+   */
+  activeSession(): Promise<Session | null>;
+
   /** Start a new session. Called from server.server.oninitialized. */
   /**
    * `conversationProject` stamps the client's own conversation row (fill-null
@@ -63,46 +70,68 @@ export function createSessionManager(
   clientSessionId?: string | null,
 ): SessionManager {
   let activeSession: Session | null = null;
+  let starting: Promise<Session> | null = null;
+
+  const start = async (
+    sourceTool: string | null,
+    project: string | null,
+    conversationProject: string | null,
+  ): Promise<Session> => {
+    // Events also carry the client's own conversation id. Give that row the
+    // same project so facts from one conversation compare `same`, not
+    // `not_comparable`. Fill-null only: an existing project is never
+    // changed. Written first so this server's own row stays the latest
+    // session. Provenance must never cost the session, so a failure here
+    // is logged and skipped.
+    if (clientSessionId && conversationProject != null) {
+      try {
+        await ensureSession(db, {
+          id: clientSessionId,
+          source_tool: sourceTool,
+          project: conversationProject,
+        });
+      } catch (err) {
+        console.error(
+          `[facthouse] Could not record the client conversation's project: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    activeSession = await dbCreateSession(db, {
+      source_tool: sourceTool,
+      project,
+    });
+    return activeSession;
+  };
 
   const manager: SessionManager = {
     getActiveSession() {
       return activeSession;
     },
 
-    async startSession(sourceTool, project, conversationProject = null) {
-      // Events also carry the client's own conversation id. Give that row the
-      // same project so facts from one conversation compare `same`, not
-      // `not_comparable`. Fill-null only: an existing project is never
-      // changed. Written first so this server's own row stays the latest
-      // session. Provenance must never cost the session, so a failure here
-      // is logged and skipped.
-      if (clientSessionId && conversationProject != null) {
-        try {
-          await ensureSession(db, {
-            id: clientSessionId,
-            source_tool: sourceTool,
-            project: conversationProject,
-          });
-        } catch (err) {
-          console.error(
-            `[facthouse] Could not record the client conversation's project: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-      activeSession = await dbCreateSession(db, {
-        source_tool: sourceTool,
-        project,
-      });
+    async activeSession() {
+      // A failed start leaves no session; the caller says so as before.
+      if (starting) await starting.catch(() => undefined);
       return activeSession;
     },
 
+    startSession(sourceTool, project, conversationProject = null) {
+      const run = start(sourceTool, project, conversationProject);
+      starting = run;
+      const settle = () => {
+        if (starting === run) starting = null;
+      };
+      run.then(settle, settle);
+      return run;
+    },
+
     async logEvent(opts) {
-      if (!activeSession) {
+      const session = await manager.activeSession();
+      if (!session) {
         throw new Error("No active session. Call startSession() first.");
       }
 
       const event = await insertEvent(db, {
-        mcp_session_id: activeSession.id,
+        mcp_session_id: session.id,
         client_session_id: clientSessionId ?? null,
         event_type: opts.event_type,
         role: opts.role,
@@ -116,7 +145,7 @@ export function createSessionManager(
       });
 
       // Keep local copy in sync.
-      activeSession = (await getSession(db, activeSession.id)) ?? activeSession;
+      activeSession = (await getSession(db, session.id)) ?? session;
 
       return event;
     },
@@ -250,7 +279,7 @@ export function registerSessionReadTools(
     },
     async (args) => {
       await beforeRead?.();
-      const sessionId = args.session_id ?? manager.getActiveSession()?.id;
+      const sessionId = args.session_id ?? (await manager.activeSession())?.id;
       if (!sessionId) {
         return {
           content: [{ type: "text" as const, text: "No active session." }],

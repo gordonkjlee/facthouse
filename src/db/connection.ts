@@ -47,6 +47,11 @@ export interface Statement {
 /** Which engine is behind this handle. */
 export type Dialect = "sqlite" | "postgres";
 
+/** What `exec` reports: Postgres's command tag for the last statement (COMMIT answers ROLLBACK when it did not commit). */
+export interface ExecResult {
+  command?: string;
+}
+
 /**
  * The database handle type. Import this rather than the driver directly.
  *
@@ -55,7 +60,7 @@ export type Dialect = "sqlite" | "postgres";
  */
 export interface Db {
   readonly dialect: Dialect;
-  exec(sql: string): Promise<void>;
+  exec(sql: string): Promise<ExecResult | void>;
   prepare(sql: string): Statement;
   close(): Promise<void>;
   /**
@@ -63,42 +68,65 @@ export interface Db {
    * Nested calls are savepoints.
    */
   transaction<T>(fn: () => Promise<T>): Promise<T>;
+  /** Own the connection for `fn` without a transaction (`holdConnection`). */
+  hold<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 class SqliteStatement implements Statement {
-  constructor(private readonly stmt: StatementSync) {}
+  constructor(
+    private readonly stmt: StatementSync,
+    private readonly gate: ConnectionGate,
+  ) {}
 
   async run(...params: SqlParam[]): Promise<RunResult> {
-    const result = this.stmt.run(...params);
-    return {
-      changes: Number(result.changes),
-      lastInsertRowid: result.lastInsertRowid,
-    };
+    return this.gate.statement(() => {
+      const result = this.stmt.run(...params);
+      return {
+        changes: Number(result.changes),
+        lastInsertRowid: result.lastInsertRowid,
+      };
+    });
   }
 
   async get(...params: SqlParam[]): Promise<unknown> {
-    return this.stmt.get(...params);
+    return this.gate.statement(() => this.stmt.get(...params));
   }
 
   async all(...params: SqlParam[]): Promise<unknown[]> {
-    return this.stmt.all(...params);
+    return this.gate.statement(() => this.stmt.all(...params));
   }
 }
 
+/** A statement prepared on a closed handle: every call is refused. */
+const CLOSED_STATEMENT: Statement = {
+  run: () => Promise.reject(new StoreClosedError()),
+  get: () => Promise.reject(new StoreClosedError()),
+  all: () => Promise.reject(new StoreClosedError()),
+};
+
 class SqliteDb implements Db {
   readonly dialect = "sqlite" as const;
-  constructor(private readonly raw: DatabaseSync) {}
+  private readonly gate: ConnectionGate;
+
+  constructor(private readonly raw: DatabaseSync) {
+    this.gate = new ConnectionGate(this, () => raw.isTransaction, "sqlite");
+  }
 
   async exec(sql: string): Promise<void> {
-    this.raw.exec(sql);
+    await this.gate.statement(() => {
+      this.raw.exec(sql);
+    });
   }
 
   prepare(sql: string): Statement {
-    return new SqliteStatement(this.raw.prepare(sql));
+    if (this.gate.closed) return CLOSED_STATEMENT;
+    return new SqliteStatement(this.raw.prepare(sql), this.gate);
   }
 
   async close(): Promise<void> {
+    if (this.gate.closed) return;
     await runCloseHooks(this);
+    this.gate.close();
     try {
       this.raw.close();
     } catch {
@@ -107,7 +135,25 @@ class SqliteDb implements Db {
   }
 
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
-    return withSqliteTransaction(this, fn);
+    // BEGIN IMMEDIATE, not BEGIN. A deferred transaction starts as a reader
+    // and upgrades at the first write — and if another connection wrote in
+    // the meantime, SQLite fails that upgrade with SQLITE_BUSY *immediately*,
+    // ignoring busy_timeout, because waiting could deadlock two transactions
+    // each holding a read lock. IMMEDIATE takes the write lock up front, where
+    // busy_timeout does apply, so a concurrent writer waits its turn instead
+    // of failing.
+    //
+    // This matters because two AI tools legitimately share one database.
+    // Under BEGIN, a capture could fail with "database is locked" purely
+    // because another client's server happened to be writing — returned to
+    // the assistant as an error result, not raised, so the fact was simply
+    // lost. Every caller of this helper writes, so there is no read-only path
+    // to penalise.
+    return this.gate.transaction(fn, (db = this) => db.exec("BEGIN IMMEDIATE"));
+  }
+
+  async hold<T>(fn: () => Promise<T>): Promise<T> {
+    return this.gate.hold(fn);
   }
 }
 
@@ -278,36 +324,245 @@ export async function pragmaWrite(db: Db, statement: string): Promise<void> {
 // Transactions
 // ---------------------------------------------------------------------------
 
-/**
- * Per-connection transaction depth, keyed by handle so that multiple open
- * databases (tests routinely open several) can't corrupt each other's nesting.
- */
-const txDepth = new WeakMap<object, number>();
+/** The engine ended the transaction a statement belongs to (a full disk, a trigger, an aborted Postgres transaction). */
+export class TransactionEndedError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super("The store ended this transaction before it finished; nothing in it was kept.", options);
+    this.name = "TransactionEndedError";
+  }
+}
 
-/** Serialises top-level transactions per handle. Nested calls are savepoints. */
-const txTail = new WeakMap<object, Promise<unknown>>();
+/** A statement on a handle after `close()`. */
+export class StoreClosedError extends Error {
+  constructor() {
+    super("This store connection is closed.");
+    this.name = "StoreClosedError";
+  }
+}
+
+/** Which owner of which handle this async stack belongs to (handle → token). */
+const ownerContext = new AsyncLocalStorage<ReadonlyMap<object, symbol>>();
+
+/** Set while the gate itself issues BEGIN, SAVEPOINT, RELEASE, COMMIT or ROLLBACK. */
+const controlContext = new AsyncLocalStorage<object>();
+
+interface GateTransaction {
+  depth: number;
+  phase: "open" | "closing";
+  ended: boolean;
+  endedBy?: unknown;
+}
+
+interface GateOwner {
+  token: symbol;
+  tx: GateTransaction | null;
+}
 
 /**
- * True while running inside a transaction's `fn` on this async stack.
- * Concurrent callers on the same handle also see `txDepth > 0`, so depth
- * alone cannot tell nest from overlap — two MCP tools share one connection,
- * and an await in the first would otherwise let the second BEGIN (or
- * SAVEPOINT) inside the first's work.
+ * Who may use one connection right now. One per handle, for both engines.
+ *
+ * A connection has one transaction. Callers share a handle (MCP tools and
+ * background consolidation share the server's), and a transaction's body
+ * awaits between statements, so without an owner another caller's statement
+ * would run inside it: committed or rolled back with someone else's work,
+ * and reading its unfinished rows.
+ *
+ * - An owner is a transaction (`withTransaction`) or a hold with none
+ *   (`holdConnection`). Owners take turns in arrival order.
+ * - A statement on the owner's async stack runs at once; any other statement
+ *   waits its turn in the same queue (on Postgres a plain read goes to a
+ *   second session instead; see postgres.ts).
+ * - The owner is recognised by a token per handle, so a context that outlives
+ *   its owner (a timer started inside a transaction) queues like anyone else,
+ *   and a first transaction on another handle is never a savepoint here.
+ * - Inside a transaction every statement first checks the transaction is
+ *   still open: the engine can end it on its own (a full disk, a trigger's
+ *   RAISE(ROLLBACK)), and a statement after that would run in autocommit.
  */
-const txContext = new AsyncLocalStorage<true>();
+export class ConnectionGate {
+  private tail: Promise<void> = Promise.resolve();
+  private owner: GateOwner | null = null;
+  private closedFlag = false;
+
+  constructor(
+    private readonly handle: { exec(sql: string): Promise<ExecResult | void> },
+    /** SQLite: whether the connection is inside a transaction. Null: not knowable. */
+    private readonly isOpen: (() => boolean) | null,
+    private readonly dialect: Dialect,
+  ) {}
+
+  get closed(): boolean {
+    return this.closedFlag;
+  }
+
+  /** Mark the handle closed: every later statement is refused. */
+  close(): void {
+    this.closedFlag = true;
+  }
+
+  /** True when this async stack owns the connection now. */
+  inside(): boolean {
+    const token = ownerContext.getStore()?.get(this.handle);
+    const owner = this.owner;
+    if (token === undefined || owner === null || owner.token !== token) return false;
+    return owner.tx === null || owner.tx.phase === "open";
+  }
+
+  /**
+   * Run one statement. `elsewhere` (Postgres plain reads) runs it without
+   * waiting for the owner; without it the statement waits its turn.
+   */
+  async statement<T>(run: () => T | Promise<T>, elsewhere?: () => Promise<T>): Promise<T> {
+    if (controlContext.getStore() === this.handle) return await run();
+    if (this.closedFlag) throw new StoreClosedError();
+    if (this.inside()) {
+      const tx = this.owner!.tx;
+      if (tx) this.checkOpen(tx);
+      try {
+        return await run();
+      } catch (err) {
+        if (tx && tx.endedBy === undefined) tx.endedBy = err;
+        throw err;
+      }
+    }
+    if (elsewhere) return elsewhere();
+    return this.enqueue(async () => {
+      if (this.closedFlag) throw new StoreClosedError();
+      return await run();
+    });
+  }
+
+  /** `withTransaction` for this handle. `begin` issues the engine's BEGIN. */
+  async transaction<T>(fn: () => Promise<T>, begin: () => Promise<ExecResult | void>): Promise<T> {
+    if (this.closedFlag) throw new StoreClosedError();
+    if (this.inside()) {
+      const owner = this.owner!;
+      if (owner.tx) return this.savepoint(owner.tx, fn);
+      return this.topLevel(owner, fn, begin);
+    }
+    return this.enqueue(() => this.asOwner((owner) => this.topLevel(owner, fn, begin)));
+  }
+
+  /** `holdConnection` for this handle. */
+  async hold<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closedFlag) throw new StoreClosedError();
+    if (this.inside()) return fn();
+    return this.enqueue(() => this.asOwner(() => fn()));
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.tail;
+    let release!: () => void;
+    this.tail = new Promise<void>((resolve) => (release = resolve));
+    return (async () => {
+      try {
+        await prev;
+        return await fn();
+      } finally {
+        release();
+      }
+    })();
+  }
+
+  private async asOwner<T>(body: (owner: GateOwner) => Promise<T>): Promise<T> {
+    if (this.closedFlag) throw new StoreClosedError();
+    const owner: GateOwner = { token: Symbol("owner"), tx: null };
+    this.owner = owner;
+    const map = new Map(ownerContext.getStore() ?? []);
+    map.set(this.handle, owner.token);
+    try {
+      return await ownerContext.run(map, () => body(owner));
+    } finally {
+      this.owner = null;
+    }
+  }
+
+  /** The gate's own statements go through the handle's `exec`, marked as control. */
+  private control(issue: () => Promise<ExecResult | void>): Promise<ExecResult | void> {
+    return controlContext.run(this.handle, issue);
+  }
+
+  private checkOpen(tx: GateTransaction): void {
+    if (tx.ended) throw new TransactionEndedError({ cause: tx.endedBy });
+    if (this.isOpen && !this.isOpen()) {
+      tx.ended = true;
+      throw new TransactionEndedError({ cause: tx.endedBy });
+    }
+  }
+
+  private async topLevel<T>(
+    owner: GateOwner,
+    fn: () => Promise<T>,
+    begin: () => Promise<ExecResult | void>,
+  ): Promise<T> {
+    await this.control(begin);
+    const tx: GateTransaction = { depth: 1, phase: "open", ended: false };
+    owner.tx = tx;
+    try {
+      const result = await fn();
+      this.checkOpen(tx);
+      tx.phase = "closing";
+      const done = await this.control(() => this.handle.exec("COMMIT"));
+      // Postgres answers COMMIT of an aborted transaction with ROLLBACK, not an error.
+      if (this.dialect === "postgres" && done && done.command === "ROLLBACK") {
+        tx.ended = true;
+        throw new TransactionEndedError({ cause: tx.endedBy });
+      }
+      return result;
+    } catch (err) {
+      tx.phase = "closing";
+      if (!tx.ended) {
+        try {
+          await this.control(() => this.handle.exec("ROLLBACK"));
+        } catch {
+          // Never mask the original error with a rollback failure.
+        }
+      }
+      throw err;
+    } finally {
+      owner.tx = null;
+    }
+  }
+
+  private async savepoint<T>(tx: GateTransaction, fn: () => Promise<T>): Promise<T> {
+    // In autocommit a SAVEPOINT opens a new transaction and RELEASE commits it.
+    this.checkOpen(tx);
+    // Named by depth so nested savepoints cannot collide.
+    const name = `om_sp_${tx.depth}`;
+    await this.control(() => this.handle.exec(`SAVEPOINT ${name}`));
+    tx.depth += 1;
+    try {
+      const result = await fn();
+      this.checkOpen(tx);
+      await this.control(() => this.handle.exec(`RELEASE SAVEPOINT ${name}`));
+      return result;
+    } catch (err) {
+      if (!tx.ended) {
+        try {
+          // Undo this block's work only; the outer transaction decides.
+          await this.control(() => this.handle.exec(`ROLLBACK TO SAVEPOINT ${name}`));
+          await this.control(() => this.handle.exec(`RELEASE SAVEPOINT ${name}`));
+          // A block that recovered did not end the transaction.
+          if (tx.endedBy === err) tx.endedBy = undefined;
+        } catch {
+          // Never mask the original error with a rollback failure.
+        }
+      }
+      throw err;
+    } finally {
+      tx.depth -= 1;
+    }
+  }
+}
 
 /**
  * Run `fn` inside a transaction: commit on success, roll back on throw, and
  * return whatever `fn` returns.
  *
- * Nested calls on the same async stack are SAVEPOINTs, because SQLite cannot
- * BEGIN a transaction within a transaction. Concurrent callers on the same
- * handle are queued instead — an await inside the first must not let the
- * second BEGIN (or SAVEPOINT) into its work. Two MCP tools share one
- * connection; this is what keeps them from interleaving.
- *
- * A failing inner block rolls back only its own work and rethrows, leaving the
- * outer transaction to decide — the same semantics as before.
+ * Nested calls on the same async stack are SAVEPOINTs. Other callers on the
+ * same handle wait their turn, statements included (see `ConnectionGate`).
+ * A failing inner block rolls back only its own work and rethrows, leaving
+ * the outer transaction to decide.
  */
 export async function withTransaction<T>(
   db: Db,
@@ -316,74 +571,12 @@ export async function withTransaction<T>(
   return db.transaction(fn);
 }
 
-async function withSqliteTransaction<T>(
-  db: SqliteDb,
-  fn: () => Promise<T>,
-): Promise<T> {
-  if (txContext.getStore()) {
-    return runSqliteTransaction(db, fn);
-  }
-  const prev = txTail.get(db) ?? Promise.resolve();
-  const run = prev.then(
-    () => txContext.run(true, () => runSqliteTransaction(db, fn)),
-    () => txContext.run(true, () => runSqliteTransaction(db, fn)),
-  );
-  txTail.set(
-    db,
-    run.then(
-      () => undefined,
-      () => undefined,
-    ),
-  );
-  return run;
-}
-
-async function runSqliteTransaction<T>(
-  db: SqliteDb,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const depth = txDepth.get(db) ?? 0;
-  const nested = depth > 0;
-  // Name includes the depth so nested savepoints can't collide.
-  const savepoint = `om_sp_${depth}`;
-
-  // BEGIN IMMEDIATE, not BEGIN. A deferred transaction starts as a reader and
-  // upgrades at the first write — and if another connection wrote in the
-  // meantime, SQLite fails that upgrade with SQLITE_BUSY *immediately*, ignoring
-  // busy_timeout, because waiting could deadlock two transactions each holding a
-  // read lock. IMMEDIATE takes the write lock up front, where busy_timeout does
-  // apply, so a concurrent writer waits its turn instead of failing.
-  //
-  // This matters because two AI tools legitimately share one database. Under
-  // BEGIN, a capture could fail with "database is locked" purely because another
-  // client's server happened to be writing — returned to the assistant as an
-  // error result, not raised, so the fact was simply lost. Every caller of this
-  // helper writes, so there is no read-only path to penalise.
-  if (nested) await db.exec(`SAVEPOINT ${savepoint}`);
-  else await db.exec("BEGIN IMMEDIATE");
-  txDepth.set(db, depth + 1);
-
-  try {
-    const result = await fn();
-    if (nested) await db.exec(`RELEASE ${savepoint}`);
-    else await db.exec("COMMIT");
-    return result;
-  } catch (err) {
-    try {
-      if (nested) {
-        // Undo this block's work, then discard the savepoint so the outer
-        // transaction isn't left holding a stale entry on the stack.
-        await db.exec(`ROLLBACK TO ${savepoint}`);
-        await db.exec(`RELEASE ${savepoint}`);
-      } else {
-        await db.exec("ROLLBACK");
-      }
-    } catch {
-      // The transaction may already have been resolved (e.g. a statement
-      // aborted it). Never mask the original error with a rollback failure.
-    }
-    throw err;
-  } finally {
-    txDepth.set(db, depth);
-  }
+/**
+ * Own the connection for `fn` without a transaction: no other caller's
+ * statement runs between `fn`'s statements. A `withTransaction` inside is a
+ * real transaction (BEGIN, not a savepoint), so `fn` can read what its
+ * commit left before anyone else writes.
+ */
+export async function holdConnection<T>(db: Db, fn: () => Promise<T>): Promise<T> {
+  return db.hold(fn);
 }

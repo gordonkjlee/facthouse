@@ -257,7 +257,7 @@ export function createFactManager(
 
   const manager: FactManager = {
     async captureFact(input) {
-      const session = sessionManager.getActiveSession();
+      const session = await sessionManager.activeSession();
       if (!session) {
         throw new Error("No active session. Call startSession() first.");
       }
@@ -328,7 +328,7 @@ export function createFactManager(
     },
 
     async getSessionContext(sessionId) {
-      const id = sessionId ?? sessionManager.getActiveSession()?.id;
+      const id = sessionId ?? (await sessionManager.activeSession())?.id;
       if (!id) return [];
       return await getUnconsolidatedSessionFacts(db, id);
     },
@@ -507,7 +507,7 @@ export function createFactManager(
               factId: args.fact_id,
               answer: args.answer,
               when: args.when ?? null,
-              sessionId: sessionManager.getActiveSession()?.id ?? null,
+              sessionId: (await sessionManager.activeSession())?.id ?? null,
               retireSystemTime: serverConfig?.temporal?.mode === "bitemporal",
             });
             return {
@@ -552,7 +552,7 @@ export function createFactManager(
                 text: JSON.stringify({
                   session_id:
                     args.session_id ??
-                    sessionManager.getActiveSession()?.id ??
+                    (await sessionManager.activeSession())?.id ??
                     null,
                   briefing: await buildBriefing(
                     db,
