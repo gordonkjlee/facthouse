@@ -411,7 +411,7 @@ describe("the waiting line on a terminal", () => {
     const holder = { step: "extract" as const, by: "server" as const, since: "2026-12-22T14:02:00.000Z", reason: "held" as const };
     p.onStepWait(holder);
     const waiting = INIT_PROMPTS.progressStepWait(holder);
-    expect(waiting).toBe("Waiting for the Facthouse server to finish the chunk it is reading…");
+    expect(waiting).toBe("Waiting for a Facthouse server on this store to finish the chunk it is reading…");
     const during = screen(o.text()).filter((r) => r.trim().length > 0);
     expect(during.some((r) => r.startsWith(waiting.slice(0, 30)))).toBe(true);
 

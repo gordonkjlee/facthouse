@@ -237,12 +237,14 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
     const consolidate = tools.find((t) => t.name === "consolidate")?.description ?? "";
     // True with two MCP servers on one store, and for another client's assistant.
     expect(consolidate).toContain(
-      "by is cli for a run the user started; server for the own runs of an MCP server on this store, this one or another; assistant for a consolidate call from an assistant, possibly another client's; other for an older version or an import",
+      "by is cli for a run the user started; server for runs an MCP server on this store started itself, this one or another; assistant for a consolidate call from an assistant, possibly another client's; other for an older version or an import",
     );
-    // True when the call gave way mid-run, after extract calls (re-review N1).
+    expect(consolidate).toContain("steps_busy lists steps this call did not run, or stopped early");
+    // True when the call gave way mid-run, after extract calls (re-review N1, S1).
     expect(consolidate).toContain(
-      "stood-down means a consolidate run the user started is active, so this call did not do that step, and runs no further model step while it is active",
+      "stood-down means a consolidate run the user started is active, so this call stopped that step (after the chunk in hand; facts_in counts what it did) or never started it, and runs no further model step while it is active",
     );
+    expect(consolidate).not.toMatch(/so this call did not do that step/);
     expect(consolidate).not.toMatch(/this call ran no model step/);
     expect(consolidate).toMatch(
       /no_connection: true means no Postgres connection was free for this run's lock: not another run, though by says other; consolidate may be called again later/,

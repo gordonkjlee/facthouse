@@ -1968,6 +1968,67 @@ describe("a store this version writes, read by 0.60.x", () => {
   });
 });
 
+describe("the assistant's consolidate while a person's --integrate runs", () => {
+  it("stops extract after the chunk in hand: facts_in counts what it did, extract and integrate are stood-down", async () => {
+    const a = open();
+    const b = open();
+    const chunked = { extraction: { enabled: true, batch_size: 1, max_content_length: 30 } } as never;
+    await longConversation(a, ["Alex moved to Leeds", "Robin joined Acme", "Alex adopted a cat"]);
+    await pendingFacts(a, ["Alex prefers oat milk"]);
+
+    const assistant = gatedProvider();
+    const reading = assistant.hold("extract#1");
+    const assistantRun = consolidate(a, assistant.provider, chunked, null, ALL, {
+      trigger: "mcp",
+      extractLimit: null,
+      copy: async () => ({ events_inserted: 0 }),
+    });
+    await reading.started;
+
+    // The person's --integrate posts its run; nobody wants extract.
+    const person = gatedProvider();
+    const classifying = person.hold("classify#1");
+    const integrateRun = consolidate(b, person.provider, chunked, null, INTEGRATE_ONLY, { trigger: "cli" });
+    expect((await firstOf(integrateRun, classifying.started)).kind).toBe("waiting");
+
+    reading.release();
+    const result = await assistantRun;
+    const wire = mcpConsolidatePayload(result);
+    // It did extract one chunk (a fact in) before it stood down: the tool
+    // text must not say a stood-down call "did not do that step" (S1).
+    expect(assistant.calls.extract).toBe(1);
+    expect(wire.facts_in).toBeGreaterThanOrEqual(1);
+    expect(wire.steps_busy.map((x) => [x.step, x.by, x.reason])).toEqual([
+      ["extract", "cli", "stood-down"],
+      ["integrate", "cli", "stood-down"],
+    ]);
+    classifying.release();
+    await integrateRun;
+  }, 20_000);
+});
+
+describe("two MCP servers on one store", () => {
+  it("names the other server's run as a Facthouse server on this store, not as this one", async () => {
+    const a = open();
+    const b = open();
+    await conversations(a, ["Alex moved to Leeds"]);
+    const first = gatedProvider();
+    const reading = first.hold("extract#1");
+    const firstRun = consolidate(a, first.provider, CONFIG, null, EXTRACT_ONLY, { trigger: "scheduler" });
+    await reading.started;
+
+    const second = await consolidate(b, gatedProvider().provider, CONFIG, null, EXTRACT_ONLY, { trigger: "scheduler" });
+    const said = afterRunLines(second, { steps: { ...EXTRACT_ONLY }, extractLimit: undefined, choice: "run" }, "C:/Users/alex/.facthouse")
+      .filter((l) => l.kind === "busy")
+      .map((l) => l.text);
+    // On 9810bd7: "Extract is running in the Facthouse server", read by the
+    // second server as itself (CC3-1).
+    expect(said).toEqual([expect.stringMatching(/^Extract is running in a Facthouse server on this store \(since /)]);
+    reading.release();
+    await firstRun;
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 22. The stood-down line names what the person's run does, and is the same
 //     sentence whichever steps this moment asked for (R2B-2, R2B-3)

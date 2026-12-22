@@ -21,7 +21,8 @@ export function holderName(by: HolderBy): string {
     case "cli":
       return "another Facthouse run you started";
     case "server":
-      return "the Facthouse server";
+      // Several MCP servers can share one store: never "the" server (it reads as this one).
+      return "a Facthouse server on this store";
     case "assistant":
       return "a consolidate call from your assistant";
     default:
@@ -69,10 +70,12 @@ export function stepsBusyLines(busy: readonly StepBusy[], found = 0): string[] {
   }
   for (const b of busy) {
     if (b.reason !== "held" || b.by === "other") continue;
+    // A run about to take the step (its holder has gone) is not running it yet.
+    const state = b.starting ? "starting" : "running";
     lines.push(
       b.step === "extract"
-        ? `Extract is running in ${holderName(b.by)} (since ${when(b.since)}).`
-        : `Integrate is running in ${holderName(b.by)} (since ${when(b.since)}); ${waiting}.`,
+        ? `Extract is ${state} in ${holderName(b.by)} (since ${when(b.since)}).`
+        : `Integrate is ${state} in ${holderName(b.by)} (since ${when(b.since)}); ${waiting}.`,
     );
   }
   // What this run did before it gave way comes first, then why it does no more.

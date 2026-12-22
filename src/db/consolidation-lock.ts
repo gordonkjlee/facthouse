@@ -415,6 +415,11 @@ export interface StepBusy {
   /** Stood down: the steps the person's run asked for (what it does). */
   holderSteps?: Step[];
   /**
+   * Held: no live run holds the step yet; the run named (`by`, `since`) is
+   * about to take it (it was waiting for a holder that has gone).
+   */
+  starting?: true;
+  /**
    * Postgres: no connection was free for this run's lock session (the
    * server's or the role's connection limit). Nobody holds the step; it did
    * not start. `by` is `other`.
@@ -899,7 +904,8 @@ function verdictFor(view: SlotView, runId: string, step: Step, by: RunBy): Verdi
     // Name the run doing the step, never one that is only waiting for it.
     return { kind: "busy", busy: heldBy(step, slot) };
   }
-  if (wantedByOther) return { kind: "busy", busy: heldBy(step, want) };
+  // No live holder: the waiting run is about to take the step, not doing it.
+  if (wantedByOther) return { kind: "busy", busy: { ...heldBy(step, want), starting: true } };
   return { kind: "free" };
 }
 
@@ -978,7 +984,11 @@ export async function waitForStep(
       const slot = next.steps[step];
       const want = next.wants[step];
       if (slot?.id === runId) return { result: "held" };
-      if (want && want.id !== runId) return { result: heldBy(step, want) };
+      // Another run now waits in our place: name the run doing the step, or
+      // (no live holder) the run about to take it, never as doing it.
+      if (want && want.id !== runId) {
+        return { result: slot ? heldBy(step, slot) : { ...heldBy(step, want), starting: true as const } };
+      }
       if (!slot) {
         next.steps[step] = entryFor(runId, "cli", view.now);
         delete next.wants[step];

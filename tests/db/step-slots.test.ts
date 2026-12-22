@@ -88,6 +88,38 @@ describe("hand-over", () => {
     expect(third).toEqual({ held: false, busy: { step: "extract", by: "server", since: holderSince, reason: "held" } });
   });
 
+  it("a waiter whose want was replaced is told the run holding the step, not the new waiter", async () => {
+    expect(await takeStep(db, "auto", "extract", "server")).toEqual({ held: true });
+    const holderSince = (await doc())!.steps.extract!.since;
+    expect(await takeStep(db, "person", "extract", "cli")).toMatchObject({ held: false, wait: {} });
+    // The person's want goes stale (its heartbeat starved); a second person's run wants the step.
+    const row = (await doc())!;
+    const stale = new Date(Date.now() - STALE_LOCK_MS - 1_000).toISOString();
+    (row.wants!.extract as unknown as { at: string }).at = stale;
+    await db.prepare(`UPDATE consolidation_lock SET holder = ? WHERE id = 1`).run(JSON.stringify({ v: 1, ...row }));
+    expect(await takeStep(db, "second", "extract", "cli")).toMatchObject({ held: false, wait: {} });
+    // The first person's run looks again: refused, naming the holder (on 9810bd7: the second waiter).
+    expect(await waitForStep(db, "person", "extract")).toEqual({
+      held: false,
+      busy: { step: "extract", by: "server", since: holderSince, reason: "held" },
+    });
+  });
+
+  it("with no live holder and another run about to take the step, says it is starting there, not running", async () => {
+    const now = Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    // The holder has died (its heartbeat is stale); a person's run wants the step and has not taken it yet.
+    await writeRow({
+      steps: { extract: { id: "auto", by: "server", since: iso(now - 600_000), at: iso(now - STALE_LOCK_MS - 1_000), pid: 1, machine: "0f0f0f0f" } },
+      wants: { extract: { id: "person", by: "cli", since: iso(now), at: iso(now), pid: 1, machine: "0f0f0f0f" } },
+    });
+    const third = await takeStep(db, "third", "extract", "cli");
+    expect(third).toMatchObject({ held: false, busy: { step: "extract", by: "cli", reason: "held", starting: true } });
+    const { stepsBusyLines } = await import("../../src/intelligence/steps-busy.js");
+    const said = stepsBusyLines([(third as { busy: never }).busy]);
+    expect(said).toEqual([expect.stringMatching(/^Extract is starting in another Facthouse run you started/)]);
+  });
+
   it("a stop racing a hand-over leaves no slot naming the stopped run", async () => {
     await takeStep(db, "auto", "extract", "server");
     await takeStep(db, "person", "extract", "cli");
