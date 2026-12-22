@@ -434,3 +434,256 @@ describe("sampling: counted where the rules answer, and only there", () => {
     expect(fallbackOf(meter)).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Design v3 (challenge round 2): a network error is a strike only after the
+// paused retry extract uses; a strike count resets on an answer; a refused
+// host is stopped after two probed strikes; a stop after the commit keeps the
+// count; a failed model discovery is tried again by the next run.
+// ---------------------------------------------------------------------------
+
+/** A connection the host refused, as undici's fetch reports it. */
+function refused(): Error {
+  return Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+}
+
+function idsOf(init: { body?: string }): string[] {
+  const prompt = String(JSON.parse(init.body ?? "{}").messages?.[0]?.content ?? "");
+  if (!prompt.includes("INPUT:\n")) return [];
+  const input = JSON.parse(prompt.slice(prompt.indexOf("INPUT:\n") + 7)) as { facts?: Array<{ id: string }> };
+  return (input.facts ?? []).map((f) => f.id);
+}
+
+/**
+ * A real local OpenAI-compatible host (node:http) on 127.0.0.1. It lists one
+ * chat model and answers classify and entities for every fact. `down()` closes
+ * it (connections are refused), `up()` listens again on the same port.
+ */
+async function realHost() {
+  const { createServer } = await import("node:http");
+  const seen: Call[] = [];
+  const server = createServer((req, res) => {
+    if (req.method === "GET" && req.url?.endsWith("/models")) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ object: "list", data: [{ id: "qwen2.5:7b", object: "model" }] }));
+      return;
+    }
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const prompt = String(JSON.parse(body || "{}").messages?.[0]?.content ?? "");
+      const stage = stageOf(prompt);
+      const ids = idsOf({ body });
+      seen.push({ stage, ids });
+      const content =
+        stage === "classify"
+          ? { classifications: ids.map((id) => ({ id, domain: MODEL_DOMAIN, subdomain: null })) }
+          : { facts: ids.map((id) => ({ id, entities: [MODEL_ENTITY] })) };
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify(content) }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 10 },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    seen,
+    of: (stage: Stage) => seen.filter((c) => c.stage === stage),
+    down: () =>
+      new Promise<void>((r) => {
+        server.closeAllConnections?.();
+        server.close(() => r());
+      }),
+    up: () => new Promise<void>((r) => server.listen(port, "127.0.0.1", r)),
+    close: () =>
+      new Promise<void>((r) => {
+        server.closeAllConnections?.();
+        server.close(() => r());
+      }),
+  };
+}
+
+describe("design v3: when a host counts as not answering", () => {
+  it("a refused connection shorter than the retry pause is not a strike: the chunk is sent again and the stages carry on", async () => {
+    const host = await realHost();
+    await host.down();
+    // The host comes back 1 s later, inside extract's 2 s pause.
+    const back = setTimeout(() => void host.up(), 1_000);
+    try {
+      const config = {
+        ...routerConfig(5_000),
+        http: { base_url: host.baseUrl, model: "qwen2.5:7b", timeout_ms: 5_000 },
+      } as IntelligenceConfig;
+      // Real fetch and the real pause: nothing injected.
+      const router = createStageRouter(config);
+      const input = facts(25);
+      const { value, meter } = await inRun(async () => {
+        const classified = await router.classifyFacts(input);
+        const linked = await router.extractEntities(input);
+        return { classified, linked };
+      });
+      expect(host.of("classify").map((c) => c.ids.length), "classify chunks that reached the host").toEqual([10, 10, 5]);
+      expect(value.classified.every((c) => c.domain === MODEL_DOMAIN), "every fact routed by the model").toBe(true);
+      // Nothing was stopped: the run's entities stage reaches the host too.
+      expect(host.of("entities").map((c) => c.ids.length), "entities chunks").toEqual([10, 10, 5]);
+      expect(value.linked.size).toBe(25);
+      expect(fallbackOf(meter)).toBeNull();
+    } finally {
+      clearTimeout(back);
+      await host.close().catch(() => {});
+    }
+  }, 20_000);
+
+  it("a host that refuses and fails the probe is a strike per chunk: two, then the rules, and entities sends nothing", async () => {
+    const chat: string[][] = [];
+    const probes: string[] = [];
+    const pauses: number[] = [];
+    const fetch: HttpFetcher = async (url, init) => {
+      if (String(url).endsWith("/chat/completions")) chat.push(idsOf(init as { body?: string }));
+      else probes.push(String(url));
+      throw refused();
+    };
+    const router = createStageRouter(routerConfig(1_000), {
+      fetch,
+      sleep: async (ms) => {
+        pauses.push(ms);
+      },
+    });
+    const { meter } = await inRun(async () => {
+      const classified = await router.classifyFacts(facts(25));
+      expect(classified).toHaveLength(25);
+      await router.extractEntities(facts(25));
+    });
+    expect(chat.map((ids) => ids.length), "classify chunks tried (none resent: the probe failed)").toEqual([10, 10]);
+    expect(probes.filter((u) => u === `${BASE_URL}/models`), "a GET /models probe after each refusal").toHaveLength(2);
+    expect(pauses, "extract's pause before each probe").toEqual([2_000, 2_000]);
+    expect(fallbackOf(meter)).toEqual({ classify: 25, entities: 25, timedOut: false });
+  });
+
+  it("an answer between two timeouts resets the count: every chunk is sent", async () => {
+    const host = fakeHost((stage, index) => (stage === "classify" && index % 2 === 0 ? "hang" : "answer"));
+    const router = createStageRouter(routerConfig(50), { fetch: host.fetch, sleep: async () => {} });
+    const input = facts(35);
+    const { meter } = await inRun(async () => {
+      await router.classifyFacts(input);
+      await router.extractEntities(input);
+    });
+    // timeout, answer, timeout, answer: never two strikes in a row.
+    expect(host.of("classify").map((c) => c.ids.length), "classify chunks sent").toEqual([10, 10, 10, 5]);
+    expect(host.of("entities").map((c) => c.ids.length), "entities chunks sent (host not stopped)").toEqual([
+      10, 10, 10, 5,
+    ]);
+    expect(fallbackOf(meter)).toEqual({ classify: 20, entities: 0, timedOut: true });
+  });
+});
+
+describe("design v3: a stop after the commit", () => {
+  let db: Db;
+  beforeEach(async () => {
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+  });
+
+  it("keeps the count: the facts were taken in before Ctrl+C", async () => {
+    const session = await createSession(db, { source_tool: "test-client", project: "acme" });
+    for (let i = 1; i <= 12; i++) {
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: `The user's Acme project ${i} ships to Lark Labs on day ${i}.`,
+        source_origin: "explicit",
+      });
+    }
+    const stop = new AbortController();
+    const host = fakeHost((stage) => (stage === "classify" ? "refuse" : "answer"));
+    // Ctrl+C lands while the run embeds the facts it just committed (Phase E).
+    let embedCalls = 0;
+    const embedder = {
+      model: "fake-embed",
+      dimensions: 4,
+      async embed(): Promise<never> {
+        embedCalls += 1;
+        stop.abort();
+        throw new Error("stopped");
+      },
+    };
+    const config = routerConfig(1_000);
+    const router = createStageRouter(config, { fetch: host.fetch, sleep: async () => {}, abort: stop.signal });
+    let caught: unknown;
+    try {
+      await consolidate(
+        db,
+        router,
+        { intelligence: config },
+        embedder as never,
+        { copy: false, extract: false, integrate: true },
+        { abort: stop.signal },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ConsolidateAbortError);
+    // Preconditions: classify was refused, the stop came after the commit.
+    expect(host.of("classify").length).toBeGreaterThan(0);
+    expect(embedCalls, "the stop came during embedding").toBe(1);
+    const partial = (caught as { partial?: Record<string, unknown> }).partial;
+    expect(partial!.factsIntegrated, "Phase D committed").toBe(12);
+    expect(partial!.rulesFallback).toEqual({ classify: 12, entities: 0, timedOut: false });
+  });
+});
+
+describe("design v3: a model discovery that found nothing", () => {
+  it("is tried again by the next run on the same router (the server's), once per run", async () => {
+    let up = false;
+    const host = fakeHost();
+    const modelProbes: number[] = [];
+    let run = 0;
+    const fetch: HttpFetcher = async (url, init) => {
+      if (!up) {
+        if (String(url) === `${BASE_URL}/models`) modelProbes.push(run);
+        throw refused();
+      }
+      if (String(url) === `${BASE_URL}/models`) {
+        modelProbes.push(run);
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ object: "list", data: [{ id: "qwen2.5:7b" }] });
+          },
+        };
+      }
+      if (!String(url).startsWith(BASE_URL)) throw refused();
+      return host.fetch(url, init);
+    };
+    const config = {
+      ...routerConfig(1_000),
+      http: { base_url: BASE_URL, timeout_ms: 1_000 },
+    } as IntelligenceConfig;
+    // One router for both runs, as the server builds one at boot.
+    const router = createStageRouter(config, { fetch, sleep: async () => {} });
+
+    run = 1;
+    const first = await inRun(async () => {
+      await router.classifyFacts(facts(5));
+      await router.extractEntities(facts(5));
+    });
+    expect(host.of("classify"), "run 1: host down, nothing sent").toEqual([]);
+    expect(fallbackOf(first.meter)).toEqual({ classify: 5, entities: 5, timedOut: false });
+    expect(modelProbes.filter((r) => r === 1), "run 1 looks for a model once").toHaveLength(1);
+
+    up = true;
+    run = 2;
+    const second = await inRun(() => router.classifyFacts(facts(5)));
+    expect(host.of("classify").map((c) => c.ids.length), "run 2: the host is up and asked").toEqual([5]);
+    expect(second.value.every((c) => c.domain === MODEL_DOMAIN)).toBe(true);
+    expect(fallbackOf(second.meter)).toBeNull();
+  });
+});
