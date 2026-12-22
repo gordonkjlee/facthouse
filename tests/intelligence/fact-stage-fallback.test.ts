@@ -227,6 +227,31 @@ describe("HTTP classify and entities: bounded serial chunks", () => {
   });
 });
 
+describe("the run meter's fallback counts and host stops", () => {
+  it("counts facts, ignores zero, keeps the timeout flag once set; the first host stop wins", async () => {
+    const { noteRulesFallback } = await import("../../src/intelligence/usage.js");
+    // No run: nothing to count on, and nothing throws.
+    expect(() => noteRulesFallback("classify", 3, true)).not.toThrow();
+    const { meter } = await inRun(async () => {
+      noteRulesFallback("classify", 0, true);
+      noteRulesFallback("entities", -1, false);
+    });
+    expect(meter.rulesFallback(), "zero and negative counts are not counted").toBeNull();
+
+    const m = new RunMeter();
+    m.noteRulesFallback("classify", 3, true);
+    m.noteRulesFallback("classify", 2, false);
+    m.noteRulesFallback("entities", 4, false);
+    expect(m.rulesFallback()).toEqual({ classify: 5, entities: 4, timedOut: true });
+
+    expect(m.hostStopped(BASE_URL)).toBeUndefined();
+    m.stopHost(BASE_URL, "unreachable");
+    m.stopHost(BASE_URL, "timeout");
+    expect(m.hostStopped(BASE_URL), "the first stop wins").toBe("unreachable");
+    expect(m.hostStopped("http://127.0.0.1:10/v1"), "keyed by host").toBeUndefined();
+  });
+});
+
 describe("a local host that does not answer", () => {
   it("sends no classify or entities chunk to a host extract stopped earlier in the same run", async () => {
     const host = fakeHost(() => "hang");
@@ -462,8 +487,10 @@ function idsOf(init: { body?: string }): string[] {
 async function realHost() {
   const { createServer } = await import("node:http");
   const seen: Call[] = [];
+  const modelLists = { count: 0 };
   const server = createServer((req, res) => {
     if (req.method === "GET" && req.url?.endsWith("/models")) {
+      modelLists.count += 1;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ object: "list", data: [{ id: "qwen2.5:7b", object: "model" }] }));
       return;
@@ -493,6 +520,8 @@ async function realHost() {
   return {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     seen,
+    /** GET /models requests the host answered. */
+    modelLists,
     of: (stage: Stage) => seen.filter((c) => c.stage === stage),
     down: () =>
       new Promise<void>((r) => {
@@ -539,6 +568,47 @@ describe("design v3: when a host counts as not answering", () => {
     }
   }, 20_000);
 
+  it("a host extract stopped as unreachable is checked again before classify trusts the stop: back up, it gets every chunk", async () => {
+    const host = await realHost();
+    await host.down();
+    try {
+      const config = {
+        ...routerConfig(5_000),
+        http: { base_url: host.baseUrl, model: "qwen2.5:7b", timeout_ms: 5_000 },
+      } as IntelligenceConfig;
+      // Real fetch and extract's real 2 s pause: nothing injected.
+      const router = createStageRouter(config);
+      const input = facts(25);
+      let listsBeforeStages = -1;
+      const { value, meter } = await inRun(async () => {
+        const started = Date.now();
+        const out = await router.extractFactsFromEvents([event("Alex works at Acme with Lark Labs.")], []);
+        // Preconditions: extract paused, re-checked the host while it was still
+        // down, and stopped it for the run as unreachable.
+        expect(Date.now() - started, "extract's real pause").toBeGreaterThanOrEqual(1_900);
+        expect(out.providerStop, "extract stopped its provider").toBe(true);
+        expect(out.degradedKind).toBe("unreachable");
+        expect(host.of("extract"), "extract never reached the host").toEqual([]);
+        // The host comes back after extract gave up on it (a ~2.5 s restart).
+        await host.up();
+        listsBeforeStages = host.modelLists.count;
+        const classified = await router.classifyFacts(input);
+        const linked = await router.extractEntities(input);
+        return { classified, linked };
+      });
+      expect(listsBeforeStages, "the host was down for extract's check").toBe(0);
+      expect(host.of("classify").map((c) => c.ids.length), "classify chunks that reached the host").toEqual([10, 10, 5]);
+      expect(host.of("entities").map((c) => c.ids.length), "entities chunks that reached the host").toEqual([10, 10, 5]);
+      expect(value.classified.every((c) => c.domain === MODEL_DOMAIN), "every fact routed by the model").toBe(true);
+      expect(value.linked.size).toBe(25);
+      // One check per stage call, not one per chunk.
+      expect(host.modelLists.count, "one GET /models per stage call").toBe(2);
+      expect(fallbackOf(meter)).toBeNull();
+    } finally {
+      await host.close().catch(() => {});
+    }
+  }, 20_000);
+
   it("a host that refuses and fails the probe is a strike per chunk: two, then the rules, and entities sends nothing", async () => {
     const chat: string[][] = [];
     const probes: string[] = [];
@@ -554,14 +624,20 @@ describe("design v3: when a host counts as not answering", () => {
         pauses.push(ms);
       },
     });
+    const models = () => probes.filter((u) => u === `${BASE_URL}/models`).length;
+    let afterClassify = -1;
     const { meter } = await inRun(async () => {
       const classified = await router.classifyFacts(facts(25));
       expect(classified).toHaveLength(25);
+      afterClassify = models();
       await router.extractEntities(facts(25));
     });
     expect(chat.map((ids) => ids.length), "classify chunks tried (none resent: the probe failed)").toEqual([10, 10]);
-    expect(probes.filter((u) => u === `${BASE_URL}/models`), "a GET /models probe after each refusal").toHaveLength(2);
-    expect(pauses, "extract's pause before each probe").toEqual([2_000, 2_000]);
+    expect(afterClassify, "a GET /models probe after each refusal").toBe(2);
+    // The stop classify made is "unreachable": entities checks the host once
+    // before trusting it, finds it still down, and sends nothing.
+    expect(models() - afterClassify, "entities checks the host once").toBe(1);
+    expect(pauses, "extract's pause before each probe; none before the check").toEqual([2_000, 2_000]);
     expect(fallbackOf(meter)).toEqual({ classify: 25, entities: 25, timedOut: false });
   });
 

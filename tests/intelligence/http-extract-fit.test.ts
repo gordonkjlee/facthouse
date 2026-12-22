@@ -30,6 +30,7 @@ const {
   completeFactItems,
   normaliseFactItems,
   createHttpProvider,
+  hostAnswersAgain,
   hostRoot,
   probeOllamaWindow,
   windowFromBody,
@@ -580,17 +581,89 @@ describe("HTTP extract outcomes", () => {
 
   it("re-probes once after a refused connection and carries on when the host is back", async () => {
     let posts = 0;
+    const modelLists: string[] = [];
+    const pauses: number[] = [];
     const host = fakeOllama({ window: 8192 });
     const fetchImpl: HttpFetcher = async (url, init) => {
       if (init.method !== "GET") {
         posts += 1;
         if (posts === 1) throw new Error("fetch failed (ECONNREFUSED)");
+      } else if (url.endsWith("/models")) {
+        modelLists.push(url);
       }
       return host.fetch(url, init);
     };
-    const out = await provider(fetchImpl).extractFactsFromEvents([event("Alex prefers tea.")], []);
+    const p = createHttpProvider({
+      model: MODEL,
+      fetch: fetchImpl,
+      sleep: async (ms) => {
+        pauses.push(ms);
+      },
+    });
+    const out = await p.extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(pauses, "one pause before the check").toEqual([2000]);
+    expect(modelLists, "exactly one GET /models").toHaveLength(1);
     expect(posts).toBe(2);
     expect(out.degraded).toBe(false);
+  });
+
+  it("does not resend after a refused connection when the host still does not list its models", async () => {
+    let posts = 0;
+    const modelLists: string[] = [];
+    const pauses: number[] = [];
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (init.method !== "GET") posts += 1;
+      else if (url.endsWith("/models")) modelLists.push(url);
+      throw new Error("fetch failed (ECONNREFUSED)");
+    };
+    const p = createHttpProvider({
+      model: MODEL,
+      fetch: fetchImpl,
+      sleep: async (ms) => {
+        pauses.push(ms);
+      },
+    });
+    const out = await p.extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(pauses, "one pause before the check").toEqual([2000]);
+    expect(modelLists, "exactly one GET /models").toHaveLength(1);
+    expect(posts, "no resend: the check failed").toBe(1);
+    expect(out.degradedKind).toBe("unreachable");
+    expect(out.providerStop).toBe(true);
+  });
+
+  it("hostAnswersAgain pauses, then asks the host for its model list once", async () => {
+    const order: string[] = [];
+    const sleep = async (ms: number) => {
+      order.push(`pause ${ms}`);
+    };
+    const listing: HttpFetcher = async (url) => {
+      order.push(`GET ${url}`);
+      return json(200, { data: [{ id: MODEL }] });
+    };
+    expect(await hostAnswersAgain("http://127.0.0.1:9/v1", listing, sleep)).toBe(true);
+    expect(order).toEqual(["pause 2000", "GET http://127.0.0.1:9/v1/models"]);
+    const down: HttpFetcher = async () => {
+      throw new Error("fetch failed (ECONNREFUSED)");
+    };
+    expect(await hostAnswersAgain("http://127.0.0.1:9/v1", down, sleep)).toBe(false);
+    const refusing: HttpFetcher = async () => json(503, { error: "loading" });
+    expect(await hostAnswersAgain("http://127.0.0.1:9/v1", refusing, sleep)).toBe(false);
+  });
+
+  it("checks the host before resending after any network error, reset or refused", async () => {
+    // A reset connection is worded "fetch failed" by Node's fetch too; every
+    // network error gets the same pause and check.
+    let posts = 0;
+    const modelLists: string[] = [];
+    const fetchImpl: HttpFetcher = async (url, init) => {
+      if (init.method !== "GET") posts += 1;
+      else if (url.endsWith("/models")) modelLists.push(url);
+      throw Object.assign(new TypeError("other side closed"), { cause: { code: "UND_ERR_SOCKET" } });
+    };
+    const out = await provider(fetchImpl).extractFactsFromEvents([event("Alex prefers tea.")], []);
+    expect(modelLists, "the check ran").toHaveLength(1);
+    expect(posts, "no resend: the check failed").toBe(1);
+    expect(out.providerStop).toBe(true);
   });
 });
 
