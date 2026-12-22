@@ -308,15 +308,20 @@ describe.skipIf(!haveDist)("two processes upgrading one store, one step each", (
 // - `last`: the last step it knows (an older release knows fewer);
 // - `waitBefore`: a file to wait for before it opens the store;
 // - `inStep`: inside these steps' transactions, write `write`, then wait for `waitFor`;
-// - `beforeStep`: before these steps' transactions (runStep reads foreignKeysOff
-//   first, after applySchema has read where the store starts), write `write`,
-//   then wait for `waitFor` without yielding;
+// - `beforeStep`: at a read of the step's `foreignKeysOff` (runStep reads it
+//   before the step's transaction, after applySchema has read where the store
+//   starts), write `write`, then wait for `waitFor` without yielding. With
+//   `afterCopy`, only at the first such read after a finished copy is in
+//   backups/ (so the ordering does not depend on how often runStep reads it);
+// - `onStart`: when the opener is told an upgrade starts, write `write`, then
+//   wait for `waitFor` without yielding (before any copy is made);
 // - `done`: a file to write once its store handle is closed;
-// - `cli`: run the real `facthouse upgrade` in this process instead of
-//   prepareStore (the same module graph, so the hooks above apply).
+// - `argv`: run the real CLI verb (`--data <store>` appended) in this process
+//   instead of prepareStore; `server`: start the real MCP server in this
+//   process (the same module graph, so the hooks above apply).
 // Files in the store's folder order the processes; no timing decides it.
 const IN_LOCK_CHILD = `
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 const [dir, distDb, json] = process.argv.slice(2);
 const o = JSON.parse(json);
@@ -325,6 +330,7 @@ const { prepareStore } = await import(new URL("store-open.js", distDb));
 const { MIGRATIONS } = await import(new URL("schema.js", distDb));
 const until = Date.now() + 20000;
 const has = (name) => existsSync(path.join(dir, name));
+const copied = () => existsSync(path.join(dir, "backups")) && readdirSync(path.join(dir, "backups")).some((n) => n.endsWith(".db"));
 function check(name) {
   if (has("failed")) { console.error("sibling failed"); process.exit(3); }
   if (Date.now() > until) { console.error("timed out waiting for " + name); process.exit(2); }
@@ -335,6 +341,10 @@ async function waitFor(name) {
 function waitForSync(name) {
   const cell = new Int32Array(new SharedArrayBuffer(4));
   while (!has(name)) { check(name); Atomics.wait(cell, 0, 0, 5); }
+}
+function hold(h) {
+  writeFileSync(path.join(dir, h.write), "");
+  waitForSync(h.waitFor);
 }
 MIGRATIONS.splice(MIGRATIONS.findIndex((m) => m.to === o.last) + 1);
 for (const h of o.inStep ?? []) {
@@ -352,22 +362,24 @@ for (const h of o.beforeStep ?? []) {
   let told = false;
   Object.defineProperty(step, "foreignKeysOff", {
     get() {
-      if (!told) {
+      if (!told && (!h.afterCopy || copied())) {
         told = true;
-        writeFileSync(path.join(dir, h.write), "");
-        waitForSync(h.waitFor);
+        hold(h);
       }
       return original;
     },
   });
 }
 if (o.waitBefore) await waitFor(o.waitBefore);
-if (o.cli) {
-  process.argv = [process.argv[0], "facthouse", "upgrade", "--data", dir];
+if (o.argv || o.server) {
   const exit = process.exit;
-  process.exit = (code) => { writeFileSync(path.join(dir, "failed"), ""); exit(code); };
-  process.on("beforeExit", () => { if (o.done) writeFileSync(path.join(dir, o.done), ""); });
-  await import(new URL("../cli/run.js", distDb));
+  process.exit = (code) => { if (code) writeFileSync(path.join(dir, "failed"), ""); exit(code); };
+  if (o.server) {
+    await import(new URL("../server.js", distDb));
+  } else {
+    process.argv = [process.argv[0], "facthouse", ...o.argv, "--data", dir];
+    await import(new URL("../cli/run.js", distDb));
+  }
 } else {
   let db;
   let state;
@@ -375,10 +387,10 @@ if (o.cli) {
   try {
     db = openDatabase(path.join(dir, "memory.db"));
     state = await prepareStore(db, dir, {
-      purpose: "write",
+      purpose: o.purpose ?? "write",
       engine: o.engine,
       backup: o.backup !== false,
-      onUpgradeStart: (info) => { started = info; },
+      onUpgradeStart: (info) => { started = info; if (o.onStart) hold(o.onStart); },
     });
   } catch (err) {
     writeFileSync(path.join(dir, "failed"), "");
@@ -391,21 +403,28 @@ if (o.cli) {
 }
 `;
 
+type Hook = { step: number; write: string; waitFor: string; afterCopy?: boolean };
 interface InLockChild {
   engine?: string;
   last: number;
+  purpose?: "write" | "record";
   waitBefore?: string;
-  inStep?: Array<{ step: number; write: string; waitFor: string }>;
-  beforeStep?: Array<{ step: number; write: string; waitFor: string }>;
+  inStep?: Hook[];
+  beforeStep?: Hook[];
+  onStart?: { write: string; waitFor: string };
   done?: string;
   backup?: boolean;
-  cli?: boolean;
+  argv?: string[];
+  server?: boolean;
+  /** Stop the child this long after the store reached 37 (a server does not exit on its own). */
+  stopAfterMs?: number;
 }
 
 /**
  * Run the children on one store (empty, or at 35 with 200 sessions), raced
  * or, with `inTurn`, one after the other in the order given. Returns each
- * child's output and the store's history and notice afterwards.
+ * child's output, the store's history and notice, and each copy in backups/
+ * with the format its own header says.
  */
 async function inLockRace(start: 0 | 35, children: InLockChild[], inTurn = false) {
   if (dir) rmSync(dir, { recursive: true, force: true });
@@ -417,24 +436,45 @@ async function inLockRace(start: 0 | 35, children: InLockChild[], inTurn = false
   const distDb = pathToFileURL(path.dirname(DIST) + path.sep).href;
   const home = path.join(dir, "home");
   mkdirSync(home);
-  const env = { ...withoutStoreEnv(process.env), HOME: home, USERPROFILE: home, FACTHOUSE_PROVIDER: "heuristic" };
-  const run = (c: InLockChild) => runChildEnv(script, [dir!, distDb, JSON.stringify(c)], env);
+  const env = {
+    ...withoutStoreEnv(process.env),
+    HOME: home,
+    USERPROFILE: home,
+    FACTHOUSE_PROVIDER: "heuristic",
+    FACTHOUSE_DATA: dir,
+  };
+  const run = (c: InLockChild) =>
+    runChildEnv(script, [dir!, distDb, JSON.stringify(c)], env, c.stopAfterMs ? { file, ms: c.stopAfterMs } : undefined);
   const outs: Array<{ code: number | null; out: string; err: string }> = [];
   if (inTurn) {
     for (const c of children) outs.push(await run(c));
   } else {
     outs.push(...(await Promise.all(children.map(run))));
   }
-  expect(outs.map((o) => o.code), outs.map((o) => o.err).join("\n---\n")).toEqual(children.map(() => 0));
+  expect(
+    outs.map((o, i) => (children[i]!.stopAfterMs ? 0 : o.code)),
+    outs.map((o) => o.err).join("\n---\n"),
+  ).toEqual(children.map(() => 0));
   const db = openDatabase(file);
   try {
     expect(await getSchemaVersion(db)).toBe(37);
     const meta = await readStoreMeta(db);
+    const folder = path.join(dir, "backups");
+    const backups = existsSync(folder) ? readdirSync(folder).filter((n) => n.endsWith(".db")) : [];
     return {
       outs,
       history: meta.upgradedBy.map(({ engine, from, to }) => ({ engine, from, to })),
       transition: meta.transition,
-      backups: existsSync(path.join(dir, "backups")) ? readdirSync(path.join(dir, "backups")) : [],
+      backups,
+      copies: backups.map((name) => {
+        const raw = new DatabaseSync(path.join(folder, name), { readOnly: true });
+        try {
+          const header = (raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+          return { name, header, named: Number(/^memory\.v(\d+)\./.exec(name)?.[1] ?? -1) };
+        } finally {
+          raw.close();
+        }
+      }),
     };
   } finally {
     await closeDatabase(db);
@@ -445,14 +485,41 @@ function runChildEnv(
   script: string,
   args: string[],
   env: Record<string, string | undefined>,
+  stop?: { file: string; ms: number },
 ): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [script, ...args], { stdio: ["ignore", "pipe", "pipe"], env });
+    const child = spawn(process.execPath, [script, ...args], { stdio: ["pipe", "pipe", "pipe"], env });
     let out = "";
     let err = "";
     child.stdout.on("data", (b) => (out += b));
     child.stderr.on("data", (b) => (err += b));
-    child.on("close", (code) => resolve({ code, out, err }));
+    let timer: NodeJS.Timeout | undefined;
+    if (stop) {
+      // A server keeps running: once the store is at 37, give it `ms` to
+      // report, then stop it. Polls the store file's header read-only.
+      const deadline = Date.now() + 20_000;
+      timer = setInterval(() => {
+        let at = 0;
+        try {
+          const raw = new DatabaseSync(stop.file, { readOnly: true });
+          try {
+            at = (raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+          } finally {
+            raw.close();
+          }
+        } catch {
+          // Not created yet.
+        }
+        if (at >= 37 || Date.now() > deadline) {
+          clearInterval(timer);
+          setTimeout(() => child.kill(), stop.ms);
+        }
+      }, 20);
+    }
+    child.on("close", (code) => {
+      if (timer) clearInterval(timer);
+      resolve({ code, out, err });
+    });
   });
 }
 
@@ -473,10 +540,10 @@ describe.skipIf(!haveDist)("what a racing opener says about an upgrade is decide
     expect(raced.transition?.min_write).toBe(37);
   }, 60_000);
 
-  it("neither announces nor backs up a store the same release was still creating", async () => {
+  it("neither announces nor backs up a store the same release was still creating (handover at 36)", async () => {
     // One release, two processes on a new store. The second reads it after
     // the first committed step 1 (format 1), waits while the first takes the
-    // steps to 36, then takes 37. Nobody older ever wrote this store.
+    // steps to 36, then takes 37. Only this release appears in the history.
     const first: InLockChild = {
       engine: "same",
       last: 37,
@@ -503,11 +570,60 @@ describe.skipIf(!haveDist)("what a racing opener says about an upgrade is decide
     expect(raced.backups).toEqual([]);
   }, 60_000);
 
+  it("stays silent when two openers that both read an empty store hand over below 36", async () => {
+    // Guard (silent today): both read format 0; the first takes steps 1–19,
+    // the second 20–37. Nothing older wrote the store: no line, no copy, no notice.
+    const first: InLockChild = {
+      engine: "same",
+      last: 37,
+      inStep: [{ step: 1, write: "a-holds", waitFor: "b-read" }],
+      beforeStep: [{ step: 20, write: "a-before-20", waitFor: "b-done" }],
+    };
+    const second: InLockChild = {
+      engine: "same",
+      last: 37,
+      waitBefore: "a-holds",
+      beforeStep: [{ step: 1, write: "b-read", waitFor: "a-before-20" }],
+      done: "b-done",
+    };
+    const raced = await inLockRace(0, [first, second]);
+    // The ordering held: the second process took every guarded step.
+    expect(raced.history).toEqual([{ engine: "same", from: 19, to: 37 }]);
+    const a = JSON.parse(raced.outs[0]!.out);
+    const b = JSON.parse(raced.outs[1]!.out);
+    expect(a.started).toBeNull();
+    expect(b.started).toBeNull();
+    expect(raced.backups).toEqual([]);
+    expect(raced.transition).toBeNull();
+  }, 60_000);
+
+  it("says and copies before its own steps when an older release took the steps between them", async () => {
+    // This release reads an empty store and takes step 1 (nothing to say: it
+    // created it). An older release then takes 2–36. This release takes 37:
+    // that stretch changes a store the older release wrote, so it says so,
+    // copies the store at 36 first, and writes the notice.
+    const newer: InLockChild = {
+      engine: "new",
+      last: 37,
+      beforeStep: [{ step: 2, write: "p-at-2", waitFor: "q-done" }],
+    };
+    const older: InLockChild = { engine: "old", last: 36, waitBefore: "p-at-2", done: "q-done" };
+    const raced = await inLockRace(0, [newer, older]);
+    expect(raced.history).toEqual([
+      { engine: "old", from: 1, to: 36 },
+      { engine: "new", from: 36, to: 37 },
+    ]);
+    const p = JSON.parse(raced.outs[0]!.out);
+    expect(p.started?.from).toBe(36);
+    expect(raced.copies.map((c) => c.header)).toEqual([36]);
+    expect(raced.transition?.min_write).toBe(37);
+  }, 60_000);
+
   it("facthouse upgrade never claims an upgrade another process did, and names the format the store is at", async () => {
     // The store is at 35. Process a (every step, no copy) holds step 36; the
     // command reads 35, then waits until a has taken 36 and 37.
     const a: InLockChild = { engine: "a", last: 37, backup: false, inStep: [{ step: 36, write: "a-holds", waitFor: "b-read" }], done: "a-done" };
-    const b: InLockChild = { last: 37, cli: true, waitBefore: "a-holds", beforeStep: [{ step: 36, write: "b-read", waitFor: "a-done" }] };
+    const b: InLockChild = { last: 37, argv: ["upgrade"], waitBefore: "a-holds", beforeStep: [{ step: 36, write: "b-read", waitFor: "a-done" }] };
     const raced = await inLockRace(35, [a, b]);
     expect(raced.history).toEqual([{ engine: "a", from: 35, to: 37 }]);
     const out = raced.outs[1]!.out;
@@ -516,5 +632,73 @@ describe.skipIf(!haveDist)("what a racing opener says about an upgrade is decide
     expect(out).toContain("format 37");
     // Any copy the command took is its own (a took none) and is named.
     for (const copy of raced.backups) expect(out).toContain(copy);
+  }, 60_000);
+
+  it("facthouse upgrade that copied and then found the work done names its copy by its format, not as from before", async () => {
+    // The store is at 35. The command says it starts and copies the store;
+    // only once its copy is finished does process a (every step, no copy)
+    // take 36 and 37, so the command applies nothing.
+    const a: InLockChild = { engine: "a", last: 37, backup: false, waitBefore: "b-copied", done: "a-done" };
+    const b: InLockChild = {
+      last: 37,
+      argv: ["upgrade"],
+      beforeStep: [{ step: 36, write: "b-copied", waitFor: "a-done", afterCopy: true }],
+    };
+    const raced = await inLockRace(35, [a, b]);
+    expect(raced.history).toEqual([{ engine: "a", from: 35, to: 37 }]);
+    const out = raced.outs[1]!.out;
+    expect(out).toContain("Upgrading this store (format 35 to 37)");
+    expect(out).not.toMatch(/^Upgraded this store/m);
+    expect(out).not.toContain("The copy from before is at");
+    // The copy holds the format the start line named, and is named in the output.
+    expect(raced.copies.map((c) => c.header)).toEqual([35]);
+    for (const copy of raced.backups) expect(out).toContain(copy);
+  }, 60_000);
+
+  it("names a copy by the format its own header holds when the store moved before the copy", async () => {
+    // The store is at 35. This opener is told the upgrade starts (format 35)
+    // and waits there; an older release takes 36 meanwhile; then the copy is
+    // made (it holds 36) and this opener applies 37.
+    const b: InLockChild = { engine: "new", last: 37, onStart: { write: "b-told", waitFor: "a-done" } };
+    const a: InLockChild = { engine: "old", last: 36, backup: false, waitBefore: "b-told", done: "a-done" };
+    const raced = await inLockRace(35, [b, a]);
+    expect(raced.history).toEqual([
+      { engine: "old", from: 35, to: 36 },
+      { engine: "new", from: 36, to: 37 },
+    ]);
+    expect(raced.copies.length).toBe(1);
+    for (const c of raced.copies) expect(c.named).toBe(c.header);
+  }, 60_000);
+
+  it("reports from the server's first open when it upgraded a store an older release wrote", async () => {
+    // The older release creates a new store up to 36 while the server, which
+    // read it empty (so it does not wait for the handshake), takes 37.
+    const older: InLockChild = { engine: "old", last: 36, inStep: [{ step: 1, write: "a-holds", waitFor: "b-read" }], done: "a-done" };
+    const server: InLockChild = {
+      last: 37,
+      server: true,
+      waitBefore: "a-holds",
+      beforeStep: [{ step: 1, write: "b-read", waitFor: "a-done" }],
+      stopAfterMs: 1500,
+    };
+    const raced = await inLockRace(0, [older, server]);
+    expect(raced.history.at(-1)?.from).toBe(36);
+    const err = raced.outs[1]!.err;
+    expect(err).toContain("Store upgraded");
+    for (const copy of raced.backups) expect(err).toContain(copy);
+  }, 60_000);
+
+  it("record never copies the store, even when it upgrades one an older release wrote", async () => {
+    // Guard (no copy today): the same race as above, with a hook's record.
+    const older: InLockChild = { engine: "old", last: 36, inStep: [{ step: 1, write: "a-holds", waitFor: "b-read" }], done: "a-done" };
+    const hook: InLockChild = {
+      last: 37,
+      argv: ["record", "--content", "Alex prefers green tea."],
+      waitBefore: "a-holds",
+      beforeStep: [{ step: 1, write: "b-read", waitFor: "a-done" }],
+    };
+    const raced = await inLockRace(0, [older, hook]);
+    expect(raced.history.at(-1)?.from).toBe(36);
+    expect(raced.backups).toEqual([]);
   }, 60_000);
 });
