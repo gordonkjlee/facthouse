@@ -8,7 +8,8 @@
  * Run ids are synthetic.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { spawn } from "node:child_process";
 import type { Db } from "../../src/db/connection.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
@@ -137,6 +138,190 @@ describe("liveness", () => {
     expect(Date.parse(after!.steps.extract!.at)).toBeGreaterThan(Date.parse(before!.steps.extract!.at));
     expect(after!.steps.integrate!.at).toBe(before!.steps.integrate!.at);
   });
+});
+
+/** An automatic holder written by hand: `machine` decides whether its pid is judged here. */
+async function holderRow(entry: { pid: number; machine: string; atMs?: number }): Promise<void> {
+  const iso = new Date(entry.atMs ?? Date.now()).toISOString();
+  await writeRow({
+    steps: { extract: { id: "auto", by: "server", since: iso, at: iso, pid: entry.pid, machine: entry.machine } },
+  });
+}
+
+/** Settle whichever comes first: the wait, or a check made after it was given time. */
+async function stillWaiting(wait: Promise<unknown>): Promise<boolean> {
+  const marker = Symbol("waiting");
+  const first = await Promise.race([wait, new Promise((r) => setImmediate(() => r(marker)))]);
+  return first === marker;
+}
+
+describe("a person's run waiting for an automatic holder that dies", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("takes the step once the holder's heartbeat is older than the stale window, not before", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    // Another machine's holder: judged only by its heartbeat, which stops now.
+    await holderRow({ pid: 4242, machine: "0f0f0f0f" });
+    expect(await takeStep(db, "person", "extract", "cli")).toMatchObject({ held: false, wait: { by: "server" } });
+    const wait = waitForStep(db, "person", "extract");
+
+    await vi.advanceTimersByTimeAsync(STALE_LOCK_MS - 5_000);
+    expect(await stillWaiting(wait)).toBe(true);
+    expect((await doc())?.steps.extract?.id).toBe("auto");
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await stillWaiting(wait)).toBe(false);
+    expect(await wait).toEqual({ held: true });
+    expect((await doc())?.steps.extract?.id).toBe("person");
+  });
+
+  it("on this machine, takes the step at the next look once the holder's process has gone", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    await new Promise((r) => child.once("spawn", r));
+    try {
+      await holderRow({ pid: child.pid!, machine: machineIdentity() });
+      expect(await takeStep(db, "person", "extract", "cli")).toMatchObject({ held: false, wait: { by: "server" } });
+      const wait = waitForStep(db, "person", "extract");
+      await new Promise((r) => setTimeout(r, 1_500));
+      expect(await stillWaiting(wait)).toBe(true);
+
+      child.kill();
+      await new Promise((r) => child.once("exit", r));
+      // One poll (a second), never the two-minute window.
+      const outcome = await Promise.race([
+        wait,
+        new Promise((r) => setTimeout(() => r("still waiting after 5 s"), 5_000)),
+      ]);
+      expect(outcome).toEqual({ held: true });
+    } finally {
+      child.kill();
+    }
+  }, 20_000);
+});
+
+describe("a want while the person's run waits", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is kept fresh by the run's heartbeat past the stale window, the same want throughout", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    // A live automatic holder: its own heartbeat keeps its slot.
+    expect(await takeStep(db, "auto", "extract", "server")).toEqual({ held: true });
+    expect(await takeStep(db, "person", "extract", "cli")).toMatchObject({ held: false, wait: {} });
+    const posted = (await doc())!.wants!.extract as { id: string; since: string; at: string };
+    const wait = waitForStep(db, "person", "extract");
+
+    await vi.advanceTimersByTimeAsync(STALE_LOCK_MS + 60_000);
+    expect(await stillWaiting(wait)).toBe(true);
+    const later = (await doc())!.wants!.extract as { id: string; since: string; at: string };
+    // Refreshed in place, never dropped and posted again.
+    expect(later.id).toBe("person");
+    expect(later.since).toBe(posted.since);
+    expect(Date.parse(later.at)).toBeGreaterThan(Date.parse(posted.at));
+    // A third run still finds the step wanted by the person's run.
+    expect(await takeStep(db, "third", "extract", "cli")).toMatchObject({ held: false, busy: { by: "cli" } });
+
+    await releaseStep(db, "auto", "extract");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await wait).toEqual({ held: true });
+  });
+
+  it("a want whose run has gone is dropped by the next write and never handed the step", async () => {
+    const now = Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    expect(await takeStep(db, "auto", "extract", "server")).toEqual({ held: true });
+    const row = await doc();
+    await db
+      .prepare(`UPDATE consolidation_lock SET holder = ? WHERE id = 1`)
+      .run(
+        JSON.stringify({
+          v: 1,
+          ...row,
+          wants: { extract: { id: "gone", by: "cli", since: iso(now), at: iso(now - STALE_LOCK_MS - 1_000), pid: 1, machine: "0f0f0f0f" } },
+        }),
+      );
+    await refreshRunEntries(db, "auto");
+    expect((await doc())?.wants).toBeUndefined();
+    // Released with no live want: the step goes, not to the dead wanter.
+    expect((await releaseStep(db, "auto", "extract")).handedTo).toBeNull();
+    expect(await getLockState(db)).toBeNull();
+  });
+});
+
+describe("Postgres: no free connection for the run's lock", () => {
+  it("is a busy step said plainly, with the normal after-run lines, not a thrown error", async () => {
+    const { PGlite } = await import("@electric-sql/pglite");
+    const { attachPostgres } = await import("../../src/db/index.js");
+    const { createSession } = await import("../../src/db/sessions.js");
+    const { insertSessionFact } = await import("../../src/db/session-facts.js");
+    const { consolidate } = await import("../../src/intelligence/consolidate.js");
+    const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+    const { afterRunLines } = await import("../../src/cli/after-run.js");
+    const { formatConsolidate } = await import("../../src/cli/query.js");
+    const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
+    const pg = new PGlite();
+    await pg.waitReady;
+    let opens = 0;
+    // A role at its connection limit: every second session is refused (53300).
+    const pgdb = attachPostgres({
+      async query(sql, params) {
+        const result = await pg.query(sql, params ?? []);
+        return {
+          rows: result.rows as Record<string, unknown>[],
+          rowCount: result.affectedRows ?? result.rowCount ?? result.rows.length,
+        };
+      },
+      async exec(sql) {
+        const results = await pg.exec(sql);
+        return { command: results.at(-1)?.command };
+      },
+      async close() {
+        await pg.close();
+      },
+      async openSession() {
+        opens += 1;
+        throw Object.assign(new Error('too many connections for role "fh"'), { code: "53300" });
+      },
+    });
+    try {
+      await applySchema(pgdb);
+      const session = await createSession(pgdb, { source_tool: "test-client", project: "app" });
+      await insertSessionFact(pgdb, { session_id: session.id, content: "Alex prefers oat milk" });
+
+      const result = await consolidate(
+        pgdb,
+        createHeuristicProvider(),
+        undefined,
+        null,
+        { copy: false, extract: false, integrate: true },
+        { trigger: "cli" },
+      );
+      // The open was tried at integrate's gate and refused.
+      expect(opens).toBeGreaterThan(0);
+      expect(result.skipped).toBe(true);
+      expect(result.stepsBusy).toEqual([
+        expect.objectContaining({ step: "integrate", by: "other", reason: "held" }),
+      ]);
+      const lines = afterRunLines(result, { steps: { copy: false, extract: false, integrate: true }, extractLimit: undefined, choice: "run" }, "C:/Users/alex/.facthouse");
+      const busy = lines.filter((l) => l.kind === "busy");
+      expect(busy).toHaveLength(1);
+      // What happened, not "another run holds this store".
+      expect(busy[0]!.text).toMatch(/no free connection/i);
+      expect(busy[0]!.text).not.toMatch(/older version|holds this store/i);
+      expect(lines.map((l) => l.text).filter((t) => /consolidate --/.test(t))).toEqual([]);
+      expect(formatConsolidate(result, "C:/Users/alex/.facthouse")).toContain("busy — see the message above");
+      expect(mcpConsolidatePayload(result).skip_reason).toMatch(/no free connection/i);
+      // Nothing was claimed; the row holds nothing of this run.
+      const pending = (await pgdb.prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`).get()) as { n: number | string };
+      expect(Number(pending.n)).toBe(1);
+      expect(await getLockState(pgdb)).toBeNull();
+    } finally {
+      await closeDatabase(pgdb);
+    }
+  }, 30_000);
 });
 
 describe("the store-wide view", () => {

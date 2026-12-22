@@ -129,6 +129,61 @@ describe("postgres consolidation advisory lock", () => {
       expect(await tryKey(CONSOLIDATION_ADVISORY_LOCK_KEY)).toBe(true);
     }, 20_000);
 
+    it("no free connection for the run's lock at integrate's gate: a busy step said plainly, not an error", async () => {
+      schema = `lh_${randomUUID().replace(/-/g, "")}`;
+      const setup = await connectPostgres(liveUrl as string);
+      open.push(setup);
+      await setup.exec(`CREATE SCHEMA ${schema}`);
+      await setup.exec(`SET search_path TO ${schema}`);
+      await applySchema(setup);
+
+      // The store's own connection is live; every second session is refused
+      // as at the role's connection limit (53300).
+      const { Client } = await import("pg");
+      const { attachPostgres } = await import("../../src/db/index.js");
+      const client = new Client({ connectionString: liveUrl as string });
+      await client.connect();
+      await client.query(`SET search_path TO ${schema}`);
+      let opens = 0;
+      const store = attachPostgres({
+        async query(sql, params) {
+          const r = await client.query(sql, params ?? []);
+          return { rows: r.rows as Record<string, unknown>[], rowCount: r.rowCount ?? r.rows.length };
+        },
+        async exec(sql) {
+          const r = await client.query(sql);
+          return { command: (Array.isArray(r) ? r.at(-1)?.command : r.command) as string | undefined };
+        },
+        async close() {
+          await client.end();
+        },
+        async openSession() {
+          opens += 1;
+          throw Object.assign(new Error('too many connections for role "fh"'), { code: "53300" });
+        },
+      });
+      open.push(store);
+      const { createSession } = await import("../../src/db/sessions.js");
+      const { insertSessionFact } = await import("../../src/db/session-facts.js");
+      const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+      const { afterRunLines } = await import("../../src/cli/after-run.js");
+      const session = await createSession(store, { source_tool: "test-client", project: "app" });
+      await insertSessionFact(store, { session_id: session.id, content: "Alex prefers oat milk" });
+
+      const steps = { copy: false, extract: false, integrate: true };
+      const result = await consolidate(store, createHeuristicProvider(), undefined, null, steps, { trigger: "cli" });
+      expect(opens).toBeGreaterThan(0);
+      expect(result.skipped).toBe(true);
+      expect(result.stepsBusy).toEqual([
+        expect.objectContaining({ step: "integrate", by: "other", reason: "held", noConnection: true }),
+      ]);
+      const busy = afterRunLines(result, { steps, extractLimit: undefined, choice: "run" }, "C:/Users/alex/.facthouse").filter(
+        (l) => l.kind === "busy",
+      );
+      expect(busy.map((l) => l.text)).toEqual([expect.stringMatching(/no free connection/i)]);
+      expect(await getLockState(store)).toBeNull();
+    }, 20_000);
+
     it("frees the advisory lock when the holder's connection closes", async () => {
       schema = `lh_${randomUUID().replace(/-/g, "")}`;
       const setup = await connectPostgres(liveUrl as string);

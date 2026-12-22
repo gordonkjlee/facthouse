@@ -1597,11 +1597,24 @@ describe("the person's --integrate finds the server integrating", () => {
 
     classifying.release();
     const [serverResult, personResult] = await Promise.all([serverRun, personRun]);
-    // The server's claimed pass finished whole; the person's run took the rest.
+    // The server's claimed pass finished whole and handed integrate over; the
+    // person's run then took the step and integrated the rest.
+    expect(serverResult.skipped).toBe(false);
     expect(serverResult.factsIntegrated).toBe(1);
     expect(personResult.skipped).toBe(false);
+    expect(busyOf(personResult)).toEqual([]);
     expect(personResult.factsIntegrated).toBe(1);
+    expect(person.calls.classify).toBe(1);
     expect(await count(a, `SELECT COUNT(*) AS n FROM facts`)).toBe(2);
+    // Nothing integrated twice: one source per session fact, none left claimed or pending.
+    expect(
+      await count(
+        a,
+        `SELECT COALESCE(MAX(c), 0) AS n FROM (SELECT COUNT(*) AS c FROM sources WHERE type = 'session-fact'
+           GROUP BY json_extract(metadata, '$.session_fact_id'))`,
+      ),
+    ).toBe(1);
+    expect(await count(a, `SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`)).toBe(0);
     expect(await lockRow(a)).toBeUndefined();
   }, 20_000);
 });
