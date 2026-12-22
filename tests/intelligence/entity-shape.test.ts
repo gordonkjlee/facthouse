@@ -12,9 +12,8 @@ import { describe, it, expect } from "vitest";
 import type { HttpFetcher } from "../../src/intelligence/http.js";
 import { inRun } from "../helpers/run-meter.js";
 
-const { usableEntities, ENTITY_SHAPE_INSTRUCTION, ENTITY_REQUIRED_KEYS } = await import(
-  "../../src/intelligence/entity-shape.js"
-);
+const { usableEntities, entityListsById, ENTITY_SHAPE_INSTRUCTION, ENTITY_REQUIRED_KEYS, ENTITY_MAX_CHARS } =
+  await import("../../src/intelligence/entity-shape.js");
 const { createHttpProvider } = await import("../../src/intelligence/http.js");
 const { buildExtractPrompt } = await import("../../src/intelligence/extract-prompt.js");
 const { createSamplingProvider } = await import("../../src/intelligence/sampling.js");
@@ -54,6 +53,11 @@ describe("usableEntities", () => {
     ["no relationship", { name: "Acme", type: "organisation" }],
     ["an object relationship", { ...ACME, relationship: { role: "x" } }],
     ["a blank relationship", { ...ACME, relationship: " " }],
+    // Usable name/type means foldEntityToken(x) !== "" (challenge R2-3).
+    ["a zero-width-space name", { ...ACME, name: "\u200b" }],
+    ["a dash-only name", { ...ACME, name: "\u2014" }],
+    ["a zero-width-space type", { ...ACME, type: "\u200b" }],
+    ["a dash-only type", { ...ACME, type: "\u2014" }],
     ["NUL in the name", { ...ACME, name: "Ac\u0000me" }],
     ["NUL in the type", { ...ACME, type: "organi\u0000sation" }],
     ["NUL in the relationship", { ...ACME, relationship: "subject_of\u0000" }],
@@ -69,6 +73,31 @@ describe("usableEntities", () => {
       expect(usableEntities([input, ACME])).toEqual({ entities: [ACME], dropped: 1 });
     });
   }
+
+  // Length bounds (challenge R2-1): Postgres refuses a btree index row over
+  // 2704 bytes, and name + type share one index row. Counted in code points.
+  for (const field of ["name", "type", "relationship"] as const) {
+    const max = ENTITY_MAX_CHARS[field];
+    it(`keeps a ${field} of exactly ${max} characters, counted in code points (4-byte characters)`, () => {
+      const value = "\u{20021}".repeat(max); // two UTF-16 units each
+      const out = usableEntities([{ ...ACME, [field]: value }]);
+      expect(out.dropped).toBe(0);
+      expect(out.entities).toHaveLength(1);
+    });
+    it(`drops a ${field} one character over the bound and counts it`, () => {
+      expect(usableEntities([{ ...ACME, [field]: "a".repeat(max + 1) }, ACME])).toEqual({
+        entities: [ACME],
+        dropped: 1,
+      });
+    });
+  }
+
+  it("bounds a padded type after trimming, and a name as sent", () => {
+    const type = ` ${"t".repeat(ENTITY_MAX_CHARS.type)} `;
+    expect(usableEntities([{ ...ACME, type }]).dropped).toBe(0);
+    const name = ` ${"n".repeat(ENTITY_MAX_CHARS.name - 1)} `;
+    expect(usableEntities([{ ...ACME, name }]).dropped).toBe(1);
+  });
 
   it("no list (null or absent) is nothing to skip", () => {
     expect(usableEntities(null)).toEqual({ entities: [], dropped: 0 });
@@ -90,6 +119,113 @@ describe("usableEntities", () => {
     usableEntities([input]);
     expect(input.type).toBe(" organisation ");
   });
+});
+
+describe("entityListsById: one answer per fact from a provider's rows", () => {
+  const INITECH = { name: "Initech", type: "organisation", relationship: "subject_of" };
+
+  it("skips rows that are not objects with a string id", () => {
+    const map = entityListsById([null, "f1", 3, [ACME], { id: 5, entities: [ACME] }, { entities: [ACME] }]);
+    expect(map.size).toBe(0);
+  });
+
+  it("an empty list, null or absent entities say nothing", () => {
+    const map = entityListsById([{ id: "f1", entities: [] }, { id: "f2", entities: null }, { id: "f3" }]);
+    expect(map.size).toBe(0);
+  });
+
+  it("the first list for a fact wins; a later row never overwrites it", () => {
+    const map = entityListsById([
+      { id: "f1", entities: [] },
+      { id: "f1", entities: [ACME] },
+      { id: "f1", entities: [INITECH] },
+      { id: "f1", entities: "Initech" },
+      { id: "f1", entities: null },
+    ]);
+    expect(map.get("f1")).toEqual([ACME]);
+  });
+
+  it("a value that is not a list is handed on raw, until a list for the same fact arrives", () => {
+    const map = entityListsById([
+      { id: "f1", entities: "Acme" },
+      { id: "f2", entities: { name: "Acme" } },
+      { id: "f2", entities: [INITECH] },
+      { id: "f2", entities: [ACME] },
+    ]);
+    expect(map.get("f1")).toBe("Acme");
+    expect(map.get("f2")).toEqual([INITECH]);
+  });
+
+  it("a list is handed on as received (elements are the sink's to check)", () => {
+    const raw = [null, "Acme", { name: "Acme" }];
+    expect(entityListsById([{ id: "f1", entities: raw }]).get("f1")).toBe(raw);
+  });
+
+  it("not a list of rows: an empty map, never a throw", () => {
+    for (const rows of [null, undefined, "facts", 3, { id: "f1" }]) expect(entityListsById(rows).size).toBe(0);
+  });
+});
+
+describe("the bounds hold on Postgres with worst-case characters (PGlite)", () => {
+  /** Non-repetitive 4-byte characters (CJK Extension B), so nothing compresses. */
+  function astral(n: number, seed: number): string {
+    let s = seed >>> 0;
+    let out = "";
+    for (let i = 0; i < n; i++) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      out += String.fromCodePoint(0x20000 + (s % 0xa6df));
+    }
+    return out;
+  }
+
+  it("an entity with every field at its bound integrates and links", async () => {
+    const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+    const { closeDatabase } = await import("../../src/db/connection.js");
+    const { createSession } = await import("../../src/db/sessions.js");
+    const { insertSessionFact } = await import("../../src/db/session-facts.js");
+    const { consolidate } = await import("../../src/intelligence/consolidate.js");
+    const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+    const { PERSONAL_VOCABULARY } = await import("../fixtures/vocabulary.js");
+    const entity = {
+      name: astral(ENTITY_MAX_CHARS.name, 1),
+      type: astral(ENTITY_MAX_CHARS.type, 2),
+      relationship: astral(ENTITY_MAX_CHARS.relationship, 3),
+    };
+    // Precondition: the worst case really is 4 bytes per character.
+    expect(Buffer.byteLength(entity.name, "utf8")).toBe(4 * ENTITY_MAX_CHARS.name);
+    const db = await openPgliteDatabase();
+    try {
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: "Alex works at Acme as a data engineer",
+        source_origin: "inferred",
+        consolidation_id: null,
+        source_quality: "http",
+        entities_json: JSON.stringify([entity]),
+      });
+      const provider = {
+        ...createHeuristicProvider(PERSONAL_VOCABULARY),
+        async extractEntities() {
+          throw new Error("a stored usable list is not asked again");
+        },
+      };
+      const result = await consolidate(db, provider as never, undefined, null, {
+        copy: false,
+        extract: false,
+        integrate: true,
+      });
+      expect(result.factsIntegrated).toBe(1);
+      expect(result.entitiesSkipped).toBe(0);
+      expect(result.entitiesLinked).toBe(1);
+      const row = (await db
+        .prepare(`SELECT name, type FROM entities WHERE is_self = 0`)
+        .get()) as { name: string; type: string };
+      expect(row).toEqual({ name: entity.name, type: entity.type });
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
 });
 
 describe("the shape every model-facing prompt states", () => {

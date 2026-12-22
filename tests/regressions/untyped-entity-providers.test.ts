@@ -39,8 +39,10 @@ describe("HTTP entity-stage prompt", () => {
   });
 });
 
+const INITECH = { name: "Initech", type: "organisation", relationship: "subject_of" };
+
 describe("HTTP entity stage rows", () => {
-  it("skips rows that are not objects with a string id, and passes each list on as received", async () => {
+  it("skips rows that are not objects with a string id, passes each list on as received, and keeps the first list per fact", async () => {
     const provider = createHttpProvider({
       model: "qwen2.5:7b",
       fetch: async () => ({
@@ -55,8 +57,19 @@ describe("HTTP entity stage rows", () => {
                     facts: [
                       null,
                       { id: 5, entities: [ACME] },
+                      // Duplicate rows for one fact (challenge R2-2): an empty
+                      // list says nothing, the first list wins, a later row
+                      // never overwrites it.
+                      { id: "f2", entities: [] },
                       { id: "f2", entities: [ACME] },
+                      { id: "f2", entities: [INITECH] },
+                      { id: "f2", entities: null },
                       { id: "f3", entities: "Acme" },
+                      // A value that is not a list is kept (so it is counted)
+                      // only until a list for the same fact arrives.
+                      { id: "f4", entities: "Acme" },
+                      { id: "f4", entities: [INITECH] },
+                      { id: "f4", entities: [ACME] },
                     ],
                   }),
                 },
@@ -69,10 +82,15 @@ describe("HTTP entity stage rows", () => {
       }),
     });
     const { value: map } = await inRun(() =>
-      provider.extractEntities([fact("f2", "Alex works at Acme"), fact("f3", "Sam works at Initech")]),
+      provider.extractEntities([
+        fact("f2", "Alex works at Acme"),
+        fact("f3", "Sam works at Initech"),
+        fact("f4", "Sam once worked at Acme"),
+      ]),
     );
-    expect([...map.keys()].sort()).toEqual(["f2", "f3"]);
+    expect([...map.keys()].sort()).toEqual(["f2", "f3", "f4"]);
     expect(map.get("f2")).toEqual([ACME]);
+    expect(map.get("f4")).toEqual([INITECH]);
     // Not a list: handed on so the sink counts it, not discarded uncounted here.
     expect(map.get("f3")).toBe("Acme");
   });

@@ -62,10 +62,13 @@ const MALFORMED: unknown[] = [
   { name: "Nul\u0000corp", type: "organisation", relationship: "mentions" },
   { name: "Pied Piper", type: "organi\u0000sation", relationship: "mentions" },
   { name: "Massive Dynamic", type: "organisation", relationship: "men\u0000tions" },
+  // Nothing left once folded (challenge R2-3): a zero-width space, a dash.
+  { name: "\u200b", type: "organisation", relationship: "mentions" },
+  { name: "Cyberdyne", type: "\u2014", relationship: "mentions" },
 ];
 const MALFORMED_NAMES = [
   "Northwind", "Globex", "Umbrella", "Hooli", "Soylent", "Vandelay", "Wonka",
-  "Stark Industries", "Tyrell", "Pied Piper", "Massive Dynamic",
+  "Stark Industries", "Tyrell", "Pied Piper", "Massive Dynamic", "Cyberdyne",
 ];
 /** The run line every surface prints (stderr) when a run skipped entities. */
 const SKIP_LINE = /integrate: skipped (\d+) entit(?:y|ies) without a usable name, type or relationship/;
@@ -372,6 +375,43 @@ describe("the same run on Postgres (PGlite)", () => {
       await closeDatabase(db);
     }
   }, 60_000);
+
+  // Challenge R2-1: Postgres refuses a btree index row over 2704 bytes
+  // (idx_entities_canonical_type holds name and type, idx_entities_type the
+  // type, fact_entities_pkey the relationship). SQLite stores any length.
+  /** 3000 varied characters: non-repetitive, so Postgres cannot compress it under the limit. */
+  function varied(n: number, seed: number): string {
+    const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let s = seed >>> 0;
+    let out = "";
+    for (let i = 0; i < n; i++) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      out += i % 9 === 8 ? " " : letters[s % letters.length];
+    }
+    return out;
+  }
+  for (const field of ["name", "type", "relationship"] as const) {
+    it(`a 3000-character ${field} does not lose the run`, async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+      const db = await openPgliteDatabase();
+      try {
+        await seedPending(db);
+        const provider = entityProvider({
+          [ALEX_FACT]: [{ ...ACME, [field]: varied(3000, field.length) }],
+          [SAM_FACT]: [INITECH],
+        });
+        const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+        expect(result.factsIntegrated).toBe(2);
+        expect(result.entitiesSkipped).toBe(1);
+        const state = await readState(db);
+        expect(state.entities).toEqual([{ name: "Initech", type: "organisation" }]);
+        expect(state.links).toEqual([{ content: SAM_FACT, name: "Initech", relationship: "subject_of" }]);
+      } finally {
+        await closeDatabase(db);
+      }
+    }, 60_000);
+  }
 
   it("a NUL in an otherwise well-formed name does not lose the run", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
