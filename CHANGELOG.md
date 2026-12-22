@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.61.0](https://github.com/gordonkjlee/facthouse/compare/v0.60.3...v0.61.0) (2026-12-22)
+
+
+### Features
+
+* **consolidate:** let one run extract while another integrates ([#456](https://github.com/gordonkjlee/facthouse/issues/456)) ([f43d08b](https://github.com/gordonkjlee/facthouse/commit/f43d08bd40d92bc119ee88cafbf1ed348a53c808))
+
 ## [0.60.3](https://github.com/gordonkjlee/facthouse/compare/v0.60.2...v0.60.3) (2026-12-22)
 
 
