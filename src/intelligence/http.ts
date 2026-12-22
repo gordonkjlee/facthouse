@@ -1932,11 +1932,7 @@ export function createHttpProvider(
       }
       // Any parsed reply is the model's answer: a usable replacement, or "none".
       noteSupersessionAnswer(context, "http");
-      const rows =
-        out.json !== null && typeof out.json === "object"
-          ? (out.json as { supersessions?: unknown }).supersessions
-          : undefined;
-      const hit = supersessionVerdict(rows, newFact.id, (id) => candidates.some((f) => f.id === id));
+      const hit = supersessionVerdict(out.json, newFact.id, (id) => candidates.some((f) => f.id === id));
       return hit ? buildSupersessionCandidate(hit.existingId, hit.reason, hit.basis, "http") : null;
     },
 

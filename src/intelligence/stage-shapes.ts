@@ -142,32 +142,71 @@ export interface SupersessionHit {
 }
 
 /**
+ * The rows of a parsed supersede reply, in the shapes models send: a
+ * top-level list; `supersessions` (or the singular `supersession`) as a list
+ * or as one object; or a top-level object that is itself a row (`new_id`).
+ * Anything else has no rows.
+ */
+function supersessionRows(reply: unknown): unknown[] {
+  if (Array.isArray(reply)) return reply;
+  if (!isObject(reply)) return [];
+  for (const key of ["supersessions", "supersession"] as const) {
+    if (!(key in reply)) continue;
+    const value = reply[key];
+    if (Array.isArray(value)) return value;
+    return isObject(value) ? [value] : [];
+  }
+  return "new_id" in reply ? [reply] : [];
+}
+
+/** The bases with which a model keeps both facts, or cannot tell. */
+const KEEPS_BOTH = new Set(["coexists", "uncertain"]);
+
+/**
  * What a parsed supersede reply says about one new fact: a replacement, or
  * null for "none". Only a reply that did not parse reaches the rules; this
- * never sees one. When in doubt the answer is "none": a wrong invalidation
- * retires a true fact, a missed one only leaves a duplicate.
+ * never sees one. When in doubt the answer is "none": a wrong supersession
+ * retires a true fact from current reads; a missed one leaves a stale fact
+ * current beside the new one.
  *
- * `rows` is the reply's `supersessions` value; anything that is not a list is
- * "none", and elements that are not objects are ignored. Among object rows
- * whose `new_id` is `newId`, the first one that names an allowed existing fact
- * with a replacement basis wins; otherwise the first row naming the fact
- * decides (an allowed fact with any other or no basis, or "none").
+ * `reply` is the whole parsed reply (`supersessionRows` reads its rows);
+ * elements that are not objects are ignored. Among object rows whose `new_id`
+ * is `newId`, the first one that names an allowed existing fact with a
+ * replacement basis wins, unless another row for the same new fact names the
+ * same existing fact as `coexists` or `uncertain`: a reply that both replaces
+ * and keeps one pair contradicts itself, and that pair is "none". With no
+ * such replacement, the first row naming the fact decides (an allowed fact
+ * with any other or no basis, or "none"), unless the reply contradicted
+ * itself about a pair, in which case it is "none".
  */
 export function supersessionVerdict(
-  rows: unknown,
+  reply: unknown,
   newId: string,
   allowed: (id: string) => boolean,
 ): SupersessionHit | null {
-  if (!Array.isArray(rows)) return null;
-  const mine = rows.filter((row): row is Record<string, unknown> => isObject(row) && row.new_id === newId);
+  const mine = supersessionRows(reply).filter(
+    (row): row is Record<string, unknown> => isObject(row) && row.new_id === newId,
+  );
   const hit = (row: Record<string, unknown>): SupersessionHit | null =>
     typeof row.existing_id === "string" && row.existing_id !== "" && allowed(row.existing_id)
       ? { existingId: row.existing_id, reason: row.reason, basis: row.basis }
       : null;
+  const kept = new Set(
+    mine
+      .filter((row) => typeof row.basis === "string" && KEEPS_BOTH.has(row.basis))
+      .map((row) => row.existing_id),
+  );
+  let contradicted = false;
   for (const row of mine) {
     const found = hit(row);
-    if (found && isReplacementBasis(supersessionBasis(found.basis))) return found;
+    if (!found || !isReplacementBasis(supersessionBasis(found.basis))) continue;
+    if (kept.has(found.existingId)) {
+      contradicted = true;
+      continue;
+    }
+    return found;
   }
+  if (contradicted) return null;
   return mine.length > 0 ? hit(mine[0]!) : null;
 }
 

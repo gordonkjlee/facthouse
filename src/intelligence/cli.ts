@@ -1271,7 +1271,7 @@ export function createCliProvider(
       if (candidates.length === 0) return null;
 
       const payload = supersessionPayload(newFact, candidates, context);
-      const result = await runStage<{ supersessions?: unknown }>(
+      const result = await runStage<unknown>(
         "stage-3-supersede",
         SUPERSEDE_INSTRUCTION,
         {
@@ -1288,9 +1288,7 @@ export function createCliProvider(
 
       // Any parsed reply is the model's answer: a usable replacement, or "none".
       noteSupersessionAnswer(context, "cli");
-      const hit = supersessionVerdict(result.supersessions, newFact.id, (id) =>
-        candidates.some((f) => f.id === id),
-      );
+      const hit = supersessionVerdict(result, newFact.id, (id) => candidates.some((f) => f.id === id));
       return hit ? buildSupersessionCandidate(hit.existingId, hit.reason, hit.basis, "cli") : null;
     },
 
@@ -1302,7 +1300,7 @@ export function createCliProvider(
       const results: Array<SupersessionCandidate | null> = items.map(() => null);
       const built = supersessionBatchPayload(items);
       if (built.allowed.every((mine) => mine.size === 0)) return results;
-      const result = await runStage<{ supersessions?: unknown }>(
+      const result = await runStage<unknown>(
         "stage-3-supersede",
         `${SUPERSEDE_INSTRUCTION} ${SUPERSESSION_BATCH_INSTRUCTION}`,
         built.body,
@@ -1327,9 +1325,7 @@ export function createCliProvider(
         }
         // A parsed reply answers every item: the same rule as the single call.
         noteSupersessionAnswer(item.context, "cli");
-        const hit = supersessionVerdict(result.supersessions, built.newAlias[index]!, (id) =>
-          mine.has(id),
-        );
+        const hit = supersessionVerdict(result, built.newAlias[index]!, (id) => mine.has(id));
         if (!hit) continue; // none, or not in its list
         results[index] = buildSupersessionCandidate(
           built.ids.get(hit.existingId)!,
