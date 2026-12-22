@@ -371,6 +371,13 @@ export interface ConsolidationResult {
    */
   stepsBusy?: StepBusy[];
   /**
+   * When integrate did not run (it is in `stepsBusy`): the facts this run's
+   * extract committed that no run had taken when the result was built, i.e.
+   * what waits for the next integrate. Absent when this run committed none.
+   * `factsIn` stays the extracted count.
+   */
+  waitingFound?: number;
+  /**
    * A configured extract call failed, so some events were not examined.
    * A prefix of earlier events may still have been kept; examinedThrough is
    * how far the watermark moved (held, a prefix, or complete).
@@ -575,6 +582,22 @@ function runByOf(trigger: ConsolidateCaller["trigger"]): RunBy {
   return trigger === "scheduler" ? "server" : trigger === "mcp" ? "assistant" : "cli";
 }
 
+/** Of these session facts, how many no run has claimed (read in chunks of 500 ids). */
+async function countUnclaimed(db: Db, ids: readonly string[]): Promise<number> {
+  let n = 0;
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const row = (await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM session_facts
+         WHERE consolidation_id IS NULL AND id IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .get(...chunk)) as { n: number | bigint | string } | undefined;
+    n += Number(row?.n ?? 0);
+  }
+  return n;
+}
+
 /** A fenced write found its step held by another run: it wrote nothing. */
 class SlotLostError extends Error {
   constructor() {
@@ -630,6 +653,8 @@ async function consolidateRun(
   const by = runByOf(caller.trigger);
   // Model steps this run did not do because of another run (stepsBusy).
   const stepsBusy: StepBusy[] = [];
+  // Session facts this run's extract committed (ids), for what still waits.
+  const insertedIds: string[] = [];
   const askedSteps: Step[] = [
     ...(doExtract ? (["extract"] as const) : []),
     ...(doIntegrate ? (["integrate"] as const) : []),
@@ -881,6 +906,12 @@ async function consolidateRun(
   const finish = async (result: ConsolidationResult, persist = true) => {
     if (skipped) result.skippedByChoice = skipped;
     if (stepsBusy.length > 0) result.stepsBusy = [...stepsBusy];
+    // Integrate did not run here: of the facts this run's extract committed,
+    // how many no run has taken yet (another run's integrate may already
+    // have claimed some of them while this run read on).
+    if (insertedIds.length > 0 && stepsBusy.some((b) => b.step === "integrate")) {
+      result.waitingFound = await countUnclaimed(db, insertedIds);
+    }
     if (result.embedding?.refused === "disk-budget" && !diskBudget) diskBudget = await ceilingFacts();
     if (diskBudget) result.diskBudget = diskBudget;
     if (extractReturned) result.eventsExamined = extractReturned.committed ?? 0;
@@ -1194,6 +1225,7 @@ async function consolidateRun(
             caller.retryQuarantine !== true &&
             resolveStageProviderType(intel, "extract") === "http",
           factsAllowed: (pendingBytes) => factsAllowed(db, { pendingBytes }),
+          inserted: insertedIds,
         },
       );
       extractReturned = extracted;
@@ -3246,7 +3278,9 @@ function mergeChunk(pending: ExtractPending[], chunk: ExtractPending): void {
   if (chunk.situation) last.situation = chunk.situation;
 }
 
-async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> {
+/** Writes the facts of `pending` as unclaimed session facts; returns the ids it inserted. */
+async function persistPending(db: Db, pending: ExtractPending[]): Promise<string[]> {
+  const inserted: string[] = [];
   // Clear first: a walk planned before a choice can send a line the choice
   // then recorded. A sent line never keeps a skip, and the backing loader
   // below must see it to link the facts read from it.
@@ -3296,6 +3330,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
       });
 
       if (fact) {
+        inserted.push(fact.id);
         // Assent lines are shorter than min_content_length, so they are not
         // extract candidates. Backing still needs the whole conversation.
         // Only lines the store holds now: a line deleted while the run was
@@ -3305,6 +3340,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<void> 
       }
     }
   }
+  return inserted;
 }
 
 function isEligibleEvent(
@@ -3346,6 +3382,8 @@ async function extractFactsFromEvents(
     autoRetryParked?: boolean;
     /** The disk budget's facts check, with the bytes planned and not yet committed. */
     factsAllowed?: (pendingBytes: number) => Promise<boolean>;
+    /** Receives the ids of the session facts this run committed, as each write commits. */
+    inserted?: string[];
   } = {},
 ): Promise<ExtractResult> {
   const fallback: ExtractFallback = opts.fallback ?? { allowed: false };
@@ -3641,11 +3679,13 @@ async function extractFactsFromEvents(
           if (ok) {
             // One write transaction, as a walk's commit: skips cleared, facts
             // linked and the row gone together.
-            await write(async () => {
+            const ids = await write(async () => {
               await lockExtractCommit(db);
-              await persistPending(db, got);
+              const written = await persistPending(db, got);
               await deleteQuarantineRow(db, row);
+              return written;
             });
+            opts.inserted?.push(...ids);
             retried.push(...got);
             cleared += 1;
           } else if (!retryQuarantine && !providerStop) {
@@ -4366,15 +4406,18 @@ async function extractFactsFromEvents(
       // waiting), and the next chunk of the conversation (in any run) reads
       // the situation these lines left. Store writes only: no model or
       // embedding call, no await on anything but the store.
-      await write(async () => {
+      const ids = await write(async () => {
         await lockExtractCommit(db);
-        await persistPending(db, walk.thisPending);
+        const written = await persistPending(db, walk.thisPending);
         if (walk.mark != null) {
           await setConversationExtractThrough(db, plan.ref, walk.mark);
           if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);
         }
         await saveSituations(db, walk.thisPending);
+        return written;
       });
+      // Only once the write has committed (a retried write runs again).
+      opts.inserted?.push(...ids);
     }
     plannedLines.delete(index);
     committedDomains.set(index, walk.keep ? walk.domains : []);

@@ -43,7 +43,7 @@ export interface RunScope {
 }
 
 /** The fields of a run's result the after-run lines are told from. */
-export type AfterRunResult = Partial<Pick<ConsolidationResult, "factsIn">> &
+export type AfterRunResult = Partial<Pick<ConsolidationResult, "waitingFound">> &
   Pick<
   ConsolidationResult,
   | "aborted"
@@ -175,7 +175,9 @@ export function afterRunLines(
   const budgetSentence = result.diskBudget ? diskBudgetRefusedMessage(result.diskBudget) : null;
   if (busy.length > 0) {
     // Facts this run's own extract found wait when integrate did not run.
-    const found = scope.steps.extract ? (result.factsIn ?? 0) : 0;
+    // Only what still waits: another run's integrate may have taken some of
+    // what this run found. Unknown or none: the count-free sentence.
+    const found = result.waitingFound ?? 0;
     const counted = stepsBusyLines(busy, found);
     // The moment log compares the wording without the count, so a count that
     // moves run to run is not logged again.

@@ -817,6 +817,41 @@ describe("an all-steps run holds each slot only while it does that step", () => 
     expect((await integrateRun).factsIntegrated).toBe(2);
   });
 
+  it("the held line counts only the facts this run found that still wait: another integrate took the earlier ones", async () => {
+    const a = open();
+    const b = open();
+    await conversations(a, ["Alex moved to Leeds", "Robin joined Acme"]);
+
+    // T1 commits the first conversation, then is held reading the second.
+    const t1 = gatedProvider();
+    const readingSecond = t1.hold("extract#2");
+    const allRun = consolidate(a, t1.provider, CONFIG, null, EXTRACT_AND_INTEGRATE, {
+      trigger: "cli",
+      extractLimit: null,
+    });
+    await readingSecond.started;
+
+    // T2 --integrate starts now: it claims T1's first fact and is held in classify.
+    const t2 = gatedProvider();
+    const classifying = t2.hold("classify#1");
+    const integrateRun = consolidate(b, t2.provider, CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+    expect((await firstOf(integrateRun, classifying.started)).kind).toBe("waiting");
+
+    // T1 commits the second conversation and finds integrate held.
+    readingSecond.release();
+    const all = await allRun;
+    expect(all.factsIn).toBe(2);
+    expect(busyOf(all)).toEqual([expect.objectContaining({ step: "integrate", reason: "held" })]);
+    const held = afterRunLines(all, { steps: { ...EXTRACT_AND_INTEGRATE }, extractLimit: null, choice: "run" }, "C:/Users/alex/.facthouse")
+      .filter((l) => l.kind === "busy")
+      .map((l) => l.text);
+    // On 72c3fdd: "2 facts this run found wait", though T2 had taken one.
+    expect(held).toEqual([expect.stringContaining("; 1 fact this run found waits for the next integrate.")]);
+
+    classifying.release();
+    expect((await integrateRun).factsIntegrated).toBe(1);
+  });
+
   it("a person's --extract runs while an all-steps run is in integrate's model calls", async () => {
     const a = open();
     const b = open();
