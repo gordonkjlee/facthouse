@@ -17,7 +17,7 @@
 
 import { onDatabaseClose, withTransaction } from "./connection.js";
 import type { Db } from "./connection.js";
-import { postgresSessionOpener } from "./postgres.js";
+import { isConnectionLimitError, postgresSessionOpener, releaseReadSession } from "./postgres.js";
 import type { PostgresBackend } from "./postgres.js";
 
 // ---------------------------------------------------------------------------
@@ -192,6 +192,23 @@ async function releaseAdvisory(db: object, holder: string): Promise<void> {
   await hold.session.close().catch(() => undefined);
 }
 
+/** How long the lock's open is retried after giving up the reads' session. */
+const LOCK_OPEN_RETRY_MS = 1_000;
+const LOCK_OPEN_PAUSE_MS = 100;
+
+/** Open a session, retrying only connection-limit refusals, for at most `LOCK_OPEN_RETRY_MS`. */
+async function openWithinLimit(open: () => Promise<PostgresBackend>): Promise<PostgresBackend> {
+  const until = Date.now() + LOCK_OPEN_RETRY_MS;
+  for (;;) {
+    try {
+      return await open();
+    } catch (err) {
+      if (!isConnectionLimitError(err) || Date.now() >= until) throw err;
+      await new Promise((resolve) => setTimeout(resolve, LOCK_OPEN_PAUSE_MS));
+    }
+  }
+}
+
 /**
  * Take the advisory lock on a dedicated session before the row is touched.
  * `acquired` means this call opened that session and must release it if
@@ -204,7 +221,18 @@ async function holdAdvisory(db: Db, holder: string): Promise<AdvisoryOutcome> {
   const open = postgresSessionOpener(db);
   if (!open) return "na";
 
-  const session = await open();
+  let session: PostgresBackend;
+  try {
+    session = await open();
+  } catch (err) {
+    // At a connection limit the reads' session may hold the last connection:
+    // give it up (reads wait on the store's connection meanwhile) and open
+    // again. Postgres frees a closed session's slot a moment after its last
+    // query ends, so the open is retried for a short, bounded while. The
+    // lock's session is then held for the lease's whole life.
+    if (!isConnectionLimitError(err) || !(await releaseReadSession(db))) throw err;
+    session = await openWithinLimit(open);
+  }
   try {
     const result = await session.query(
       `SELECT pg_try_advisory_lock($1::bigint) AS locked`,
@@ -219,6 +247,11 @@ async function holdAdvisory(db: Db, holder: string): Promise<AdvisoryOutcome> {
     throw err;
   }
   advisoryByDb.set(db, { holder, session });
+  // The lock dies with its session; the store's own connection is not affected.
+  session.onLost?.((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[facthouse] Lost the Postgres session that held the consolidation lock: ${message}`);
+  });
   watchClose(db);
   return "acquired";
 }

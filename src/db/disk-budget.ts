@@ -24,6 +24,7 @@
  */
 
 import type { Db, Statement } from "./connection.js";
+import { holdConnection } from "./connection.js";
 import { deleteUnreachable, prunableEvents, type PruneStats } from "./prune.js";
 import { skippedLines } from "./extract-skips.js";
 import { unexaminedEventCount } from "./extract-watermarks.js";
@@ -642,17 +643,19 @@ export async function diskBudgetFacts(
 export async function reclaimForLines(db: Db): Promise<number> {
   const binding = getBoundDiskBudget(db);
   if (!binding || db.dialect !== "sqlite") return 0;
-  const before = await cacheAt(db);
-  if (before.reclaimedToNothing) return 0;
-  const removed = await deleteUnreachable(db, binding.keepPerSession);
-  // Read after the commit, not inside the transaction: the keyword index
-  // writes its pending segments at commit, which moves total_changes(). The
-  // delete's continuation runs before any write queued behind it on this
-  // handle (a test holds that order).
-  const after = await cacheAt(db);
-  after.reclaimedToNothing = true;
-  after.reclaimable = { events: 0, bytes: 0 };
-  return removed;
+  // Held from the first read to the last: no other caller's write may land
+  // between the delete's commit and the change token read after it.
+  return holdConnection(db, async () => {
+    const before = await cacheAt(db);
+    if (before.reclaimedToNothing) return 0;
+    const removed = await deleteUnreachable(db, binding.keepPerSession);
+    // Read after the commit, not inside the transaction: the keyword index
+    // writes its pending segments at commit, which moves total_changes().
+    const after = await cacheAt(db);
+    after.reclaimedToNothing = true;
+    after.reclaimable = { events: 0, bytes: 0 };
+    return removed;
+  });
 }
 
 /** The partition key of a line, in `conversationRef`'s order (what prune ranks by). */

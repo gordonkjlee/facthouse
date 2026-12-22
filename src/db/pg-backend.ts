@@ -8,7 +8,7 @@
 
 import { Client } from "pg";
 import { attachPostgres, type PostgresBackend } from "./postgres.js";
-import type { Db } from "./connection.js";
+import type { Db, ExecResult } from "./connection.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { POSTGRES_ENGINE_SETTING } from "./store-guard.js";
 
@@ -23,10 +23,35 @@ const ENGINE_OPTION = `-c ${POSTGRES_ENGINE_SETTING}=${SCHEMA_VERSION}`;
 const CONNECT_TIMEOUT_MS = 10_000;
 
 class PgClientBackend implements PostgresBackend {
+  private readonly lostListeners: Array<(err: unknown) => void> = [];
+  private lost = false;
+
   constructor(
     private readonly client: Client,
     private readonly url: string,
-  ) {}
+    /** The store's own connection (not a session opened beside it). */
+    private readonly primary: boolean,
+  ) {
+    // A connection the server or network ends while the client is idle
+    // (an idle-session timeout, a killed backend) is an "error" event; with no
+    // listener it would be an uncaught exception that ends the process. Later
+    // statements on this client reject instead. Only the store's own
+    // connection says so here; whoever opened another session says what
+    // losing it means.
+    client.on("error", (err: unknown) => {
+      if (this.lost) return;
+      this.lost = true;
+      if (this.primary) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(`[facthouse] Lost the Postgres connection: ${message}`);
+      }
+      for (const listener of this.lostListeners) listener(err);
+    });
+  }
+
+  onLost(listener: (err: unknown) => void): void {
+    this.lostListeners.push(listener);
+  }
 
   /**
    * A new TCP session. Advisory locks are per session; a pooled or shared
@@ -44,7 +69,7 @@ class PgClientBackend implements PostgresBackend {
       await client.end().catch(() => undefined);
       throw err;
     }
-    return new PgClientBackend(client, this.url);
+    return new PgClientBackend(client, this.url, false);
   }
 
   async query(
@@ -63,8 +88,11 @@ class PgClientBackend implements PostgresBackend {
     };
   }
 
-  async exec(sql: string): Promise<void> {
-    await this.client.query(sql);
+  async exec(sql: string): Promise<ExecResult> {
+    // Several statements in one string answer with one result each.
+    const result = (await this.client.query(sql)) as unknown;
+    const last = Array.isArray(result) ? result[result.length - 1] : result;
+    return { command: (last as { command?: string } | undefined)?.command };
   }
 
   async close(): Promise<void> {
@@ -88,5 +116,5 @@ export async function connectPostgres(url: string): Promise<Db> {
     await client.end().catch(() => undefined);
     throw err;
   }
-  return attachPostgres(new PgClientBackend(client, url));
+  return attachPostgres(new PgClientBackend(client, url, true));
 }

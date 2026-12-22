@@ -20,7 +20,9 @@ export async function openPgliteDatabase(): Promise<Db> {
       };
     },
     async exec(sql) {
-      await pg.exec(sql);
+      // The command tag tells a COMMIT that did not commit (ROLLBACK).
+      const results = await pg.exec(sql);
+      return { command: results.at(-1)?.command };
     },
     async close() {
       await pg.close();
