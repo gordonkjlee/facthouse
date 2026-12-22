@@ -62,6 +62,7 @@ function fakeGateDb() {
     holdNextCount: null as null | Promise<void>,
   };
   const db = {
+    dialect: "sqlite",
     prepare(sql: string) {
       return {
         async get() {
@@ -228,6 +229,26 @@ describe("scheduler", () => {
     // in memory. It takes ~114ms locally and exceeded the 5s default once on a
     // loaded CI runner, which failed the test step that gates npm publication.
   }, 30_000);
+
+  // fix/postgres-threshold-gate: the Postgres fix must not change SQLite. While
+  // no other connection has committed (data_version unchanged), a threshold
+  // after the window skips the count; a commit elsewhere brings it back.
+  it("on SQLite an unchanged data_version still skips the count", async () => {
+    const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+    const fake = fakeGateDb();
+    const scheduler = startScheduler({ db: fake.db, runConsolidate, threshold: 25, minIntervalMs: 0 });
+
+    expect(await scheduler.run("threshold")).toBeNull(); // 20 waiting < 25
+    expect(fake.countReads).toBe(1);
+    expect(await scheduler.run("threshold")).toBeNull();
+    expect(fake.countReads).toBe(1); // nothing committed elsewhere: no count
+
+    fake.dataVersion += 1;
+    expect(await scheduler.run("threshold")).toBeNull();
+    expect(fake.countReads).toBe(2);
+    expect(runConsolidate).not.toHaveBeenCalled();
+    scheduler.stop();
+  });
 
   it("respects minIntervalMs between threshold-driven runs", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
