@@ -63,12 +63,51 @@ function stageOf(prompt: string): Stage {
   return "other";
 }
 
+interface HostOpts {
+  /** Stages answered with a 503 at once (a crashed or overloaded host). */
+  refuse?: Stage[];
+  /** Stages accepted and never answered (a host that hangs). */
+  hang?: Stage[];
+  /** Chat models `GET /models` lists; absent = 404 (the store names its model). */
+  models?: string[];
+}
+
+/** The most classify/entities requests the host ever held at once. */
+let maxInFlight = 0;
+
 /**
- * A fake OpenAI-compatible host. `refuse` names stages it answers with a 503
- * at once (no answer at all, the way a crashed or overloaded host behaves).
+ * A fake OpenAI-compatible host that serves ONE request at a time, as Ollama
+ * does with one model: a request that arrives while another runs waits, and
+ * its client's clock runs while it waits. So chunks sent side by side would
+ * queue here and time out, as they would on the real host.
  */
-async function fakeHost(seen: Seen[], refuse: Stage[] = []): Promise<string> {
+async function fakeHost(seen: Seen[], opts: HostOpts = {}): Promise<string> {
+  maxInFlight = 0;
+  let inFlight = 0;
+  const queue: Array<() => void> = [];
+  let busy = false;
+  const next = (): void => {
+    if (busy) return;
+    const job = queue.shift();
+    if (!job) return;
+    busy = true;
+    job();
+  };
+  const done = (): void => {
+    busy = false;
+    next();
+  };
   server = createServer((req, res) => {
+    if (req.method === "GET" && req.url?.endsWith("/models")) {
+      if (!opts.models) {
+        res.statusCode = 404;
+        res.end("{}");
+        return;
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ object: "list", data: opts.models.map((id) => ({ id, object: "model" })) }));
+      return;
+    }
     if (req.method !== "POST" || !req.url?.endsWith("/chat/completions")) {
       res.statusCode = 404;
       res.end("{}");
@@ -88,29 +127,59 @@ async function fakeHost(seen: Seen[], refuse: Stage[] = []): Promise<string> {
       const ids = (input.facts ?? []).map((f) => f.id);
       const row: Seen = { stage, ids: ids.length || (input.integrated?.length ?? 0), answered: false };
       seen.push(row);
-      if (refuse.includes(stage)) {
-        res.statusCode = 503;
-        res.end("busy");
-        return;
+      const factStage = stage === "classify" || stage === "entities";
+      if (factStage) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
       }
-      const content =
-        stage === "classify"
-          ? { classifications: ids.map((id) => ({ id, domain: MODEL_DOMAIN, subdomain: null })) }
-          : stage === "entities"
-            ? { facts: ids.map((id) => ({ id, entities: [MODEL_ENTITY] })) }
-            : { summary: "Alex works with Lark Labs on Acme projects.", openThreads: [] };
-      const timer = setTimeout(() => {
-        row.answered = true;
-        res.setHeader("content-type", "application/json");
-        res.end(
-          JSON.stringify({
-            choices: [{ message: { content: JSON.stringify(content) }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 10 * row.ids, completion_tokens: 10 * row.ids },
-          }),
-        );
-      }, PER_FACT_MS * row.ids);
-      // The client gave up (its timeout): the answer is never sent.
-      res.on("close", () => clearTimeout(timer));
+      let closed = false;
+      let started = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (): void => {
+        if (closed) return;
+        closed = true;
+        if (factStage) inFlight -= 1;
+        if (timer) clearTimeout(timer);
+        if (started) done();
+      };
+      // The client gave up (its timeout): the answer is never sent, and the
+      // host moves on to the next request.
+      res.on("close", () => {
+        const waiting = queue.indexOf(job);
+        if (waiting >= 0) queue.splice(waiting, 1);
+        finish();
+      });
+      const job = (): void => {
+        started = true;
+        if (closed) {
+          done();
+          return;
+        }
+        if (opts.refuse?.includes(stage)) {
+          res.statusCode = 503;
+          res.end("busy");
+          return;
+        }
+        if (opts.hang?.includes(stage)) return;
+        const content =
+          stage === "classify"
+            ? { classifications: ids.map((id) => ({ id, domain: MODEL_DOMAIN, subdomain: null })) }
+            : stage === "entities"
+              ? { facts: ids.map((id) => ({ id, entities: [MODEL_ENTITY] })) }
+              : { summary: "Alex works with Lark Labs on Acme projects.", openThreads: [] };
+        timer = setTimeout(() => {
+          row.answered = true;
+          res.setHeader("content-type", "application/json");
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify(content) }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 10 * row.ids, completion_tokens: 10 * row.ids },
+            }),
+          );
+        }, PER_FACT_MS * row.ids);
+      };
+      queue.push(job);
+      next();
     });
   });
   await new Promise<void>((r) => server!.listen(0, "127.0.0.1", () => r()));
@@ -118,7 +187,10 @@ async function fakeHost(seen: Seen[], refuse: Stage[] = []): Promise<string> {
 }
 
 /** A store with FACTS pending facts, none with a domain or entities yet. */
-async function storeWithBacklog(baseUrl: string): Promise<{ dir: string; env: NodeJS.ProcessEnv }> {
+async function storeWithBacklog(
+  baseUrl: string,
+  opts: { pinModel?: boolean } = {},
+): Promise<{ dir: string; env: NodeJS.ProcessEnv }> {
   const home = scratch;
   const dir = path.join(scratch, "store");
   const env = {
@@ -137,7 +209,11 @@ async function storeWithBacklog(baseUrl: string): Promise<{ dir: string; env: No
   config.intelligence = {
     ...config.intelligence,
     provider: "cli",
-    http: { base_url: baseUrl, model: "qwen2.5:7b", timeout_ms: TIMEOUT_MS },
+    // Unpinned: the engine finds the model from the host's GET /models.
+    http:
+      opts.pinModel === false
+        ? { base_url: baseUrl, timeout_ms: TIMEOUT_MS }
+        : { base_url: baseUrl, model: "qwen2.5:7b", timeout_ms: TIMEOUT_MS },
     // Classify and entities follow extract (the local model); reconcile and
     // supersede stay off the model so only the stages under test call it.
     stages: {
@@ -169,6 +245,11 @@ function runIntegrate(dir: string, env: NodeJS.ProcessEnv): Promise<{ code: numb
     child.stderr.on("data", (d) => (out += d));
     child.on("close", (code) => resolve({ code, out }));
   });
+}
+
+/** The one after-run line about the built-in rules; undefined when absent. */
+function rulesLine(out: string): string | undefined {
+  return out.split(/\r?\n/).find((l) => l.includes("by the built-in rules"));
 }
 
 async function storeFacts(dir: string): Promise<{ domains: Record<string, number>; linked: number; total: number }> {
@@ -213,6 +294,10 @@ describe.runIf(existsSync(CLI))("integrate on a local model with a backlog of pe
     expect(classify.filter((s) => !s.answered).map((s) => s.ids), "classify calls with no answer").toEqual([]);
     expect(entities.filter((s) => !s.answered).map((s) => s.ids), "entities calls with no answer").toEqual([]);
 
+    // One request at a time: a local host serves one, so chunks sent side by
+    // side would queue behind each other with their clocks running.
+    expect(maxInFlight, "classify/entities requests in flight at once").toBe(1);
+
     // The model's answers, not the built-in rules', are in the store.
     const facts = await storeFacts(dir);
     expect(facts.total, "facts integrated").toBe(FACTS);
@@ -222,7 +307,7 @@ describe.runIf(existsSync(CLI))("integrate on a local model with a backlog of pe
 
   it("says how many facts the built-in rules routed when the local model gave no answer", async () => {
     const seen: Seen[] = [];
-    const baseUrl = await fakeHost(seen, ["classify", "entities"]);
+    const baseUrl = await fakeHost(seen, { refuse: ["classify", "entities"] });
     const { dir, env } = await storeWithBacklog(baseUrl);
 
     const run = await runIntegrate(dir, env);
@@ -237,5 +322,67 @@ describe.runIf(existsSync(CLI))("integrate on a local model with a backlog of pe
     // The person is told, in counts, which stage fell back and for how many facts.
     expect(run.out).toMatch(new RegExp(`domains: ${FACTS} facts by the built-in rules`));
     expect(run.out).toMatch(new RegExp(`entities: ${FACTS} facts by the built-in rules`));
+    // A refusal is not slowness: a longer timeout would not help, so the line
+    // does not offer one.
+    const line = rulesLine(run.out);
+    expect(line, "the rules line").toBeDefined();
+    expect(line).not.toContain("timeout_ms");
+  }, 120_000);
+
+  it("stops asking a host that does not answer: two chunks, then the rules for the rest of the run", async () => {
+    const seen: Seen[] = [];
+    const baseUrl = await fakeHost(seen, { hang: ["classify", "entities"] });
+    const { dir, env } = await storeWithBacklog(baseUrl);
+
+    const run = await runIntegrate(dir, env);
+    expect(run.code, run.out).toBe(0);
+
+    // Two classify chunks, each waiting its full timeout; after the second,
+    // nothing more is sent to the host for classify or entities this run.
+    expect(seen.filter((s) => s.stage === "classify").map((s) => s.ids), "classify chunks sent").toEqual([10, 10]);
+    expect(seen.filter((s) => s.stage === "entities").map((s) => s.ids), "entities chunks sent").toEqual([]);
+
+    const facts = await storeFacts(dir);
+    expect(facts.total).toBe(FACTS);
+    expect(facts.domains[MODEL_DOMAIN] ?? 0, "no model domains").toBe(0);
+    // Every fact is counted, and because a chunk timed out, the setting that
+    // gives a slow host longer is named.
+    expect(run.out).toMatch(new RegExp(`domains: ${FACTS} facts by the built-in rules`));
+    expect(run.out).toMatch(new RegExp(`entities: ${FACTS} facts by the built-in rules`));
+    expect(rulesLine(run.out)).toContain("intelligence.http.timeout_ms");
+  }, 120_000);
+
+  it("finds the local model for classify and entities when the store names none (integrate only)", async () => {
+    const seen: Seen[] = [];
+    const baseUrl = await fakeHost(seen, { models: ["qwen2.5:7b"] });
+    const { dir, env } = await storeWithBacklog(baseUrl, { pinModel: false });
+
+    const run = await runIntegrate(dir, env);
+    expect(run.code, run.out).toBe(0);
+
+    expect(seen.filter((s) => s.stage === "classify").length, "classify calls").toBeGreaterThan(0);
+    expect(seen.filter((s) => s.stage === "entities").length, "entities calls").toBeGreaterThan(0);
+    const facts = await storeFacts(dir);
+    expect(facts.domains, "domains").toEqual({ [MODEL_DOMAIN]: FACTS });
+    expect(facts.linked, `facts linked to ${MODEL_ENTITY.name}`).toBe(FACTS);
+    expect(rulesLine(run.out), "no rules line").toBeUndefined();
+  }, 120_000);
+
+  it("says so when no local model can be found for classify and entities", async () => {
+    const seen: Seen[] = [];
+    // Two chat models: discovery cannot choose, so no model resolves (and it
+    // never looks at other hosts, because this one answered).
+    const baseUrl = await fakeHost(seen, { models: ["qwen2.5:7b", "llama3.1:8b"] });
+    const { dir, env } = await storeWithBacklog(baseUrl, { pinModel: false });
+
+    const run = await runIntegrate(dir, env);
+    expect(run.code, run.out).toBe(0);
+
+    expect(seen.filter((s) => s.stage === "classify" || s.stage === "entities"), "fact-stage calls").toEqual([]);
+    const facts = await storeFacts(dir);
+    expect(facts.total).toBe(FACTS);
+    expect(run.out).toMatch(new RegExp(`domains: ${FACTS} facts by the built-in rules`));
+    expect(run.out).toMatch(new RegExp(`entities: ${FACTS} facts by the built-in rules`));
+    expect(rulesLine(run.out)).not.toContain("timeout_ms");
   }, 120_000);
 });

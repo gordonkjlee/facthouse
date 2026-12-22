@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
-import { ownedByOneRun } from "../helpers/run-meter.js";
+import { inRun, ownedByOneRun } from "../helpers/run-meter.js";
 
 // ---------------------------------------------------------------------------
 // Mock child_process.spawn before importing the module under test
@@ -1077,6 +1077,48 @@ describe("createCliProvider — explicit captures get real intelligence", () => 
 
     expect(classified).toHaveLength(2);
     expect(classified.every((c) => c.domain === "__fallback__")).toBe(true);
+  });
+
+  /** The run's count of facts the rules handled, or a marker when the meter has none. */
+  const fallbackOf = (meter: object): unknown => {
+    const read = (meter as { rulesFallback?: () => unknown }).rulesFallback;
+    return typeof read === "function" ? read.call(meter) : "the run meter counts no rules fallback";
+  };
+
+  it("counts the facts the rules classified when the classify stage fails", async () => {
+    nextMockChildBehaviour = (child) => child.emit("close", 1);
+    const provider = createCliProvider({}, stubFallback as any);
+    const { value, meter } = await inRun(() => provider.classifyFacts(facts));
+    expect(value.every((c) => c.domain === "__fallback__")).toBe(true);
+    expect(fallbackOf(meter)).toEqual({ classify: 2, entities: 0, timedOut: false });
+  });
+
+  it("counts a fact the entities answer has no row for; an empty list is the model's answer", async () => {
+    nextMockChildBehaviour = respondWith({
+      is_error: false,
+      result: "",
+      structured_output: {
+        facts: [{ id: "f1", entities: [{ name: "Robin", type: "person", relationship: "subject_of" }] }],
+      },
+    });
+    const provider = createCliProvider({}, stubFallback as any);
+    const missing = await inRun(() => provider.extractEntities(facts));
+    expect(missing.value.get("f1")!.map((e) => e.name)).toEqual(["Robin"]);
+    expect(fallbackOf(missing.meter)).toEqual({ classify: 0, entities: 1, timedOut: false });
+
+    nextMockChildBehaviour = respondWith({
+      is_error: false,
+      result: "",
+      structured_output: {
+        facts: [
+          { id: "f1", entities: [{ name: "Robin", type: "person", relationship: "subject_of" }] },
+          { id: "f2", entities: [] },
+        ],
+      },
+    });
+    const answered = await inRun(() => provider.extractEntities(facts));
+    expect(answered.value.has("f2")).toBe(false);
+    expect(fallbackOf(answered.meter)).toBeNull();
   });
 
   it("extracts entities for explicit facts, marking the subject", async () => {
