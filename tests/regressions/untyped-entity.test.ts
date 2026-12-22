@@ -9,10 +9,15 @@
  * asks the same model the same question, so a store can stay stuck.
  *
  * The rule these tests hold: an entity is usable only when `name`, `type` and
- * `relationship` are non-blank strings; anything else is dropped and its fact
- * still integrates. `existing_id` that is not a string is ignored (the entity
- * resolves by name instead). Applies to every path entities reach the graph
- * by: a provider's entity stage and entities stored on a pending fact.
+ * `relationship` are non-blank strings with no NUL character; anything else is
+ * skipped and its fact still integrates. `type` is trimmed; a relationship that
+ * is `subject_of` apart from case and spaces is the subject link. An
+ * `existing_id` that is not a non-empty string without NUL is ignored (the
+ * entity resolves by name instead). Applies to every path entities reach the
+ * graph by: a provider's entity stage and entities stored on a pending fact.
+ * A stored list with no usable entity is asked again, as an empty one is.
+ * Skipped entities are counted for facts the run wrote, said once per run on
+ * stderr, on the CLI card and as `entities_skipped` over MCP.
  *
  * Synthetic store, a fake OpenAI-compatible host, a fake `claude` that never
  * calls a model. Alex / Acme / Initech only.
@@ -53,12 +58,25 @@ const MALFORMED: unknown[] = [
   "Stark Industries",
   null,
   ["Tyrell", "organisation"],
+  // NUL: SQLite stores it, Postgres refuses the whole run (challenge EA-1).
+  { name: "Nul\u0000corp", type: "organisation", relationship: "mentions" },
+  { name: "Pied Piper", type: "organi\u0000sation", relationship: "mentions" },
+  { name: "Massive Dynamic", type: "organisation", relationship: "men\u0000tions" },
 ];
-const MALFORMED_NAMES = ["Northwind", "Globex", "Umbrella", "Hooli", "Soylent", "Vandelay", "Wonka", "Stark Industries", "Tyrell"];
+const MALFORMED_NAMES = [
+  "Northwind", "Globex", "Umbrella", "Hooli", "Soylent", "Vandelay", "Wonka",
+  "Stark Industries", "Tyrell", "Pied Piper", "Massive Dynamic",
+];
+/** The run line every surface prints (stderr) when a run skipped entities. */
+const SKIP_LINE = /integrate: skipped (\d+) entit(?:y|ies) without a usable name, type or relationship/;
 
 const ACME = { name: "Acme", type: "organisation", relationship: "subject_of" };
-/** Well formed apart from an `existing_id` that is not an id. */
-const INITECH_BAD_ID = { name: "Initech", type: "organisation", relationship: "subject_of", existing_id: { id: 1 } };
+/** The same entity again, by another spelling, with an id Postgres cannot bind (NUL). */
+const ACME_AGAIN = { name: "ACME", type: "organisation", relationship: "employer", existing_id: "acme\u0000" };
+/** Usable: an `existing_id` that is not an id, a padded type, a near-miss subject link. */
+const INITECH_BAD_ID = { name: "Initech", type: " organisation ", relationship: " Subject_Of ", existing_id: { id: 1 } };
+const INITECH = { name: "Initech", type: "organisation", relationship: "subject_of" };
+const ALEX_ENTITIES = [...MALFORMED, ACME, ACME_AGAIN];
 
 const ALEX_FACT = "Alex works at Acme as a data engineer";
 const SAM_FACT = "Sam leads the platform team at Initech";
@@ -68,6 +86,7 @@ interface StoreState {
   pending: number;
   entities: Array<{ name: string; type: unknown }>;
   links: Array<{ content: string; name: string; relationship: string }>;
+  selfEdges: number;
 }
 
 async function readState(db: Db): Promise<StoreState> {
@@ -82,10 +101,19 @@ async function readState(db: Db): Promise<StoreState> {
     .prepare(
       `SELECT f.content AS content, e.name AS name, fe.relationship AS relationship
          FROM fact_entities fe JOIN facts f ON f.id = fe.fact_id JOIN entities e ON e.id = fe.entity_id
-        WHERE e.is_self = 0 ORDER BY f.content, e.name`,
+        WHERE e.is_self = 0 ORDER BY f.content, e.name, fe.relationship`,
     )
     .all()) as Array<{ content: string; name: string; relationship: string }>;
-  return { facts: facts.map((f) => f.content), pending: pending.n, entities, links };
+  const selfEdges = (await db
+    .prepare(`SELECT count(*) AS n FROM entity_edges WHERE from_entity = to_entity`)
+    .get()) as { n: number | string };
+  return {
+    facts: facts.map((f) => f.content),
+    pending: Number(pending.n),
+    entities,
+    links,
+    selfEdges: Number(selfEdges.n),
+  };
 }
 
 /** What a fixed engine leaves behind, whatever path the entities took. */
@@ -97,12 +125,20 @@ function expectOnlyWellFormedEntities(state: StoreState): void {
     { name: "Initech", type: "organisation" },
   ]);
   expect(state.links).toEqual([
+    { content: ALEX_FACT, name: "Acme", relationship: "employer" },
     { content: ALEX_FACT, name: "Acme", relationship: "subject_of" },
     { content: SAM_FACT, name: "Initech", relationship: "subject_of" },
   ]);
+  expect(state.selfEdges, "two mentions of one entity are not a co-mention of itself").toBe(0);
   for (const name of MALFORMED_NAMES) {
     expect(state.entities.map((e) => e.name)).not.toContain(name);
   }
+  expect(state.entities.some((e) => e.name.includes("\u0000"))).toBe(false);
+}
+
+/** The stderr lines that report skipped entities, from a console.error spy. */
+function skipLines(spy: { mock: { calls: unknown[][] } }): string[] {
+  return spy.mock.calls.map((c) => c.map(String).join(" ")).filter((l) => SKIP_LINE.test(l));
 }
 
 async function seedPending(db: Db, entitiesJson: { alex?: string; sam?: string } = {}): Promise<void> {
@@ -136,11 +172,33 @@ function entityAnswer(byContent: Record<string, unknown[]>) {
 // In process: any provider's entity stage
 // ---------------------------------------------------------------------------
 
+const INTEGRATE = { copy: false, extract: false, integrate: true } as const;
+
+/** A provider whose entity stage hands back `byContent`, as received, and records what it was asked. */
+function entityProvider(byContent: Record<string, unknown>, asked: string[][] = []) {
+  return {
+    ...createHeuristicProvider(PERSONAL_VOCABULARY),
+    async extractEntities(facts: Array<{ id: string; content: string }>) {
+      asked.push(facts.map((f) => f.content));
+      return new Map(facts.filter((f) => f.content in byContent).map((f) => [f.id, byContent[f.content]])) as never;
+    },
+  };
+}
+
+const neverAsked = {
+  ...createHeuristicProvider(PERSONAL_VOCABULARY),
+  async extractEntities() {
+    throw new Error("stored entities must not be re-asked");
+  },
+};
+
 describe("integrate keeps its facts when a provider returns malformed entities", () => {
   let db: Db;
+  let errors: ReturnType<typeof vi.spyOn>;
   beforeEach(async () => {
     db = openDatabase(":memory:");
     await applySchema(db);
+    errors = vi.spyOn(console, "error").mockImplementation(() => {});
   });
   afterEach(async () => {
     await closeDatabase(db).catch(() => undefined);
@@ -148,52 +206,191 @@ describe("integrate keeps its facts when a provider returns malformed entities",
   });
 
   it("drops each malformed entity, links the well-formed ones, integrates every fact", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
     await seedPending(db);
-    const answer = entityAnswer({
-      [ALEX_FACT]: [...MALFORMED, ACME],
-      [SAM_FACT]: [INITECH_BAD_ID],
-    });
-    const provider = {
-      ...createHeuristicProvider(PERSONAL_VOCABULARY),
-      async extractEntities(facts: Array<{ id: string; content: string }>) {
-        // What a provider hands back today: the model's list, unchecked.
-        return new Map(answer(facts).facts.map((f) => [f.id, f.entities])) as never;
-      },
-    };
-    const result = await consolidate(
-      db,
-      provider as never,
-      undefined,
-      null,
-      { copy: false, extract: false, integrate: true },
-    );
+    const provider = entityProvider({ [ALEX_FACT]: ALEX_ENTITIES, [SAM_FACT]: [INITECH_BAD_ID] });
+    const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
     expect(result.factsIntegrated).toBe(2);
+    expect(result.entitiesCreated).toBe(2);
+    expect(result.entitiesLinked).toBe(3);
+    expect(result.entitiesSkipped).toBe(MALFORMED.length);
     expectOnlyWellFormedEntities(await readState(db));
   });
 
+  it("says once on stderr how many it skipped, counts only, no entity text", async () => {
+    await seedPending(db);
+    const provider = entityProvider({ [ALEX_FACT]: ALEX_ENTITIES, [SAM_FACT]: [INITECH_BAD_ID] });
+    await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    const lines = skipLines(errors);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.match(SKIP_LINE)![1]).toBe(String(MALFORMED.length));
+    for (const name of [...MALFORMED_NAMES, "Acme", "Initech", "Nul"]) expect(lines[0]).not.toContain(name);
+  });
+
+  it("well-formed entities only: nothing skipped, no skip line", async () => {
+    await seedPending(db);
+    const provider = entityProvider({ [ALEX_FACT]: [ACME], [SAM_FACT]: [INITECH] });
+    const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    expect(result.entitiesSkipped).toBe(0);
+    expect(skipLines(errors)).toEqual([]);
+  });
+
   it("entities stored on a pending fact go through the same rule", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
     await seedPending(db, {
-      alex: JSON.stringify([...MALFORMED, ACME]),
+      alex: JSON.stringify(ALEX_ENTITIES),
       sam: JSON.stringify([INITECH_BAD_ID]),
     });
-    const provider = {
-      ...createHeuristicProvider(PERSONAL_VOCABULARY),
-      async extractEntities() {
-        throw new Error("stored entities must not be re-asked");
-      },
-    };
-    const result = await consolidate(
-      db,
-      provider as never,
-      undefined,
-      null,
-      { copy: false, extract: false, integrate: true },
-    );
+    const result = await consolidate(db, neverAsked as never, undefined, null, INTEGRATE);
     expect(result.factsIntegrated).toBe(2);
+    expect(result.entitiesSkipped).toBe(MALFORMED.length);
     expectOnlyWellFormedEntities(await readState(db));
   });
+
+  it("a list that is not a list is skipped as one entity; no list is nothing", async () => {
+    await seedPending(db);
+    const provider = entityProvider({ [ALEX_FACT]: "Acme", [SAM_FACT]: null });
+    const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    expect(result.factsIntegrated).toBe(2);
+    expect(result.entitiesSkipped).toBe(1);
+    expect((await readState(db)).entities).toEqual([]);
+  });
+
+  it("counts skipped entities only for facts the run wrote (a duplicate's are not counted)", async () => {
+    const stored = JSON.stringify([ACME, { name: "Northwind", relationship: "mentions" }]);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    for (let i = 0; i < 2; i++) {
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: ALEX_FACT,
+        source_origin: "inferred",
+        consolidation_id: null,
+        source_quality: "http",
+        entities_json: stored,
+      });
+    }
+    const result = await consolidate(db, neverAsked as never, undefined, null, INTEGRATE);
+    expect((await readState(db)).facts).toEqual([ALEX_FACT]);
+    expect(result.entitiesSkipped).toBe(1);
+  });
+
+  // One rule for a stored list: no usable entity means ask the entity stage,
+  // as an empty stored list is asked today; drops in a list that is replaced
+  // are not counted.
+  for (const [label, stored] of [
+    ["an empty list", "[]"],
+    ["text that is not JSON", "not json"],
+    ["JSON null", "null"],
+    ["an object, not a list", JSON.stringify({ name: "Acme" })],
+    ["a list with no usable entity", JSON.stringify([{ name: "Northwind", relationship: "mentions" }])],
+    ["a list of a null and a string", JSON.stringify([null, "Acme"])],
+  ] as const) {
+    it(`a stored entity list that is ${label}: the entity stage is asked for that fact`, async () => {
+      await seedPending(db, { alex: stored, sam: JSON.stringify([INITECH]) });
+      const asked: string[][] = [];
+      const provider = entityProvider({ [ALEX_FACT]: [ACME] }, asked);
+      const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+      expect(asked).toEqual([[ALEX_FACT]]);
+      expect(result.factsIntegrated).toBe(2);
+      expect(result.entitiesSkipped).toBe(0);
+      expect((await readState(db)).links).toEqual([
+        { content: ALEX_FACT, name: "Acme", relationship: "subject_of" },
+        { content: SAM_FACT, name: "Initech", relationship: "subject_of" },
+      ]);
+    });
+  }
+
+  it("two well-formed mentions of one entity write no co_mentioned edge to itself", async () => {
+    await seedPending(db);
+    const provider = entityProvider({
+      [ALEX_FACT]: [ACME, { name: "ACME", type: "organisation", relationship: "employer" }],
+      [SAM_FACT]: [],
+    });
+    await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    expect((await readState(db)).selfEdges).toBe(0);
+  });
+
+  it("a padded type is trimmed and a near-miss subject_of is the subject link", async () => {
+    await seedPending(db);
+    const provider = entityProvider({
+      [ALEX_FACT]: [],
+      [SAM_FACT]: [{ name: "Initech", type: " organisation ", relationship: " Subject_Of " }],
+    });
+    await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    const state = await readState(db);
+    expect(state.entities).toEqual([{ name: "Initech", type: "organisation" }]);
+    expect(state.links).toEqual([{ content: SAM_FACT, name: "Initech", relationship: "subject_of" }]);
+  });
+
+  it("MCP consolidate carries entities_skipped, and its description names the field", async () => {
+    const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const { createSessionManager } = await import("../../src/tools/session-manager.js");
+    const { createFactManager } = await import("../../src/tools/fact-manager.js");
+    await seedPending(db);
+    const server = new McpServer({ name: "facthouse-test", version: "0.0.0" });
+    const sessions = createSessionManager(db);
+    await sessions.startSession("test", null);
+    const facts = createFactManager(db, sessions, {
+      autoLinkEvents: 0,
+      intelligence: entityProvider({ [ALEX_FACT]: ALEX_ENTITIES, [SAM_FACT]: [INITECH_BAD_ID] }) as never,
+      serverConfig: { domains: PERSONAL_VOCABULARY, extraction: { enabled: true } } as never,
+    });
+    facts.registerTools(server);
+    const [x, y] = InMemoryTransport.createLinkedPair();
+    await server.connect(x);
+    const client = new Client({ name: "t", version: "0" });
+    await client.connect(y);
+    try {
+      const r = (await client.callTool({ name: "consolidate", arguments: {} })) as { content: Array<{ text: string }> };
+      const body = JSON.parse(r.content.map((c) => c.text).join("")) as Record<string, unknown>;
+      expect(body.facts_integrated, JSON.stringify(body).slice(0, 400)).toBe(2);
+      expect(body.entities_skipped).toBe(MALFORMED.length);
+      const description = (await client.listTools()).tools.find((t) => t.name === "consolidate")?.description ?? "";
+      expect(description).toMatch(/entities_skipped/);
+      expect(description).not.toMatch(/facthouse [a-z]|--[a-z]/);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("the same run on Postgres (PGlite)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("drops each malformed entity (NUL included), links the well-formed ones, integrates every fact", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+    const db = await openPgliteDatabase();
+    try {
+      await seedPending(db);
+      const provider = entityProvider({ [ALEX_FACT]: ALEX_ENTITIES, [SAM_FACT]: [INITECH_BAD_ID] });
+      const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(2);
+      expect(result.entitiesSkipped).toBe(MALFORMED.length);
+      expectOnlyWellFormedEntities(await readState(db));
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+
+  it("a NUL in an otherwise well-formed name does not lose the run", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+    const db = await openPgliteDatabase();
+    try {
+      await seedPending(db);
+      const provider = entityProvider({
+        [ALEX_FACT]: [{ name: "Acme\u0000", type: "organisation", relationship: "subject_of" }],
+        [SAM_FACT]: [INITECH],
+      });
+      const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(2);
+      expect(result.entitiesSkipped).toBe(1);
+      expect((await readState(db)).entities).toEqual([{ name: "Initech", type: "organisation" }]);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -206,10 +403,12 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
   let scratch: string;
   let server: Server | null = null;
   let entityReplies = 0;
+  let entityPrompts: string[] = [];
 
   beforeEach(() => {
     scratch = mkdtempSync(path.join(tmpdir(), "fh-enttype-"));
     entityReplies = 0;
+    entityPrompts = [];
   });
   afterEach(async () => {
     if (server) await new Promise<void>((r) => server!.close(() => r()));
@@ -230,6 +429,7 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
         let answer: unknown = {};
         if (prompt.startsWith("You identify the named things")) {
           entityReplies += 1;
+          entityPrompts.push(prompt);
           answer = answerEntities(input.facts);
         } else if (prompt.startsWith("You route already-extracted facts")) {
           answer = { classifications: input.facts.map((f: { id: string }) => ({ id: f.id, domain: "work" })) };
@@ -245,7 +445,12 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
   }
 
   /** A store on the owner's shape: HTTP for extract and summarise, a fake `claude` for the rest. */
-  function store(baseUrl: string): { dir: string; env: NodeJS.ProcessEnv; claudeCalls: () => number } {
+  function store(baseUrl: string): {
+    dir: string;
+    env: NodeJS.ProcessEnv;
+    claudeAttempts: () => number;
+    claudeEntityCalls: () => number;
+  } {
     const dir = path.join(scratch, "store");
     const env = { ...withoutStoreEnv(), HOME: scratch, USERPROFILE: scratch } as NodeJS.ProcessEnv;
     delete env.FACTHOUSE_PROVIDER;
@@ -259,7 +464,14 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
     const claude = path.join(scratch, "claude.cjs");
     writeFileSync(
       claude,
-      `require("fs").appendFileSync(${JSON.stringify(counter)}, "x\\n");\nprocess.stdin.resume();\nprocess.stdin.on('end', () => process.exit(3));\n`,
+      // Records which stage each billed attempt was for, then fails; never a model.
+      `let input = process.argv.slice(2).join(" ");\n` +
+        `process.stdin.on("data", (d) => (input += d));\n` +
+        `process.stdin.on("end", () => {\n` +
+        `  const stage = input.includes("You identify the named things") ? "entities" : "other";\n` +
+        `  require("fs").appendFileSync(${JSON.stringify(counter)}, stage + "\\n");\n` +
+        `  process.exit(3);\n` +
+        `});\n`,
     );
     const configPath = path.join(dir, "config.json");
     const doc = JSON.parse(readFileSync(configPath, "utf-8"));
@@ -274,7 +486,13 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
     return {
       dir,
       env,
-      claudeCalls: () => (existsSync(counter) ? readFileSync(counter, "utf-8").split("\n").filter(Boolean).length : 0),
+      // Integrate's reconcile and supersede go to the (failing) CLI on this
+      // config whatever the entities; what must not happen is the entity
+      // stage falling back to the billed CLI.
+      claudeAttempts: () =>
+        existsSync(counter) ? readFileSync(counter, "utf-8").split("\n").filter(Boolean).length : 0,
+      claudeEntityCalls: () =>
+        existsSync(counter) ? readFileSync(counter, "utf-8").split("\n").filter((l) => l === "entities").length : 0,
     };
   }
 
@@ -298,17 +516,27 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
     });
   }
 
+  const CRASH = /cannot be bound|NOT NULL constraint|Cannot read properties|Unknown named parameter/;
+
   it("the entity stage's reply (no type, null type, no name, wrong shapes): the run completes", async () => {
-    const baseUrl = await fakeHost({ [ALEX_FACT]: [...MALFORMED, ACME], [SAM_FACT]: [INITECH_BAD_ID] });
+    const baseUrl = await fakeHost({ [ALEX_FACT]: ALEX_ENTITIES, [SAM_FACT]: [INITECH_BAD_ID] });
     const s = store(baseUrl);
     await withStore(s.dir, (db) => seedPending(db));
 
     const run = await integrate(s);
 
     expect(entityReplies, "the entity stage was asked").toBeGreaterThan(0);
-    expect(run.output).not.toMatch(/cannot be bound|NOT NULL constraint|Cannot read properties|Unknown named parameter/);
+    expect(run.output).not.toMatch(CRASH);
     expect(run.status, run.output).toBe(0);
     expectOnlyWellFormedEntities(await withStore(s.dir, readState));
+    // The card keeps its row; the run line says it once; no model was billed.
+    expect(run.output).toMatch(new RegExp(`Entities\\s+2 created, 3 linked, ${MALFORMED.length} skipped`));
+    expect(run.output.split("\n").filter((l) => SKIP_LINE.test(l))).toHaveLength(1);
+    expect(s.claudeEntityCalls(), "the entity stage never fell back to the billed CLI").toBe(0);
+    // The prompt states the shape the rule enforces (one definition, every key).
+    for (const key of ["name", "type", "relationship"]) {
+      expect(entityPrompts[0], `entity-stage prompt names "${key}"`).toContain(`"${key}"`);
+    }
   }, 120_000);
 
   it("entities stored on pending facts by an earlier extract: the run completes", async () => {
@@ -316,15 +544,33 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
     const s = store(baseUrl);
     await withStore(s.dir, (db) =>
       seedPending(db, {
-        alex: JSON.stringify([...MALFORMED, ACME]),
+        alex: JSON.stringify(ALEX_ENTITIES),
         sam: JSON.stringify([INITECH_BAD_ID]),
       }),
     );
 
     const run = await integrate(s);
 
-    expect(run.output).not.toMatch(/cannot be bound|NOT NULL constraint|Cannot read properties|Unknown named parameter/);
+    expect(entityReplies, "stored lists with a usable entity are not asked again").toBe(0);
+    expect(run.output).not.toMatch(CRASH);
     expect(run.status, run.output).toBe(0);
     expectOnlyWellFormedEntities(await withStore(s.dir, readState));
+    expect(run.output).toMatch(new RegExp(`Entities\\s+2 created, 3 linked, ${MALFORMED.length} skipped`));
+    expect(run.output.split("\n").filter((l) => SKIP_LINE.test(l))).toHaveLength(1);
+    expect(s.claudeEntityCalls(), "the entity stage never fell back to the billed CLI").toBe(0);
+  }, 120_000);
+
+  it("well-formed entities only (control): no skipped count, no skip line, no billed entity call", async () => {
+    const baseUrl = await fakeHost({ [ALEX_FACT]: [ACME], [SAM_FACT]: [INITECH] });
+    const s = store(baseUrl);
+    await withStore(s.dir, (db) => seedPending(db));
+
+    const run = await integrate(s);
+
+    expect(run.status, run.output).toBe(0);
+    expect(run.output).toMatch(/Entities\s+2 created, 2 linked\s*$/m);
+    expect(run.output).not.toMatch(SKIP_LINE);
+    expect(s.claudeAttempts(), "precondition: the fake CLI is reached on this config, so its count measures something").toBeGreaterThan(0);
+    expect(s.claudeEntityCalls(), "the entity stage never fell back to the billed CLI").toBe(0);
   }, 120_000);
 });
