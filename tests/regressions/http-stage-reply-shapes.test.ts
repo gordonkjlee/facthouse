@@ -1416,10 +1416,39 @@ describe("supersede v4: every parsed reply naming no usable replacement is 'none
   for (const [name, rows] of [
     ["a 'none' row, then a change row", (i: Input) => [noneRow(askedNewId(i)), changeRow(askedNewId(i), acmeIdOf(i))]],
     ["a change row, then a 'none' row", (i: Input) => [changeRow(askedNewId(i), acmeIdOf(i)), noneRow(askedNewId(i))]],
-    ["a coexists row, then a change row", (i: Input) => [coexistsRow(askedNewId(i), acmeIdOf(i)), changeRow(askedNewId(i), acmeIdOf(i))]],
   ] as const) {
     it(`HTTP ${name} for the same fact: the replacement wins`, async () => {
       const result = await runWith((input) => ({ supersessions: rows(input) }));
+      expect(result.supersessions).toBe(1);
+      expect(await acmeStatus(db)).not.toBe("active");
+    });
+  }
+
+  // Addendum 2: a reply that both replaces and keeps the same pair contradicts itself: "none", either order.
+  const uncertainRow = (id: string, acme: string) => ({ new_id: id, existing_id: acme, reason: "cannot tell", basis: "uncertain" });
+  for (const [name, rows] of [
+    ["a coexists row, then a change row", (i: Input) => [coexistsRow(askedNewId(i), acmeIdOf(i)), changeRow(askedNewId(i), acmeIdOf(i))]],
+    ["a change row, then a coexists row", (i: Input) => [changeRow(askedNewId(i), acmeIdOf(i)), coexistsRow(askedNewId(i), acmeIdOf(i))]],
+    ["an uncertain row, then a change row", (i: Input) => [uncertainRow(askedNewId(i), acmeIdOf(i)), changeRow(askedNewId(i), acmeIdOf(i))]],
+    ["a change row, then an uncertain row", (i: Input) => [changeRow(askedNewId(i), acmeIdOf(i)), uncertainRow(askedNewId(i), acmeIdOf(i))]],
+  ] as const) {
+    it(`HTTP ${name} about the same pair: 'none', nothing is replaced`, async () => {
+      const result = await runWith((input) => ({ supersessions: rows(input) }));
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+
+  // Addendum 1: the row can arrive in other shapes a model uses; each is read, then the same rule.
+  for (const [name, reply] of [
+    ["a top-level list", (i: Input) => [changeRow(askedNewId(i), acmeIdOf(i))]],
+    ["`supersessions` as one object", (i: Input) => ({ supersessions: changeRow(askedNewId(i), acmeIdOf(i)) })],
+    ["`supersession` as a list", (i: Input) => ({ supersession: [changeRow(askedNewId(i), acmeIdOf(i))] })],
+    ["`supersession` as one object", (i: Input) => ({ supersession: changeRow(askedNewId(i), acmeIdOf(i)) })],
+    ["a top-level row", (i: Input) => changeRow(askedNewId(i), acmeIdOf(i))],
+  ] as const) {
+    it(`HTTP ${name} naming a replacement: read, and Acme is replaced`, async () => {
+      const result = await runWith(reply);
       expect(result.supersessions).toBe(1);
       expect(await acmeStatus(db)).not.toBe("active");
     });

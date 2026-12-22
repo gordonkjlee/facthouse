@@ -184,6 +184,40 @@ describe("supersessionVerdict", () => {
     expect(supersessionVerdict([hit(null), hit("e1")], "n1", allowed)).toBeNull();
     expect(supersessionVerdict([hit("e1"), hit(null)], "n1", allowed)?.existingId).toBe("e1");
   });
+
+  it("reads the whole reply: a list, `supersessions` or `supersession` as a list or one object, or a top-level row", () => {
+    const row = hit("e1", "change");
+    for (const reply of [
+      [row],
+      { supersessions: [row] },
+      { supersessions: row },
+      { supersession: [row] },
+      { supersession: row },
+      row,
+    ]) {
+      expect(supersessionVerdict(reply, "n1", allowed)?.existingId, JSON.stringify(reply)).toBe("e1");
+    }
+  });
+
+  it.each([{}, { supersessions: null }, { supersessions: "none" }, { supersession: 7 }, { reason: "none" }, { new_id: "n2", existing_id: "e1" }])(
+    "a reply with no row for the fact is 'none': %j",
+    (reply) => {
+      expect(supersessionVerdict(reply, "n1", allowed)).toBeNull();
+    },
+  );
+
+  it("a reply that both replaces and keeps the same pair is 'none', either order", () => {
+    for (const keep of ["coexists", "uncertain"]) {
+      expect(supersessionVerdict([hit("e1", keep), hit("e1", "change")], "n1", allowed)).toBeNull();
+      expect(supersessionVerdict([hit("e1", "change"), hit("e1", keep)], "n1", allowed)).toBeNull();
+    }
+  });
+
+  it("a contradiction about one pair does not cancel a clean replacement of another", () => {
+    expect(
+      supersessionVerdict([hit("e1", "coexists"), hit("e1", "change"), hit("e2", "correction")], "n1", allowed)?.existingId,
+    ).toBe("e2");
+  });
 });
 
 describe("samplingSupersessionVerdict", () => {
