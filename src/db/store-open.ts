@@ -156,18 +156,22 @@ export class StoreBackupError extends Error {
 }
 
 /**
- * What stands when a copy failed after this open had already made steps, and
- * where the store is now (another process may have moved it on since). The
- * terminal speaks of the command ("it"); a tool's answer names Facthouse.
+ * What stands when a copy failed after this open had already made steps, and,
+ * when the store is now past them, that another Facthouse took it there (this
+ * open made nothing after its own steps). The terminal speaks of the command
+ * ("it"); a tool's answer names Facthouse.
  */
 function stepsMadeSentence(steps: AppliedSteps, storeFormat: number | null, audience: "cli" | "app"): string {
-  const who = audience === "cli" ? "it" : "Facthouse";
+  const since =
+    storeFormat !== null && storeFormat > steps.to
+      ? `, and another Facthouse has since taken the store to format ${storeFormat}`
+      : "";
   if (steps.from === 0) {
-    const now = storeFormat === null ? "" : `, and ${audience === "cli" ? "the store" : "it"} is now at format ${storeFormat}`;
-    return `The store ${who} created (up to format ${steps.to}) stands${now}; ${who} changed nothing after that.`;
+    const [who, changer] = audience === "cli" ? ["it", "it"] : ["Facthouse", "this Facthouse"];
+    return `The store ${who} created (up to format ${steps.to}) stands; ${changer} changed nothing after that${since}.`;
   }
-  const now = storeFormat === null ? "" : `, and the store is now at format ${storeFormat}`;
-  return `The steps ${who} already made (format ${steps.from} to ${steps.to}) stand${now}; ${who} changed nothing after them.`;
+  const who = audience === "cli" ? "it" : "this Facthouse";
+  return `The steps ${who} already made (format ${steps.from} to ${steps.to}) stand; it changed nothing after them${since}.`;
 }
 
 /** Raised when an upgrade step failed. That step rolled back; earlier ones stand. */
@@ -460,7 +464,7 @@ export function upgradeOutcome(
     if (server) {
       return {
         lines: [
-          `${LOG_PREFIX} Another Facthouse upgraded this store to format ${u.to} meanwhile` +
+          `${LOG_PREFIX} Another Facthouse finished upgrading this store to format ${u.to} meanwhile` +
             (copy ? `; a copy of it at format ${u.backupFormat} is at ${copy}.` : "."),
         ],
         transition,
