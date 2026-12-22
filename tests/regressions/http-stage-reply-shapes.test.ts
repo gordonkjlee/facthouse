@@ -82,7 +82,14 @@ function stageOf(prompt: string): Stage {
   return "extract";
 }
 
-type Input = { facts?: Array<{ id: string; content?: string }>; candidates?: Array<{ id: string }>; new?: Array<{ id: string }> };
+type Input = {
+  facts?: Array<{ id: string; content?: string }>;
+  candidates?: Array<{ id: string; content?: string }>;
+  new?: Array<{ id: string }>;
+  existing?: Array<{ id: string; content?: string }>;
+};
+/** Marks a fake reply whose message is this text as sent (not JSON). */
+const RAW = "__raw_text__";
 
 /** Well-formed answers: work, no entities, add, no supersession, a summary. */
 const WELL_FORMED: Record<Stage, (input: Input) => unknown> = {
@@ -234,12 +241,14 @@ function fakeFetch(replies: Replies, asked: Stage[] = []): HttpFetcher {
     const prompt = String(JSON.parse(init.body ?? "{}").messages?.[0]?.content ?? "");
     const { stage, content } = answerFor(prompt, replies);
     asked.push(stage);
+    // `{[RAW]: text}` sends text that is not JSON as the model's message.
+    const message = content !== null && typeof content === "object" && RAW in content ? String((content as Record<string, unknown>)[RAW]) : JSON.stringify(content);
     return {
       ok: true,
       status: 200,
       async text() {
         return JSON.stringify({
-          choices: [{ message: { content: JSON.stringify(content) }, finish_reason: "stop" }],
+          choices: [{ message: { content: message }, finish_reason: "stop" }],
           usage: { prompt_tokens: 100, completion_tokens: 10 },
         });
       },
@@ -739,12 +748,28 @@ describe("supersede: a model's 'none' is an answer; only a reply naming no new f
     expect(await acmeStatus(db)).not.toBe("active");
   });
 
-  it("[null] names no new fact: no answer, so the rules decide (and replace)", async () => {
+  it("[null] parses as JSON and names no replacement: 'none', the rules are not asked", async () => {
     await seed(db);
     const asked: Stage[] = [];
     const result = await consolidate(
       db,
       router({ supersede: () => ({ supersessions: [null] }) }, asked) as never,
+      undefined,
+      null,
+      INTEGRATE,
+    );
+    expect(asked).toContain("supersede");
+    expect(result.factsIntegrated).toBe(2);
+    expect(result.supersessions).toBe(0);
+    expect(await acmeStatus(db)).toBe("active");
+  });
+
+  it("a reply that is not JSON: the rules decide (and replace) — guard", async () => {
+    await seed(db);
+    const asked: Stage[] = [];
+    const result = await consolidate(
+      db,
+      router({ supersede: () => ({ [RAW]: "No supersession applies here." }) }, asked) as never,
       undefined,
       null,
       INTEGRATE,
@@ -854,17 +879,14 @@ describe("supersede on the CLI batch path: the same rule, per item", () => {
     expect(batch.map((i) => (i.context as { answeredBy?: string }).answeredBy)).toEqual(["cli", "cli", "cli"]);
   }, 60_000);
 
-  it("[null] names no new fact: every item is asked on its own, and the rules answer when that fails too", async () => {
+  it("[null] parses and names no replacement: every item is 'none', one call, answered by the model", async () => {
     const claude = fakeClaude({ supersessions: [null] });
     const provider = createCliProvider({ command: claude.command, timeoutMs: 30_000 }, createHeuristicProvider());
     const batch = items();
-    await inRun(() => provider.detectSupersessionBatch!(batch));
-    expect(claude.calls(), "the batch call, then one call per item").toBe(4);
-    expect(batch.map((i) => (i.context as { answeredBy?: string }).answeredBy)).toEqual([
-      "heuristic",
-      "heuristic",
-      "heuristic",
-    ]);
+    const { value } = await inRun(() => provider.detectSupersessionBatch!(batch));
+    expect(claude.calls(), "one batch call, no per-item re-ask").toBe(1);
+    expect(value).toEqual([null, null, null]);
+    expect(batch.map((i) => (i.context as { answeredBy?: string }).answeredBy)).toEqual(["cli", "cli", "cli"]);
   }, 60_000);
 });
 
@@ -1331,5 +1353,197 @@ describe("a domain the store already uses is usable whatever its length", () => 
     } finally {
       await closeDatabase(db);
     }
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// Design v4 (challenge round 3, owner: "Fix these, then build"): any parsed
+// supersede reply that names no usable replacement is "none"; a replacement
+// row beats a "none" row for the same fact; nothing-integrated keeps the
+// briefing's threads; known domain names are bounded by measured bytes
+// ---------------------------------------------------------------------------
+
+const { briefingOpenThreads, getLatestSummarised } = await import("../../src/db/consolidations.js");
+
+describe("supersede v4: every parsed reply naming no usable replacement is 'none' (SQLite)", () => {
+  let db: Db;
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+  });
+
+  async function runWith(reply: (input: Input) => unknown) {
+    await seed(db);
+    const asked: Stage[] = [];
+    const result = await consolidate(db, router({ supersede: reply }, asked) as never, undefined, null, INTEGRATE);
+    expect(asked, "precondition: supersede was asked").toContain("supersede");
+    expect(result.factsIntegrated).toBe(2);
+    return result;
+  }
+
+  // F1 guards (green on main): lists of non-objects.
+  for (const list of [["none"], [false], [0], [[]], ["no supersession applies"]] as unknown[][]) {
+    it(`HTTP ${JSON.stringify(list)}: 'none'`, async () => {
+      const result = await runWith(() => ({ supersessions: list }));
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+
+  // F2 (red on main: the rules answer and replace): a parsed object with no list.
+  for (const body of [{}, { supersessions: null }, { supersessions: "none" }, { supersessions: {} }] as unknown[]) {
+    it(`HTTP ${JSON.stringify(body)}: 'none'`, async () => {
+      const result = await runWith(() => body);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+
+  // F3: among rows naming the asked fact, an allowed replacement wins, in either order.
+  const noneRow = (id: string) => ({ new_id: id, existing_id: null, reason: "no supersession", basis: "coexists" });
+  const changeRow = (id: string, acme: string) => ({ new_id: id, existing_id: acme, reason: "left Acme", basis: "change" });
+  const coexistsRow = (id: string, acme: string) => ({ new_id: id, existing_id: acme, reason: "both hold", basis: "coexists" });
+  const acmeIdOf = (input: Input) => {
+    const acme = (input.existing ?? []).find((e) => e.content === ACME_FACT)?.id;
+    expect(acme, "precondition: Acme is a candidate").toBeTypeOf("string");
+    return acme!;
+  };
+  for (const [name, rows] of [
+    ["a 'none' row, then a change row", (i: Input) => [noneRow(askedNewId(i)), changeRow(askedNewId(i), acmeIdOf(i))]],
+    ["a change row, then a 'none' row", (i: Input) => [changeRow(askedNewId(i), acmeIdOf(i)), noneRow(askedNewId(i))]],
+    ["a coexists row, then a change row", (i: Input) => [coexistsRow(askedNewId(i), acmeIdOf(i)), changeRow(askedNewId(i), acmeIdOf(i))]],
+  ] as const) {
+    it(`HTTP ${name} for the same fact: the replacement wins`, async () => {
+      const result = await runWith((input) => ({ supersessions: rows(input) }));
+      expect(result.supersessions).toBe(1);
+      expect(await acmeStatus(db)).not.toBe("active");
+    });
+  }
+
+  // F1 guards (green on main): sampling scalars.
+  for (const scalar of [false, "none", 0, "null", "No supersession"] as unknown[]) {
+    it(`sampling ${JSON.stringify(scalar)}: 'none'`, async () => {
+      await seed(db);
+      const { createSamplingProvider } = await import("../../src/intelligence/sampling.js");
+      const provider = createSamplingProvider(
+        samplingWithSupersede(scalar) as never,
+        createHeuristicProvider(PERSONAL_VOCABULARY),
+        PERSONAL_VOCABULARY,
+      );
+      const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(2);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+});
+
+describe("a conversation that integrated nothing keeps the briefing's open threads (F4)", () => {
+  it("HTTP: briefingOpenThreads still lists the prior summary's threads", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    try {
+      const sessionId = await seed(db);
+      // Integrate seed's pending facts, then give the conversation a summary with threads.
+      await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, INTEGRATE);
+      await db
+        .prepare(`UPDATE consolidations SET summary = ?, open_threads = ? WHERE session_id = ? AND summary IS NOT NULL`)
+        .run(PRIOR_SUMMARY, JSON.stringify(["Ask Sam about the team"]), sessionId);
+      const before = await briefingOpenThreads(db, await getLatestSummarised(db));
+      expect(before, "precondition: the briefing shows the thread").toEqual(["Ask Sam about the team"]);
+      // One pending restatement: this conversation integrates nothing.
+      await insertSessionFact(db, {
+        session_id: sessionId,
+        content: `${SAM_FACT}.`,
+        source_origin: "inferred",
+        domain_hint: "work",
+        consolidation_id: null,
+        source_quality: "http",
+      });
+      const result = await consolidate(
+        db,
+        router({
+          reconcile: (input) => ({ decisions: (input.candidates ?? []).map((c) => ({ id: c.id, decision: "noop" })) }),
+        }) as never,
+        undefined,
+        null,
+        INTEGRATE,
+      );
+      expect(result.factsIntegrated).toBe(0);
+      expect(await briefingOpenThreads(db, await getLatestSummarised(db))).toEqual(["Ask Sam about the team"]);
+      expect((await getLatestSummarised(db))?.summary ?? "").toContain(PRIOR_SUMMARY);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+});
+
+describe("known domain names are bounded by measured bytes (F5, PGlite)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  async function onPglite(fn: (db: Db) => Promise<void>): Promise<void> {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+    const db = await openPgliteDatabase();
+    try {
+      await fn(db);
+    } finally {
+      await closeDatabase(db);
+    }
+  }
+
+  async function answeredWith(db: Db, domain: string, config: Array<{ name: string; subdomains: string[] }> = []) {
+    const { loadStoreVocabulary } = await import("../../src/db/domains.js");
+    const vocabulary = await loadStoreVocabulary(db, [...PERSONAL_VOCABULARY, ...config]);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, { session_id: session.id, content: SAM_FACT, source_origin: "inferred", consolidation_id: null, source_quality: "http" });
+    const provider = createStageRouter(ALL_HTTP, {
+      heuristic: createHeuristicProvider(vocabulary),
+      vocabulary,
+      fetch: fakeFetch({
+        classify: (input) => ({ classifications: (input.facts ?? []).map((f) => ({ id: f.id, domain })) }),
+      }),
+      sleep: async () => {},
+      env: {},
+    });
+    return consolidate(db, provider as never, undefined, null, INTEGRATE);
+  }
+
+  it("a stored 2690-byte name (fits domains_pkey, too long for a fact's index row): routed by the rules, counted", async () => {
+    await onPglite(async (db) => {
+      const { ensureDomain } = await import("../../src/db/domains.js");
+      const name = varied(2690, 41).toLowerCase().replace(/\s+/g, "_");
+      expect(Buffer.byteLength(name)).toBe(2690);
+      await ensureDomain(db, name);
+      const result = await answeredWith(db, name);
+      expect(result.factsIntegrated).toBe(1);
+      expect(result.rulesFallback).toEqual({ classify: 1, entities: 0, timedOut: false });
+      expect((await readState(db)).facts.map((f) => f.domain === name)).toEqual([false]);
+    });
+  }, 60_000);
+
+  it("a config-only 3000-character name: not usable, routed by the rules", async () => {
+    await onPglite(async (db) => {
+      const name = varied(3000, 42).toLowerCase().replace(/\s+/g, "_");
+      const result = await answeredWith(db, name, [{ name, subdomains: [] }]);
+      expect(result.factsIntegrated).toBe(1);
+      expect(result.rulesFallback).toEqual({ classify: 1, entities: 0, timedOut: false });
+    });
+  }, 60_000);
+
+  it("a config-only 2500-byte name: kept, and it fits both indexes", async () => {
+    await onPglite(async (db) => {
+      const name = varied(2500, 43).toLowerCase().replace(/\s+/g, "_");
+      const result = await answeredWith(db, name, [{ name, subdomains: [] }]);
+      expect(result.factsIntegrated).toBe(1);
+      expect(result.rulesFallback ?? null).toBeNull();
+      expect((await readState(db)).facts.map((f) => f.domain === name)).toEqual([true]);
+    });
   }, 60_000);
 });
