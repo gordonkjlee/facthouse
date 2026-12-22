@@ -11,12 +11,13 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { Db } from "../../src/db/connection.js";
+import { withoutStoreEnv } from "../helpers/cli-env.js";
 
 const { openDatabase, closeDatabase, pragmaWrite } = await import("../../src/db/connection.js");
 const { MIGRATIONS, getSchemaVersion } = await import("../../src/db/schema.js");
@@ -299,5 +300,221 @@ describe.skipIf(!haveDist)("two processes upgrading one store, one step each", (
     // The same two engines one after the other give the same history.
     const inTurn = await orderedRace(0, 0, 20);
     expect(inTurn.history).toEqual(raced.history);
+  }, 60_000);
+});
+
+// Child for the in-lock races below. Each process is told, as JSON:
+// - `engine`: the name recorded in the history (the same name = the same release);
+// - `last`: the last step it knows (an older release knows fewer);
+// - `waitBefore`: a file to wait for before it opens the store;
+// - `inStep`: inside these steps' transactions, write `write`, then wait for `waitFor`;
+// - `beforeStep`: before these steps' transactions (runStep reads foreignKeysOff
+//   first, after applySchema has read where the store starts), write `write`,
+//   then wait for `waitFor` without yielding;
+// - `done`: a file to write once its store handle is closed;
+// - `cli`: run the real `facthouse upgrade` in this process instead of
+//   prepareStore (the same module graph, so the hooks above apply).
+// Files in the store's folder order the processes; no timing decides it.
+const IN_LOCK_CHILD = `
+import { existsSync, writeFileSync } from "node:fs";
+import path from "node:path";
+const [dir, distDb, json] = process.argv.slice(2);
+const o = JSON.parse(json);
+const { openDatabase, closeDatabase } = await import(new URL("connection.js", distDb));
+const { prepareStore } = await import(new URL("store-open.js", distDb));
+const { MIGRATIONS } = await import(new URL("schema.js", distDb));
+const until = Date.now() + 20000;
+const has = (name) => existsSync(path.join(dir, name));
+function check(name) {
+  if (has("failed")) { console.error("sibling failed"); process.exit(3); }
+  if (Date.now() > until) { console.error("timed out waiting for " + name); process.exit(2); }
+}
+async function waitFor(name) {
+  while (!has(name)) { check(name); await new Promise((r) => setTimeout(r, 5)); }
+}
+function waitForSync(name) {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  while (!has(name)) { check(name); Atomics.wait(cell, 0, 0, 5); }
+}
+MIGRATIONS.splice(MIGRATIONS.findIndex((m) => m.to === o.last) + 1);
+for (const h of o.inStep ?? []) {
+  const step = MIGRATIONS.find((m) => m.to === h.step);
+  const apply = step.apply;
+  step.apply = async (db, from) => {
+    writeFileSync(path.join(dir, h.write), "");
+    await waitFor(h.waitFor);
+    return apply(db, from);
+  };
+}
+for (const h of o.beforeStep ?? []) {
+  const step = MIGRATIONS.find((m) => m.to === h.step);
+  const original = step.foreignKeysOff;
+  let told = false;
+  Object.defineProperty(step, "foreignKeysOff", {
+    get() {
+      if (!told) {
+        told = true;
+        writeFileSync(path.join(dir, h.write), "");
+        waitForSync(h.waitFor);
+      }
+      return original;
+    },
+  });
+}
+if (o.waitBefore) await waitFor(o.waitBefore);
+if (o.cli) {
+  process.argv = [process.argv[0], "facthouse", "upgrade", "--data", dir];
+  const exit = process.exit;
+  process.exit = (code) => { writeFileSync(path.join(dir, "failed"), ""); exit(code); };
+  process.on("beforeExit", () => { if (o.done) writeFileSync(path.join(dir, o.done), ""); });
+  await import(new URL("../cli/run.js", distDb));
+} else {
+  let db;
+  let state;
+  let started = null;
+  try {
+    db = openDatabase(path.join(dir, "memory.db"));
+    state = await prepareStore(db, dir, {
+      purpose: "write",
+      engine: o.engine,
+      backup: o.backup !== false,
+      onUpgradeStart: (info) => { started = info; },
+    });
+  } catch (err) {
+    writeFileSync(path.join(dir, "failed"), "");
+    console.error(err);
+    process.exit(1);
+  }
+  await closeDatabase(db);
+  if (o.done) writeFileSync(path.join(dir, o.done), "");
+  console.log(JSON.stringify({ mode: state.mode, upgraded: state.upgraded, started }));
+}
+`;
+
+interface InLockChild {
+  engine?: string;
+  last: number;
+  waitBefore?: string;
+  inStep?: Array<{ step: number; write: string; waitFor: string }>;
+  beforeStep?: Array<{ step: number; write: string; waitFor: string }>;
+  done?: string;
+  backup?: boolean;
+  cli?: boolean;
+}
+
+/**
+ * Run the children on one store (empty, or at 35 with 200 sessions), raced
+ * or, with `inTurn`, one after the other in the order given. Returns each
+ * child's output and the store's history and notice afterwards.
+ */
+async function inLockRace(start: 0 | 35, children: InLockChild[], inTurn = false) {
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  dir = mkdtempSync(path.join(tmpdir(), "fh-upgrade-inlock-"));
+  const file = path.join(dir, "memory.db");
+  if (start > 0) await storeAt35(file);
+  const script = path.join(dir, "in-lock-child.mjs");
+  writeFileSync(script, IN_LOCK_CHILD);
+  const distDb = pathToFileURL(path.dirname(DIST) + path.sep).href;
+  const home = path.join(dir, "home");
+  mkdirSync(home);
+  const env = { ...withoutStoreEnv(process.env), HOME: home, USERPROFILE: home, FACTHOUSE_PROVIDER: "heuristic" };
+  const run = (c: InLockChild) => runChildEnv(script, [dir!, distDb, JSON.stringify(c)], env);
+  const outs: Array<{ code: number | null; out: string; err: string }> = [];
+  if (inTurn) {
+    for (const c of children) outs.push(await run(c));
+  } else {
+    outs.push(...(await Promise.all(children.map(run))));
+  }
+  expect(outs.map((o) => o.code), outs.map((o) => o.err).join("\n---\n")).toEqual(children.map(() => 0));
+  const db = openDatabase(file);
+  try {
+    expect(await getSchemaVersion(db)).toBe(37);
+    const meta = await readStoreMeta(db);
+    return {
+      outs,
+      history: meta.upgradedBy.map(({ engine, from, to }) => ({ engine, from, to })),
+      transition: meta.transition,
+      backups: existsSync(path.join(dir, "backups")) ? readdirSync(path.join(dir, "backups")) : [],
+    };
+  } finally {
+    await closeDatabase(db);
+  }
+}
+
+function runChildEnv(
+  script: string,
+  args: string[],
+  env: Record<string, string | undefined>,
+): Promise<{ code: number | null; out: string; err: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [script, ...args], { stdio: ["ignore", "pipe", "pipe"], env });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (b) => (out += b));
+    child.stderr.on("data", (b) => (err += b));
+    child.on("close", (code) => resolve({ code, out, err }));
+  });
+}
+
+describe.skipIf(!haveDist)("what a racing opener says about an upgrade is decided in the lock", () => {
+  it("announces when an older release created the store and a newer one stopped it, raced as in turn", async () => {
+    // The older release knows the steps to 36 and holds step 1; the newer one
+    // reads an empty store, then finds 36 and applies 37. The older one can
+    // now only read the store, as when the same two run one after the other.
+    const older: InLockChild = { engine: "old", last: 36, inStep: [{ step: 1, write: "a-holds", waitFor: "b-read" }], done: "a-done" };
+    const newer: InLockChild = { engine: "new", last: 37, waitBefore: "a-holds", beforeStep: [{ step: 1, write: "b-read", waitFor: "a-done" }] };
+    const raced = await inLockRace(0, [older, newer]);
+    expect(raced.history).toEqual([
+      { engine: "old", from: 0, to: 36 },
+      { engine: "new", from: 36, to: 37 },
+    ]);
+    const inTurn = await inLockRace(0, [{ engine: "old", last: 36 }, { engine: "new", last: 37 }], true);
+    expect(inTurn.transition?.min_write).toBe(37);
+    expect(raced.transition?.min_write).toBe(37);
+  }, 60_000);
+
+  it("neither announces nor backs up a store the same release was still creating", async () => {
+    // One release, two processes on a new store. The second reads it after
+    // the first committed step 1 (format 1), waits while the first takes the
+    // steps to 36, then takes 37. Nobody older ever wrote this store.
+    const first: InLockChild = {
+      engine: "same",
+      last: 37,
+      inStep: [{ step: 2, write: "a-holds", waitFor: "b-read" }],
+      beforeStep: [{ step: 37, write: "a-before-37", waitFor: "b-done" }],
+    };
+    const second: InLockChild = {
+      engine: "same",
+      last: 37,
+      waitBefore: "a-holds",
+      beforeStep: [{ step: 2, write: "b-read", waitFor: "a-before-37" }],
+      done: "b-done",
+    };
+    const raced = await inLockRace(0, [first, second]);
+    // The ordering held: the second process took step 37 alone.
+    expect(raced.history).toEqual([
+      { engine: "same", from: 0, to: 36 },
+      { engine: "same", from: 36, to: 37 },
+    ]);
+    const b = JSON.parse(raced.outs[1]!.out);
+    expect(b.mode).toBe("write");
+    expect(raced.transition).toBeNull();
+    expect(b.started).toBeNull();
+    expect(raced.backups).toEqual([]);
+  }, 60_000);
+
+  it("facthouse upgrade never claims an upgrade another process did, and names the format the store is at", async () => {
+    // The store is at 35. Process a (every step, no copy) holds step 36; the
+    // command reads 35, then waits until a has taken 36 and 37.
+    const a: InLockChild = { engine: "a", last: 37, backup: false, inStep: [{ step: 36, write: "a-holds", waitFor: "b-read" }], done: "a-done" };
+    const b: InLockChild = { last: 37, cli: true, waitBefore: "a-holds", beforeStep: [{ step: 36, write: "b-read", waitFor: "a-done" }] };
+    const raced = await inLockRace(35, [a, b]);
+    expect(raced.history).toEqual([{ engine: "a", from: 35, to: 37 }]);
+    const out = raced.outs[1]!.out;
+    expect(out).not.toMatch(/^Upgraded this store/m);
+    expect(out).not.toContain("already at format 35");
+    expect(out).toContain("format 37");
+    // Any copy the command took is its own (a took none) and is named.
+    for (const copy of raced.backups) expect(out).toContain(copy);
   }, 60_000);
 });
