@@ -1130,3 +1130,361 @@ describe("busy and stood-down, said truly and once", () => {
     progress.stop();
   });
 });
+
+// ===========================================================================
+// Design v4: what challenge round 2 found (R2A-1..6, R2B-2..3). Each test
+// fails on origin/main 583a478 (source identical to 71b6696), and on the v3
+// shape, for the reason in its comment. The host queue (R2B-1) is
+// tests/regressions/local-host-turns.test.ts.
+// ===========================================================================
+
+/** A gated provider whose summaries say which run wrote them. */
+function labelled(gp: ReturnType<typeof gatedProvider>, label: string) {
+  const provider = gp.provider as unknown as Record<string, unknown>;
+  return {
+    ...gp,
+    provider: {
+      ...provider,
+      async summarise() {
+        return { summary: `summary by ${label}`, openThreads: [] };
+      },
+    } as never,
+  };
+}
+
+async function newestSummaryOf(db: Db, sessionId: string): Promise<string | null> {
+  const row = (await db
+    .prepare(
+      `SELECT summary FROM consolidations
+       WHERE session_id = ? AND summary IS NOT NULL
+       ORDER BY created_at DESC, last_event_sequence DESC, rowid DESC LIMIT 1`,
+    )
+    .get(sessionId)) as { summary: string } | undefined;
+  return row?.summary ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// 15. A summary lands in a row stamped when the summary is written (R2A-1)
+// ---------------------------------------------------------------------------
+
+describe("the newest summary of a conversation is the one written last", () => {
+  it("an all-steps run's summary is not shadowed by another run's summary written while it extracted", async () => {
+    const a = open();
+    const b = open();
+    const alex = await longConversation(a, ["Alex moved to Leeds"]);
+    await longConversation(a, ["Robin joined Acme"]);
+    // Alex's conversation already has a fact waiting for integrate.
+    await insertSessionFact(a, { session_id: alex, content: "Alex prefers oat milk" });
+
+    const base = Date.parse("2026-12-22T10:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(base);
+    try {
+      // T2 --integrate claims Alex's waiting fact and is held in classify.
+      const t2 = labelled(gatedProvider(), "T2");
+      const classifying = t2.hold("classify#1");
+      const integrateRun = consolidate(b, t2.provider, CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+      expect((await firstOf(integrateRun, classifying.started)).kind).toBe("waiting");
+
+      // T1 consolidate --all commits Alex's conversation (its situation row,
+      // stamped now) and is held reading Robin's.
+      const t1 = labelled(gatedProvider(), "T1");
+      const readingRobin = t1.hold("extract#2");
+      const allRun = consolidate(a, t1.provider, CONFIG, null, EXTRACT_AND_INTEGRATE, {
+        trigger: "cli",
+        extractLimit: null,
+      });
+      // On origin/main T1 finishes first: refused by the one lease.
+      expect((await firstOf(allRun, readingRobin.started)).kind).toBe("waiting");
+
+      // T2 finishes and writes its summary of Alex's conversation, later.
+      vi.setSystemTime(base + 1_000);
+      classifying.release();
+      expect((await integrateRun).factsIntegrated).toBe(1);
+      expect(await newestSummaryOf(a, alex)).toBe("summary by T2");
+
+      // T1 integrates Alex's new fact and summarises the conversation, later still.
+      vi.setSystemTime(base + 2_000);
+      readingRobin.release();
+      const all = await allRun;
+      expect(all.factsIntegrated).toBe(2);
+      // On the v3 shape T1's summary goes into the situation row stamped at
+      // base, and T2's row (base + 1 s) stays the newest for good.
+      expect(await newestSummaryOf(a, alex)).toBe("summary by T1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 16. Closed topic gists come from the saved situation rows (R2A-2 / R2B-5)
+// ---------------------------------------------------------------------------
+
+describe("a topic closed by an extract-only run reaches the next integrate's summary", () => {
+  it("--extract, then --integrate: summarise is given the gist of the topic that closed", async () => {
+    const a = open();
+    const closedSeen: string[][] = [];
+    const provider = (outcome: () => Record<string, unknown>) =>
+      ({
+        ...createHeuristicProvider(PERSONAL_VOCABULARY),
+        async extractFactsFromEvents(events: Array<{ content?: unknown }>) {
+          return {
+            facts: events.filter((e) => e.content).map((e) => ({ content: String(e.content), domain_hint: "preferences" })),
+            degraded: false,
+            ...outcome(),
+          };
+        },
+        async summarise(_f: unknown, _i: unknown, _p: unknown, closed?: string[]) {
+          closedSeen.push(closed ?? []);
+          return { summary: "summary", openThreads: [] };
+        },
+      }) as never;
+    await insertEvent(a, { client_session_id: "sess-aaa", event_type: "message", role: "user", content: "Alex is trying oat milk." });
+    await consolidate(a, provider(() => ({ now: "oat-milk work" })), CONFIG);
+    await insertEvent(a, { client_session_id: "sess-aaa", event_type: "message", role: "user", content: "Alex is allergic to shellfish." });
+    closedSeen.length = 0;
+
+    const shift = () => ({ now: "shellfish allergy", topic_shifted: true });
+    await consolidate(a, provider(shift), CONFIG, null, EXTRACT_ONLY, { trigger: "cli", extractLimit: null });
+    await consolidate(a, provider(shift), CONFIG, null, INTEGRATE_ONLY, { trigger: "cli" });
+    // On origin/main (and v3) the gist lives only in the extract run's memory:
+    // the integrate run summarises with [] although the saved segments hold it.
+    expect(closedSeen.flat()).toContain("oat-milk work");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 17. The yield covers the parked re-read phase, per chunk (R2A-3)
+// ---------------------------------------------------------------------------
+
+describe("an automatic run re-reading a parked range when a person's run wants extract", () => {
+  it("stops before the next chunk; the range stays parked; the person's run is not kept waiting for the whole range", async () => {
+    const a = open();
+    const b = open();
+    for (let i = 0; i < 6; i++) {
+      await insertEvent(a, { client_session_id: "sess-aaa", event_type: "message", role: "user", content: `Alex line ${i}` });
+    }
+    const seqs = ((await a.prepare(`SELECT sequence FROM session_events ORDER BY sequence`).all()) as Array<{ sequence: number }>).map((r) => Number(r.sequence));
+    const now = new Date().toISOString();
+    await a
+      .prepare(
+        `INSERT INTO extract_quarantine (kind, conversation_id, start_sequence, end_sequence, consecutive_runs, last_kind, first_failed_at, last_failed_at, quarantined_at)
+         VALUES ('client','sess-aaa',?,?,3,'other',?,?,?)`,
+      )
+      .run(seqs[0], seqs[5], now, now, now);
+    const { setConversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+    await setConversationExtractThrough(a, { kind: "client", id: "sess-aaa" } as never, seqs[5]!);
+
+    // One line per chunk; an HTTP extract provider re-reads parked ranges first.
+    const parkedConfig = {
+      extraction: { enabled: true, batch_size: 1, max_content_length: 30 },
+      intelligence: { provider: "http", api_key: null },
+    } as never;
+    const server = gatedProvider();
+    const reading = server.hold("extract#1");
+    const serverRun = consolidate(a, server.provider, parkedConfig, null, EXTRACT_ONLY, { trigger: "scheduler" });
+    await reading.started;
+
+    const person = gatedProvider();
+    const waiting = deferred<unknown>();
+    const personRun = consolidate(b, person.provider, CONFIG, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+      onStepWait: (holder: unknown) => waiting.resolve(holder),
+    } as never);
+    // On origin/main the person's run returns at once, refused.
+    expect((await firstOf(personRun, waiting.promise)).kind).toBe("waiting");
+
+    reading.release();
+    const [serverResult] = await Promise.all([serverRun, personRun]);
+    // On the v3 shape the re-read loop checks once per range: six chunks.
+    expect(server.calls.extract).toBe(1);
+    expect(busyOf(serverResult)).toEqual([
+      expect.objectContaining({ step: "extract", by: "cli", reason: "handed-over" }),
+    ]);
+    // Cut short like a budget cut: the range stays parked, unread.
+    expect(await count(a, `SELECT COUNT(*) AS n FROM extract_quarantine WHERE conversation_id = 'sess-aaa'`)).toBe(1);
+    expect(await count(a, `SELECT COUNT(*) AS n FROM session_facts`)).toBe(0);
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 18. An entry whose process has gone on this machine is stale (R2A-4)
+// ---------------------------------------------------------------------------
+
+describe("a run that died without releasing (second Ctrl+C, closed terminal)", () => {
+  it("its extract slot is taken at once on the same machine, not after the stale window", async () => {
+    const a = open();
+    await conversations(a, ["Alex moved to Leeds"]);
+    const { spawnSync } = await import("node:child_process");
+    const { hostname } = await import("node:os");
+    const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+    const now = new Date().toISOString();
+    const holder = JSON.stringify({
+      v: 1,
+      steps: { extract: { id: "dead-run", by: "cli", since: now, at: now, pid: gone, host: hostname() } },
+      people: { "dead-run": { since: now, at: now, pid: gone, host: hostname(), steps: ["extract"] } },
+    });
+    await a
+      .prepare(`INSERT INTO consolidation_lock (id, holder, started_at, heartbeat_at) VALUES (1, ?, ?, ?)`)
+      .run(holder, now, now);
+
+    const person = gatedProvider();
+    const result = await consolidate(a, person.provider, CONFIG, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+    });
+    // On origin/main: a fresh row, so skipped for two minutes.
+    expect(result.skipped).toBe(false);
+    expect(person.calls.extract).toBe(1);
+    expect(busyOf(result)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 19. A yield commits every finished walk, in order (R2A-5)
+// ---------------------------------------------------------------------------
+
+describe("an automatic extract at concurrency 3 yields to a person's run", () => {
+  it("commits the three conversations it finished, plans no fourth; the person's run reads only the fourth", async () => {
+    const a = open();
+    const b = open();
+    await conversations(a, ["Alex moved to Leeds", "Robin joined Acme", "Alex adopted a cat", "Robin likes green tea"]);
+
+    const gp = gatedProvider();
+    const server = { ...gp, provider: { ...(gp.provider as unknown as Record<string, unknown>), extractConcurrency: 3 } as never };
+    const held = [gp.hold("extract#1"), gp.hold("extract#2"), gp.hold("extract#3")];
+    const serverRun = consolidate(a, server.provider, CONFIG, null, EXTRACT_ONLY, { trigger: "scheduler" });
+    await Promise.all(held.map((h) => h.started));
+
+    const person = gatedProvider();
+    const waiting = deferred<unknown>();
+    const personRun = consolidate(b, person.provider, CONFIG, null, EXTRACT_ONLY, {
+      trigger: "cli",
+      extractLimit: null,
+      onStepWait: (holder: unknown) => waiting.resolve(holder),
+    } as never);
+    // On origin/main the person's run returns at once, refused.
+    expect((await firstOf(personRun, waiting.promise)).kind).toBe("waiting");
+
+    // The later two finish first; they wait for the first to commit in order.
+    held[1]!.release();
+    held[2]!.release();
+    held[0]!.release();
+    const [serverResult] = await Promise.all([serverRun, personRun]);
+
+    // On the v3 shape the yield is a budget cut: the first conversation is
+    // committed, the two finished after it are dropped and read again by the person.
+    expect(gp.calls.extract).toBe(3);
+    expect(serverResult.eventsExamined).toBe(3);
+    expect(person.calls.extract).toBe(1);
+    const contents = (await sessionFacts(a)).map((r) => r.content).sort();
+    expect(contents).toHaveLength(4);
+    expect(new Set(contents).size).toBe(4);
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 20. Moving every mark with extraction off is an extract write (R2A-6)
+// ---------------------------------------------------------------------------
+
+describe("a run with extraction turned off while another run holds extract", () => {
+  it("moves no conversation's mark and says extract is busy", async () => {
+    const a = open();
+    const b = open();
+    const [first, second] = await conversations(a, ["Alex moved to Leeds", "Robin joined Acme"]);
+
+    const t1 = gatedProvider();
+    const reading = t1.hold("extract#1");
+    const extractRun = consolidate(a, t1.provider, CONFIG, null, EXTRACT_ONLY, { trigger: "cli", extractLimit: null });
+    await reading.started;
+
+    const off = { extraction: { enabled: false } } as never;
+    const result = await consolidate(b, gatedProvider().provider, off, null, EXTRACT_ONLY, { trigger: "cli" });
+    // On origin/main: refused by the one lease, with no stepsBusy. On the v3
+    // shape: advanceExtractMarksToCurrentMax runs unfenced and moves both marks
+    // under T1's walk.
+    expect(busyOf(result)).toEqual([expect.objectContaining({ step: "extract", reason: "held" })]);
+    expect(
+      await count(a, `SELECT COUNT(*) AS n FROM extract_watermarks WHERE conversation_id IN ('${first}', '${second}')`),
+    ).toBe(0);
+
+    reading.release();
+    expect((await extractRun).eventsExamined).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 21. "Handed over" only when a want took the slot (R2B-2)
+// ---------------------------------------------------------------------------
+
+describe("an automatic extract when a person's run starts a different step", () => {
+  it("stops at the next chunk and says it stood down, not that it handed extract over", async () => {
+    const a = open();
+    const b = open();
+    const chunked = { extraction: { enabled: true, batch_size: 1, max_content_length: 30 } } as never;
+    await longConversation(a, ["Alex moved to Leeds", "Robin joined Acme", "Alex adopted a cat"]);
+    await pendingFacts(a, ["Alex prefers oat milk"]);
+
+    const server = gatedProvider();
+    const reading = server.hold("extract#1");
+    const serverRun = consolidate(a, server.provider, chunked, null, EXTRACT_ONLY, { trigger: "scheduler" });
+    await reading.started;
+
+    // The person's --integrate posts `people`; nobody wants extract.
+    const person = gatedProvider();
+    const classifying = person.hold("classify#1");
+    const integrateRun = consolidate(b, person.provider, chunked, null, INTEGRATE_ONLY, { trigger: "cli" });
+    // On origin/main the --integrate run is refused at once.
+    expect((await firstOf(integrateRun, classifying.started)).kind).toBe("waiting");
+
+    reading.release();
+    const serverResult = await serverRun;
+    expect(server.calls.extract).toBe(1);
+    // On the v3 shape every yield records handed-over, though nobody took extract.
+    expect(busyOf(serverResult)).toEqual([
+      expect.objectContaining({ step: "extract", by: "cli", reason: "stood-down" }),
+    ]);
+    classifying.release();
+    await integrateRun;
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 22. The stood-down line names what the person's run does, and is the same
+//     sentence whichever steps this moment asked for (R2B-2, R2B-3)
+// ---------------------------------------------------------------------------
+
+describe("stood-down copy", () => {
+  const since = "2026-12-22T14:02:00.000Z";
+  const scope = { steps: { ...ALL }, extractLimit: undefined, choice: "run" as const };
+  const stoodDown = (steps: string[], holderSteps: string[]) => ({
+    skipped: true,
+    eventsCopied: 0,
+    eventsRemaining: 40,
+    stepsBusy: steps.map((step) => ({ step, by: "cli", since, reason: "stood-down", holderSteps })),
+  });
+
+  it("never says the person's run does a step it does not", () => {
+    const lines = afterRunLines(stoodDown(["extract", "integrate"], ["integrate"]) as never, scope, "C:/Users/alex/.facthouse");
+    const busy = lines.filter((l) => l.kind === "busy");
+    // On origin/main: no busy line.
+    expect(busy).toHaveLength(1);
+    expect(busy[0]!.text).toMatch(/integrat/i);
+    expect(busy[0]!.text).not.toMatch(/extract/i);
+  });
+
+  it("the server's moment log says one state once, though threshold and compaction moments ask for different steps", () => {
+    const written: string[] = [];
+    const log = createMomentLog((t) => written.push(t));
+    const threshold = stoodDown(["extract"], ["extract", "integrate"]);
+    const compaction = stoodDown(["extract", "integrate"], ["extract", "integrate"]);
+    for (const r of [threshold, compaction, threshold, compaction, threshold]) {
+      log(afterRunLines(r as never, scope, "C:/Users/alex/.facthouse"));
+    }
+    // On origin/main: 0 (no busy line). On v3 copy ("Left extract …" vs
+    // "Left extract and integrate …"): 5.
+    expect(written).toHaveLength(1);
+  });
+});
