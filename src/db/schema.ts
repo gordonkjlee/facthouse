@@ -155,24 +155,34 @@ export async function applySchema(db: Db, opts: ApplySchemaOptions = {}): Promis
     return;
   }
   const start = await getSchemaVersion(db);
+  // Where this run's own consecutive steps began: the run's start, until a
+  // step finds another process already took it; then the version found there.
+  let from = start;
   for (const step of MIGRATIONS) {
     if (step.to <= start) continue;
-    await runStep(db, step, start, engine);
+    const found = await runStep(db, step, { start, from }, engine);
+    if (found !== null) from = found;
   }
 }
 
+/**
+ * Run one step in its own write transaction. Returns null when this process
+ * applied it, or the schema found inside the transaction when another process
+ * already had.
+ */
 async function runStep(
   db: Db,
   step: Migration,
-  start: number,
+  run: { start: number; from: number },
   engine: string | null,
-): Promise<void> {
+): Promise<number | null> {
   if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = OFF");
   try {
-    await db.transaction(async () => {
+    return await db.transaction(async () => {
       // Another process may have applied this step while we waited for the lock.
-      if ((await getSchemaVersion(db)) >= step.to) return;
-      await step.apply(db, start);
+      const found = await getSchemaVersion(db);
+      if (found >= step.to) return found;
+      await step.apply(db, run.start);
       // A rebuild with foreign keys off must leave none broken (SQLite's
       // table-alter procedure). The historic steps never checked, and a new
       // check there could refuse stores that upgrade today, so from 37 on.
@@ -184,7 +194,8 @@ async function runStep(
         }
       }
       await pragmaWrite(db, `user_version = ${step.to}`);
-      if (step.to >= GUARD_SINCE) await afterGuardedStep(db, step.to, start, engine);
+      if (step.to >= GUARD_SINCE) await afterGuardedStep(db, step.to, run, engine);
+      return null;
     });
   } finally {
     if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = ON");
@@ -194,19 +205,23 @@ async function runStep(
 /**
  * Stamps, history and guards for a step at or after the guard. Shared with
  * the Postgres path so both dialects stamp from the same list.
+ *
+ * `run.start` is the schema the whole run started at (0 = new store), which
+ * decides whether there is anyone to tell; `run.from` is where this run's own
+ * consecutive steps began, which is where its history record starts.
  */
 export async function afterGuardedStep(
   db: Db,
   to: number,
-  start: number,
+  run: { start: number; from: number },
   engine: string | null,
 ): Promise<void> {
   const before = await readStoreMeta(db);
   const stamps = stampsAt(to);
   await raiseStamp(db, META_MIN_WRITE, stamps.minWrite);
   await raiseStamp(db, META_MIN_READ, stamps.minRead);
-  await recordUpgrade(db, engine, start, to);
-  if (start > 0 && stamps.minWrite > before.minWrite) {
+  await recordUpgrade(db, engine, run.from, to);
+  if (run.start > 0 && stamps.minWrite > before.minWrite) {
     // An existing store just stopped older engines writing. The briefing says
     // so for a while (see transitionNotice); a new store has nobody to tell.
     await db
