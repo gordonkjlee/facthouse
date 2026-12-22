@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.60.2](https://github.com/gordonkjlee/facthouse/compare/v0.60.1...v0.60.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **spend:** each consolidation run owns its model spend, and the token budget sees it as calls finish ([#451](https://github.com/gordonkjlee/facthouse/issues/451)) ([d34cf26](https://github.com/gordonkjlee/facthouse/commit/d34cf268e4bbe440399a5047ce3c5f26d9b5c0e2))
+* **store:** one owner per connection, so another caller's rollback cannot take a write with it ([#449](https://github.com/gordonkjlee/facthouse/issues/449)) ([77a9c56](https://github.com/gordonkjlee/facthouse/commit/77a9c56affc43619aa5cd8535148bf8aba767594))
+
 ## [0.60.1](https://github.com/gordonkjlee/facthouse/compare/v0.60.0...v0.60.1) (2026-12-17)
 
 
