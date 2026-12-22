@@ -33,6 +33,11 @@ describe("usableEntities", () => {
     ["an empty existing_id", { ...ACME, existing_id: "" }, ACME],
     ["an existing_id with NUL (Postgres cannot bind it)", { ...ACME, existing_id: "e\u00001" }, ACME],
     ["unknown keys (stripped)", { ...ACME, confidence: 0.9, note: "x" }, ACME],
+    // A name needs one visible character, not a letter (challenge R3-2):
+    // storage finds these again by their exact canonical name.
+    ["an emoji-only name", { ...ACME, name: "\u2764\ufe0f" }, { ...ACME, name: "\u2764\ufe0f" }],
+    ["a punctuation-only name", { ...ACME, name: "!!!" }, { ...ACME, name: "!!!" }],
+    ["a symbol-only name", { ...ACME, name: "\u2605" }, { ...ACME, name: "\u2605" }],
   ];
   for (const [label, input, output] of kept) {
     it(`keeps ${label}`, () => {
@@ -58,6 +63,11 @@ describe("usableEntities", () => {
     ["a dash-only name", { ...ACME, name: "\u2014" }],
     ["a zero-width-space type", { ...ACME, type: "\u200b" }],
     ["a dash-only type", { ...ACME, type: "\u2014" }],
+    // Types keep the stricter fold rule: a type is fed back to the model as vocabulary.
+    ["an emoji-only type", { ...ACME, type: "\u2764\ufe0f" }],
+    ["a punctuation-only type", { ...ACME, type: "!!!" }],
+    ["a dash-only name made of hyphens", { ...ACME, name: "---" }],
+    ["a name of spaces and a zero-width joiner", { ...ACME, name: " \u200d " }],
     ["NUL in the name", { ...ACME, name: "Ac\u0000me" }],
     ["NUL in the type", { ...ACME, type: "organi\u0000sation" }],
     ["NUL in the relationship", { ...ACME, relationship: "subject_of\u0000" }],
@@ -154,6 +164,37 @@ describe("entityListsById: one answer per fact from a provider's rows", () => {
     ]);
     expect(map.get("f1")).toBe("Acme");
     expect(map.get("f2")).toEqual([INITECH]);
+  });
+
+  // Challenge R3-1: the first list with at least one usable entity wins; when
+  // no list has one, the first list stays (so the sink counts its drops).
+  const TYPELESS = { name: "Acme", relationship: "subject_of" };
+  it("a later usable list replaces an earlier list with no usable entity", () => {
+    const map = entityListsById([
+      { id: "f1", entities: [TYPELESS] },
+      { id: "f1", entities: [ACME] },
+      { id: "f1", entities: [INITECH] },
+    ]);
+    expect(map.get("f1")).toEqual([ACME]);
+  });
+
+  it("no list has a usable entity: the first list stays", () => {
+    const first = [TYPELESS];
+    const map = entityListsById([
+      { id: "f1", entities: first },
+      { id: "f1", entities: [null] },
+    ]);
+    expect(map.get("f1")).toBe(first);
+  });
+
+  it("a non-list, then an unusable list, then a usable list: the usable list", () => {
+    const map = entityListsById([
+      { id: "f1", entities: "Acme" },
+      { id: "f1", entities: [TYPELESS] },
+      { id: "f1", entities: [INITECH] },
+      { id: "f1", entities: [ACME] },
+    ]);
+    expect(map.get("f1")).toEqual([INITECH]);
   });
 
   it("a list is handed on as received (elements are the sink's to check)", () => {

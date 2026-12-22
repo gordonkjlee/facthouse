@@ -323,6 +323,93 @@ describe("integrate keeps its facts when a provider returns malformed entities",
     expect(state.links).toEqual([{ content: SAM_FACT, name: "Initech", relationship: "subject_of" }]);
   });
 
+  // Challenge R3-2: a name needs one visible character, not a letter. The
+  // engine before this fix stored these and found them again by their exact
+  // canonical name; a zero-width space or a dash alone is still no name.
+  it("names made only of emoji or punctuation are kept and found again; invisible or dash-only names are not", async () => {
+    const HEART = "\u2764\ufe0f";
+    const band = (name: string) => ({ name, type: "band", relationship: "mentions" });
+    await seedPending(db);
+    const provider = entityProvider({
+      [ALEX_FACT]: [band(HEART), band("!!!"), band("\u200b"), band("\u2014")],
+      [SAM_FACT]: [band(HEART)],
+    });
+    const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    expect(result.factsIntegrated).toBe(2);
+    expect(result.entitiesCreated).toBe(2);
+    expect(result.entitiesLinked).toBe(3);
+    expect(result.entitiesSkipped).toBe(2);
+    const state = await readState(db);
+    expect(state.entities.map((e) => e.name).sort()).toEqual(["!!!", HEART].sort());
+    expect(state.links).toEqual(
+      [
+        { content: ALEX_FACT, name: "!!!", relationship: "mentions" },
+        { content: ALEX_FACT, name: HEART, relationship: "mentions" },
+        { content: SAM_FACT, name: HEART, relationship: "mentions" },
+      ].sort((a, b) => (a.content + a.name).localeCompare(b.content + b.name)),
+    );
+
+    // Found again by a later run: no second entity for the same name.
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const LATER = "Robin saw the band play in Leeds";
+    await insertSessionFact(db, {
+      session_id: session.id,
+      content: LATER,
+      source_origin: "inferred",
+      consolidation_id: null,
+      source_quality: "http",
+      entities_json: JSON.stringify([band("!!!"), band(HEART)]),
+    });
+    const again = await consolidate(db, neverAsked as never, undefined, null, INTEGRATE);
+    expect(again.factsIntegrated).toBe(1);
+    expect(again.entitiesCreated).toBe(0);
+    expect(again.entitiesLinked).toBe(2);
+    expect((await readState(db)).entities).toHaveLength(2);
+  });
+
+  // Challenge R3-1: a model that sends two rows for one fact, the first with
+  // no usable entity, loses nothing: the first list with a usable entity wins.
+  it("two rows for one fact from the HTTP entity stage, the first unusable: the usable one is linked", async () => {
+    const { createHttpProvider } = await import("../../src/intelligence/http.js");
+    await seedPending(db);
+    const ids = (await db.prepare(`SELECT id, content FROM session_facts`).all()) as Array<{ id: string; content: string }>;
+    const idOf = (content: string) => ids.find((r) => r.content === content)!.id;
+    const http = createHttpProvider({
+      model: "qwen2.5:7b",
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    facts: [
+                      { id: idOf(ALEX_FACT), entities: [{ name: "Acme", relationship: "subject_of" }] },
+                      { id: idOf(ALEX_FACT), entities: [ACME] },
+                      { id: idOf(SAM_FACT), entities: [INITECH] },
+                    ],
+                  }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 4 },
+          });
+        },
+      }),
+    });
+    const provider = { ...createHeuristicProvider(PERSONAL_VOCABULARY), extractEntities: http.extractEntities };
+    const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    expect(result.factsIntegrated).toBe(2);
+    expect(result.entitiesSkipped).toBe(0);
+    expect((await readState(db)).links).toEqual([
+      { content: ALEX_FACT, name: "Acme", relationship: "subject_of" },
+      { content: SAM_FACT, name: "Initech", relationship: "subject_of" },
+    ]);
+  });
+
   it("MCP consolidate carries entities_skipped, and its description names the field", async () => {
     const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
