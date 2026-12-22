@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.60.3](https://github.com/gordonkjlee/facthouse/compare/v0.60.2...v0.60.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **intelligence:** send local classify and entities in groups of 10, stop a dead host, and say when the rules answered ([#455](https://github.com/gordonkjlee/facthouse/issues/455)) ([91f3b92](https://github.com/gordonkjlee/facthouse/commit/91f3b92acec73af8ee4426e3fcfb06bbc3d4e5fc))
+* **intelligence:** skip entities a model returns without a usable name, type or relationship ([#454](https://github.com/gordonkjlee/facthouse/issues/454)) ([427b305](https://github.com/gordonkjlee/facthouse/commit/427b305203af076d548d2e2cc2f798d90dc02e49))
+* **store:** start each upgrade record at the version the step found in the lock ([#452](https://github.com/gordonkjlee/facthouse/issues/452)) ([553bc74](https://github.com/gordonkjlee/facthouse/commit/553bc7471d03c767e0d8370da6b879b83e12ae1b))
+
 ## [0.60.2](https://github.com/gordonkjlee/facthouse/compare/v0.60.1...v0.60.2) (2026-12-22)
 
 
