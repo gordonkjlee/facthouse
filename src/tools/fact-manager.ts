@@ -629,13 +629,14 @@ export function createFactManager(
             `steps_busy lists steps this call did not run, with the same news as ` +
             `skip_reason when the whole call was skipped: held means another run ` +
             `is doing that step now; stood-down means a consolidate run the user ` +
-            `started is active, so this call ran no model step, and none will run while it is active; ` +
+            `started is active, so this call did not do that step, and runs no further model step while it is active; ` +
             `handed-over means this call gave its step to that run. by is cli for a run the user ` +
-            `started, server for this MCP server's own runs, assistant for a consolidate call ` +
-            `like this one, other for an older version or an import. Do not call ` +
-            `consolidate again for them while that run is active. no_connection: true means ` +
-            `no Postgres connection was free for this run's lock: not another run; consolidate ` +
-            `may be called again later.\n\n` +
+            `started; server for the own runs of an MCP server on this store, this one or another; ` +
+            `assistant for a consolidate call from an assistant, possibly another client's; ` +
+            `other for an older version or an import. Do not call ` +
+            `consolidate again for those steps while that run is active. no_connection: true means ` +
+            `no Postgres connection was free for this run's lock: not another run, though by says other; ` +
+            `consolidate may be called again later.\n\n` +
             `budget_stop is present when the token budget stopped this run: step ` +
             `"extract" means extract stopped after the batch that reached the cap ` +
             `(events_unexamined wait); step "integrate" means integrate did not ` +

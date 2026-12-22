@@ -54,13 +54,14 @@ export function stepsBusyLines(busy: readonly StepBusy[], found = 0): string[] {
     found > 0
       ? `${count(found, "fact")} this run found ${found === 1 ? "waits" : "wait"} for the next integrate`
       : "facts waiting stay for the next integrate";
-  for (const b of busy) {
-    if (!b.noConnection) continue;
-    lines.push(
-      b.step === "extract"
-        ? "Extract did not start: the Postgres server has no free connection for this run's lock."
-        : `Integrate did not start: the Postgres server has no free connection for this run's lock; ${waiting}.`,
-    );
+  // One cause, one line, however many steps it stopped.
+  const unconnected = (["extract", "integrate"] as const).filter((step) =>
+    busy.some((b) => b.noConnection && b.step === step),
+  );
+  if (unconnected.length > 0) {
+    const steps = unconnected.length === 2 ? "Extract and integrate" : unconnected[0] === "extract" ? "Extract" : "Integrate";
+    const tail = unconnected.includes("integrate") ? `; ${waiting}` : "";
+    lines.push(`${steps} did not start: the Postgres server has no free connection for this run's lock${tail}.`);
   }
   const other = busy.find((b) => b.reason === "held" && b.by === "other" && !b.noConnection);
   if (other) {
@@ -74,19 +75,20 @@ export function stepsBusyLines(busy: readonly StepBusy[], found = 0): string[] {
         : `Integrate is running in ${holderName(b.by)} (since ${when(b.since)}); ${waiting}.`,
     );
   }
-  const stood = busy.find((b) => b.reason === "stood-down");
-  if (stood) {
-    const what = doesWhat(stood.holderSteps);
-    lines.push(
-      `Model steps wait while the consolidate run you started is active (${what ? `${what}; ` : ""}since ${when(stood.since)}).`,
-    );
-  }
+  // What this run did before it gave way comes first, then why it does no more.
   for (const b of busy) {
     if (b.reason !== "handed-over") continue;
     lines.push(
       b.step === "extract"
         ? "Handed extract to the consolidate run you started, after the chunk in hand."
         : "Handed integrate to the consolidate run you started, after the pass in hand.",
+    );
+  }
+  const stood = busy.find((b) => b.reason === "stood-down");
+  if (stood) {
+    const what = doesWhat(stood.holderSteps);
+    lines.push(
+      `Model steps wait while the consolidate run you started is active (${what ? `${what}; ` : ""}since ${when(stood.since)}).`,
     );
   }
   return lines;

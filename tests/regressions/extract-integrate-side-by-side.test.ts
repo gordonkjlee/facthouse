@@ -898,6 +898,22 @@ describe("the assistant's consolidate (all: true) holds extract on a long conver
     expect(person.calls.extract).toBe(3);
     const contents = (await sessionFacts(a)).map((r) => r.content).sort();
     expect(contents).toEqual(lines.map((l) => `The user said: ${l}`).sort());
+    // What the assistant reads: this call did extract (a model call, a fact
+    // in) before it stood down from integrate. The tool text must not say a
+    // stood-down call ran no model step (re-review N1).
+    const wire = mcpConsolidatePayload(assistantResult);
+    expect(wire.facts_in).toBe(1);
+    expect(wire.steps_busy.map((b) => [b.step, b.reason])).toEqual([
+      ["extract", "handed-over"],
+      ["integrate", "stood-down"],
+    ]);
+    // And the person reads the hand-over before the stand-down (re-review M5).
+    const said = afterRunLines(assistantResult, { steps: { ...ALL }, extractLimit: null, choice: "run" }, "C:/Users/alex/.facthouse")
+      .filter((l) => l.kind === "busy")
+      .map((l) => l.text);
+    expect(said).toHaveLength(2);
+    expect(said[0]).toMatch(/^Handed extract to/);
+    expect(said[1]).toMatch(/^Model steps wait while/);
   }, 20_000);
 });
 

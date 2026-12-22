@@ -235,9 +235,19 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
 
   it.skipIf(!runnable)("consolidate explains steps_busy: who `by` names, what stood-down means, and that no_connection is not another run", () => {
     const consolidate = tools.find((t) => t.name === "consolidate")?.description ?? "";
-    expect(consolidate).toMatch(/by is cli for a run the user started, server for this MCP server's own runs, assistant for a consolidate call like this one, other for an older version or an import/);
-    expect(consolidate).toContain("this call ran no model step, and none will run while it is active");
-    expect(consolidate).toMatch(/no_connection: true means no Postgres connection was free for this run's lock: not another run; consolidate may be called again later/);
+    // True with two MCP servers on one store, and for another client's assistant.
+    expect(consolidate).toContain(
+      "by is cli for a run the user started; server for the own runs of an MCP server on this store, this one or another; assistant for a consolidate call from an assistant, possibly another client's; other for an older version or an import",
+    );
+    // True when the call gave way mid-run, after extract calls (re-review N1).
+    expect(consolidate).toContain(
+      "stood-down means a consolidate run the user started is active, so this call did not do that step, and runs no further model step while it is active",
+    );
+    expect(consolidate).not.toMatch(/this call ran no model step/);
+    expect(consolidate).toMatch(
+      /no_connection: true means no Postgres connection was free for this run's lock: not another run, though by says other; consolidate may be called again later/,
+    );
+    expect(consolidate).toContain("Do not call consolidate again for those steps");
     expect(consolidate).not.toMatch(/until it ends/);
   });
 

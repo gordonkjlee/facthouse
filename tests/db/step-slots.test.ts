@@ -78,6 +78,16 @@ describe("hand-over", () => {
     expect(await waitForStep(db, "person", "extract")).toEqual({ held: true });
   });
 
+  it("a third run is told who holds the step and since when, never the run that is only waiting", async () => {
+    expect(await takeStep(db, "auto", "extract", "server")).toEqual({ held: true });
+    const holderSince = (await doc())!.steps.extract!.since;
+    await new Promise((r) => setTimeout(r, 5));
+    expect(await takeStep(db, "person", "extract", "cli")).toMatchObject({ held: false, wait: { by: "server" } });
+    const third = await takeStep(db, "third", "extract", "cli");
+    // On ed08066 the third run was told a run "you started" held it: the waiter.
+    expect(third).toEqual({ held: false, busy: { step: "extract", by: "server", since: holderSince, reason: "held" } });
+  });
+
   it("a stop racing a hand-over leaves no slot naming the stopped run", async () => {
     await takeStep(db, "auto", "extract", "server");
     await takeStep(db, "person", "extract", "cli");
@@ -221,8 +231,10 @@ describe("a want while the person's run waits", () => {
     expect(later.id).toBe("person");
     expect(later.since).toBe(posted.since);
     expect(Date.parse(later.at)).toBeGreaterThan(Date.parse(posted.at));
-    // A third run still finds the step wanted by the person's run.
-    expect(await takeStep(db, "third", "extract", "cli")).toMatchObject({ held: false, busy: { by: "cli" } });
+    // A third run still finds the step wanted (it is refused, naming the
+    // holder, rather than posting a want of its own).
+    expect(await takeStep(db, "third", "extract", "cli")).toMatchObject({ held: false, busy: { by: "server" } });
+    expect(((await doc())!.wants!.extract as { id: string }).id).toBe("person");
 
     await releaseStep(db, "auto", "extract");
     await vi.advanceTimersByTimeAsync(0);
@@ -318,6 +330,23 @@ describe("Postgres: no free connection for the run's lock", () => {
       const pending = (await pgdb.prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`).get()) as { n: number | string };
       expect(Number(pending.n)).toBe(1);
       expect(await getLockState(pgdb)).toBeNull();
+
+      // A full run meets the same refusal at both gates: one cause, one line
+      // (both steps stay listed for the MCP payload).
+      const all = { copy: false, extract: true, integrate: true };
+      const full = await consolidate(pgdb, createHeuristicProvider(), { extraction: { enabled: true } } as never, null, all, { trigger: "cli" });
+      expect(full.skipped).toBe(true);
+      expect(full.stepsBusy?.map((b) => [b.step, b.noConnection])).toEqual([
+        ["extract", true],
+        ["integrate", true],
+      ]);
+      const fullBusy = afterRunLines(full, { steps: all, extractLimit: undefined, choice: "run" }, "C:/Users/alex/.facthouse").filter(
+        (l) => l.kind === "busy",
+      );
+      // On ed08066: two lines, "Extract did not start …" and "Integrate did not start …".
+      expect(fullBusy.map((l) => l.text)).toEqual([
+        "Extract and integrate did not start: the Postgres server has no free connection for this run's lock; facts waiting stay for the next integrate.",
+      ]);
     } finally {
       await closeDatabase(pgdb);
     }

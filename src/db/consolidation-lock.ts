@@ -896,7 +896,8 @@ function verdictFor(view: SlotView, runId: string, step: Step, by: RunBy): Verdi
   if (slot && slot.id !== runId) {
     // A person's run waits for an automatic holder; never for another person's.
     if (by === "cli" && slot.by !== "cli" && !wantedByOther) return { kind: "want", holder: slot };
-    return { kind: "busy", busy: heldBy(step, wantedByOther ? want : slot) };
+    // Name the run doing the step, never one that is only waiting for it.
+    return { kind: "busy", busy: heldBy(step, slot) };
   }
   if (wantedByOther) return { kind: "busy", busy: heldBy(step, want) };
   return { kind: "free" };
