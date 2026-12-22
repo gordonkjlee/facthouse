@@ -316,6 +316,10 @@ describe.skipIf(!haveDist)("two processes upgrading one store, one step each", (
 // - `onStart`: when the opener is told an upgrade starts, write `write`, then
 //   wait for `waitFor` without yielding (before any copy is made);
 // - `done`: a file to write once its store handle is closed;
+// - a `waitFor` of "format:N" waits until the store's header reads N or more;
+//   an `inStep` with `holdMs` (and no `waitFor`) holds its transaction that long;
+// - `engine` "@this" is this build's own version (what the CLI and server record);
+// - `expectError`: print the open's error (terminal and tool forms) and exit 0;
 // - `argv`: run the real CLI verb (`--data <store>` appended) in this process
 //   instead of prepareStore; `server`: start the real MCP server in this
 //   process (the same module graph, so the hooks above apply).
@@ -323,13 +327,22 @@ describe.skipIf(!haveDist)("two processes upgrading one store, one step each", (
 const IN_LOCK_CHILD = `
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 const [dir, distDb, json] = process.argv.slice(2);
 const o = JSON.parse(json);
 const { openDatabase, closeDatabase } = await import(new URL("connection.js", distDb));
-const { prepareStore } = await import(new URL("store-open.js", distDb));
+const { prepareStore, mcpStoreMessage } = await import(new URL("store-open.js", distDb));
 const { MIGRATIONS } = await import(new URL("schema.js", distDb));
-const until = Date.now() + 20000;
-const has = (name) => existsSync(path.join(dir, name));
+const { packageVersion } = await import(new URL("../package-version.js", distDb));
+if (o.engine === "@this") o.engine = packageVersion();
+const until = Date.now() + 30000;
+function formatAtLeast(n) {
+  try {
+    const raw = new DatabaseSync(path.join(dir, "memory.db"), { readOnly: true, timeout: 50 });
+    try { return raw.prepare("PRAGMA user_version").get().user_version >= n; } finally { raw.close(); }
+  } catch { return false; }
+}
+const has = (name) => name.startsWith("format:") ? formatAtLeast(Number(name.slice(7))) : existsSync(path.join(dir, name));
 const copied = () => existsSync(path.join(dir, "backups")) && readdirSync(path.join(dir, "backups")).some((n) => n.endsWith(".db"));
 function check(name) {
   if (has("failed")) { console.error("sibling failed"); process.exit(3); }
@@ -352,18 +365,30 @@ for (const h of o.inStep ?? []) {
   const apply = step.apply;
   step.apply = async (db, from) => {
     writeFileSync(path.join(dir, h.write), "");
-    await waitFor(h.waitFor);
+    if (h.holdMs) {
+      const cell = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(cell, 0, 0, h.holdMs);
+    } else {
+      await waitFor(h.waitFor);
+    }
     return apply(db, from);
   };
 }
+// Several hooks on one step fire in order, one per read: the second at the
+// first read after the first fired.
+const queues = new Map();
 for (const h of o.beforeStep ?? []) {
-  const step = MIGRATIONS.find((m) => m.to === h.step);
+  if (!queues.has(h.step)) queues.set(h.step, []);
+  queues.get(h.step).push(h);
+}
+for (const [to, queue] of queues) {
+  const step = MIGRATIONS.find((m) => m.to === to);
   const original = step.foreignKeysOff;
-  let told = false;
   Object.defineProperty(step, "foreignKeysOff", {
     get() {
-      if (!told && (!h.afterCopy || copied())) {
-        told = true;
+      const h = queue[0];
+      if (h && (!h.afterCopy || copied())) {
+        queue.shift();
         hold(h);
       }
       return original;
@@ -393,6 +418,11 @@ if (o.argv || o.server) {
       onUpgradeStart: (info) => { started = info; if (o.onStart) hold(o.onStart); },
     });
   } catch (err) {
+    if (o.expectError) {
+      console.log(JSON.stringify({ error: err.message, mcp: mcpStoreMessage(err), started }));
+      await closeDatabase(db);
+      process.exit(0);
+    }
     writeFileSync(path.join(dir, "failed"), "");
     console.error(err);
     process.exit(1);
@@ -403,7 +433,7 @@ if (o.argv || o.server) {
 }
 `;
 
-type Hook = { step: number; write: string; waitFor: string; afterCopy?: boolean };
+type Hook = { step: number; write: string; waitFor?: string; afterCopy?: boolean; holdMs?: number };
 interface InLockChild {
   engine?: string;
   last: number;
@@ -416,6 +446,9 @@ interface InLockChild {
   backup?: boolean;
   argv?: string[];
   server?: boolean;
+  /** Send MCP initialize (a server upgrades an older store only after the handshake). */
+  mcpInit?: boolean;
+  expectError?: boolean;
   /** Stop the child this long after the store reached 37 (a server does not exit on its own). */
   stopAfterMs?: number;
 }
@@ -426,11 +459,18 @@ interface InLockChild {
  * child's output, the store's history and notice, and each copy in backups/
  * with the format its own header says.
  */
-async function inLockRace(start: 0 | 35, children: InLockChild[], inTurn = false) {
+async function inLockRace(
+  start: 0 | 35,
+  children: InLockChild[],
+  inTurn = false,
+  opts: { format?: number; blockBackups?: boolean } = {},
+) {
   if (dir) rmSync(dir, { recursive: true, force: true });
   dir = mkdtempSync(path.join(tmpdir(), "fh-upgrade-inlock-"));
   const file = path.join(dir, "memory.db");
   if (start > 0) await storeAt35(file);
+  // A file where the backups folder should be: no copy can be made.
+  if (opts.blockBackups) writeFileSync(path.join(dir, "backups"), "in the way");
   const script = path.join(dir, "in-lock-child.mjs");
   writeFileSync(script, IN_LOCK_CHILD);
   const distDb = pathToFileURL(path.dirname(DIST) + path.sep).href;
@@ -444,7 +484,7 @@ async function inLockRace(start: 0 | 35, children: InLockChild[], inTurn = false
     FACTHOUSE_DATA: dir,
   };
   const run = (c: InLockChild) =>
-    runChildEnv(script, [dir!, distDb, JSON.stringify(c)], env, c.stopAfterMs ? { file, ms: c.stopAfterMs } : undefined);
+    runChildEnv(script, [dir!, distDb, JSON.stringify(c)], env, c.stopAfterMs ? { file, ms: c.stopAfterMs } : undefined, c.mcpInit);
   const outs: Array<{ code: number | null; out: string; err: string }> = [];
   if (inTurn) {
     for (const c of children) outs.push(await run(c));
@@ -457,10 +497,10 @@ async function inLockRace(start: 0 | 35, children: InLockChild[], inTurn = false
   ).toEqual(children.map(() => 0));
   const db = openDatabase(file);
   try {
-    expect(await getSchemaVersion(db)).toBe(37);
+    expect(await getSchemaVersion(db)).toBe(opts.format ?? 37);
     const meta = await readStoreMeta(db);
     const folder = path.join(dir, "backups");
-    const backups = existsSync(folder) ? readdirSync(folder).filter((n) => n.endsWith(".db")) : [];
+    const backups = existsSync(folder) && !opts.blockBackups ? readdirSync(folder).filter((n) => n.endsWith(".db")) : [];
     return {
       outs,
       history: meta.upgradedBy.map(({ engine, from, to }) => ({ engine, from, to })),
@@ -486,9 +526,21 @@ function runChildEnv(
   args: string[],
   env: Record<string, string | undefined>,
   stop?: { file: string; ms: number },
+  mcpInit = false,
 ): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [script, ...args], { stdio: ["pipe", "pipe", "pipe"], env });
+    if (mcpInit) {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "race", version: "1" } },
+        }) + "\n",
+      );
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    }
     let out = "";
     let err = "";
     child.stdout.on("data", (b) => (out += b));
@@ -700,5 +752,94 @@ describe.skipIf(!haveDist)("what a racing opener says about an upgrade is decide
     const raced = await inLockRace(0, [older, hook]);
     expect(raced.history.at(-1)?.from).toBe(36);
     expect(raced.backups).toEqual([]);
+  }, 60_000);
+  it("an inline verb that copied and then found the work done says so and names its copy", async () => {
+    // As the narrow window above, with `stats` (an inline upgrade) instead of `upgrade`.
+    const a: InLockChild = { engine: "a", last: 37, backup: false, waitBefore: "b-copied", done: "a-done" };
+    const b: InLockChild = {
+      last: 37,
+      argv: ["stats"],
+      beforeStep: [{ step: 36, write: "b-copied", waitFor: "a-done", afterCopy: true }],
+    };
+    const raced = await inLockRace(35, [a, b]);
+    expect(raced.history).toEqual([{ engine: "a", from: 35, to: 37 }]);
+    const err = raced.outs[1]!.err;
+    expect(err).toContain("Upgrading this store (format 35 to 37)");
+    expect(err).toContain("Another Facthouse finished upgrading this store to format 37 meanwhile.");
+    expect(raced.copies.map((c) => c.header)).toEqual([35]);
+    for (const copy of raced.backups) expect(err).toContain(copy);
+  }, 60_000);
+
+  it("a server whose upgrade met a busy store after its copy names that copy once another app finished", async () => {
+    // The store is at 35. The server waits for the handshake, copies the store,
+    // then finds another app holding the write lock past the busy timeout
+    // (that app is inside step 36 for 6 s, then takes 36 and 37). The server's
+    // retry finds the work done: it must still name the copy it took.
+    const server: InLockChild = {
+      last: 37,
+      server: true,
+      mcpInit: true,
+      // Then, at the read that follows the busy failure, wait until the
+      // other app has finished, so the retry finds the store at 37.
+      beforeStep: [
+        { step: 36, write: "s-copied", waitFor: "peer-holds", afterCopy: true },
+        { step: 36, write: "s-busy", waitFor: "format:37" },
+      ],
+      stopAfterMs: 4000,
+    };
+    const peer: InLockChild = {
+      engine: "peer",
+      last: 37,
+      backup: false,
+      waitBefore: "s-copied",
+      inStep: [{ step: 36, write: "peer-holds", holdMs: 6000 }],
+    };
+    const raced = await inLockRace(35, [server, peer]);
+    expect(raced.history).toEqual([{ engine: "peer", from: 35, to: 37 }]);
+    // The ordering held: the server's attempt failed busy while the other app held 36.
+    expect(existsSync(path.join(dir!, "s-busy"))).toBe(true);
+    const err = raced.outs[0]!.err;
+    expect(raced.copies.map((c) => c.header)).toEqual([35]);
+    for (const copy of raced.backups) expect(err).toContain(copy);
+  }, 90_000);
+
+  it("a copy that cannot be made after this process already took steps does not say nothing changed", async () => {
+    // As "says and copies before its own steps…" (this release took step 1,
+    // an older one 2–36), with no room for the copy before step 37.
+    const newer: InLockChild = {
+      engine: "new",
+      last: 37,
+      expectError: true,
+      beforeStep: [{ step: 2, write: "p-at-2", waitFor: "q-done" }],
+    };
+    const older: InLockChild = { engine: "old", last: 36, backup: false, waitBefore: "p-at-2", done: "q-done" };
+    const raced = await inLockRace(0, [newer, older], false, { format: 36, blockBackups: true });
+    const p = JSON.parse(raced.outs[0]!.out);
+    expect(p.error, raced.outs[0]!.out).toBeTruthy();
+    expect(p.error).not.toContain("has not changed it");
+    expect(p.mcp).not.toContain("nothing changed");
+  }, 60_000);
+
+  it("a deferred server that upgraded a store only this release wrote still says Store upgraded", async () => {
+    // Guard (said today). This release, in another process, makes a new store
+    // up to 36 and pauses before 37; the server reads it part-made (so it waits
+    // for the handshake), then takes 37 with nothing to copy or announce.
+    const maker: InLockChild = {
+      engine: "@this",
+      last: 37,
+      inStep: [{ step: 2, write: "m-holds", waitFor: "s-read" }],
+      beforeStep: [{ step: 37, write: "m-before-37", waitFor: "format:37" }],
+    };
+    const server: InLockChild = {
+      last: 37,
+      server: true,
+      mcpInit: true,
+      waitBefore: "m-holds",
+      beforeStep: [{ step: 2, write: "s-read", waitFor: "m-before-37" }],
+      stopAfterMs: 2000,
+    };
+    const raced = await inLockRace(0, [maker, server]);
+    expect(raced.history.map((h) => [h.from, h.to])).toEqual([[0, 36], [36, 37]]);
+    expect(raced.outs[1]!.err).toContain("Store upgraded");
   }, 60_000);
 });
