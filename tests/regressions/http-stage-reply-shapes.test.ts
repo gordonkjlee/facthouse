@@ -1074,3 +1074,262 @@ describe("a closed topic given to a summary the rules wrote is in that summary (
     expect(row.summary ?? "").toContain(GIST);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Design v3 (challenge round 2): when in doubt a supersede reply is "none";
+// summaries of a conversation that integrated nothing keep its prior and its
+// closed topics; a domain the store already uses is usable whatever its length
+// ---------------------------------------------------------------------------
+
+/** A client model for sampling that answers supersede with `supersede` and everything else plainly. */
+function samplingWithSupersede(supersede: unknown) {
+  return {
+    getClientCapabilities: () => ({ sampling: {} }),
+    createMessage: async (req: { systemPrompt: string }) => {
+      const sp = req.systemPrompt;
+      const content = sp.startsWith("You detect whether")
+        ? supersede
+        : sp.startsWith("You decide whether")
+          ? { decision: "add" }
+          : sp.startsWith("You maintain a rolling summary")
+            ? { summary: "Alex left Acme.", openThreads: [] }
+            : sp.startsWith("You classify user facts")
+              ? []
+              : {};
+      return { content: { type: "text", text: JSON.stringify(content) } };
+    },
+  };
+}
+
+describe("supersede: coherent 'none' replies stay 'none' (guards, green on main)", () => {
+  let db: Db;
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+  });
+
+  for (const [name, row] of [
+    ["the asked fact under `id` with a null target", (id: string) => ({ id, existing_id: null, reason: "no supersession" })],
+    ["the asked fact under camelCase `newId` with a null target", (id: string) => ({ newId: id, existingId: null, reason: "no supersession" })],
+  ] as const) {
+    it(`HTTP: a row naming ${name} is 'none': nothing is replaced`, async () => {
+      await seed(db);
+      const result = await consolidate(
+        db,
+        router({ supersede: (input) => ({ supersessions: [row(askedNewId(input))] }) }) as never,
+        undefined,
+        null,
+        INTEGRATE,
+      );
+      expect(result.factsIntegrated).toBe(2);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+
+  for (const [name, reply] of [
+    ["an empty list", []],
+    ["[{existingFactId: null}]", [{ existingFactId: null }]],
+  ] as const) {
+    it(`sampling: ${name} is 'none': nothing is replaced`, async () => {
+      await seed(db);
+      const { createSamplingProvider } = await import("../../src/intelligence/sampling.js");
+      const provider = createSamplingProvider(
+        samplingWithSupersede(reply) as never,
+        createHeuristicProvider(PERSONAL_VOCABULARY),
+        PERSONAL_VOCABULARY,
+      );
+      const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(2);
+      expect(result.supersessions).toBe(0);
+      expect(await acmeStatus(db)).toBe("active");
+    });
+  }
+});
+
+describe("a conversation that integrated nothing keeps its rolling summary and its closed topics", () => {
+  const RESTATED_SAM = `${SAM_FACT}.`;
+  const GIST = "Planning the move to Initech";
+  let db: Db;
+  let scratch: string;
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db = openDatabase(":memory:");
+    await applySchema(db);
+    scratch = mkdtempSync(path.join(tmpdir(), "fh-stageshape-empty-"));
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  /**
+   * Conversation B (seed's): prior summary, one closed topic, and a pending
+   * exact restatement of ACME_FACT, which integrates nothing. Conversation A:
+   * one new fact. Two conversations, so each gets its own summary row.
+   */
+  async function twoConversations(): Promise<string> {
+    const b = await seed(db);
+    // seed left INITECH_FACT and SAM_FACT pending in B; integrate them first so B's only pending fact is the restatement.
+    await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, INTEGRATE);
+    await db.prepare(`UPDATE consolidations SET summary = ? WHERE session_id = ? AND summary IS NOT NULL`).run(PRIOR_SUMMARY, b);
+    await insertSituationRow(
+      db,
+      "situation-b",
+      b,
+      {
+        now: null,
+        now_start_sequence: null,
+        referents: [],
+        segments: [{ start_sequence: 1, end_sequence: 2, gist: GIST, referents: [], closed_at_sequence: 3 }],
+      },
+      3,
+    );
+    // A restatement (trailing full stop: a new line, the same fact), so it integrates nothing.
+    const restated = await insertSessionFact(db, {
+      session_id: b,
+      content: RESTATED_SAM,
+      source_origin: "inferred",
+      domain_hint: "work",
+      consolidation_id: null,
+      source_quality: "http",
+    });
+    expect(restated, "precondition: B has a pending fact").not.toBeNull();
+    const a = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: a.id,
+      content: ROBIN_FACT,
+      source_origin: "inferred",
+      domain_hint: "work",
+      consolidation_id: null,
+      source_quality: "http",
+    });
+    return b;
+  }
+
+  async function newestSummaryOf(sessionId: string): Promise<string | null> {
+    const row = (await db
+      .prepare(
+        `SELECT summary FROM consolidations WHERE session_id = ? AND summary IS NOT NULL
+          ORDER BY created_at DESC, last_event_sequence DESC, rowid DESC LIMIT 1`,
+      )
+      .get(sessionId)) as { summary: string | null } | undefined;
+    return row?.summary ?? null;
+  }
+
+  it("HTTP: B's newest summary still carries its prior summary and its closed topic", async () => {
+    const b = await twoConversations();
+    const result = await consolidate(
+      db,
+      router({
+        reconcile: (input) => ({
+          decisions: (input.candidates ?? []).map((c) => ({
+            id: c.id,
+            decision: (c as { content?: string }).content === RESTATED_SAM ? "noop" : "add",
+          })),
+        }),
+      }) as never,
+      undefined,
+      null,
+      INTEGRATE,
+    );
+    expect(result.factsIntegrated, "precondition: A integrated, B's restatement did not").toBe(1);
+    const summary = await newestSummaryOf(b);
+    expect(summary ?? "").toContain(PRIOR_SUMMARY);
+    expect(summary ?? "").toContain(GIST);
+  });
+
+  it("CLI (a fake `claude`): the same", async () => {
+    const b = await twoConversations();
+    const script = path.join(scratch, "claude.cjs");
+    writeFileSync(
+      script,
+      `let input = "";\nprocess.stdin.on("data", (d) => (input += d));\n` +
+        `process.stdin.on("end", () => {\n` +
+        `  const out = input.startsWith("You summarise") ? { summary: "Robin runs the studio.", openThreads: [] } : {};\n` +
+        `  process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: "", structured_output: out }) + "\\n");\n` +
+        `  process.exit(0);\n` +
+        `});\n`,
+    );
+    const provider = createCliProvider(
+      { command: [process.execPath, script], timeoutMs: 30_000 },
+      createHeuristicProvider(PERSONAL_VOCABULARY),
+      PERSONAL_VOCABULARY,
+    );
+    const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    expect(result.factsIntegrated, "precondition: A integrated, B's restatement did not").toBe(1);
+    const summary = await newestSummaryOf(b);
+    expect(summary ?? "").toContain(PRIOR_SUMMARY);
+    expect(summary ?? "").toContain(GIST);
+  }, 60_000);
+});
+
+describe("a domain the store already uses is usable whatever its length", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /** The stage router as the CLI builds it: the store's vocabulary merged with config. */
+  async function storeRouter(db: Db, replies: Replies) {
+    const { loadStoreVocabulary } = await import("../../src/db/domains.js");
+    const vocabulary = await loadStoreVocabulary(db, PERSONAL_VOCABULARY);
+    return createStageRouter(ALL_HTTP, {
+      heuristic: createHeuristicProvider(vocabulary),
+      vocabulary,
+      fetch: fakeFetch(replies),
+      sleep: async () => {},
+      env: {},
+    });
+  }
+
+  it("SQLite: a stored 80-character domain answered by the model is kept, not counted (guard, green on main)", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = openDatabase(":memory:");
+    await applySchema(db);
+    try {
+      const { ensureDomain } = await import("../../src/db/domains.js");
+      const long = `platform_${"x".repeat(71)}`;
+      expect([...long].length).toBe(80);
+      await ensureDomain(db, long);
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, { session_id: session.id, content: SAM_FACT, source_origin: "inferred", consolidation_id: null, source_quality: "http" });
+      const provider = await storeRouter(db, {
+        classify: (input) => ({ classifications: (input.facts ?? []).map((f) => ({ id: f.id, domain: long })) }),
+      });
+      const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(1);
+      expect(result.rulesFallback ?? null).toBeNull();
+      expect((await readState(db)).facts.map((f) => f.domain)).toEqual([long]);
+    } finally {
+      await closeDatabase(db);
+    }
+  });
+
+  it("PGlite: a stored domain near the index limit, answered with a long subdomain: kept without the subdomain", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
+    const db = await openPgliteDatabase();
+    try {
+      const { ensureDomain } = await import("../../src/db/domains.js");
+      const long = varied(2600, 31).toLowerCase().replace(/\s+/g, "_");
+      await ensureDomain(db, long);
+      // 64 varied three-byte letters: usable as a new name, too long beside this domain.
+      const sub = Array.from({ length: 64 }, (_, i) => String.fromCodePoint(0x4e00 + ((i * 7919) % 20000))).join("");
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertSessionFact(db, { session_id: session.id, content: SAM_FACT, source_origin: "inferred", consolidation_id: null, source_quality: "http" });
+      const provider = await storeRouter(db, {
+        classify: (input) => ({ classifications: (input.facts ?? []).map((f) => ({ id: f.id, domain: long, subdomain: sub })) }),
+      });
+      const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+      expect(result.factsIntegrated).toBe(1);
+      const state = await readState(db);
+      expect(state.facts.map((f) => [f.domain === long, f.subdomain])).toEqual([[true, null]]);
+    } finally {
+      await closeDatabase(db);
+    }
+  }, 60_000);
+});
