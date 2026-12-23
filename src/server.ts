@@ -39,7 +39,12 @@ const UPGRADE_FALLBACK_START_MS = 3_000;
 /** How long a busy store is retried before the server says it is busy. */
 const UPGRADE_BUSY_RETRY_MS = 120_000;
 import { ensureSelfEntity } from "./db/entities.js";
-import { createStoreGate, gateServer, type StoreGate } from "./tools/store-gate.js";
+import {
+  createStoreGate,
+  gateServer,
+  READ_ONLY_FALLBACK,
+  type StoreGate,
+} from "./tools/store-gate.js";
 import { loadStoreVocabulary } from "./db/domains.js";
 import { createEmbeddingProvider, semanticIntentOf } from "./embedding/provider.js";
 import { createSessionManager, registerSessionReadTools } from "./tools/session-manager.js";
@@ -207,7 +212,14 @@ async function main() {
 
   const clientSessionId = envValue("CLIENT_SESSION") ?? null;
 
-  const sessionManager = createSessionManager(database, clientSessionId);
+  // While the store may not be changed, no session start is attempted and the
+  // gate's own sentence is the answer.
+  const sessionManager = createSessionManager(database, clientSessionId, {
+    mayStart: () =>
+      gate.mode === "write"
+        ? null
+        : (gate.message ?? READ_ONLY_FALLBACK),
+  });
   sessionManager.registerTools(server);
 
   // A store that has just switched to bi-temporal mode gets `bitemporal_since`

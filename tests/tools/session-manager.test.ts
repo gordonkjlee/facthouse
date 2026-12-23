@@ -140,7 +140,7 @@ describe("session manager", () => {
 
     await expect(
       manager.logEvent({ event_type: "message", role: "user", content: "hello" }),
-    ).rejects.toThrow("No active session");
+    ).rejects.toThrow(/^The session has not started: .*This line was not saved\./);
   });
 });
 

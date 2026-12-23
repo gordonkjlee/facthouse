@@ -24,6 +24,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AsyncResource } from "node:async_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Db, Statement } from "../../src/db/connection.js";
@@ -167,16 +168,30 @@ describe("a start attempt on a busy store", () => {
     const facts = factMod.createFactManager(db, sessions);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
 
+    // Another caller (another tool call) has its own async context, bound
+    // now, before anything holds the connection.
+    const asAnotherCaller = AsyncResource.bind(<T>(fn: () => T): T => fn());
+
     const capture = facts.captureFact({ content: "The user prefers green tea" });
     const settled = capture.then(
       () => "settled",
       (err: Error) => `rejected: ${err.message}`,
     );
     expect(await Promise.race([second.reachedP.then(() => "attempting"), settled])).toBe("attempting");
-    // Another caller's statement, prepared and sent at its own turn while the
-    // attempt is inside its short-wait window.
-    const read = db.prepare("PRAGMA busy_timeout").get() as Promise<Record<string, number>>;
+    // The attempt is inside its short-wait window now. The other caller's
+    // statement, prepared and sent at its own turn, must wait for the window
+    // to close.
+    // SQLite fills in a pragma's value when the statement is prepared, so the
+    // read is prepared at its own turn on the connection, not now.
+    const read = asAnotherCaller(() =>
+      inner.hold(async () => (await inner.prepare("PRAGMA busy_timeout").get()) as Record<string, number>),
+    );
     await quiesce();
+    const early = await Promise.race([
+      read.then(() => "answered inside the window"),
+      new Promise((r) => setImmediate(() => r("waiting"))),
+    ]);
+    expect(early).toBe("waiting");
     second.release();
     await capture;
     expect(Object.values(await read)[0]).toBe(SQLITE_BUSY_TIMEOUT_MS);
