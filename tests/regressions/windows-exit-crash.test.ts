@@ -31,13 +31,13 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { bindLoopback } from "../../src/loopback.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { insertSessionFact } = await import("../../src/db/session-facts.js");
@@ -172,6 +172,42 @@ function spendRows(dataDir: string): number {
  * a stop that cuts the call itself leaves in time.
  */
 const HELD_STOP_MS = 5_000;
+
+/**
+ * Longest a stop may take when it lands in the pause after a network error:
+ * well under the 2 s an MCP client waits before it kills the server, and
+ * under the pause itself (HTTP_RETRY_PAUSE_MS, 2 s), so only a pause that
+ * stops with the run leaves in time.
+ */
+const NETWORK_STOP_MS = 1_000;
+
+/** What the assistant is told when a stop cuts its consolidate (the stop's own sentence starts so). */
+const STOPPED_OPENING = /^Facthouse is stopping, so this consolidate stopped where it was\./;
+
+/** The tool's answer for a consolidate a stop cut: the stop sentence plus what the run finished. */
+function expectStoppedAnswer(answered: RpcReply | "timeout"): void {
+  expect(answered).not.toBe("timeout");
+  const result = (answered as RpcReply).result;
+  expect(result?.isError, result?.content?.[0]?.text).toBe(true);
+  const body = JSON.parse(result?.content?.[0]?.text ?? "{}") as Record<string, unknown>;
+  expect(String(body.error)).toMatch(STOPPED_OPENING);
+  expect(String(body.error)).not.toMatch(AFTER_CLOSE);
+  // The counts come from the stopped run itself.
+  expect(typeof body.consolidation_id).toBe("string");
+  expect(body.facts_integrated).toBe(0);
+}
+
+/** Spend rows whose usage holds a call with no reported tokens (`uncounted`). */
+function uncountedSpendRows(dataDir: string): number {
+  const db = new DatabaseSync(path.join(dataDir, "memory.db"), { readOnly: true });
+  try {
+    return Number(
+      (db.prepare(`SELECT COUNT(*) AS n FROM intelligence_runs WHERE usage LIKE '%uncounted%'`).get() as { n: number }).n,
+    );
+  } finally {
+    db.close();
+  }
+}
 
 /** Lines a run that kept going against a closed store prints. */
 const AFTER_CLOSE = /connection is closed|spend was not recorded/i;
@@ -311,10 +347,13 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
 /**
  * A fake OpenAI-compatible host. It answers every integrate stage with a
  * well-formed reply, but holds chat request number `holdAt` (1 = the first)
- * until `release()`. `firstRequest` resolves when that request has arrived
+ * until `release()`, and drops the connection of request `dropAt` (a network
+ * error for the caller; `dropped` resolves then). `firstRequest` resolves when that request has arrived
  * (the run is in flight, inside a model call).
  */
-async function heldHost(holdAt = 1) {
+async function heldHost(holdAt = 1, opts: { dropAt?: number } = {}) {
+  let markDropped!: () => void;
+  const dropped = new Promise<void>((r) => (markDropped = r));
   let markArrived!: () => void;
   const firstRequest = new Promise<void>((r) => (markArrived = r));
   let release!: () => void;
@@ -349,6 +388,12 @@ async function heldHost(holdAt = 1) {
         );
       };
       chats += 1;
+      if (chats === opts.dropAt) {
+        // The host drops the connection mid-call: the run sees a network error.
+        req.socket.destroy();
+        markDropped();
+        return;
+      }
       if (chats === holdAt) {
         markArrived();
         void released.then(answer);
@@ -357,9 +402,8 @@ async function heldHost(holdAt = 1) {
       }
     });
   });
-  await new Promise<void>((r) => host!.listen(0, "127.0.0.1", () => r()));
-  const baseUrl = `http://127.0.0.1:${(host!.address() as AddressInfo).port}/v1`;
-  return { baseUrl, firstRequest, release, chats: () => chats };
+  const baseUrl = `http://127.0.0.1:${await bindLoopback(host)}/v1`;
+  return { baseUrl, firstRequest, dropped, release, chats: () => chats };
 }
 
 describe.skipIf(!runnable)("the server leaving while an HTTP model run is in flight", () => {
@@ -387,6 +431,8 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
     expect(spendRows(dataDir)).toBeGreaterThan(0);
     expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    // The person is told the session-start run stopped, from the run's own counts.
+    expect(server.stderr()).toMatch(/Stopped\. .*still pending/);
     // Windows, Node 24: process.exit right after HTTP traffic crashed here.
     expect((exit as { code: number | null }).code, server.stderr()).toBe(0);
     expect(server.stderr()).not.toMatch(/Assertion failed/);
@@ -416,8 +462,7 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     // The assistant is told the run stopped, before the server leaves.
     const answered = await within(reply, CEILING_MS);
     expect(answered, "the consolidate got no answer before the server left").not.toBe("timeout");
-    expect((answered as RpcReply).result?.isError, (answered as RpcReply).result?.content?.[0]?.text).toBe(true);
-    expect((answered as RpcReply).result?.content?.[0]?.text ?? "").not.toMatch(AFTER_CLOSE);
+    expectStoppedAnswer(answered);
 
     const exit = await within(server.exited, CEILING_MS);
     expect(exit, "the server did not leave after Ctrl+C").not.toBe("timeout");
@@ -536,7 +581,7 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     // Well under the provider's timeout: only cutting the call itself does this.
     const answered = await within(reply, HELD_STOP_MS);
     expect(answered, "the consolidate was not answered while its model call hung").not.toBe("timeout");
-    expect((answered as RpcReply).result?.isError, (answered as RpcReply).result?.content?.[0]?.text).toBe(true);
+    expectStoppedAnswer(answered);
     const exit = await within(server.exited, HELD_STOP_MS);
     expect(exit, "the server waited on a model call that never answers").not.toBe("timeout");
     const { code, at } = exit as { code: number | null; at: number };
@@ -602,4 +647,103 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     expect(exit).not.toBe("timeout");
     expect((exit as { code: number | null }).code).toBe(0);
   }, 60_000);
+
+  it("Ctrl+C in the pause after a network error: the pause stops with the run, exit 0 well under 2 s", async () => {
+    // The host drops the second call's connection; the run then pauses
+    // before asking the host whether it answers again.
+    const fake = await heldHost(Number.POSITIVE_INFINITY, { dropAt: 2 });
+    const { dataDir, env } = makeStore((config) => {
+      withoutSessionStart(config);
+      onFakeHost(config, fake.baseUrl);
+    });
+    const server = rawServer(env, { sigint: true });
+    await server.start("exit-crash-network-pause");
+    await server.capture();
+
+    const reply = server.request("tools/call", { name: "consolidate", arguments: {} });
+    expect(await within(fake.dropped, CEILING_MS)).not.toBe("timeout");
+    // Inside the pause (it lasts 2 s).
+    await new Promise((r) => setTimeout(r, 100));
+    const sentAt = Date.now();
+    server.sigint();
+
+    const answered = await within(reply, CEILING_MS);
+    expectStoppedAnswer(answered);
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "the server did not leave after Ctrl+C").not.toBe("timeout");
+    const { code, at } = exit as { code: number | null; at: number };
+    expect(at - sentAt, "the stop waited out the retry pause").toBeLessThan(NETWORK_STOP_MS);
+    expect(code, server.stderr()).toBe(0);
+    // No call after the dropped one: the probe and the retry stopped too.
+    expect(fake.chats()).toBe(2);
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+    expect(spendRows(dataDir)).toBeGreaterThan(0);
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+  }, 90_000);
+});
+
+describe.skipIf(!runnable)("the server leaving while a claude -p call never answers", () => {
+  /**
+   * A fake `claude`: answers `--version`; for a call it reads the prompt,
+   * prints a session line (so the call is a started, billed call), touches
+   * `started`, and then never answers.
+   */
+  function silentClaude(dir: string): { command: string[]; started: string } {
+    const script = path.join(dir, "claude-silent.cjs");
+    const started = path.join(dir, "claude-started");
+    writeFileSync(
+      script,
+      `const fs = require("fs");\n` +
+        `if (process.argv.includes("--version")) { process.stdout.write("2.1.0 (Claude Code)\\n"); process.exit(0); }\n` +
+        `process.stdin.resume();\n` +
+        `process.stdin.on("end", () => {\n` +
+        `  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "synthetic-session", model: "haiku" }) + "\\n", () => {\n` +
+        `    fs.writeFileSync(${JSON.stringify(started)}, "1");\n` +
+        `    setInterval(() => undefined, 60_000);\n` +
+        `  });\n` +
+        `});\n`,
+    );
+    return { command: [process.execPath, script], started };
+  }
+
+  it("Ctrl+C while claude -p never answers: the call is cut, spend recorded as uncounted, exit 0", async () => {
+    let fake!: { command: string[]; started: string };
+    const { dataDir, env } = makeStore((config) => {
+      withoutSessionStart(config);
+      config.sources = [];
+      config.embedding = { ...(config.embedding ?? {}), provider: null };
+      fake = silentClaude(root!);
+      config.intelligence = {
+        ...config.intelligence,
+        provider: "cli",
+        cli: { ...((config.intelligence as { cli?: object }).cli ?? {}), command: fake.command, timeout_ms: CEILING_MS },
+      };
+    });
+    const server = rawServer(env, { sigint: true });
+    await server.start("exit-crash-claude-silent");
+    await server.capture();
+
+    const reply = server.request("tools/call", { name: "consolidate", arguments: {} });
+    // Precondition: a claude -p call has started and will never answer.
+    const deadline = Date.now() + CEILING_MS;
+    while (!existsSync(fake.started) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    expect(existsSync(fake.started), "the fake claude was never started").toBe(true);
+    const sentAt = Date.now();
+    server.sigint();
+
+    const answered = await within(reply, HELD_STOP_MS);
+    expect(answered, "the consolidate was not answered while claude -p hung").not.toBe("timeout");
+    expectStoppedAnswer(answered);
+    const exit = await within(server.exited, HELD_STOP_MS);
+    expect(exit, "the server waited on a claude -p call that never answers").not.toBe("timeout");
+    const { code, at } = exit as { code: number | null; at: number };
+    expect(at - sentAt).toBeLessThan(HELD_STOP_MS);
+    expect(code, server.stderr()).toBe(0);
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+    // A started call with no reported usage is spend, counted as uncounted (fail-closed).
+    expect(uncountedSpendRows(dataDir)).toBeGreaterThan(0);
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+  }, 90_000);
 });
