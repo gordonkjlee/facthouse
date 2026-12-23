@@ -206,11 +206,184 @@ describe("supersessionVerdict", () => {
     },
   );
 
-  it("a reply that both replaces and keeps the same pair is 'none', either order", () => {
+  // fix/supersede-unknown-basis Design v2 (CB-1): a given keep row about a
+  // pair means that pair is never retired, and the verdict is the keep row
+  // (normalised basis, its reason) so integrate records it — in every order,
+  // whatever the competing row is. Replaces #460's "keeps and replaces = none".
+  const keepRow = (existing_id: string, basis: string) => ({ new_id: "n1", existing_id, reason: "both hold", basis });
+  const kept = (basis: string) => ({ existingId: "e1", reason: "both hold", basis });
+
+  it("a reply that both replaces and keeps the same pair is the keep, either order", () => {
     for (const keep of ["coexists", "uncertain"]) {
-      expect(supersessionVerdict([hit("e1", keep), hit("e1", "change")], "n1", allowed)).toBeNull();
-      expect(supersessionVerdict([hit("e1", "change"), hit("e1", keep)], "n1", allowed)).toBeNull();
+      expect(supersessionVerdict([keepRow("e1", keep), hit("e1", "change")], "n1", allowed)).toEqual(kept(keep));
+      expect(supersessionVerdict([hit("e1", "change"), keepRow("e1", keep)], "n1", allowed)).toEqual(kept(keep));
     }
+  });
+
+  it("a keep row beside a no-basis or an unreadable row about the same pair is the keep, either order", () => {
+    for (const other of [hit("e1"), hit("e1", "replace"), hit("e1", 7)]) {
+      expect(supersessionVerdict([other, keepRow("e1", "uncertain")], "n1", allowed)).toEqual(kept("uncertain"));
+      expect(supersessionVerdict([keepRow("e1", "uncertain"), other], "n1", allowed)).toEqual(kept("uncertain"));
+      expect(supersessionVerdict([other, keepRow("e1", "coexists")], "n1", allowed)).toEqual(kept("coexists"));
+    }
+  });
+
+  it("uncertain beats coexists for one pair, in every order and beside any other row (Design v3, C2-M2)", () => {
+    const unsure = { new_id: "n1", existing_id: "e1", reason: "cannot tell", basis: "uncertain" };
+    const both = keepRow("e1", "coexists");
+    const want = { existingId: "e1", reason: "cannot tell", basis: "uncertain" };
+    for (const rows of [
+      [both, unsure],
+      [unsure, both],
+      [hit("e1", "change"), both, unsure],
+      [hit("e1", "change"), unsure, both],
+      [hit("e1"), both, unsure],
+      [hit("e1"), unsure, both],
+      [hit("e1", "maybe"), both, unsure],
+      [unsure, hit("e1", "maybe"), both],
+    ]) {
+      expect(supersessionVerdict(rows, "n1", allowed), JSON.stringify(rows)).toEqual(want);
+    }
+  });
+
+  // Design v4 (final).
+  const row4 = (existing_id: string, basis: unknown, reason: unknown = "r") => ({ new_id: "n1", existing_id, reason, basis });
+
+  it("C3-M1: a stated keep beats a replacement of its pair when the first readable row is about another pair (pass 2)", () => {
+    expect(supersessionVerdict([hit("e2"), row4("e1", "change"), row4("e1", "uncertain", "cannot tell")], "n1", allowed)).toEqual({
+      existingId: "e1",
+      reason: "cannot tell",
+      basis: "uncertain",
+    });
+    expect(supersessionVerdict([hit("e2"), row4("e1", "change"), row4("e1", "coexists", "both")], "n1", allowed)).toEqual({
+      existingId: "e1",
+      reason: "both",
+      basis: "coexists",
+    });
+  });
+
+  it("C3-M2: among doubted replacements with a keep, the uncertain keep is chosen, either order", () => {
+    const want = { existingId: "e2", reason: "cannot tell", basis: "uncertain" };
+    const a = [row4("e1", "change"), row4("e1", "coexists", "both")];
+    const m = [row4("e2", "change"), row4("e2", "uncertain", "cannot tell")];
+    expect(supersessionVerdict([...a, ...m], "n1", allowed)).toEqual(want);
+    expect(supersessionVerdict([...m, ...a], "n1", allowed)).toEqual(want);
+    // With no uncertain keep, the first doubted target's coexists keep.
+    expect(supersessionVerdict([row4("e2", "change"), row4("e1", "change"), row4("e1", "coexists", "b1"), row4("e2", "coexists", "b2")], "n1", allowed)).toEqual({
+      existingId: "e2",
+      reason: "b2",
+      basis: "coexists",
+    });
+  });
+
+  it("C3-m3: for the winning pair, change beats correction (the prompt's tie rule), and update beats correction, either order", () => {
+    for (const rows of [
+      [row4("e1", "change", "left"), row4("e1", "correction", "wrong")],
+      [row4("e1", "correction", "wrong"), row4("e1", "change", "left")],
+      [row4("e1", "Correction", "wrong"), row4("e1", " CHANGE ", "left")],
+    ]) {
+      expect(supersessionVerdict(rows, "n1", allowed)).toEqual({ existingId: "e1", reason: "left", basis: "change" });
+    }
+    for (const rows of [
+      [row4("e1", "update", "u"), row4("e1", "correction", "wrong")],
+      [row4("e1", "correction", "wrong"), row4("e1", "update", "u")],
+    ]) {
+      expect(supersessionVerdict(rows, "n1", allowed)).toEqual({ existingId: "e1", reason: "u", basis: "update" });
+    }
+    for (const rows of [
+      [row4("e1", "update", "u"), row4("e1", "change", "left")],
+      [row4("e1", "change", "left"), row4("e1", "update", "u")],
+    ]) {
+      expect(supersessionVerdict(rows, "n1", allowed)).toEqual({ existingId: "e1", reason: "left", basis: "change" });
+    }
+  });
+
+  it("Addendum 2: a row with no basis records the first usable reason among the no-basis rows about its pair, either order", () => {
+    for (const bad of ["", "  ", 7, null, "a\u0000b"]) {
+      for (const rows of [
+        [hit("e1"), row4("e1", undefined, bad), row4("e1", undefined, "left")],
+        [row4("e1", undefined, bad), row4("e1", undefined, "left")],
+        [row4("e1", undefined, "left"), row4("e1", undefined, bad)],
+      ]) {
+        const reply = rows.map((r) => ({ ...r, reason: r.reason === "r" ? bad : r.reason }));
+        expect(supersessionVerdict(reply, "n1", allowed), JSON.stringify(reply)).toEqual({ existingId: "e1", reason: "left", basis: undefined });
+      }
+    }
+    // None usable: the first row's.
+    expect(supersessionVerdict([row4("e1", undefined, ""), row4("e1", undefined, 7)], "n1", allowed)?.reason).toBe("");
+  });
+
+  it("C3-m4: the reason is the first row of the chosen basis with a usable reason, either order", () => {
+    for (const bad of ["", "   ", 7, null, "a\u0000b"]) {
+      for (const rows of [
+        [row4("e1", "change", bad), row4("e1", "change", "left")],
+        [row4("e1", "change", "left"), row4("e1", "change", bad)],
+        [row4("e1", "uncertain", bad), row4("e1", "change", "x"), row4("e1", "uncertain", "left")],
+      ]) {
+        expect(supersessionVerdict(rows, "n1", allowed)?.reason, JSON.stringify(rows)).toBe("left");
+      }
+    }
+    // No usable reason among the chosen basis's rows: the first such row's (the candidate then says "no reason returned").
+    expect(supersessionVerdict([row4("e1", "change", ""), row4("e1", "change", 7)], "n1", allowed)?.reason).toBe("");
+  });
+
+  it("a keep in another case or with spaces is that keep, normalised", () => {
+    expect(supersessionVerdict([keepRow("e1", "Coexists")], "n1", allowed)).toEqual(kept("coexists"));
+    expect(supersessionVerdict([hit("e1", "change"), keepRow("e1", " UNCERTAIN\n")], "n1", allowed)).toEqual(kept("uncertain"));
+  });
+
+  it("a replacement basis in another case is that basis, normalised", () => {
+    expect(supersessionVerdict([hit("e1", "Change")], "n1", allowed)).toEqual({ existingId: "e1", reason: "r", basis: "change" });
+    expect(supersessionVerdict([hit("e1", " UPDATE ")], "n1", allowed)?.basis).toBe("update");
+  });
+
+  it("an unreadable basis is 'none'; doubt from an unreadable row alone (no keep row) is 'none', either order", () => {
+    for (const basis of ["replace", "maybe", "yes", 7, true, {}, ["change"], "co\u0000exists"]) {
+      expect(supersessionVerdict([hit("e1", basis)], "n1", allowed), JSON.stringify(basis)).toBeNull();
+    }
+    expect(supersessionVerdict([hit("e1", "maybe"), hit("e1", "change")], "n1", allowed)).toBeNull();
+    expect(supersessionVerdict([hit("e1", "change"), hit("e1", "maybe")], "n1", allowed)).toBeNull();
+    expect(supersessionVerdict([hit("e1", "maybe"), hit("e1")], "n1", allowed)).toBeNull();
+  });
+
+  it("an unreadable row about one pair does not block a clean replacement of another", () => {
+    expect(supersessionVerdict([hit("e1", "maybe"), hit("e2", "change")], "n1", allowed)).toEqual({
+      existingId: "e2",
+      reason: "r",
+      basis: "change",
+    });
+  });
+
+  // CA-2, accepted (main's behaviour, outside this fix's same-pair scope):
+  // rows about DIFFERENT old facts still decide by order when none gives a
+  // replacement basis — the first readable row decides. Pinned so a change is
+  // deliberate.
+  it("rows about different old facts: the first readable row decides (accepted order dependence)", () => {
+    expect(supersessionVerdict([keepRow("e1", "coexists"), hit("e2")], "n1", allowed)).toEqual(kept("coexists"));
+    expect(supersessionVerdict([hit("e2"), keepRow("e1", "coexists")], "n1", allowed)).toEqual({
+      existingId: "e2",
+      reason: "r",
+      basis: undefined,
+    });
+  });
+
+  // C2-m3, accepted (cross-pair, like CA-2): a replacement of e1 that an
+  // unreadable row doubts is no answer, and the first readable row decides —
+  // so an uncertain row about e2 is recorded only when it comes first. Main
+  // retired e1 in both orders. Pinned so a change is deliberate.
+  it("a doubted replacement of e1 beside an uncertain row about e2: the first readable row decides (accepted)", () => {
+    const unsureE2 = { new_id: "n1", existing_id: "e2", reason: "cannot tell", basis: "uncertain" };
+    expect(supersessionVerdict([hit("e1", "change"), hit("e1", "maybe"), unsureE2], "n1", allowed)).toBeNull();
+    expect(supersessionVerdict([unsureE2, hit("e1", "change"), hit("e1", "maybe")], "n1", allowed)).toEqual({
+      existingId: "e2",
+      reason: "cannot tell",
+      basis: "uncertain",
+    });
+  });
+
+  it("rows about different old facts: an unreadable row is skipped (no answer), a keep row is an answer", () => {
+    expect(supersessionVerdict([hit("e1", "maybe"), hit("e2")], "n1", allowed)?.existingId).toBe("e2");
+    expect(supersessionVerdict([hit("e2"), hit("e1", "maybe")], "n1", allowed)?.existingId).toBe("e2");
   });
 
   it("a contradiction about one pair does not cancel a clean replacement of another", () => {
@@ -228,6 +401,21 @@ describe("samplingSupersessionVerdict", () => {
       expect(samplingSupersessionVerdict(parsed, allowed)).toBeNull();
     },
   );
+
+  it("reads the basis with the same reader: normalised, unreadable is 'none', missing is kept as missing", () => {
+    expect(samplingSupersessionVerdict({ existingFactId: "e1", reason: "moved", basis: "Change" }, allowed)?.basis).toBe("change");
+    expect(samplingSupersessionVerdict({ existingFactId: "e1", reason: "both", basis: " UNCERTAIN " }, allowed)?.basis).toBe(
+      "uncertain",
+    );
+    for (const basis of ["maybe", "replace", 7, true, {}]) {
+      expect(samplingSupersessionVerdict({ existingFactId: "e1", reason: "x", basis }, allowed), JSON.stringify(basis)).toBeNull();
+    }
+    expect(samplingSupersessionVerdict({ existingFactId: "e1", reason: "moved" }, allowed)).toEqual({
+      existingId: "e1",
+      reason: "moved",
+      basis: undefined,
+    });
+  });
 
   it("an object naming an allowed fact is a replacement", () => {
     expect(samplingSupersessionVerdict({ existingFactId: "e1", reason: "moved", basis: "change" }, allowed)).toEqual({
