@@ -50,6 +50,9 @@ const ACME_FACT = "Alex works at Acme as a data engineer";
 /** Worded so the built-in rules would replace ACME_FACT (negation + overlap). */
 const LEFT_FACT = "Alex no longer works at Acme as a data engineer";
 
+/** A second old fact in the same domain, so a reply can name two pairs (Design v4). */
+const MENTOR_FACT = "Alex mentors Sam on the platform team";
+
 const INTEGRATE = { copy: false, extract: false, integrate: true } as const;
 
 /**
@@ -58,18 +61,20 @@ const INTEGRATE = { copy: false, extract: false, integrate: true } as const;
  * `different` when the projects differ); without, one session, no project
  * (verdict `not_comparable`).
  */
-async function seed(db: Db, projects?: { acme: string; left: string }): Promise<void> {
+async function seed(db: Db, projects?: { acme: string; left: string }, withMentor = false): Promise<void> {
   const first = await createSession(db, { source_tool: "test", project: projects?.acme ?? null });
-  await insertSessionFact(db, {
-    session_id: first.id,
-    content: ACME_FACT,
-    source_origin: "inferred",
-    domain_hint: "work",
-    consolidation_id: null,
-    source_quality: "http",
-  });
+  for (const content of withMentor ? [ACME_FACT, MENTOR_FACT] : [ACME_FACT]) {
+    await insertSessionFact(db, {
+      session_id: first.id,
+      content,
+      source_origin: "inferred",
+      domain_hint: "work",
+      consolidation_id: null,
+      source_quality: "http",
+    });
+  }
   const r = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, INTEGRATE);
-  expect(r.factsIntegrated, "precondition: Acme is integrated").toBe(1);
+  expect(r.factsIntegrated, "precondition: the old facts are integrated").toBe(withMentor ? 2 : 1);
   const second = projects ? await createSession(db, { source_tool: "test", project: projects.left }) : first;
   await insertSessionFact(db, {
     session_id: second.id,
@@ -131,7 +136,7 @@ async function expectKept(db: Db, basis: "coexists" | "uncertain" | null, reason
 // id the prompt gives ACME_FACT (an alias on the CLI batch path).
 // ---------------------------------------------------------------------------
 
-type Ids = { new: string; acme: string };
+type Ids = { new: string; acme: string; mentor?: string };
 type RowsOf = (ids: Ids) => unknown[];
 
 const row = (ids: Ids, basis?: unknown): Record<string, unknown> => {
@@ -153,7 +158,8 @@ function idsOf(input: Input): Ids {
   const acme = (input.existing ?? []).find((e) => (e.content ?? "").startsWith(ACME_FACT))?.id;
   expect(asked, "precondition: the supersede call names its new fact").toBeTypeOf("string");
   expect(acme, "precondition: Acme is a candidate").toBeTypeOf("string");
-  return { new: asked!, acme: acme! };
+  const mentor = (input.existing ?? []).find((e) => (e.content ?? "").startsWith(MENTOR_FACT))?.id;
+  return { new: asked!, acme: acme!, ...(mentor ? { mentor } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -556,4 +562,120 @@ describe("supersede: the same rule on the CLI batch path (a command that skips t
     expect(result.supersessions).toBe(0);
     await expectKept(db, "coexists");
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// Design v4 (final): several pairs in one reply, and ties within one pair
+// ---------------------------------------------------------------------------
+
+/** Relations of one kind naming the old fact with this content: basis and reason. */
+async function relationsFor(db: Db, kind: string, content: string): Promise<Array<{ basis: unknown; reason: string }>> {
+  return (await db
+    .prepare(
+      `SELECT r.basis, r.reason FROM fact_relations r JOIN facts f ON f.id = r.related_fact_id
+        WHERE r.kind = ? AND f.content = ?`,
+    )
+    .all(kind, content)) as Array<{ basis: unknown; reason: string }>;
+}
+
+async function statusOf(db: Db, content: string): Promise<string> {
+  const r = (await db.prepare(`SELECT status FROM facts WHERE content = ?`).get(content)) as { status: string };
+  return r.status;
+}
+
+describe("supersede v4: several pairs in one reply, ties within a pair (HTTP, through integrate)", () => {
+  let db: Db;
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    await closeDatabase(db);
+    vi.restoreAllMocks();
+  });
+
+  async function runWith(rows: RowsOf, withMentor = true) {
+    await seed(db, undefined, withMentor);
+    const asked: string[] = [];
+    const result = await consolidate(db, httpRouter(rows, asked) as never, undefined, null, INTEGRATE);
+    expect(asked, "precondition: supersede was asked").toContain("supersede");
+    expect(result.factsIntegrated).toBe(1);
+    return result;
+  }
+  const on = (ids: Ids, target: "acme" | "mentor", basis?: unknown, reason = "r") => {
+    const id = target === "acme" ? ids.acme : ids.mentor;
+    expect(id, `precondition: ${target} is a candidate`).toBeTypeOf("string");
+    const r: Record<string, unknown> = { new_id: ids.new, existing_id: id, reason };
+    if (basis !== undefined) r.basis = basis;
+    return r;
+  };
+
+  // C3-M1: a stated keep beats a replacement of the same pair even when the
+  // first readable row is about another pair (pass 2). Without pass 2 the
+  // no-basis Mentor row would decide and retire Mentor.
+  it("[no basis Mentor, change Acme, uncertain Acme]: the Acme uncertain keep is recorded, Mentor is not retired", async () => {
+    const result = await runWith((ids) => [on(ids, "mentor"), on(ids, "acme", "change"), on(ids, "acme", "uncertain", CANNOT_TELL)]);
+    expect(result.supersessions).toBe(0);
+    expect(await statusOf(db, MENTOR_FACT)).toBe("active");
+    expect(await statusOf(db, ACME_FACT)).toBe("active");
+    expect(await relationsFor(db, "kept_alongside", ACME_FACT)).toEqual([{ basis: "uncertain", reason: CANNOT_TELL }]);
+    expect(await openConflictCount(db)).toBe(1);
+  });
+
+  // C3-M2: among doubted replacements with a stated keep, uncertain is chosen first, in either order.
+  for (const [name, rows] of [
+    [
+      "[change Acme, coexists Acme, change Mentor, uncertain Mentor]",
+      (ids: Ids) => [on(ids, "acme", "change"), on(ids, "acme", "coexists", KEEP_REASON), on(ids, "mentor", "change"), on(ids, "mentor", "uncertain", CANNOT_TELL)],
+    ],
+    [
+      "[change Mentor, uncertain Mentor, change Acme, coexists Acme]",
+      (ids: Ids) => [on(ids, "mentor", "change"), on(ids, "mentor", "uncertain", CANNOT_TELL), on(ids, "acme", "change"), on(ids, "acme", "coexists", KEEP_REASON)],
+    ],
+  ] as const) {
+    it(`${name}: both kept, the Mentor uncertain keep recorded, one conflict`, async () => {
+      const result = await runWith(rows);
+      expect(result.supersessions).toBe(0);
+      expect(await statusOf(db, MENTOR_FACT)).toBe("active");
+      expect(await statusOf(db, ACME_FACT)).toBe("active");
+      expect(await relationsFor(db, "kept_alongside", MENTOR_FACT)).toEqual([{ basis: "uncertain", reason: CANNOT_TELL }]);
+      expect(await relationsFor(db, "kept_alongside", ACME_FACT)).toEqual([]);
+      expect(await openConflictCount(db)).toBe(1);
+    });
+  }
+
+  // C3-m3: change beats correction for the winning pair (the prompt's own tie rule), either order.
+  for (const [name, rows] of [
+    ["[change, correction]", (ids: Ids) => [on(ids, "acme", "change", "left"), on(ids, "acme", "correction", "was wrong")]],
+    ["[correction, change]", (ids: Ids) => [on(ids, "acme", "correction", "was wrong"), on(ids, "acme", "change", "left")]],
+  ] as const) {
+    it(`${name} about Acme: replaced as a change, with the change row's reason`, async () => {
+      const result = await runWith(rows, false);
+      expect(result.supersessions).toBe(1);
+      expect(await relationsFor(db, "supersedes", ACME_FACT)).toEqual([{ basis: "change", reason: "left" }]);
+    });
+  }
+
+  // C3-m4: the recorded reason is the first row of the chosen basis with a usable reason, either order.
+  for (const [name, rows] of [
+    ["[change, no reason; change, 'left Acme']", (ids: Ids) => [on(ids, "acme", "change", "  "), on(ids, "acme", "change", "left Acme")]],
+    ["[change, 'left Acme'; change, no reason]", (ids: Ids) => [on(ids, "acme", "change", "left Acme"), on(ids, "acme", "change", "  ")]],
+  ] as const) {
+    it(`${name}: the usable reason is recorded`, async () => {
+      const result = await runWith(rows, false);
+      expect(result.supersessions).toBe(1);
+      expect(await relationsFor(db, "supersedes", ACME_FACT)).toEqual([{ basis: "change", reason: "left Acme" }]);
+    });
+  }
+  for (const [name, rows] of [
+    ["[uncertain, no reason; uncertain, 'cannot tell']", (ids: Ids) => [on(ids, "acme", "uncertain", ""), on(ids, "acme", "uncertain", CANNOT_TELL)]],
+    ["[uncertain, 'cannot tell'; uncertain, no reason]", (ids: Ids) => [on(ids, "acme", "uncertain", CANNOT_TELL), on(ids, "acme", "uncertain", "")]],
+  ] as const) {
+    it(`${name}: the keep is recorded with the usable reason`, async () => {
+      const result = await runWith(rows, false);
+      expect(result.supersessions).toBe(0);
+      expect(await relationsFor(db, "kept_alongside", ACME_FACT)).toEqual([{ basis: "uncertain", reason: CANNOT_TELL }]);
+    });
+  }
 });
