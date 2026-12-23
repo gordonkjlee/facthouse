@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { getEventListeners } from "node:events";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { createSamplingProvider } from "../../src/intelligence/sampling.js";
 import { createHeuristicProvider } from "../../src/intelligence/heuristic.js";
@@ -54,5 +55,28 @@ describe("a sampling call and the server's stop", () => {
     expect(usage).not.toBeNull();
     expect(JSON.stringify(usage)).toContain("sampling");
     expect(meter.recordCount).toBe(1);
+  });
+
+  it("answered calls leave no listener on the stop signal, and the stop cancels none of them", async () => {
+    const stop = new AbortController();
+    let cancelled = 0;
+    // Like the SDK: each request listens on the signal it is given and never stops listening.
+    const server = {
+      getClientCapabilities: () => ({ sampling: {} }),
+      createMessage: async (_params: unknown, options?: { signal?: AbortSignal }) => {
+        options?.signal?.addEventListener("abort", () => (cancelled += 1));
+        return { model: "m", role: "assistant", content: { type: "text", text: JSON.stringify({ classifications: [] }) } };
+      },
+    } as unknown as Server;
+    const heuristic = createHeuristicProvider(PERSONAL_VOCABULARY);
+    const provider = createSamplingProvider(server, heuristic, PERSONAL_VOCABULARY, stop.signal);
+    const meter = new RunMeter();
+    for (let i = 0; i < 5; i++) {
+      await inRun(() => provider.classifyFacts([{ id: `f${i}`, content: "The user prefers green tea.", domain_hint: null }]), meter);
+    }
+    expect(meter.recordCount).toBe(5);
+    expect(getEventListeners(stop.signal, "abort")).toHaveLength(0);
+    stop.abort();
+    expect(cancelled).toBe(0);
   });
 });

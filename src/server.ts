@@ -13,6 +13,7 @@ import { mkdirSync } from "node:fs";
 import {
   DEFAULT_MCP_SERVER_NAME,
   envValue,
+  LOG_PREFIX,
 } from "./identity.js";
 import { dataDirFromEnvOrDefault, resolveUserPath } from "./paths.js";
 import { clientProjectKey, sessionProject } from "./sources/resolve.js";
@@ -102,6 +103,8 @@ let scheduler: Scheduler | undefined;
 let runs: FactManager | undefined;
 let stdio: StdioServerTransport | undefined;
 let ipcListener: NotifyListener | null = null;
+/** The start-of-session work begun when the client said `initialized`; the stop waits for it. */
+let initializing: Promise<void> | undefined;
 
 /**
  * The server's stop. Aborted only by shutdown(): every run in flight stops (at
@@ -121,6 +124,9 @@ async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   runStop.abort();
+  // Start-of-session work under way returns at its next check (a listener it
+  // bound after the stop is closed there); its session write finishes first.
+  if (initializing) await initializing;
   if (ipcListener) await ipcListener.close();
   // Tool-started and scheduler runs alike (both run through the fact manager).
   if (runs) await runs.settled();
@@ -146,12 +152,11 @@ function leave(code: number): void {
   if (leaving) return;
   leaving = true;
   void shutdown()
-    // One macrotask first: every microtask has then run, the SDK's write of a
-    // stopped consolidate's answer included, before the transport closes.
-    .then(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    // shutdown() has waited for runs.settled(), so a stopped consolidate's
+    // answer has been written before the transport closes.
     .then(() => stdio?.close())
     .catch((err: unknown) => {
-      console.error(`[facthouse] ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`${LOG_PREFIX} ${err instanceof Error ? err.message : String(err)}`);
     })
     .finally(() => {
       process.exitCode = code;
@@ -487,8 +492,12 @@ async function main() {
     }
   };
 
-  // Start session when the MCP handshake completes.
-  server.server.oninitialized = async () => {
+  // Start session when the MCP handshake completes: session row, notify
+  // listener, session-start run.
+  // A stop can arrive at any await here; from then on nothing more is started,
+  // and the stop waits for this to finish before it closes the store.
+  const stopping = (): boolean => runStop.signal.aborted;
+  const startOfSession = async (): Promise<void> => {
     // An older store is upgraded only now, after the client has its
     // `initialize` answer: node:sqlite is synchronous, so a backup or a rescore
     // started any earlier would hold that answer back until it finished. The
@@ -499,11 +508,13 @@ async function main() {
     // may not change (a read-only server must not take the notify pipe from
     // one that can act on it).
     await gate.ready;
-    if (gate.mode !== "write") return;
+    if (stopping() || gate.mode !== "write") return;
     const clientInfo = server.server.getClientVersion();
     const clientName = clientInfo?.name ?? null;
     // A failed session write must not take the server down after the handshake.
-    sessionManager
+    // Not awaited before the rest starts; awaited before this ends, so the stop
+    // never closes the store under it.
+    const sessionStarted = sessionManager
       .startSession(
         clientName,
         sessionProject(process.env, clientName),
@@ -511,11 +522,18 @@ async function main() {
       )
       .catch((err: unknown) => {
         console.error(
-          `[facthouse] Could not start the session: ${err instanceof Error ? err.message : String(err)}`,
+          `${LOG_PREFIX} Could not start the session: ${err instanceof Error ? err.message : String(err)}`,
         );
         onWriteError(err);
       });
+    try {
+      await startListenerAndRun();
+    } finally {
+      await sessionStarted;
+    }
+  };
 
+  const startListenerAndRun = async (): Promise<void> => {
     // Listener for moments another process reports (threshold, compaction).
     // The moment → steps policy is MOMENT_POLICY; the listener only relays.
     if (triggerSet.has("threshold") || triggerSet.has("compaction")) {
@@ -523,7 +541,7 @@ async function main() {
         // A delivered moment is an explicit request from another process
         // (a hook, `facthouse notify`); `triggers` decides whether this server
         // listens at all, not whether it honours what it was told.
-        ipcListener = await startNotifyListener(dataDir, (moment) => {
+        const listener = await startNotifyListener(dataDir, (moment) => {
           // Lines a hook held while the store could not be changed go in
           // first, so they keep their order ahead of what the moment extracts.
           void (async () => {
@@ -534,6 +552,13 @@ async function main() {
             await sched.run(moment);
           })();
         });
+        // The stop came while the pipe was being bound: it closed nothing,
+        // so this listener is closed here and the moment is not listened for.
+        if (stopping()) {
+          await listener.close();
+          return;
+        }
+        ipcListener = listener;
         if (!ipcListener.bound) {
           console.error(
             "[facthouse] Another MCP server is handling notifications for this data dir.",
@@ -552,6 +577,7 @@ async function main() {
     // cannot race a second walk of the same file. A large first backfill is
     // not extracted on the lot: the cap bounds the run and the remainder is
     // reported once.
+    if (stopping()) return;
     if (triggerSet.has("session_start")) {
       // The run logs its own after-run lines (runConsolidate above).
       void sched.run("session_start");
@@ -559,6 +585,11 @@ async function main() {
       // No session_start trigger: still keep D current for the first read.
       await heartbeat.copyIfGrown();
     }
+  };
+
+  server.server.oninitialized = () => {
+    // The stop waits for this (never for a failure: that was already said).
+    initializing = startOfSession().catch(() => undefined);
   };
 
   // Over stdio this fires only when the transport closes itself: a message

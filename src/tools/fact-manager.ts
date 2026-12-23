@@ -76,9 +76,9 @@ export interface FactManager {
   ): Promise<ConsolidationResult>;
 
   /**
-   * Resolves when no run is in flight, and no consolidate tool call is still
-   * building its answer. Starts nothing. The server's stop waits here before
-   * it closes the store.
+   * Resolves when no run is in flight and no consolidate tool call is still
+   * building or sending its answer. Starts nothing. The server's stop waits
+   * here before it closes the store and the connection.
    */
   settled(): Promise<void>;
 
@@ -132,8 +132,9 @@ export interface FactManagerOpts {
    */
   afterRun?: (result: ConsolidationResult) => Promise<void>;
   /**
-   * Aborted when the server stops: every run in flight stops (at its next
-   * check, or inside the model call it is in), and no new run starts.
+   * Aborted when the server stops: every run in flight stops at its next
+   * check, and no new run starts. A model call already in flight is cut only
+   * when the provider was built with the same signal (the server builds it so).
    */
   stop?: AbortSignal;
 }
@@ -148,12 +149,16 @@ export class ServerStoppingError extends Error {
 
 /** The consolidate tool's answer when the server is stopping and starts nothing. */
 export const CONSOLIDATE_STOPPING_REFUSED =
-  "Facthouse is stopping, so it started nothing. Facts waiting to be integrated still wait.";
+  "Facthouse is stopping, so it started nothing: nothing was copied, extracted or integrated, and what waits still waits.";
 
 /** The consolidate tool's answer when a stop cut its run; the run's counts follow it. */
 export const CONSOLIDATE_STOPPED =
   "Facthouse is stopping, so this consolidate stopped where it was. " +
   "The counts below are what it finished; facts it had not integrated still wait.";
+
+/** The same, when the stopped run's counts could not be read: no counts are promised. */
+export const CONSOLIDATE_STOPPED_NO_COUNTS =
+  "Consolidate stopped where it was. Facts it had not integrated still wait.";
 
 /**
  * When to call check_fact. The answer is a label the store keeps; a denial
@@ -432,7 +437,14 @@ export function createFactManager(
     },
 
     settled: async () => {
-      while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+      for (;;) {
+        while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+        // One macrotask: every microtask has then run, so the SDK has written
+        // the answer of a consolidate that just settled before anyone closes
+        // the connection.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (inFlight.size === 0) return;
+      }
     },
 
     registerTools(server) {
@@ -736,7 +748,9 @@ export function createFactManager(
                   if (err instanceof ServerStoppingError) return toolError(CONSOLIDATE_STOPPING_REFUSED);
                   if (isConsolidateAbort(err) && stop?.aborted) {
                     const partial = (err as ConsolidateAbortError).partial;
-                    return toolError(CONSOLIDATE_STOPPED, partial ? mcpConsolidatePayload(partial) : undefined);
+                    return partial
+                      ? toolError(CONSOLIDATE_STOPPED, mcpConsolidatePayload(partial))
+                      : toolError(CONSOLIDATE_STOPPED_NO_COUNTS);
                   }
                   return toolError(err instanceof Error ? err.message : String(err));
                 }

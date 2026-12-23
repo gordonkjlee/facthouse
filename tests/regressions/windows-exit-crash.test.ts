@@ -239,6 +239,12 @@ interface PreloadOpts {
    * outside any model call, so only a run that checks its own stop sees it.
    */
   sigintAfterChat?: number;
+  /**
+   * Emit the SIGINT inside the server in the same turn as the client's
+   * `notifications/initialized` arrives, just before the server reads it: the
+   * stop begins while the start-of-session work is being set up.
+   */
+  sigintOnInitialized?: boolean;
 }
 
 /**
@@ -270,6 +276,25 @@ function sigintPreload(trigger: string, stderrPing: string, opts: PreloadOpts): 
           `    return new Response(body, { status: res.status, headers: res.headers });\n` +
           `  }\n` +
           `  return res;\n` +
+          `};\n`
+        : "") +
+      (opts.sigintOnInitialized
+        ? `const realOn = process.stdin.on;\n` +
+          `const realOff = process.stdin.off;\n` +
+          `const wrapped = new WeakMap();\n` +
+          `let fired = false;\n` +
+          `process.stdin.on = function (event, listener) {\n` +
+          `  if (event !== "data") return realOn.call(this, event, listener);\n` +
+          `  const w = function (chunk) {\n` +
+          `    if (!fired && String(chunk).includes("notifications/initialized")) { fired = true; process.emit("SIGINT", "SIGINT"); }\n` +
+          `    return listener.call(this, chunk);\n` +
+          `  };\n` +
+          `  wrapped.set(listener, w);\n` +
+          `  return realOn.call(this, event, w);\n` +
+          `};\n` +
+          // Removing a listener removes its wrapper, as the transport's close expects.
+          `process.stdin.off = process.stdin.removeListener = function (event, listener) {\n` +
+          `  return realOff.call(this, event, wrapped.get(listener) ?? listener);\n` +
           `};\n`
         : "") +
       `const t = setInterval(() => { if (existsSync(${JSON.stringify(trigger)})) { clearInterval(t); process.emit("SIGINT", "SIGINT"); } }, 20);\n` +
@@ -681,6 +706,32 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     expect(server.stderr()).not.toMatch(AFTER_CLOSE);
     expect(server.stderr()).not.toContain(EXIT_MARK);
   }, 90_000);
+
+  it("Ctrl+C as the client's initialized arrives: nothing is started or written after the stop, exit 0", async () => {
+    // Default triggers (session start, threshold, compaction): the start-of-session
+    // work would open a session, bind the notify listener and start a run.
+    const { dataDir, env } = makeStore(() => undefined);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    await seedPending(dataDir);
+    const server = rawServer(env, { sigint: true, sigintOnInitialized: true });
+    await server.start("exit-crash-sigint-initialized");
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "the server did not leave").not.toBe("timeout");
+    const { code } = exit as { code: number | null };
+    expect(code, server.stderr()).toBe(0);
+    // Nothing reached the store after it closed, and nothing forced the exit.
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+    // The stop came first: no session was opened for this client.
+    const db = new DatabaseSync(path.join(dataDir, "memory.db"), { readOnly: true });
+    try {
+      const opened = db.prepare(`SELECT COUNT(*) AS n FROM sessions WHERE source_tool = ?`).get("exit-crash-sigint-initialized") as { n: number };
+      expect(Number(opened.n)).toBe(0);
+    } finally {
+      db.close();
+    }
+  }, 60_000);
 });
 
 describe.skipIf(!runnable)("the server leaving while a claude -p call never answers", () => {
