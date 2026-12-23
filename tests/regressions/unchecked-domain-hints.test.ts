@@ -106,6 +106,72 @@ async function captureClient(db: Db) {
   return { client, capture };
 }
 
+/**
+ * The store handle with every statement that reads the `domains` table
+ * counted. The fact manager is given this handle, so its reads are seen.
+ */
+function countingDomainReads(db: Db): { db: Db; reads: () => number } {
+  let n = 0;
+  const wrapped = new Proxy(db, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (prop === "prepare" && typeof value === "function") {
+        return (sql: string, ...rest: unknown[]) => {
+          if (/\bfrom\s+domains\b/i.test(sql)) n += 1;
+          return (value as (...a: unknown[]) => unknown).call(target, sql, ...rest);
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { db: wrapped as Db, reads: () => n };
+}
+
+describe.each(ENGINES)("capture_fact reads the store's domains only for a hint the plain rule rejects (%s)", (engine) => {
+  it("an ordinary, a new short, a blank or a NUL hint: no read of the domains table", async () => {
+    // Green-guard: a capture that loads the vocabulary for every hint costs a
+    // read that grows with the store's domains, for a hint the rule decides
+    // without it.
+    const base = await store(engine);
+    const { db, reads } = countingDomainReads(base);
+    const { client, capture } = await captureClient(db);
+    try {
+      const hints = ["work", " Work ", "beekeeping", "", "   ", NUL_DOMAIN];
+      for (const [i, hint] of hints.entries()) {
+        // Whether the NUL capture succeeds is the red tests' business above.
+        await capture({ content: `Alex works at Acme, note ${i}`, domain_hint: hint });
+      }
+      // Precondition: the ordinary captures reached the store.
+      expect((await hintsOf(base)).length).toBeGreaterThanOrEqual(hints.length - 1);
+      expect(reads()).toBe(0);
+      // The counter sees a vocabulary read on this handle, so the 0 above can fail.
+      const { loadStoreVocabulary } = await import("../../src/db/domains.js");
+      await loadStoreVocabulary(db, []);
+      expect(reads()).toBe(1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("a hint longer than DOMAIN_MAX_CHARS: the domains table is read, so a known one is kept", async () => {
+    // The positive control for the count above (it shows the counter sees the
+    // read), and the reason for the read: only the store knows this name.
+    const known = "alex_" + "k".repeat(DOMAIN_MAX_CHARS);
+    const base = await store(engine);
+    await ensureDomain(base, known);
+    const { db, reads } = countingDomainReads(base);
+    const { client, capture } = await captureClient(db);
+    try {
+      const r = await capture({ content: "Alex works at Acme as a data engineer", domain_hint: known });
+      expect(r.isError).toBe(false);
+      expect(reads()).toBeGreaterThan(0);
+      expect((await hintsOf(base))[0]!.domain_hint).toBe(known);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
 describe.each(ENGINES)("capture_fact with an unusable domain_hint (%s)", (engine) => {
   it.each([
     ["a NUL", NUL_DOMAIN],
