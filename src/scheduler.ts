@@ -8,6 +8,11 @@
  * Which steps a moment runs, and whether it bypasses the gate, is the
  * MOMENT_POLICY table in src/intelligence/steps.ts — one definition.
  *
+ * A gated moment is due when at least `threshold` lines are waiting for
+ * extract, outside the throttle. The same rule on every store engine, and
+ * however the lines arrived (another process, or this server's own
+ * connection adding held lines): no change token, no engine-specific read.
+ *
  * Wake-up mechanisms live outside:
  *   - IPC moment from another process (src/ipc/scheduler-ipc.ts)
  *   - Lifecycle hooks in src/index.ts (session_start, shutdown)
@@ -16,7 +21,6 @@
  * This module intentionally knows nothing about sockets, pipes, or fs events.
  */
 
-import { pragmaRead } from "./db/connection.js";
 import { LOG_PREFIX } from "./identity.js";
 import { RunMeterMissingError } from "./intelligence/usage.js";
 import type { Db } from "./db/connection.js";
@@ -52,18 +56,8 @@ export interface Scheduler {
   stop(): void;
 }
 
-async function readDataVersion(db: Db): Promise<number> {
-  const v = await pragmaRead(db, "data_version");
-  return typeof v === "number" ? v : 0;
-}
-
 export function startScheduler(opts: SchedulerOpts): Scheduler {
   const minIntervalMs = opts.minIntervalMs ?? THRESHOLD_MIN_INTERVAL_MS;
-
-  // Last data_version we observed. When unchanged, the DB hasn't been
-  // committed to by another connection since the last run — skip the SQL
-  // count. Initialised to NaN so the first run always does a full check.
-  let lastDataVersion = Number.NaN;
 
   // Timestamp of last completed consolidation. Used by the minIntervalMs
   // throttle to prevent threshold-driven runs from firing too often.
@@ -74,8 +68,8 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
   //   inFlight — a run, and nothing else. Assigned before startRun returns,
   //              so moments in one turn share one run. The DB lock is the
   //              authoritative guard; this just avoids the wasted call.
-  //   gating   — a non-forced moment whose gate reads are pending (and the
-  //              run it may start), so a burst of them makes one set of reads.
+  //   gating   — a non-forced moment whose gate read is pending (and the
+  //              run it may start), so a burst of them makes one count read.
   // A forced moment never reads `gating`. Each slot is cleared by identity in
   // a reaction attached after the assignment, so a body that settles at once
   // cannot leave a slot set. A run started from inside runConsolidate's
@@ -99,11 +93,6 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
         return null;
       } finally {
         lastRunAt = Date.now();
-        try {
-          lastDataVersion = await readDataVersion(opts.db);
-        } catch {
-          /* ignore */
-        }
       }
     })();
     inFlight = current;
@@ -116,17 +105,13 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
 
   async function gateThenRun(moment: Moment): Promise<ConsolidationResult | null> {
     try {
-      const current = await readDataVersion(opts.db);
-      if (current === lastDataVersion) return null;
-      lastDataVersion = current;
-
-      const delta = await unexaminedEventCount(opts.db);
-      if (delta < opts.threshold) return null;
+      // Due when enough lines wait, however they arrived.
+      if ((await unexaminedEventCount(opts.db)) < opts.threshold) return null;
     } catch {
       // Schema not yet applied, DB closed, etc. Skip silently.
       return null;
     }
-    // A run may have ended while the reads were pending.
+    // A run may have ended while the count was pending.
     if (Date.now() - lastRunAt < minIntervalMs) return null;
     return startRun(moment);
   }

@@ -56,8 +56,8 @@ afterEach(async () => {
 });
 
 async function writeEventsFromAnotherConnection(n: number) {
-  // Writer connection simulates the record CLI — events must come from
-  // a different connection or data_version won't bump.
+  // A second connection stands in for the record CLI, which writes from
+  // another process in production.
   const writerDb = openDatabase(path.join(dir, "memory.db"));
   const writerSession = (await createSession(writerDb, {
     source_tool: "cli",
