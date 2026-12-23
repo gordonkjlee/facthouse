@@ -53,7 +53,7 @@ import {
   carriedSummary,
   jaccardSimilarity,
 } from "./heuristic.js";
-import { knownDomainNames, usableDomain, usableSubdomain } from "./stage-shapes.js";
+import { knownDomainNames, usableDomain, usableHintPair } from "./stage-shapes.js";
 import { getProjectsForSessions } from "../db/sessions.js";
 import { insertFactRelation } from "../db/fact-relations.js";
 import { projectKey, projectRelation } from "../sources/resolve.js";
@@ -1514,7 +1514,9 @@ async function consolidateRun(
     // A stored hint is a model's or a client's reply, so it passes the same
     // domain rule as a classify answer (stage-shapes.ts). A hint that fails it
     // is cleared and the fact classified like an unhinted one: the hint is
-    // never re-sent to a model, nor honoured verbatim by the rules.
+    // never re-sent to a model, nor honoured verbatim by the rules. The write
+    // already applies the rule; this read is for rows written before it, or
+    // copied in by `import --from`.
     const knownDomains = knownDomainNames(storeVocabulary);
     const needsClassification: SessionFact[] = [];
     const autoClassified: ClassifiedFact[] = [];
@@ -1523,16 +1525,16 @@ async function consolidateRun(
         needsClassification.push(f);
         continue;
       }
-      const domain = usableDomain(f.domain_hint, knownDomains);
-      if (domain === null) {
+      const hints = usableHintPair(f.domain_hint, f.subdomain_hint, knownDomains);
+      if (hints.domain === null) {
         needsClassification.push({ ...f, domain_hint: null, subdomain_hint: null });
         continue;
       }
       autoClassified.push({
         id: f.id,
         content: f.content,
-        domain,
-        subdomain: usableSubdomain(f.subdomain_hint, domain),
+        domain: hints.domain,
+        subdomain: hints.subdomain,
       });
     }
     throwIfAborted(caller.abort);
@@ -3284,17 +3286,21 @@ const chunkLinesOf = new WeakMap<ExtractedFact, SessionEvent[]>();
  * conversations already committed before it, and its own; not those of
  * conversations still being read beside it, so on a first import those can
  * still coin a synonym. Integrate normalises spelling only, not synonyms.
+ *
+ * A hint is a model's reply: only a name the domain rule allows
+ * (`usableDomain`) joins the list, so a NUL, an over-long name, a name with no
+ * word in it or a value that is not a string never reaches a later prompt.
  */
 function noteRunDomains(
   vocabulary: DomainDef[],
   facts: ExtractedFact[],
   seen: Set<string>,
 ): void {
+  const known = knownDomainNames(vocabulary);
   for (const fact of facts) {
-    if (!fact.domain_hint) continue;
-    seen.add(normaliseDomainName(fact.domain_hint));
+    const name = usableDomain(fact.domain_hint, known);
+    if (name !== null) seen.add(name);
   }
-  const known = new Set(vocabulary.map((d) => normaliseDomainName(d.name)));
   for (const name of seen) {
     if (name === DEFAULT_DOMAIN || known.has(name)) continue;
     vocabulary.push({ name, subdomains: [] });
@@ -3319,8 +3325,16 @@ function mergeChunk(pending: ExtractPending[], chunk: ExtractPending): void {
   if (chunk.situation) last.situation = chunk.situation;
 }
 
-/** Writes the facts of `pending` as unclaimed session facts; returns the ids it inserted. */
-async function persistPending(db: Db, pending: ExtractPending[]): Promise<string[]> {
+/**
+ * Writes the facts of `pending` as unclaimed session facts; returns the ids it
+ * inserted. `known` is the store's domain names, read before the commit, for
+ * the hint check in `insertSessionFact`.
+ */
+async function persistPending(
+  db: Db,
+  pending: ExtractPending[],
+  known: ReadonlySet<string>,
+): Promise<string[]> {
   const inserted: string[] = [];
   // Clear first: a walk planned before a choice can send a line the choice
   // then recorded. A sent line never keeps a skip, and the backing loader
@@ -3368,7 +3382,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<string
         said_at: saidAtFor(primaryEventForFact(readFrom, item.content), readFrom),
         // Unclaimed: a later run's integrate (this run's, or the next) picks these up.
         consolidation_id: null,
-      });
+      }, known);
 
       if (fact) {
         inserted.push(fact.id);
@@ -3581,6 +3595,8 @@ async function extractFactsFromEvents(
     );
     if (rows.length > 0) {
       const retryVocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
+      // The store's names as loaded, for the hint check at commit (read once, never inside the commit).
+      const retryKnown = knownDomainNames(retryVocabulary);
       const retryTypes = await listEntityTypes(db);
       retryRows: for (const row of rows) {
         throwIfAborted(abort);
@@ -3722,7 +3738,7 @@ async function extractFactsFromEvents(
             // linked and the row gone together.
             const ids = await write(async () => {
               await lockExtractCommit(db);
-              const written = await persistPending(db, got);
+              const written = await persistPending(db, got, retryKnown);
               await deleteQuarantineRow(db, row);
               return written;
             });
@@ -3860,6 +3876,9 @@ async function extractFactsFromEvents(
   onProgress?.(0, total);
 
   const vocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
+  // The store's names as loaded (before this run adds any), for the hint
+  // check at commit: read once here, never inside the commit.
+  const storeKnown = knownDomainNames(vocabulary);
   noteRunDomains(vocabulary, [], runDomains);
   const entityTypes = await listEntityTypes(db);
 
@@ -4277,10 +4296,11 @@ async function extractFactsFromEvents(
           : null;
       if (built.situation) prior = built.situation;
       noteRunDomains(walkVocabulary, outcome.facts, walkSeen);
+      // Lent to later conversations' prompts: only names the domain rule allows.
+      const walkKnown = knownDomainNames(walkVocabulary);
       for (const fact of outcome.facts) {
-        if (!fact.domain_hint) continue;
-        const name = normaliseDomainName(fact.domain_hint);
-        if (!ownDomains.includes(name)) ownDomains.push(name);
+        const name = usableDomain(fact.domain_hint, walkKnown);
+        if (name !== null && !ownDomains.includes(name)) ownDomains.push(name);
       }
       mergeChunk(thisPending, {
         group: { ref, events: [...chunk] },
@@ -4455,7 +4475,7 @@ async function extractFactsFromEvents(
       // embedding call, no await on anything but the store.
       const ids = await write(async () => {
         await lockExtractCommit(db);
-        const written = await persistPending(db, walk.thisPending);
+        const written = await persistPending(db, walk.thisPending, storeKnown);
         if (walk.mark != null) {
           await setConversationExtractThrough(db, plan.ref, walk.mark);
           if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);

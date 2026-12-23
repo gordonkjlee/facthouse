@@ -39,6 +39,7 @@ import type { IntelligenceConfig } from "../../src/types/config.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
 import { bindLoopback } from "../../src/loopback.js";
+import { insertOlderSessionFact } from "../helpers/older-session-fact.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
@@ -520,8 +521,8 @@ describe("the same replies on Postgres (PGlite)", () => {
 
   // The same domain rule for a domain an earlier extract stored as the fact's
   // hint (integrate trusts a hint and does not classify the fact). A hint
-  // with a NUL never reaches a Postgres store (the extract write refuses it),
-  // so only length is tested here.
+  // with a NUL never reaches a Postgres store (Postgres refuses it), so only
+  // length is tested here; the SQLite NUL row is in unchecked-domain-hints.
   for (const [name, hint] of [["3000 characters", varied(3000, 11)]] as const) {
     it(`a stored domain hint with ${name}: the fact is classified instead, and integrates`, async () => {
       vi.spyOn(console, "error").mockImplementation(() => {});
@@ -529,14 +530,9 @@ describe("the same replies on Postgres (PGlite)", () => {
       const db = await openPgliteDatabase();
       try {
         const session = await createSession(db, { source_tool: "test", project: null });
-        await insertSessionFact(db, {
-          session_id: session.id,
-          content: SAM_FACT,
-          source_origin: "inferred",
-          domain_hint: hint,
-          consolidation_id: null,
-          source_quality: "http",
-        });
+        // As an older engine stored it: the write now checks hints, so only a
+        // plain INSERT can leave one for integrate's read check to meet.
+        await insertOlderSessionFact(db, { session_id: session.id, content: SAM_FACT, domain_hint: hint });
         const asked: Stage[] = [];
         const result = await consolidate(db, router({}, asked) as never, undefined, null, INTEGRATE);
         expect(result.factsIntegrated).toBe(1);
@@ -956,14 +952,12 @@ describe("a stored hint never reaches the store unchecked, whoever classifies (P
 
   async function pendingWithHints(db: Db, hints: { domain: string | null; subdomain?: string | null }): Promise<void> {
     const session = await createSession(db, { source_tool: "test", project: null });
-    await insertSessionFact(db, {
+    // As an older engine stored it (see insertOlderSessionFact).
+    await insertOlderSessionFact(db, {
       session_id: session.id,
       content: SAM_FACT,
-      source_origin: "inferred",
       domain_hint: hints.domain,
       subdomain_hint: hints.subdomain ?? null,
-      consolidation_id: null,
-      source_quality: "http",
     });
   }
 

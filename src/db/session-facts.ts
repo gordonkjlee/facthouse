@@ -17,6 +17,7 @@ import type {
 import { BACKING_TYPES } from "../types/data.js";
 import { pgAnyWord, type KeywordQuery } from "./keyword-query.js";
 import { saidNoLaterThan } from "../intelligence/line-time.js";
+import { usableHintPair } from "../intelligence/stage-shapes.js";
 
 const SPEAKER_ROLES: readonly SpeakerRole[] = [
   "user",
@@ -121,18 +122,27 @@ export function computeContentHash(content: string): string {
  * Insert a new session fact with intra-session dedup.
  * Returns the inserted SessionFact, or null if a duplicate already exists
  * (matched on session_id + content_hash).
+ *
+ * The domain and subdomain hints are a client's or a model's reply, so they
+ * are stored only as the domain rule allows (`usableHintPair`): an unusable
+ * hint is stored as null and the fact is still written. `known` is the
+ * store's domain names, which may be longer than a new name; it is required
+ * so no caller forgets it. The fallback covers callers the type checker does
+ * not see.
  */
 export async function insertSessionFact(
   db: Db,
   fact: NewSessionFact,
+  known: ReadonlySet<string>,
 ): Promise<SessionFact | null> {
   const id = randomUUID();
   const now = new Date().toISOString();
   const contentHash = computeContentHash(fact.content);
   const sourceOrigin = fact.source_origin ?? "explicit";
   const sourceEventId = fact.source_event_id ?? null;
-  const domainHint = fact.domain_hint ?? null;
-  const subdomainHint = fact.subdomain_hint ?? null;
+  const hints = usableHintPair(fact.domain_hint, fact.subdomain_hint, known ?? new Set<string>());
+  const domainHint = hints.domain;
+  const subdomainHint = hints.subdomain;
   const confidence = fact.confidence ?? null;
   const importance = fact.importance ?? null;
   const confidenceSignal = fact.confidence_signal ?? null;
