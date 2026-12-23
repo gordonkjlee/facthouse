@@ -23,7 +23,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Db } from "../../src/db/connection.js";
@@ -40,6 +40,7 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const { createStageRouter } = await import("../../src/intelligence/stage-router.js");
 const { createSamplingProvider } = await import("../../src/intelligence/sampling.js");
 const { createCliProvider } = await import("../../src/intelligence/cli.js");
+const { openConflictCount } = await import("../../src/db/open-conflicts.js");
 
 // ---------------------------------------------------------------------------
 // The store
@@ -97,6 +98,34 @@ async function supersedesBasis(db: Db): Promise<unknown> {
   return rows[0]!.basis;
 }
 
+/** The kept_alongside relations naming Acme (the model said keep both, or could not tell). */
+async function keptRelations(db: Db): Promise<Array<{ basis: unknown; reason: string }>> {
+  return (await db
+    .prepare(
+      `SELECT r.basis, r.reason FROM fact_relations r JOIN facts f ON f.id = r.related_fact_id
+        WHERE r.kind = 'kept_alongside' AND f.content = ?`,
+    )
+    .all(ACME_FACT)) as Array<{ basis: unknown; reason: string }>;
+}
+
+/**
+ * Acme kept, and what the reply's keep row said recorded: one kept_alongside
+ * relation with the normalised basis and that row's reason; `uncertain` opens
+ * one conflict for the user, `coexists` none. Null `basis`: no keep row, so
+ * nothing is recorded and nothing opened ("none").
+ */
+async function expectKept(db: Db, basis: "coexists" | "uncertain" | null): Promise<void> {
+  expect(await acmeStatus(db)).toBe("active");
+  const kept = await keptRelations(db);
+  if (basis === null) {
+    expect(kept, "'none': no kept_alongside relation").toEqual([]);
+    expect(await openConflictCount(db)).toBe(0);
+    return;
+  }
+  expect(kept).toEqual([{ basis, reason: KEEP_REASON }]);
+  expect(await openConflictCount(db)).toBe(basis === "uncertain" ? 1 : 0);
+}
+
 // ---------------------------------------------------------------------------
 // Rows the fakes send. `new` is the asked fact's id in the prompt, `acme` the
 // id the prompt gives ACME_FACT (an alias on the CLI batch path).
@@ -110,6 +139,10 @@ const row = (ids: Ids, basis?: unknown): Record<string, unknown> => {
   if (basis !== undefined) r.basis = basis;
   return r;
 };
+
+/** The reason a keep row gives, so the recorded relation can be traced to that row. */
+const KEEP_REASON = "both can hold";
+const keep = (ids: Ids, basis: unknown): Record<string, unknown> => ({ ...row(ids, basis), reason: KEEP_REASON });
 
 type Input = { new?: Array<{ id: string }>; existing?: Array<{ id: string; content?: string }> };
 
@@ -302,11 +335,11 @@ describe("supersede: an unknown basis is not a replacement (HTTP, through integr
     };
     expect(v.context_verdict, "precondition: these projects give the pair a 'different' verdict").toBe("different");
   });
-  for (const basis of ["coexists", "uncertain"]) {
-    it(`guard: basis ${JSON.stringify(basis)} keeps Acme`, async () => {
-      const result = await runWith((ids) => [row(ids, basis)]);
+  for (const basis of ["coexists", "uncertain"] as const) {
+    it(`guard: basis ${JSON.stringify(basis)} keeps Acme and records the keep`, async () => {
+      const result = await runWith((ids) => [keep(ids, basis)]);
       expect(result.supersessions).toBe(0);
-      expect(await acmeStatus(db)).toBe("active");
+      await expectKept(db, basis);
     });
   }
 
@@ -339,7 +372,7 @@ describe("supersede: an unknown basis is not a replacement (HTTP, through integr
     it(`basis ${JSON.stringify(basis)}: 'none', Acme stays current`, async () => {
       const result = await runWith((ids) => [row(ids, basis)]);
       expect(result.supersessions).toBe(0);
-      expect(await acmeStatus(db)).toBe("active");
+      await expectKept(db, null);
     });
   }
   it("basis \"maybe\" across different projects (negation word in the new fact): 'none'", async () => {
@@ -348,12 +381,15 @@ describe("supersede: an unknown basis is not a replacement (HTTP, through integr
     expect(await acmeStatus(db)).toBe("active");
   });
 
-  // (b) red on main: case and spaces.
+  // (b) red on main: case and spaces. A miscased keep is read as that keep:
+  // kept_alongside with the normalised basis, and a miscased `uncertain` opens
+  // a conflict for the user (main retired Acme instead).
   for (const basis of KEEP_VARIANTS) {
-    it(`basis ${JSON.stringify(basis)} means keep both: Acme stays current`, async () => {
-      const result = await runWith((ids) => [row(ids, basis)]);
+    const stored = basis.trim().toLowerCase() as "coexists" | "uncertain";
+    it(`basis ${JSON.stringify(basis)} is ${JSON.stringify(stored)}: Acme kept, the keep recorded`, async () => {
+      const result = await runWith((ids) => [keep(ids, basis)]);
       expect(result.supersessions).toBe(0);
-      expect(await acmeStatus(db)).toBe("active");
+      await expectKept(db, stored);
     });
   }
   for (const [basis, stored] of [["Change", "change"], [" CORRECTION ", "correction"]] as const) {
@@ -364,22 +400,39 @@ describe("supersede: an unknown basis is not a replacement (HTTP, through integr
     });
   }
 
-  // (c) red on main in one order: the keep check must not depend on row order.
-  for (const [name, rows] of [
-    ["an unknown-basis row, then a coexists row", (ids: Ids) => [row(ids, "replace"), row(ids, "coexists")]],
-    ["a coexists row, then an unknown-basis row", (ids: Ids) => [row(ids, "coexists"), row(ids, "replace")]],
-    ["a row with no basis, then a coexists row", (ids: Ids) => [row(ids), row(ids, "coexists")]],
-    ["a coexists row, then a row with no basis", (ids: Ids) => [row(ids, "coexists"), row(ids)]],
-    ["a row with no basis, then an uncertain row", (ids: Ids) => [row(ids), row(ids, "uncertain")]],
-    ["a change row, then a Coexists row", (ids: Ids) => [row(ids, "change"), row(ids, "Coexists")]],
-    // An unknown basis about a pair is doubt about that pair, as coexists is.
-    ["an unknown-basis row, then a change row", (ids: Ids) => [row(ids, "maybe"), row(ids, "change")]],
-    ["a change row, then an unknown-basis row", (ids: Ids) => [row(ids, "change"), row(ids, "maybe")]],
+  // (c) red on main in one order. A given keep row (coexists/uncertain, any
+  // case) about a pair means that pair is never retired, and the keep is what
+  // is recorded — in every order, whether the competing row is a replacement,
+  // has no basis, or has an unreadable one (Design v2, CB-1). This replaces
+  // #460's "both keeps and replaces one pair = none" with "record the keep".
+  const M = (ids: Ids) => row(ids);
+  const X = (ids: Ids) => row(ids, "replace");
+  const C = (ids: Ids) => row(ids, "change");
+  const U = (ids: Ids) => keep(ids, "uncertain");
+  const K = (ids: Ids) => keep(ids, "coexists");
+  for (const [name, rows, kept] of [
+    ["[unreadable, coexists]", (ids: Ids) => [X(ids), K(ids)], "coexists"],
+    ["[coexists, unreadable]", (ids: Ids) => [K(ids), X(ids)], "coexists"],
+    ["[no basis, coexists]", (ids: Ids) => [M(ids), K(ids)], "coexists"],
+    ["[coexists, no basis]", (ids: Ids) => [K(ids), M(ids)], "coexists"],
+    ["[no basis, uncertain]", (ids: Ids) => [M(ids), U(ids)], "uncertain"],
+    ["[uncertain, no basis]", (ids: Ids) => [U(ids), M(ids)], "uncertain"],
+    ["[unreadable, uncertain]", (ids: Ids) => [X(ids), U(ids)], "uncertain"],
+    ["[uncertain, unreadable]", (ids: Ids) => [U(ids), X(ids)], "uncertain"],
+    ["[change, uncertain]", (ids: Ids) => [C(ids), U(ids)], "uncertain"],
+    ["[uncertain, change]", (ids: Ids) => [U(ids), C(ids)], "uncertain"],
+    ["[change, coexists]", (ids: Ids) => [C(ids), K(ids)], "coexists"],
+    ["[coexists, change]", (ids: Ids) => [K(ids), C(ids)], "coexists"],
+    ["[change, Coexists]", (ids: Ids) => [C(ids), keep(ids, "Coexists")], "coexists"],
+    ["[UNCERTAIN, change]", (ids: Ids) => [keep(ids, "UNCERTAIN"), C(ids)], "uncertain"],
+    // Doubt from an unreadable row alone (no keep row): "none", nothing recorded.
+    ["[maybe, change]", (ids: Ids) => [row(ids, "maybe"), C(ids)], null],
+    ["[change, maybe]", (ids: Ids) => [C(ids), row(ids, "maybe")], null],
   ] as const) {
-    it(`${name} about the same pair: Acme stays current`, async () => {
+    it(`${name} about the same pair: Acme kept, ${kept ? `the ${kept} row recorded` : "nothing recorded"}`, async () => {
       const result = await runWith(rows);
       expect(result.supersessions).toBe(0);
-      expect(await acmeStatus(db)).toBe("active");
+      await expectKept(db, kept);
     });
   }
 });
@@ -415,11 +468,19 @@ describe("supersede: the same rule for an MCP client's model (sampling, through 
     expect(result.supersessions).toBe(1);
     expect(await supersedesBasis(db)).toBe("change");
   });
-  for (const basis of ["maybe", "replace", 7, ...KEEP_VARIANTS]) {
-    it(`basis ${JSON.stringify(basis)}: Acme stays current`, async () => {
+  for (const basis of ["maybe", "replace", 7]) {
+    it(`basis ${JSON.stringify(basis)}: 'none', Acme stays current, nothing recorded`, async () => {
       const result = await runWith((ids) => one(ids, basis));
       expect(result.supersessions).toBe(0);
-      expect(await acmeStatus(db)).toBe("active");
+      await expectKept(db, null);
+    });
+  }
+  for (const basis of KEEP_VARIANTS) {
+    const stored = basis.trim().toLowerCase() as "coexists" | "uncertain";
+    it(`basis ${JSON.stringify(basis)} is ${JSON.stringify(stored)}: Acme kept, the keep recorded`, async () => {
+      const result = await runWith((ids) => ({ ...one(ids, basis), reason: KEEP_REASON }));
+      expect(result.supersessions).toBe(0);
+      await expectKept(db, stored);
     });
   }
   it("basis \"Change\": Acme is replaced, recorded as \"change\"", async () => {
@@ -451,6 +512,10 @@ describe("supersede: the same rule on the CLI batch path (a command that skips t
       createHeuristicProvider(PERSONAL_VOCABULARY),
     );
     const result = await consolidate(db, provider as never, undefined, null, INTEGRATE);
+    const askedPath = path.join(scratch, "asked.txt");
+    expect(existsSync(askedPath) ? readFileSync(askedPath, "utf-8") : "", "precondition: supersede was asked").toContain(
+      "supersede",
+    );
     expect(result.factsIntegrated).toBe(1);
     return result;
   }
@@ -460,11 +525,14 @@ describe("supersede: the same rule on the CLI batch path (a command that skips t
     expect(result.supersessions).toBe(1);
     expect(await supersedesBasis(db)).toBe("change");
   }, 60_000);
-  for (const basis of ["maybe", "Coexists"]) {
-    it(`basis ${JSON.stringify(basis)}: Acme stays current`, async () => {
-      const result = await runWith((ids) => [row(ids, basis)]);
-      expect(result.supersessions).toBe(0);
-      expect(await acmeStatus(db)).toBe("active");
-    }, 60_000);
-  }
+  it("basis \"maybe\": 'none', Acme stays current, nothing recorded", async () => {
+    const result = await runWith((ids) => [row(ids, "maybe")]);
+    expect(result.supersessions).toBe(0);
+    await expectKept(db, null);
+  }, 60_000);
+  it("basis \"Coexists\" is \"coexists\": Acme kept, the keep recorded", async () => {
+    const result = await runWith((ids) => [keep(ids, "Coexists")]);
+    expect(result.supersessions).toBe(0);
+    await expectKept(db, "coexists");
+  }, 60_000);
 });

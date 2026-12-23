@@ -1432,10 +1432,22 @@ describe("supersede v4: every parsed reply naming no usable replacement is 'none
     ["an uncertain row, then a change row", (i: Input) => [uncertainRow(askedNewId(i), acmeIdOf(i)), changeRow(askedNewId(i), acmeIdOf(i))]],
     ["a change row, then an uncertain row", (i: Input) => [changeRow(askedNewId(i), acmeIdOf(i)), uncertainRow(askedNewId(i), acmeIdOf(i))]],
   ] as const) {
-    it(`HTTP ${name} about the same pair: 'none', nothing is replaced`, async () => {
+    // fix/supersede-unknown-basis Design v2 (CB-1): the keep row is the verdict,
+    // so the model's doubt is recorded (kept_alongside; uncertain opens a conflict).
+    it(`HTTP ${name} about the same pair: nothing is replaced, the keep row is recorded`, async () => {
       const result = await runWith((input) => ({ supersessions: rows(input) }));
       expect(result.supersessions).toBe(0);
       expect(await acmeStatus(db)).toBe("active");
+      const keptRows = (await db
+        .prepare(
+          `SELECT r.basis FROM fact_relations r JOIN facts f ON f.id = r.related_fact_id
+            WHERE r.kind = 'kept_alongside' AND f.content = ?`,
+        )
+        .all(ACME_FACT)) as Array<{ basis: string }>;
+      const keepBasis = name.includes("uncertain") ? "uncertain" : "coexists";
+      expect(keptRows.map((r) => r.basis)).toEqual([keepBasis]);
+      const { openConflictCount } = await import("../../src/db/open-conflicts.js");
+      expect(await openConflictCount(db)).toBe(keepBasis === "uncertain" ? 1 : 0);
     });
   }
 
