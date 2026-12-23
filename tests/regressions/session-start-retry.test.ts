@@ -5,8 +5,10 @@
  *
  * - Only capture_fact and log_event attempt a start, at most once per call.
  *   No spacing: a capture right after the store frees is saved.
- * - A start attempt waits only SESSION_START_BUSY_MS for a busy store (the
- *   connection's normal busy timeout is restored after it).
+ * - A start attempt made by a capture or a logged line waits only
+ *   SESSION_START_BUSY_MS for a busy store (the connection's busy timeout is
+ *   restored after it, and no other caller's statement runs in between). The
+ *   start when the client connects keeps the full busy timeout.
  * - Nothing retries on a timer.
  * - A call that waited on an attempt that then failed reports that failure
  *   and makes none of its own.
@@ -36,6 +38,7 @@ const factMod = await import("../../src/tools/fact-manager.js");
 const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
 
 /** The design's named constant; absent until the fix (the first test pins it). */
 const START_BUSY_MS = (sessionMod as Record<string, unknown>).SESSION_START_BUSY_MS;
@@ -133,14 +136,20 @@ describe("a start attempt on a busy store", () => {
     expect(START_BUSY_MS as number).toBeLessThanOrEqual(SQLITE_BUSY_TIMEOUT_MS / 10);
   });
 
-  it("gives up after the short busy wait, and the connection's busy timeout is back afterwards", async () => {
+  it("a capture's attempt gives up after the short busy wait, and the connection's busy timeout is back afterwards", async () => {
+    // The start at connect failed (scripted, at once); the capture's attempt
+    // then meets a real lock held by a second connection.
+    const { db } = scripted(inner, { session: [{ fail: BUSY }] });
+    const sessions = sessionMod.createSessionManager(db);
+    const facts = factMod.createFactManager(db, sessions);
+    await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
     const lock = new DatabaseSync(dbFile);
     try {
       lock.exec("BEGIN IMMEDIATE");
-      const sessions = sessionMod.createSessionManager(inner);
       const t0 = Date.now();
-      await expect(sessions.startSession("test-client", null)).rejects.toThrow(/locked|busy/i);
+      const failed = await messageOf(facts.captureFact({ content: "The user prefers green tea" }));
       const ms = Date.now() - t0;
+      expect(failed).toMatch(/^The session could not be started: another app was changing this store\./);
       // Measured: 250 ms fails in ~0.36 s; the 5 s default in 5.5–9.9 s.
       expect(ms).toBeLessThan(2_000);
       const after = (await inner.prepare("PRAGMA busy_timeout").get()) as Record<string, number>;
@@ -148,6 +157,51 @@ describe("a start attempt on a busy store", () => {
     } finally {
       if (lock.isTransaction) lock.exec("ROLLBACK");
       lock.close();
+    }
+  }, 30_000);
+
+  it("a statement queued behind a capture's attempt runs with the full busy timeout", async () => {
+    const second = held();
+    const { db } = scripted(inner, { session: [{ fail: BUSY }, second.step] });
+    const sessions = sessionMod.createSessionManager(db);
+    const facts = factMod.createFactManager(db, sessions);
+    await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
+
+    const capture = facts.captureFact({ content: "The user prefers green tea" });
+    const settled = capture.then(
+      () => "settled",
+      (err: Error) => `rejected: ${err.message}`,
+    );
+    expect(await Promise.race([second.reachedP.then(() => "attempting"), settled])).toBe("attempting");
+    // Another caller's statement, prepared and sent at its own turn while the
+    // attempt is inside its short-wait window.
+    const read = db.prepare("PRAGMA busy_timeout").get() as Promise<Record<string, number>>;
+    await quiesce();
+    second.release();
+    await capture;
+    expect(Object.values(await read)[0]).toBe(SQLITE_BUSY_TIMEOUT_MS);
+  });
+
+  it("on Postgres a session starts, a failed start is retried by a capture and a line, and no SQLite statement is sent", async () => {
+    const refused: string[] = [];
+    const pg = await openPgliteDatabase({ onError: (sql) => refused.push(sql) });
+    try {
+      const { db, attempts } = scripted(pg, { session: [{ fail: "canceling statement due to lock timeout" }] });
+      const sessions = sessionMod.createSessionManager(db);
+      const facts = factMod.createFactManager(db, sessions);
+      await expect(sessions.startSession("test-client", null)).rejects.toThrow(/lock timeout/);
+
+      const fact = await facts.captureFact({ content: "The user prefers green tea" });
+      const line = await sessions.logEvent({ event_type: "message", role: "user", content: "hello" });
+
+      expect(attempts.session).toBe(2);
+      const rows = (await pg.prepare("SELECT id FROM sessions").all()) as Array<{ id: string }>;
+      expect(rows).toHaveLength(1);
+      expect(fact?.session_id).toBe(rows[0].id);
+      expect(line.mcp_session_id).toBe(rows[0].id);
+      expect(refused).toEqual([]);
+    } finally {
+      await closeDatabase(pg);
     }
   }, 30_000);
 });
@@ -249,7 +303,8 @@ describe("a session start that failed", () => {
     expect(attempts.session).toBe(1);
     expect(failed).toBe(
       "The session could not be started: another app was changing this store. " +
-        "This fact was not saved; calling capture_fact again can save it.",
+        "This fact was not saved; calling capture_fact again can save it. " +
+        "If calling it again does not save it, tell the person.",
     );
   });
 
@@ -283,7 +338,8 @@ describe("a session start that failed", () => {
     );
     expect(failed).toBe(
       "The session could not be started: another app was changing this store. " +
-        "This line was not saved; calling log_event again can save it.",
+        "This line was not saved; calling log_event again can save it. " +
+        "If calling it again does not save it, tell the person.",
     );
   });
 
@@ -420,11 +476,11 @@ describe("tools that only read the session", () => {
       release();
       const payload = JSON.parse(text(await call)) as { session_id: string | null; count: number };
 
-      const expected = payload.session_id
-        ? (await getUnconsolidatedSessionFacts(inner, payload.session_id)).length
-        : 0;
-      expect(payload.count).toBe(expected);
-      if (payload.session_id !== null) expect(payload.session_id).toBe(started.id);
+      // One read, taken before the session started: no session, no facts.
+      // (Two reads answer the new session with the facts of none.)
+      expect(payload.session_id).toBeNull();
+      expect(payload.count).toBe(0);
+      expect((await getUnconsolidatedSessionFacts(inner, started.id)).length).toBe(1);
     } finally {
       await client.close();
       await server.close();

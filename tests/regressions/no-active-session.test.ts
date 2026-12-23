@@ -159,7 +159,8 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
     expect(captured.ms).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
     expect(errorOf(captured.r)).toBe(
       "The session could not be started: another app was changing this store. " +
-        "This fact was not saved; calling capture_fact again can save it.",
+        "This fact was not saved; calling capture_fact again can save it. " +
+        "If calling it again does not save it, tell the person.",
     );
 
     const logged = await timed(() =>
@@ -168,7 +169,8 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
     expect(logged.ms).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
     expect(errorOf(logged.result)).toBe(
       "The session could not be started: another app was changing this store. " +
-        "This line was not saved; calling log_event again can save it.",
+        "This line was not saved; calling log_event again can save it. " +
+        "If calling it again does not save it, tell the person.",
     );
 
     const events = await timed(() => client.callTool({ name: "get_events", arguments: {} }));
@@ -209,6 +211,27 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
     expect(listed.session_id).toBe(rows[0].id);
     expect((JSON.parse(text(saved)) as { session_id: string }).session_id).toBe(rows[0].id);
   }, 90_000);
+
+  it("a store busy for a second when the client connects still gets its session, as before", async () => {
+    const { env, data } = setUp();
+    const raw = holdWriteLock(data);
+    const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
+    const client = new Client({ name: CLIENT_NAME, version: "1.0.0" }, { capabilities: {} });
+    await client.connect(transport);
+    clients.push(client);
+    // The start at connect is waiting on the lock; free the store a second later.
+    await new Promise((r) => setTimeout(r, 1_000));
+    raw.exec("ROLLBACK");
+
+    const context = await client.callTool({ name: "get_session_context", arguments: {} });
+    expect(isError(context), text(context)).toBe(false);
+    const sessionId = (JSON.parse(text(context)) as { session_id: string | null }).session_id;
+    expect(sessionId).not.toBeNull();
+    const rows = raw.prepare("SELECT id, source_tool FROM sessions").all() as Array<{ id: string; source_tool: string | null }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].id).toBe(sessionId);
+    expect(rows[0].source_tool).toBe(CLIENT_NAME);
+  }, 60_000);
 
   it("get_events on a store this build may only read answers the store's own sentence, in the same shape", async () => {
     const { env, data } = setUp();
