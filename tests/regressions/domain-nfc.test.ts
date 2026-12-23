@@ -21,7 +21,7 @@ const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { createSessionManager } = await import("../../src/tools/session-manager.js");
 const { createFactManager } = await import("../../src/tools/fact-manager.js");
-const { DOMAIN_MAX_CHARS } = await import("../../src/intelligence/stage-shapes.js");
+const { DOMAIN_MAX_CHARS, KNOWN_DOMAIN_MAX_BYTES } = await import("../../src/intelligence/stage-shapes.js");
 const { ensureDomain } = await import("../../src/db/domains.js");
 const { insertFact } = await import("../../src/db/facts.js");
 
@@ -76,8 +76,8 @@ async function captureClient(db: Db) {
   return { client, capture };
 }
 
-const integrate = (db: Db) =>
-  consolidate(db, createHeuristicProvider() as never, undefined, null, { copy: false, extract: false, integrate: true });
+const integrate = (db: Db, config?: unknown) =>
+  consolidate(db, createHeuristicProvider() as never, config as never, null, { copy: false, extract: false, integrate: true });
 
 const sorted = (rows: Array<{ v: string }>) => rows.map((r) => r.v).sort();
 const factDomains = async (db: Db) =>
@@ -154,5 +154,78 @@ describe.each(ENGINES)("one domain whatever the Unicode spelling (%s)", (engine)
     } finally {
       await client.close();
     }
+  });
+
+  it("an older store's decomposed domain keeps its facts' spelling after init seeds the precomposed name", async () => {
+    // init seeds config names into `domains` on an existing store (ensureDomain).
+    // A row with no facts must not decide where facts are filed: the old facts
+    // would drop out of the duplicate and supersession checks.
+    const db = await store(engine);
+    await ensureDomain(db, NFD);
+    await insertFact(db, { content: "Alex meets clients at the corner cafe on Fridays", domain: NFD, source_type: "test" });
+    await ensureDomain(db, NFC);
+    expect(await domainRows(db), "precondition: both rows exist").toEqual([NFC, NFD].sort());
+    const { client, capture } = await captureClient(db);
+    try {
+      await capture({ content: "Alex orders a flat white every morning", domain_hint: NFC });
+    } finally {
+      await client.close();
+    }
+    expect((await integrate(db)).factsIntegrated).toBe(1);
+    expect(await factDomains(db)).toEqual([NFD]);
+  });
+
+  it("the same fact captured under the other spelling is a duplicate, not a second fact", async () => {
+    const db = await store(engine);
+    await ensureDomain(db, NFD);
+    await insertFact(db, { content: "Alex orders a flat white every morning", domain: NFD, source_type: "test" });
+    const { client, capture } = await captureClient(db);
+    try {
+      await capture({ content: "Alex orders a flat white every morning", domain_hint: NFC });
+    } finally {
+      await client.close();
+    }
+    const before = Number(((await db.prepare(`SELECT COUNT(*) AS n FROM session_facts`).get()) as { n: number | string }).n);
+    expect(before, "precondition: the capture is waiting").toBe(1);
+    expect((await integrate(db)).factsIntegrated).toBe(0);
+    expect(Number(((await db.prepare(`SELECT COUNT(*) AS n FROM facts`).get()) as { n: number | string }).n)).toBe(1);
+  });
+
+  it("a configured importance applies to a fact filed under the store's decomposed spelling", async () => {
+    const db = await store(engine);
+    await ensureDomain(db, NFD);
+    await insertFact(db, { content: "Alex meets clients at the corner cafe on Fridays", domain: NFD, source_type: "test" });
+    const { client, capture } = await captureClient(db);
+    try {
+      await capture({ content: "Alex orders a flat white every morning", domain_hint: NFC });
+    } finally {
+      await client.close();
+    }
+    await integrate(db, { domains: [{ name: NFC, subdomains: [], importance: 0.9 }] });
+    const row = (await db
+      .prepare(`SELECT domain, importance FROM facts WHERE content = ?`)
+      .get("Alex orders a flat white every morning")) as { domain: string; importance: number };
+    expect(row.domain).toBe(NFD);
+    expect(Number(row.importance)).toBeCloseTo(0.9);
+  });
+
+  it("a stored decomposed spelling too long to write again: the fact is filed under the composed name, no error", async () => {
+    // Hangul with a final consonant: 3 bytes composed, 9 decomposed. Within the
+    // known-name byte bound composed, over it decomposed.
+    const composed = "\uac01".repeat(300);
+    const decomposed = composed.normalize("NFD");
+    expect(Buffer.byteLength(composed, "utf8")).toBeLessThanOrEqual(KNOWN_DOMAIN_MAX_BYTES);
+    expect(Buffer.byteLength(decomposed, "utf8"), "precondition: over the bound as stored").toBeGreaterThan(KNOWN_DOMAIN_MAX_BYTES);
+    const db = await store(engine);
+    await ensureDomain(db, decomposed);
+    await insertFact(db, { content: "Alex meets clients at the corner cafe on Fridays", domain: decomposed, source_type: "test" });
+    const { client, capture } = await captureClient(db);
+    try {
+      await capture({ content: "Alex orders a flat white every morning", domain_hint: composed });
+    } finally {
+      await client.close();
+    }
+    expect((await integrate(db)).factsIntegrated).toBe(1);
+    expect(await factDomains(db)).toEqual([composed, decomposed].sort());
   });
 });
