@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.61.2](https://github.com/gordonkjlee/facthouse/compare/v0.61.1...v0.61.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **intelligence:** an unknown supersede basis keeps the fact, and a stated keep is recorded ([#465](https://github.com/gordonkjlee/facthouse/issues/465)) ([48bb74c](https://github.com/gordonkjlee/facthouse/commit/48bb74ca6d11985dec5c4d7327f29b8845a6dcc9))
+* **scheduler:** run a threshold when enough lines wait, on every store engine ([#462](https://github.com/gordonkjlee/facthouse/issues/462)) ([0b9923e](https://github.com/gordonkjlee/facthouse/commit/0b9923e3ae431e8093fde66505d74b570e45c515))
+* **server:** start nothing when the client closes; retire the exit moment ([#464](https://github.com/gordonkjlee/facthouse/issues/464)) ([4f88839](https://github.com/gordonkjlee/facthouse/commit/4f88839af20496dfb140caac651f5d39a2b2a253))
+
 ## [0.61.1](https://github.com/gordonkjlee/facthouse/compare/v0.61.0...v0.61.1) (2026-12-22)
 
 
