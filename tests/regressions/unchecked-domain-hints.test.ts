@@ -172,6 +172,26 @@ describe.each(ENGINES)("capture_fact reads the store's domains only for a hint t
   });
 });
 
+describe.each(ENGINES)("capture_fact with a hint naming a known no-word domain (%s)", (engine) => {
+  it.each(["★", "—", "🐝"])("%s, a row in the store's domains: the hint is kept, and the domains table was read", async (name) => {
+    // The plain rule refuses a name with nothing left once folded; the store
+    // already routes to this one, so only a read of its domains can keep it.
+    // A skip gated on length alone stores null here.
+    const base = await store(engine);
+    await ensureDomain(base, name);
+    const { db, reads } = countingDomainReads(base);
+    const { client, capture } = await captureClient(db);
+    try {
+      const r = await capture({ content: "Alex keeps bees at the allotment", domain_hint: name });
+      expect(r.isError).toBe(false);
+      expect((await hintsOf(base))[0]!.domain_hint).toBe(name);
+      expect(reads()).toBeGreaterThan(0);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
 describe.each(ENGINES)("capture_fact with an unusable domain_hint (%s)", (engine) => {
   it.each([
     ["a NUL", NUL_DOMAIN],

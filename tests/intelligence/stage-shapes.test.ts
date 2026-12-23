@@ -25,6 +25,7 @@ import {
   usableSummary,
 } from "../../src/intelligence/stage-shapes.js";
 import { carriedSummary, createHeuristicProvider } from "../../src/intelligence/heuristic.js";
+import * as shapes from "../../src/intelligence/stage-shapes.js";
 
 const NONE = new Set<string>();
 
@@ -67,6 +68,95 @@ describe("usableDomain", () => {
     const known = knownDomainNames([{ name: "General", subdomains: [] }]);
     expect(usableDomain("GENERAL", known)).toBe("general");
     expect(usableDomain("  ", known)).toBeNull();
+  });
+});
+
+describe("usableHintPair", () => {
+  const pair = (d: unknown, s: unknown, known: ReadonlySet<string> = NONE) => shapes.usableHintPair(d, s, known);
+
+  it("keeps a usable pair, normalising the domain and trimming the subdomain", () => {
+    expect(pair(" Work Life ", " Reviews ")).toEqual({ domain: "work_life", subdomain: "Reviews" });
+  });
+
+  it("an unusable domain drops the subdomain with it", () => {
+    expect(pair("wo\u0000rk", "reviews")).toEqual({ domain: null, subdomain: null });
+    expect(pair("w".repeat(DOMAIN_MAX_CHARS + 1), "reviews")).toEqual({ domain: null, subdomain: null });
+    expect(pair(null, "reviews")).toEqual({ domain: null, subdomain: null });
+  });
+
+  it("a usable domain keeps itself when the subdomain is unusable", () => {
+    expect(pair("work", "re\u0000views")).toEqual({ domain: "work", subdomain: null });
+    expect(pair("work", "r".repeat(DOMAIN_MAX_CHARS + 1))).toEqual({ domain: "work", subdomain: null });
+    expect(pair("work", 7)).toEqual({ domain: "work", subdomain: null });
+  });
+
+  it("a known name past the new-name limit is kept; the same name unknown is not", () => {
+    const long = "alex_" + "k".repeat(DOMAIN_MAX_CHARS);
+    expect(pair(long, null, new Set([long]))).toEqual({ domain: long, subdomain: null });
+    expect(pair(long, null)).toEqual({ domain: null, subdomain: null });
+  });
+
+  it.each([7, ["work"], { name: "work" }, true, undefined])("a non-string domain %j gives a null pair", (raw) => {
+    expect(pair(raw, "reviews")).toEqual({ domain: null, subdomain: null });
+  });
+});
+
+describe("needsKnownDomains", () => {
+  const LONG_KNOWN = "alex_" + "k".repeat(DOMAIN_MAX_CHARS);
+  const CORPUS: unknown[] = [
+    "work", " Work ", "Work Life", "beekeeping", "w".repeat(DOMAIN_MAX_CHARS), "w".repeat(DOMAIN_MAX_CHARS + 1),
+    LONG_KNOWN, "健".repeat(DOMAIN_MAX_CHARS), "健".repeat(DOMAIN_MAX_CHARS + 1),
+    "★", " ★ ", "—", "---", "🐝", "\u200b", "❤️", "★ work",
+    "", "   ", "wo\u0000rk", "\u0000", "x".repeat(KNOWN_DOMAIN_MAX_BYTES + 1),
+    null, undefined, 7, ["work"], { name: "work" }, true,
+  ];
+  const KNOWN_SETS: ReadonlySet<string>[] = [
+    NONE,
+    knownDomainNames([
+      { name: "work", subdomains: [] },
+      { name: "★", subdomains: [] },
+      { name: "—", subdomains: [] },
+      { name: "🐝", subdomains: [] },
+      { name: "\u200b", subdomains: [] },
+      { name: LONG_KNOWN, subdomains: [] },
+      { name: "x".repeat(KNOWN_DOMAIN_MAX_BYTES + 1), subdomains: [] },
+    ]),
+  ];
+
+  /** What a capture stores when it reads the store's domains only if `gate` says so. */
+  const gated = (gate: (raw: unknown) => boolean, raw: unknown, known: ReadonlySet<string>) =>
+    usableDomain(raw, gate(raw) ? known : NONE);
+
+  function differences(gate: (raw: unknown) => boolean): string[] {
+    const out: string[] = [];
+    for (const known of KNOWN_SETS) {
+      for (const raw of CORPUS) {
+        const always = usableDomain(raw, known);
+        const skipped = gated(gate, raw, known);
+        if (always !== skipped) out.push(`${JSON.stringify(raw)}: ${JSON.stringify(always)} vs ${JSON.stringify(skipped)}`);
+      }
+    }
+    return out;
+  }
+
+  it("gives the same answer as always reading, over the corpus and both vocabularies", () => {
+    expect(differences((raw) => shapes.needsKnownDomains(raw))).toEqual([]);
+  });
+
+  it("the comparison can fail: a length-only gate misfiles a known no-word domain", () => {
+    const lengthOnly = (raw: unknown) =>
+      typeof raw === "string" && [...raw.trim()].length > DOMAIN_MAX_CHARS;
+    const misfiled = differences(lengthOnly);
+    expect(misfiled.some((d) => d.startsWith('"★"'))).toBe(true);
+  });
+
+  it("needs no read for a non-string, a blank, a NUL or a name the empty set accepts", () => {
+    for (const raw of [null, undefined, 7, ["work"], "", "   ", "wo\u0000rk", "work", "Work Life", "w".repeat(DOMAIN_MAX_CHARS)]) {
+      expect(shapes.needsKnownDomains(raw), JSON.stringify(raw)).toBe(false);
+    }
+    for (const raw of ["★", "—", "w".repeat(DOMAIN_MAX_CHARS + 1), LONG_KNOWN]) {
+      expect(shapes.needsKnownDomains(raw), JSON.stringify(raw)).toBe(true);
+    }
   });
 });
 
