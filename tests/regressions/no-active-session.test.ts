@@ -177,7 +177,7 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
     expect(events.ms).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
     expect(errorOf(events.result)).toBe(
       "The session could not be started: another app was changing this store. " +
-        "No lines were read; a fact or line saved with capture_fact or log_event starts it.",
+        "No lines were read; saving a fact or line with capture_fact or log_event can start the session.",
     );
   }, 90_000);
 

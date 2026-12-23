@@ -31,6 +31,7 @@ import {
   speakerRoleOf,
 } from "../db/session-facts.js";
 import { getEventById } from "../db/sessions.js";
+import { toolError } from "./tool-error.js";
 import { diskBudgetRefusedMessage, requireFactsAllowed } from "../db/disk-budget.js";
 import {
   consolidate,
@@ -458,13 +459,7 @@ export function createFactManager(
               ],
             };
           } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            return {
-              content: [
-                { type: "text" as const, text: JSON.stringify({ error: message }) },
-              ],
-              isError: true,
-            };
+            return toolError(err instanceof Error ? err.message : String(err));
           }
         },
       );
@@ -514,13 +509,7 @@ export function createFactManager(
               ],
             };
           } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            return {
-              content: [
-                { type: "text" as const, text: JSON.stringify({ error: message }) },
-              ],
-              isError: true,
-            };
+            return toolError(err instanceof Error ? err.message : String(err));
           }
         },
       );
@@ -680,13 +669,7 @@ export function createFactManager(
                 ],
               };
             } catch (err: unknown) {
-              const message = err instanceof Error ? err.message : String(err);
-              return {
-                content: [
-                  { type: "text" as const, text: JSON.stringify({ error: message }) },
-                ],
-                isError: true,
-              };
+              return toolError(err instanceof Error ? err.message : String(err));
             }
           },
         );

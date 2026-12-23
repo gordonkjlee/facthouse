@@ -343,6 +343,19 @@ describe("a session start that failed", () => {
     expect(fact?.session_id).toBe(rows[0].id);
   });
 
+  it("a reason that ends in a full stop is not given two", async () => {
+    const { db } = scripted(inner, { session: [{ fail: BUSY }, { fail: "disk I/O error." }] });
+    const sessions = sessionMod.createSessionManager(db);
+    const facts = factMod.createFactManager(db, sessions);
+    await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
+
+    const failed = await messageOf(facts.captureFact({ content: "The user prefers green tea" }));
+    expect(failed).toBe(
+      "The session could not be started (disk I/O error). This fact was not saved. " +
+        "If calling capture_fact again does not save it, tell the person about this error.",
+    );
+  });
+
   it("a logged line that cannot be saved says the line was not saved", async () => {
     const { db } = scripted(inner, { session: [{ fail: BUSY }, { fail: BUSY }] });
     const sessions = sessionMod.createSessionManager(db);
@@ -375,7 +388,9 @@ describe("a session start that failed", () => {
     const { db, attempts } = scripted(inner, {
       // Attempt 1: the stamp is busy, so the attempt stops (no session insert).
       // Attempt 2: the stamp lands, the session insert is busy.
-      // Attempt 3: no stamp again, the session lands.
+      // Attempt 3: the row is already there, so no second insert; the session lands.
+      // `stamp` counts inserts of the conversation row: a retry that wrote it
+      // again would make it 3 (and hit the primary key).
       stamp: [{ fail: BUSY }],
       session: [{ fail: BUSY }],
     });
@@ -428,7 +443,7 @@ describe("tools that only read the session", () => {
       expect(JSON.parse(text(r))).toEqual({
         error:
           "The session could not be started: another app was changing this store. " +
-          "No lines were read; a fact or line saved with capture_fact or log_event starts it.",
+          "No lines were read; saving a fact or line with capture_fact or log_event can start the session.",
       });
     } finally {
       await client.close();

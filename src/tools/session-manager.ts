@@ -37,7 +37,7 @@ export interface SessionManager {
   /**
    * The session a save writes under. When there is none, makes at most one
    * start attempt (shared with any other call that asks meanwhile, and
-   * waiting only {@link SESSION_START_BUSY_MS} for a busy store), else throws
+   * waiting only {@link SESSION_START_BUSY_MS} for a busy SQLite store), else throws
    * {@link SessionUnavailableError} saying why.
    */
   requireSession(use: SessionSaveTool): Promise<Session>;
@@ -129,14 +129,16 @@ export function sessionUnavailableMessage(use: SessionTool, cause: NoSessionCaus
   if (isBusyError(cause.err)) {
     const head = "The session could not be started: another app was changing this store.";
     if (use === "get_events") {
-      return `${head} ${notSaved}; a fact or line saved with capture_fact or log_event starts it.`;
+      return `${head} ${notSaved}; saving a fact or line with capture_fact or log_event can start the session.`;
     }
     return (
       `${head} ${notSaved}; calling ${use} again can save it. ` +
       `If calling it again does not save it, tell the person.`
     );
   }
-  const reason = cause.err instanceof Error ? cause.err.message : String(cause.err);
+  const raw = cause.err instanceof Error ? cause.err.message : String(cause.err);
+  // The reason sits in brackets before a full stop; its own would double it.
+  const reason = raw.trim().replace(/\.+$/, "");
   const head = `The session could not be started (${reason}).`;
   if (use === "get_events") {
     return `${head} ${notSaved}. If saving a fact or line does not start it, tell the person about this error.`;
@@ -163,8 +165,6 @@ export function createSessionManager(
   /** What this connection should start: recorded by startSession. */
   let wanted: { sourceTool: string | null; project: string | null; conversationProject: string | null } | null =
     null;
-  /** The client conversation row has been stamped; a retry does not write it again. */
-  let stamped = false;
   /** Why the last attempt failed; cleared when one succeeds. */
   let lastFailure: { err: unknown } | null = null;
   const mayStart = options.mayStart ?? (() => null);
@@ -177,14 +177,16 @@ export function createSessionManager(
     // session. Provenance must never cost the session, so a failure here
     // is logged and skipped, except a busy store: the session row would
     // wait on the same lock, so the attempt stops at its first busy wait.
-    if (clientSessionId && want.conversationProject != null && !stamped) {
+    // A retry runs this again: ensureSession inserts only a missing row and
+    // fills only a null project, so a row written by an earlier attempt is
+    // left as it is.
+    if (clientSessionId && want.conversationProject != null) {
       try {
         await ensureSession(db, {
           id: clientSessionId,
           source_tool: want.sourceTool,
           project: want.conversationProject,
         });
-        stamped = true;
       } catch (err) {
         if (isBusyError(err)) throw err;
         console.error(
