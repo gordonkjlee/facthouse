@@ -39,6 +39,10 @@ const UPGRADE_FALLBACK_START_MS = 3_000;
 
 /** How long a busy store is retried before the server says it is busy. */
 const UPGRADE_BUSY_RETRY_MS = 120_000;
+
+/** What a tool waiting on a deferred upgrade is told when the server stops first. */
+const UPGRADE_STOPPED =
+  "Facthouse is stopping, so it stopped waiting to upgrade this store. The next start upgrades it.";
 import { ensureSelfEntity } from "./db/entities.js";
 import {
   createStoreGate,
@@ -112,6 +116,12 @@ let initializing: Promise<void> | undefined;
  * run starts. Created before the provider, which is built with it.
  */
 const runStop = new AbortController();
+/** Resolves when the stop begins: a wait raced against it ends at the stop. */
+const stopBegun = new Promise<void>((resolve) =>
+  runStop.signal.addEventListener("abort", () => resolve(), { once: true }),
+);
+/** The deferred upgrade of an older store, once started; the stop waits for a step under way. */
+let upgrading: Promise<void> | undefined;
 
 // Stop path for the transport closing itself, SIGINT and SIGTERM. It starts
 // no run, and it stops a run under way: a client that stops a server kills it
@@ -127,6 +137,9 @@ async function shutdown(): Promise<void> {
   // Start-of-session work under way returns at its next check (a listener it
   // bound after the stop is closed there); its session write finishes first.
   if (initializing) await initializing;
+  // An upgrade step under way finishes (it is never cut mid-transaction); a
+  // busy-retry pause ends at the stop and no further attempt starts.
+  if (upgrading) await upgrading;
   if (ipcListener) await ipcListener.close();
   // Tool-started and scheduler runs alike (both run through the fact manager).
   if (runs) await runs.settled();
@@ -451,10 +464,25 @@ async function main() {
 
   let upgradeStarted = false;
   startUpgradeOnce = () => {
-    if (!deferUpgrade || upgradeStarted) return;
+    // Once stopping, no upgrade starts: the store keeps its format until the
+    // next server opens it.
+    if (!deferUpgrade || upgradeStarted || runStop.signal.aborted) return;
     upgradeStarted = true;
-    setImmediate(() => void runDeferredUpgrade());
+    upgrading = new Promise<void>((resolve) => setImmediate(resolve)).then(runDeferredUpgrade);
   };
+  /** A pause that ends early at the stop; true when it ran its full length. */
+  const pauseUnlessStopping = (ms: number): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
+      const onStop = (): void => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        runStop.signal.removeEventListener("abort", onStop);
+        resolve(true);
+      }, ms);
+      runStop.signal.addEventListener("abort", onStop, { once: true });
+    });
   /**
    * Back up and upgrade an older store, then open the gate. Another app may
    * hold the store's write lock for a while: retry with a growing pause for up
@@ -481,7 +509,12 @@ async function main() {
         return;
       } catch (err) {
         if (isBusyError(err) && Date.now() - started < UPGRADE_BUSY_RETRY_MS) {
-          await new Promise((r) => setTimeout(r, pause));
+          // The stop ends the wait and starts no further attempt; the store
+          // keeps its format, and tools still waiting are told why.
+          if (runStop.signal.aborted || !(await pauseUnlessStopping(pause))) {
+            gate.settle("refused", UPGRADE_STOPPED);
+            return;
+          }
           pause = Math.min(pause * 2, 5_000);
           continue;
         }
@@ -507,7 +540,9 @@ async function main() {
     // wait for the store's mode, and do none of them on a store this engine
     // may not change (a read-only server must not take the notify pipe from
     // one that can act on it).
-    await gate.ready;
+    // Raced against the stop: an upgrade can keep the gate shut for minutes
+    // on a busy store, and the stop must not wait for that.
+    await Promise.race([gate.ready, stopBegun]);
     if (stopping() || gate.mode !== "write") return;
     const clientInfo = server.server.getClientVersion();
     const clientName = clientInfo?.name ?? null;
@@ -604,9 +639,12 @@ async function main() {
   // Only once a client has said who it is (`initialize` answered): a
   // connection that never initialises is not a client to upgrade for.
   if (deferUpgrade) {
-    setTimeout(() => {
+    const fallback = setTimeout(() => {
       if (server.server.getClientVersion() !== undefined) startUpgradeOnce();
     }, UPGRADE_FALLBACK_START_MS);
+    // The stop cancels it: no upgrade starts once stopping, and the timer must
+    // not hold the process open.
+    runStop.signal.addEventListener("abort", () => clearTimeout(fallback), { once: true });
   }
 }
 

@@ -39,7 +39,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
 import { bindLoopback } from "../../src/loopback.js";
 
-const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+const { openDatabase, closeDatabase, pragmaWrite } = await import("../../src/db/connection.js");
+const { MIGRATIONS } = await import("../../src/db/schema.js");
 const { insertSessionFact } = await import("../../src/db/session-facts.js");
 
 const SERVER = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
@@ -225,7 +226,43 @@ async function seedPending(dataDir: string): Promise<void> {
   expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
 }
 
+/** The store's format (SQLite user_version), read without opening it for writing. */
+function storeFormat(dataDir: string): number {
+  const db = new DatabaseSync(path.join(dataDir, "memory.db"), { readOnly: true });
+  try {
+    return Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
+  } finally {
+    db.close();
+  }
+}
+
+/** Replace the store's file with one an older release (format 35) wrote, as the upgrade tests build it. */
+async function makeOlderStore(dataDir: string): Promise<void> {
+  const file = path.join(dataDir, "memory.db");
+  for (const suffix of ["", "-wal", "-shm"]) rmSync(file + suffix, { force: true });
+  const db = openDatabase(file);
+  for (const step of MIGRATIONS) {
+    if (step.to > 35) break;
+    if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = OFF");
+    await db.transaction(() => step.apply(db, 0));
+    if (step.foreignKeysOff) await pragmaWrite(db, "foreign_keys = ON");
+    await pragmaWrite(db, `user_version = ${step.to}`);
+  }
+  await closeDatabase(db);
+  expect(storeFormat(dataDir)).toBe(35);
+}
+
 type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+
+/** What the preload prints, with the time, when it delivers the file-triggered Ctrl+C. */
+const SIGINT_MARK = "[test] sigint at ";
+
+/** When the server handled the file-triggered Ctrl+C (ms since the epoch), from its stderr. */
+function sigintAt(stderr: string): number {
+  const m = new RegExp(`${SIGINT_MARK.replace(/[[\]]/g, "\\$&")}(\\d+)`).exec(stderr);
+  expect(m, "the Ctrl+C was never delivered").not.toBeNull();
+  return Number(m![1]);
+}
 
 /** What the preload prints when anything calls `process.exit` or `process.reallyExit`. */
 const EXIT_MARK = "[test] process.exit(";
@@ -297,7 +334,9 @@ function sigintPreload(trigger: string, stderrPing: string, opts: PreloadOpts): 
           `  return realOff.call(this, event, wrapped.get(listener) ?? listener);\n` +
           `};\n`
         : "") +
-      `const t = setInterval(() => { if (existsSync(${JSON.stringify(trigger)})) { clearInterval(t); process.emit("SIGINT", "SIGINT"); } }, 20);\n` +
+      // The moment the server handles the Ctrl+C, so a test can time the stop itself
+      // (a synchronous busy wait can hold the server before it sees the signal).
+      `const t = setInterval(() => { if (existsSync(${JSON.stringify(trigger)})) { clearInterval(t); process.stderr.write(${JSON.stringify(SIGINT_MARK)} + Date.now() + "\\n"); process.emit("SIGINT", "SIGINT"); } }, 20);\n` +
       `t.unref();\n` +
       `const p = setInterval(() => { if (existsSync(${JSON.stringify(stderrPing)})) { clearInterval(p); process.stderr.write("[test] stderr ping\\n"); } }, 20);\n` +
       `p.unref();\n`,
@@ -339,6 +378,14 @@ function rawServer(env: Record<string, string>, opts: { sigint?: boolean } & Pre
       waiting.set(id, resolve);
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
+  const hello = async (name: string) => {
+    const init = await request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name, version: "1.0.0" },
+    });
+    expect(init.result).toBeDefined();
+  };
   const start = async (name: string) => {
     const init = await request("initialize", {
       protocolVersion: "2025-06-18",
@@ -356,7 +403,7 @@ function rawServer(env: Record<string, string>, opts: { sigint?: boolean } & Pre
   };
   const sigint = () => writeFileSync(trigger, "");
   const pingStderr = () => writeFileSync(stderrPing, "");
-  return { child, request, start, capture, exited, sigint, pingStderr, stderr: () => stderr };
+  return { child, request, hello, start, capture, exited, sigint, pingStderr, stderr: () => stderr };
 }
 
 /** Resolve with the value, or "timeout" after `ms`: a hang is a failure. */
@@ -731,6 +778,70 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     } finally {
       db.close();
     }
+  }, 60_000);
+
+  it("Ctrl+C while an older store waits for another process's write lock: leaves within 1 s, store unchanged", async () => {
+    const { dataDir, env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    await makeOlderStore(dataDir);
+    // Another process holds the store's write lock: the upgrade waits and retries.
+    const holder = new DatabaseSync(path.join(dataDir, "memory.db"));
+    holder.exec("BEGIN IMMEDIATE");
+    try {
+      const server = rawServer(env, { sigint: true });
+      await server.start("exit-crash-busy-upgrade");
+      const deadline = Date.now() + CEILING_MS;
+      while (!/Upgrading this store/.test(server.stderr()) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      expect(server.stderr()).toMatch(/Upgrading this store/);
+      server.sigint();
+      const exit = await within(server.exited, CEILING_MS);
+      expect(exit, "the stop waited for the busy upgrade").not.toBe("timeout");
+      const { code, at } = exit as { code: number | null; at: number };
+      // From the moment the server handled the Ctrl+C (an attempt already in
+      // its busy wait finishes first: SQLite waits synchronously).
+      expect(at - sigintAt(server.stderr())).toBeLessThan(1_000);
+      expect(code, server.stderr()).toBe(0);
+      expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+      expect(server.stderr()).not.toContain(EXIT_MARK);
+    } finally {
+      holder.exec("ROLLBACK");
+      holder.close();
+    }
+    expect(storeFormat(dataDir)).toBe(35);
+  }, 90_000);
+
+  it("Ctrl+C as initialized arrives on an older store: no upgrade starts, exit 0", async () => {
+    const { dataDir, env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    await makeOlderStore(dataDir);
+    const server = rawServer(env, { sigint: true, sigintOnInitialized: true });
+    await server.start("exit-crash-older-initialized");
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "the server did not leave").not.toBe("timeout");
+    expect((exit as { code: number | null }).code, server.stderr()).toBe(0);
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    expect(server.stderr()).not.toMatch(/Upgrading this store/);
+    expect(storeFormat(dataDir)).toBe(35);
+  }, 60_000);
+
+  it("Ctrl+C within 3 s of connecting to an older store, before initialized: exit 0 promptly", async () => {
+    const { dataDir, env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    await makeOlderStore(dataDir);
+    const server = rawServer(env, { sigint: true });
+    // The client says initialize but not yet initialized: the upgrade would
+    // start on its own 3 s after connecting.
+    await server.hello("exit-crash-older-early");
+    server.sigint();
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "the server did not leave").not.toBe("timeout");
+    const { code, at } = exit as { code: number | null; at: number };
+    expect(at - sigintAt(server.stderr())).toBeLessThan(IDLE_EXIT_MS);
+    expect(code, server.stderr()).toBe(0);
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+    expect(server.stderr()).not.toMatch(/Upgrading this store/);
+    expect(storeFormat(dataDir)).toBe(35);
   }, 60_000);
 });
 
