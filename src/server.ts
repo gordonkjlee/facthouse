@@ -18,12 +18,11 @@ import { dataDirFromEnvOrDefault, resolveUserPath } from "./paths.js";
 import { clientProjectKey, sessionProject } from "./sources/resolve.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { closeDatabase, type Db } from "./db/connection.js";
+import { closeDatabase, isStoreBusyError, type Db } from "./db/connection.js";
 import { openStore } from "./db/store.js";
 import {
   afterRunRoom,
   inspectStore,
-  isBusyError,
   mcpStoreMessage,
   prepareStore,
   setReadOnly,
@@ -404,7 +403,7 @@ async function main() {
         gate.settle(state.mode, state.message);
         return;
       } catch (err) {
-        if (isBusyError(err) && Date.now() - started < UPGRADE_BUSY_RETRY_MS) {
+        if (isStoreBusyError(err) && Date.now() - started < UPGRADE_BUSY_RETRY_MS) {
           await new Promise((r) => setTimeout(r, pause));
           pause = Math.min(pause * 2, 5_000);
           continue;
