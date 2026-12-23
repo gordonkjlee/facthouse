@@ -7,11 +7,15 @@
  * The server opens and answers `initialize` without writing, so only the
  * session start fails.
  *
+ * The session_start moment is turned off in these stores: on a busy store its
+ * run freezes the server on its own (an existing behaviour on main, measured
+ * ~11 s), which would hide what the session start itself costs.
+ *
  * Every tool that needs the session must then say why, in one JSON shape,
- * naming no call the assistant cannot make, at once while the retry spacing
- * runs (no busy wait, and a read beside it is not held); once the store is
- * free and the spacing has passed, the next call starts the session (one row,
- * the client the server measured).
+ * naming no call the assistant cannot make; a capture's start attempt waits
+ * only a short busy wait, so a read sent alongside it is not held for
+ * seconds; once the store is free, the next capture starts the session (one
+ * row, the client the server measured).
  *
  * Requires a build (CI runs `build` before `test`); skips when dist is absent.
  */
@@ -20,7 +24,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -30,9 +34,6 @@ import { withoutStoreEnv } from "../helpers/cli-env.js";
 const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
 const { SQLITE_BUSY_TIMEOUT_MS } = await import("../../src/db/connection.js");
 const { STORE_GUARD_FUNCTION } = await import("../../src/db/store-guard.js");
-const sessionMod = await import("../../src/tools/session-manager.js");
-/** The design's named constant; absent until the fix (the last test pins it). */
-const EXPORTED_SPACING = (sessionMod as Record<string, unknown>).SESSION_RETRY_SPACING_MS;
 
 const SERVER = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
 const CLI = fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url));
@@ -78,6 +79,12 @@ function setUp(): { env: Record<string, string>; data: string } {
   });
   const init = spawnSync(process.execPath, [CLI, "init", data, "--yes"], { env, encoding: "utf-8" });
   expect(init.status, init.stderr).toBe(0);
+  const configPath = path.join(data, "config.json");
+  const config = JSON.parse(readFileSync(configPath, "utf-8")) as {
+    consolidation?: { triggers?: string[] };
+  };
+  config.consolidation = { ...(config.consolidation ?? {}), triggers: ["manual"] };
+  writeFileSync(configPath, JSON.stringify(config, null, 2));
   return { env, data };
 }
 
@@ -132,55 +139,51 @@ function errorOf(r: unknown): string {
 }
 
 describe.skipIf(!runnable)("MCP tools after the session could not be started", () => {
-  it("capture_fact, log_event and get_events say why at once, in one JSON shape, and a read beside them is not held", async () => {
+  it("capture_fact, log_event and get_events say why, in one JSON shape, and a read sent alongside an attempt is not held", async () => {
     const { env, data } = setUp();
     holdWriteLock(data);
     const { client } = await connectAndFailStart(env);
 
-    const calls: Array<[string, () => Promise<unknown>, RegExp]> = [
-      [
-        "capture_fact",
-        () => client.callTool({ name: "capture_fact", arguments: { content: "The user prefers green tea in the afternoon." } }),
-        /This fact was not saved; calling capture_fact again in \d+ seconds? can save it\./,
-      ],
-      [
-        "log_event",
-        () => client.callTool({ name: "log_event", arguments: { event_type: "message", role: "user", content: "hello" } }),
-        /This line was not saved; calling log_event again in \d+ seconds? can save it\./,
-      ],
-      [
-        "get_events",
-        () => client.callTool({ name: "get_events", arguments: {} }),
-        /calling get_events again in \d+ seconds?/,
-      ],
-    ];
-    for (const [name, call, says] of calls) {
-      const { result, ms } = await timed(call);
-      const error = errorOf(result);
-      expect(error, name).toMatch(/^The session could not be started: another app was changing this store\./);
-      expect(error, name).toMatch(says);
-      // No call the assistant cannot make, and no CLI command, in tool text.
-      expect(error, name).not.toMatch(/startSession|\bfacthouse\s+[a-z]/);
-      // Inside the spacing: no attempt, so no busy wait.
-      expect(ms, name).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
-    }
-    const { result: found, ms } = await timed(() =>
-      client.callTool({ name: "search_knowledge", arguments: { query: "green tea" } }),
+    // A capture (which attempts a start) and a search sent together.
+    const t0 = Date.now();
+    const capture = client
+      .callTool({ name: "capture_fact", arguments: { content: "The user prefers green tea in the afternoon." } })
+      .then((r) => ({ r, ms: Date.now() - t0 }));
+    const search = client
+      .callTool({ name: "search_knowledge", arguments: { query: "green tea" } })
+      .then((r) => ({ r, ms: Date.now() - t0 }));
+    const [captured, found] = await Promise.all([capture, search]);
+    expect(isError(found.r), text(found.r)).toBe(false);
+    // The attempt waits only its short busy wait: neither answer takes a busy timeout.
+    expect(found.ms).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
+    expect(captured.ms).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
+    expect(errorOf(captured.r)).toBe(
+      "The session could not be started: another app was changing this store. " +
+        "This fact was not saved; calling capture_fact again can save it.",
     );
-    expect(isError(found), text(found)).toBe(false);
-    expect(ms).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
+
+    const logged = await timed(() =>
+      client.callTool({ name: "log_event", arguments: { event_type: "message", role: "user", content: "hello" } }),
+    );
+    expect(logged.ms).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
+    expect(errorOf(logged.result)).toBe(
+      "The session could not be started: another app was changing this store. " +
+        "This line was not saved; calling log_event again can save it.",
+    );
+
+    const events = await timed(() => client.callTool({ name: "get_events", arguments: {} }));
+    expect(events.ms).toBeLessThan(SQLITE_BUSY_TIMEOUT_MS / 2);
+    expect(errorOf(events.result)).toBe(
+      "The session could not be started: another app was changing this store. " +
+        "No lines were read; a fact or line saved with capture_fact or log_event starts it.",
+    );
   }, 90_000);
 
-  it("the next call after the store is free starts the session, once, for the measured client", async () => {
+  it("the next capture after the store is free starts the session, once, for the measured client", async () => {
     const { env, data } = setUp();
     const raw = holdWriteLock(data);
-    const { client, failedAt } = await connectAndFailStart(env);
+    const { client } = await connectAndFailStart(env);
     raw.exec("ROLLBACK");
-    // Past the spacing that follows the failed start (no wait while the
-    // constant is missing: the calls below then fail on the bug itself).
-    const spacing = typeof EXPORTED_SPACING === "number" ? EXPORTED_SPACING : 0;
-    const left = failedAt + spacing + 500 - Date.now();
-    if (left > 0) await new Promise((r) => setTimeout(r, left));
 
     const saved = await client.callTool({
       name: "capture_fact",
@@ -205,8 +208,7 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
     expect(rows[0].source_tool).toBe(CLIENT_NAME);
     expect(listed.session_id).toBe(rows[0].id);
     expect((JSON.parse(text(saved)) as { session_id: string }).session_id).toBe(rows[0].id);
-    expect(typeof EXPORTED_SPACING).toBe("number");
-  }, 120_000);
+  }, 90_000);
 
   it("get_events on a store this build may only read answers the store's own sentence, in the same shape", async () => {
     const { env, data } = setUp();
@@ -230,7 +232,7 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
     expect(errorOf(events)).toBe(gate);
   }, 60_000);
 
-  it("a client that never says it is ready is told the session will not start on this connection", async () => {
+  it("a client that has not said it is ready is told the session has not started, and to tell the person if it keeps happening", async () => {
     const { env } = setUp();
     const child = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "ignore"] });
     try {
@@ -267,11 +269,10 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
         name: "log_event",
         arguments: { event_type: "message", role: "user", content: "hello" },
       });
-      const error = errorOf(result);
-      expect(error).toMatch(/not finished connecting/);
-      expect(error).toMatch(/will not change on this connection/);
-      expect(error).toMatch(/Tell the person/);
-      expect(error).not.toMatch(/startSession|\bfacthouse\s+[a-z]/);
+      expect(errorOf(result)).toBe(
+        "The session has not started: the AI tool has not finished connecting to Facthouse. " +
+          "This line was not saved. If this keeps happening, tell the person; restarting the AI tool may help.",
+      );
     } finally {
       // Wait for the exit: on Windows the store's files stay locked until then.
       const exited = new Promise<void>((r) => child.once("exit", () => r()));

@@ -1,27 +1,28 @@
 /**
- * A session start that failed (the store was busy past the busy timeout, or
- * any other write error) must not leave the process without a session for
- * good, and must not turn every tool call into a write attempt either.
+ * A session start that failed (the store was busy, or any other write error)
+ * must not leave the process without a session for good, and must not turn
+ * reads into write attempts or freeze the server for seconds.
  *
- * - Only the calls that need the session (capture_fact, log_event,
- *   get_events) may attempt a start, at most once per call.
- * - After a failed attempt no new one is made within
- *   SESSION_RETRY_SPACING_MS; inside it a call answers the last failure at
- *   once. Nothing retries on a timer.
+ * - Only capture_fact and log_event attempt a start, at most once per call.
+ *   No spacing: a capture right after the store frees is saved.
+ * - A start attempt waits only SESSION_START_BUSY_MS for a busy store (the
+ *   connection's normal busy timeout is restored after it).
+ * - Nothing retries on a timer.
  * - A call that waited on an attempt that then failed reports that failure
  *   and makes none of its own.
- * - Every other reader takes the current session once, without attempting.
+ * - Every other tool (get_events, get_session_context, check_fact, …) takes
+ *   the current session once and never attempts.
  *
- * The store is a real SQLite store behind a Db wrapper whose `INSERT INTO
- * sessions` follows a script per attempt (fail with a reason, hold until
- * released, or pass), so attempts are counted and ordered without wall-clock
- * waits. Spacing is driven by fake timers (Date and setTimeout faked,
- * setImmediate real), so a retry on a timer would be counted too.
+ * Most tests use a real SQLite store behind a Db wrapper whose `INSERT INTO
+ * sessions` follows a script per attempt (fail, hold until released, or pass),
+ * so attempts are counted without wall-clock waits. The busy-wait test uses a
+ * real second connection holding the write lock.
  */
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Db, Statement } from "../../src/db/connection.js";
 
@@ -29,24 +30,25 @@ const { openDatabase, closeDatabase, SQLITE_BUSY_TIMEOUT_MS } = await import(
   "../../src/db/connection.js"
 );
 const { applySchema } = await import("../../src/db/schema.js");
+const { getUnconsolidatedSessionFacts } = await import("../../src/db/index.js");
 const sessionMod = await import("../../src/tools/session-manager.js");
 const factMod = await import("../../src/tools/fact-manager.js");
 const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
 
-/** The design's named constant. Until it exists the tests use 30 s and the first test fails. */
-const EXPORTED_SPACING = (sessionMod as Record<string, unknown>).SESSION_RETRY_SPACING_MS;
-const SPACING = typeof EXPORTED_SPACING === "number" ? EXPORTED_SPACING : 30_000;
+/** The design's named constant; absent until the fix (the first test pins it). */
+const START_BUSY_MS = (sessionMod as Record<string, unknown>).SESSION_START_BUSY_MS;
 
 let scratch: string;
 let inner: Db;
+let dbFile: string;
 
 beforeEach(async () => {
   scratch = fs.mkdtempSync(path.join(os.tmpdir(), "fh-session-retry-"));
-  inner = openDatabase(path.join(scratch, "memory.db"));
+  dbFile = path.join(scratch, "memory.db");
+  inner = openDatabase(dbFile);
   await applySchema(inner);
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
 });
 
 afterEach(async () => {
@@ -124,20 +126,40 @@ const messageOf = (p: Promise<unknown>) =>
 
 const BUSY = "database is locked";
 
-describe("a session start that failed", () => {
-  it("names its retry spacing, several busy timeouts long", () => {
-    expect(typeof EXPORTED_SPACING).toBe("number");
-    expect(SPACING).toBeGreaterThanOrEqual(5 * SQLITE_BUSY_TIMEOUT_MS);
+describe("a start attempt on a busy store", () => {
+  it("names a short busy wait for a start attempt", () => {
+    expect(typeof START_BUSY_MS).toBe("number");
+    expect(START_BUSY_MS as number).toBeGreaterThan(0);
+    expect(START_BUSY_MS as number).toBeLessThanOrEqual(SQLITE_BUSY_TIMEOUT_MS / 10);
   });
 
-  it("is tried again by the first capture after the spacing, with the client the server named", async () => {
+  it("gives up after the short busy wait, and the connection's busy timeout is back afterwards", async () => {
+    const lock = new DatabaseSync(dbFile);
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      const sessions = sessionMod.createSessionManager(inner);
+      const t0 = Date.now();
+      await expect(sessions.startSession("test-client", null)).rejects.toThrow(/locked|busy/i);
+      const ms = Date.now() - t0;
+      // Measured: 250 ms fails in ~0.36 s; the 5 s default in 5.5–9.9 s.
+      expect(ms).toBeLessThan(2_000);
+      const after = (await inner.prepare("PRAGMA busy_timeout").get()) as Record<string, number>;
+      expect(Object.values(after)[0]).toBe(SQLITE_BUSY_TIMEOUT_MS);
+    } finally {
+      if (lock.isTransaction) lock.exec("ROLLBACK");
+      lock.close();
+    }
+  }, 30_000);
+});
+
+describe("a session start that failed", () => {
+  it("is tried again by the next capture, with the client the server named", async () => {
     const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }] });
     const sessions = sessionMod.createSessionManager(db);
     const facts = factMod.createFactManager(db, sessions);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
     expect(attempts.session).toBe(1);
 
-    await vi.advanceTimersByTimeAsync(SPACING);
     const fact = await facts.captureFact({ content: "The user prefers green tea" });
 
     expect(attempts.session).toBe(2);
@@ -147,12 +169,11 @@ describe("a session start that failed", () => {
     expect(fact?.session_id).toBe(rows[0].id);
   });
 
-  it("is tried again by the first logged line after the spacing", async () => {
+  it("is tried again by the next logged line", async () => {
     const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }] });
     const sessions = sessionMod.createSessionManager(db);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
 
-    await vi.advanceTimersByTimeAsync(SPACING);
     const line = await sessions.logEvent({ event_type: "message", role: "user", content: "hello" });
 
     expect(attempts.session).toBe(2);
@@ -161,47 +182,31 @@ describe("a session start that failed", () => {
     expect(line.mcp_session_id).toBe(rows[0].id);
   });
 
-  it("inside the spacing, a capture answers the last failure at once and attempts nothing", async () => {
-    const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }] });
+  it("is never retried in the background: only a call attempts, once", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }, { fail: BUSY }] });
     const sessions = sessionMod.createSessionManager(db);
     const facts = factMod.createFactManager(db, sessions);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
 
-    await vi.advanceTimersByTimeAsync(SPACING - 1_000);
-    const failed = await messageOf(facts.captureFact({ content: "The user prefers green tea" }));
-
-    expect(attempts.session).toBe(1);
-    expect(failed).not.toBeNull();
-    expect(failed).toMatch(/^The session could not be started: another app was changing this store\./);
-    expect(failed).toMatch(/This fact was not saved; calling capture_fact again in \d+ seconds? can save it\./);
-    expect(failed).not.toMatch(/startSession/);
-  });
-
-  it("is never retried in the background: only a call after the spacing attempts, once", async () => {
-    const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }] });
-    const sessions = sessionMod.createSessionManager(db);
-    const facts = factMod.createFactManager(db, sessions);
-    await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
-
-    // Ten spacings with nothing asking: a timer-driven retry would attempt here.
-    await vi.advanceTimersByTimeAsync(10 * SPACING);
+    // Ten minutes with nothing asking: a timer-driven retry would attempt here.
+    await vi.advanceTimersByTimeAsync(600_000);
     await quiesce();
     expect(attempts.session).toBe(1);
 
-    await facts.captureFact({ content: "The user prefers green tea" });
+    await messageOf(facts.captureFact({ content: "The user prefers green tea" }));
     expect(attempts.session).toBe(2);
-    await vi.advanceTimersByTimeAsync(10 * SPACING);
+    await vi.advanceTimersByTimeAsync(600_000);
     await quiesce();
     expect(attempts.session).toBe(2);
   });
 
-  it("calls arriving together after the spacing share one attempt", async () => {
+  it("calls arriving together share one attempt", async () => {
     const second = held();
     const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }, second.step] });
     const sessions = sessionMod.createSessionManager(db);
     const facts = factMod.createFactManager(db, sessions);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
-    await vi.advanceTimersByTimeAsync(SPACING);
 
     const calls = Promise.all([
       facts.captureFact({ content: "The user prefers green tea" }),
@@ -242,26 +247,25 @@ describe("a session start that failed", () => {
     const failed = await capture;
 
     expect(attempts.session).toBe(1);
-    expect(failed).toMatch(/^The session could not be started: another app was changing this store\./);
-    expect(failed).toMatch(/This fact was not saved/);
+    expect(failed).toBe(
+      "The session could not be started: another app was changing this store. " +
+        "This fact was not saved; calling capture_fact again can save it.",
+    );
   });
 
-  it("a cause that is not a busy store is named and the person is told; the call after the spacing tries once more", async () => {
+  it("a cause that is not a busy store is named and the person is told; the next call tries once more", async () => {
     const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }, { fail: "disk I/O error" }] });
     const sessions = sessionMod.createSessionManager(db);
     const facts = factMod.createFactManager(db, sessions);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
 
-    await vi.advanceTimersByTimeAsync(SPACING);
     const failed = await messageOf(facts.captureFact({ content: "The user prefers green tea" }));
     expect(attempts.session).toBe(2);
-    expect(failed).toMatch(/^The session could not be started \(disk I\/O error\)\./);
-    expect(failed).toMatch(/This fact was not saved\./);
-    expect(failed).toMatch(/Tell the person/);
-    expect(failed).toMatch(/calling capture_fact again in \d+ seconds? can save it/);
-    expect(failed).not.toMatch(/startSession/);
+    expect(failed).toBe(
+      "The session could not be started (disk I/O error). This fact was not saved. " +
+        "If calling capture_fact again does not save it, tell the person about this error.",
+    );
 
-    await vi.advanceTimersByTimeAsync(SPACING);
     const fact = await facts.captureFact({ content: "The user prefers green tea" });
     expect(attempts.session).toBe(3);
     const rows = await sessionRows();
@@ -270,31 +274,33 @@ describe("a session start that failed", () => {
   });
 
   it("a logged line that cannot be saved says the line was not saved", async () => {
-    const { db } = scripted(inner, { session: [{ fail: BUSY }] });
+    const { db } = scripted(inner, { session: [{ fail: BUSY }, { fail: BUSY }] });
     const sessions = sessionMod.createSessionManager(db);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
 
     const failed = await messageOf(
       sessions.logEvent({ event_type: "message", role: "user", content: "hello" }),
     );
-    expect(failed).toMatch(/^The session could not be started: another app was changing this store\./);
-    expect(failed).toMatch(/This line was not saved; calling log_event again in \d+ seconds? can save it\./);
+    expect(failed).toBe(
+      "The session could not be started: another app was changing this store. " +
+        "This line was not saved; calling log_event again can save it.",
+    );
   });
 
-  it("a server that has not asked for a session says it will not start on this connection, and to tell the person", async () => {
+  it("a server that has not asked for a session says so, without a promise it cannot keep", async () => {
     const { db, attempts } = scripted(inner, {});
     const sessions = sessionMod.createSessionManager(db);
     const facts = factMod.createFactManager(db, sessions);
 
     const failed = await messageOf(facts.captureFact({ content: "The user prefers green tea" }));
     expect(attempts.session).toBe(0);
-    expect(failed).toMatch(/not finished connecting/);
-    expect(failed).toMatch(/will not change on this connection/);
-    expect(failed).toMatch(/Tell the person/);
-    expect(failed).not.toMatch(/startSession/);
+    expect(failed).toBe(
+      "The session has not started: the AI tool has not finished connecting to Facthouse. " +
+        "This fact was not saved. If this keeps happening, tell the person; restarting the AI tool may help.",
+    );
   });
 
-  it("the client conversation stamp is written once, and an attempt stops at its first busy wait", async () => {
+  it("the client conversation stamp is written once, and an attempt stops at its first busy failure", async () => {
     const { db, attempts } = scripted(inner, {
       // Attempt 1: the stamp is busy, so the attempt stops (no session insert).
       // Attempt 2: the stamp lands, the session insert is busy.
@@ -306,13 +312,11 @@ describe("a session start that failed", () => {
     await expect(sessions.startSession("test-client", null, "proj-key")).rejects.toThrow(BUSY);
     expect(attempts).toEqual({ stamp: 1, session: 0 });
 
-    await vi.advanceTimersByTimeAsync(SPACING);
     await expect(
       sessions.logEvent({ event_type: "message", role: "user", content: "hello" }),
     ).rejects.toThrow(/^The session could not be started/);
     expect(attempts).toEqual({ stamp: 2, session: 1 });
 
-    await vi.advanceTimersByTimeAsync(SPACING);
     const line = await sessions.logEvent({ event_type: "message", role: "user", content: "hello" });
     expect(attempts).toEqual({ stamp: 2, session: 2 });
 
@@ -327,25 +331,46 @@ describe("a session start that failed", () => {
 });
 
 describe("tools that only read the session", () => {
-  async function serve(db: Db, sessions: ReturnType<typeof sessionMod.createSessionManager>) {
-    const facts = factMod.createFactManager(db, sessions);
+  type Sessions = ReturnType<typeof sessionMod.createSessionManager>;
+  async function serve(db: Db, sessions: Sessions, factSessions: Sessions = sessions) {
+    const facts = factMod.createFactManager(db, factSessions);
     const server = new McpServer({ name: "facthouse-test", version: "0.0.0" });
     facts.registerTools(server);
+    sessionMod.registerSessionReadTools(server, sessions, db);
     const [a, b] = InMemoryTransport.createLinkedPair();
     await server.connect(a);
     const client = new Client({ name: "t", version: "0" });
     await client.connect(b);
-    return { client, server };
+    return { client, server, facts };
   }
   const text = (r: unknown) => ((r as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? "");
 
-  // Guards: these pass on main (no tool retries there) and fail on any design
-  // where a read tool attempts a start (round 1's v1 did).
-  it("get_session_context attempts no start and answers from one read of the session", async () => {
+  it("get_events with no session attempts no start and says why, in the tool error shape", async () => {
     const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }] });
     const sessions = sessionMod.createSessionManager(db);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
-    await vi.advanceTimersByTimeAsync(SPACING);
+    const { client, server } = await serve(db, sessions);
+    try {
+      const r = await client.callTool({ name: "get_events", arguments: {} });
+      expect(attempts.session).toBe(1);
+      expect((r as { isError?: boolean }).isError).toBe(true);
+      expect(JSON.parse(text(r))).toEqual({
+        error:
+          "The session could not be started: another app was changing this store. " +
+          "No lines were read; a fact or line saved with capture_fact or log_event starts it.",
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  // Guard: passes on main (no tool retries there); fails on any design where
+  // get_session_context attempts a start (round 1's v1 did).
+  it("get_session_context attempts no start", async () => {
+    const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }] });
+    const sessions = sessionMod.createSessionManager(db);
+    await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
     const { client, server } = await serve(db, sessions);
     try {
       const r = await client.callTool({ name: "get_session_context", arguments: {} });
@@ -359,11 +384,58 @@ describe("tools that only read the session", () => {
     }
   });
 
+  it("get_session_context answers facts and session_id from one read, even when a session starts meanwhile", async () => {
+    const { db } = scripted(inner, { session: [{ fail: BUSY }] });
+    const sessions = sessionMod.createSessionManager(db);
+    await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
+
+    // The tool's first read of the session is slow: it took its value, then
+    // waits here while a session starts and a fact is captured under it.
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((r) => (release = r));
+    let reachedFirst: () => void = () => undefined;
+    const firstRead = new Promise<void>((r) => (reachedFirst = r));
+    let reads = 0;
+    const slow: Sessions = {
+      ...sessions,
+      getActiveSession: () => sessions.getActiveSession(),
+      activeSession: async () => {
+        const value = await sessions.activeSession();
+        reads += 1;
+        if (reads === 1) {
+          reachedFirst();
+          await released;
+        }
+        return value;
+      },
+    };
+    const { client, server } = await serve(db, sessions, slow);
+    try {
+      const call = client.callTool({ name: "get_session_context", arguments: {} });
+      await firstRead;
+      // A session starts (as a later retry would) and a fact lands in it.
+      const started = await sessions.startSession("test-client", null);
+      const direct = factMod.createFactManager(db, sessions);
+      await direct.captureFact({ content: "The user prefers green tea" });
+      release();
+      const payload = JSON.parse(text(await call)) as { session_id: string | null; count: number };
+
+      const expected = payload.session_id
+        ? (await getUnconsolidatedSessionFacts(inner, payload.session_id)).length
+        : 0;
+      expect(payload.count).toBe(expected);
+      if (payload.session_id !== null) expect(payload.session_id).toBe(started.id);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  // Guard: passes on main; fails on any design where check_fact attempts a start.
   it("check_fact attempts no start", async () => {
     const { db, attempts } = scripted(inner, { session: [{ fail: BUSY }] });
     const sessions = sessionMod.createSessionManager(db);
     await expect(sessions.startSession("test-client", null)).rejects.toThrow(BUSY);
-    await vi.advanceTimersByTimeAsync(SPACING);
     const { client, server } = await serve(db, sessions);
     try {
       await client.callTool({ name: "check_fact", arguments: { fact_id: "no-such-fact", answer: "unsure" } });
