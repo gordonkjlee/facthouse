@@ -21,9 +21,11 @@ const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { createSessionManager } = await import("../../src/tools/session-manager.js");
 const { createFactManager } = await import("../../src/tools/fact-manager.js");
-const { DOMAIN_MAX_CHARS, KNOWN_DOMAIN_MAX_BYTES } = await import("../../src/intelligence/stage-shapes.js");
+const { DOMAIN_MAX_CHARS, KNOWN_DOMAIN_MAX_BYTES, DOMAIN_PAIR_MAX_BYTES } = await import("../../src/intelligence/stage-shapes.js");
 const { ensureDomain } = await import("../../src/db/domains.js");
 const { insertFact } = await import("../../src/db/facts.js");
+const { createSession } = await import("../../src/db/sessions.js");
+const { insertOlderSessionFact } = await import("../helpers/older-session-fact.js");
 
 type Engine = "sqlite" | "postgres";
 const ENGINES: Engine[] = ["sqlite", "postgres"];
@@ -227,5 +229,49 @@ describe.each(ENGINES)("one domain whatever the Unicode spelling (%s)", (engine)
     }
     expect((await integrate(db)).factsIntegrated).toBe(1);
     expect(await factDomains(db)).toEqual([composed, decomposed].sort());
+  });
+
+  it("a decomposed spelling whose facts are no longer current still decides the spelling", async () => {
+    // Facts are never deleted, so counting every fact ever filed under a
+    // spelling only grows; counting current ones flips the spelling when they
+    // expire, and a later fact would open a second domain beside them.
+    const db = await store(engine);
+    await ensureDomain(db, NFD);
+    const old = await insertFact(db, { content: "Alex meets clients at the corner cafe on Fridays", domain: NFD, source_type: "test" });
+    await db.prepare(`UPDATE facts SET valid_until = ? WHERE id = ?`).run("2000-01-01T00:00:00.000Z", old.id);
+    const current = Number(((await db.prepare(`SELECT COUNT(*) AS n FROM facts WHERE valid_until IS NULL`).get()) as { n: number | string }).n);
+    expect(current, "precondition: no current fact under the decomposed spelling").toBe(0);
+    const { client, capture } = await captureClient(db);
+    try {
+      await capture({ content: "Alex orders a flat white every morning", domain_hint: NFC });
+    } finally {
+      await client.close();
+    }
+    expect((await integrate(db)).factsIntegrated).toBe(1);
+    expect(await factDomains(db)).toEqual([NFD]);
+  });
+
+  it("the pair bound is measured on the spelling written: a subdomain that fits beside the composed name but not the decomposed one is left out", async () => {
+    // 288 distinct Hangul syllables with a final consonant: 864 bytes composed,
+    // 2592 decomposed (within the known-name bound, so the decomposed spelling
+    // is the one written). A 192-byte subdomain fits beside the first, not the second.
+    const composed = Array.from({ length: 288 }, (_, k) => String.fromCodePoint(0xac01 + 28 * k)).join("");
+    const decomposed = composed.normalize("NFD");
+    const sub = "\uac00".repeat(64);
+    const bytes = (x: string) => Buffer.byteLength(x, "utf8");
+    expect(bytes(decomposed), "precondition: the decomposed spelling can be written").toBeLessThanOrEqual(KNOWN_DOMAIN_MAX_BYTES);
+    expect(bytes(composed) + bytes(sub), "precondition: the pair fits composed").toBeLessThanOrEqual(DOMAIN_PAIR_MAX_BYTES);
+    expect(bytes(decomposed) + bytes(sub), "precondition: the pair does not fit decomposed").toBeGreaterThan(DOMAIN_PAIR_MAX_BYTES);
+    const db = await store(engine);
+    await ensureDomain(db, decomposed);
+    await insertFact(db, { content: "Alex meets clients at the corner cafe on Fridays", domain: decomposed, source_type: "test" });
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderSessionFact(db, { session_id: session.id, content: "Alex orders a flat white every morning", domain_hint: composed, subdomain_hint: sub });
+    expect((await integrate(db)).factsIntegrated).toBe(1);
+    const row = (await db
+      .prepare(`SELECT domain, subdomain FROM facts WHERE content = ?`)
+      .get("Alex orders a flat white every morning")) as { domain: string; subdomain: string | null };
+    expect(row.domain).toBe(decomposed);
+    expect(row.subdomain).toBeNull();
   });
 });
