@@ -48,6 +48,7 @@ const { createSessionManager } = await import("../../src/tools/session-manager.j
 const { createFactManager } = await import("../../src/tools/fact-manager.js");
 const { registerInferenceTools } = await import("../../src/tools/inferences.js");
 const { copySources } = await import("../../src/sources/copy.js");
+const { insertRecordedEvent } = await import("../../src/db/held-events.js");
 
 type Engine = "sqlite" | "postgres";
 const ENGINES: Engine[] = ["sqlite", "postgres"];
@@ -241,6 +242,27 @@ describe.each(ENGINES)("a line with a NUL (%s)", (engine) => {
   });
 });
 
+describe.each(ENGINES)("a recorded line with a NUL (%s)", (engine) => {
+  it("record (and a held line added later): the line is kept whole, without the NUL", async () => {
+    // The hook path: `facthouse record` and the ingest of held lines share
+    // insertRecordedEvent, which writes through the same line write.
+    const db = await store(engine);
+    await insertRecordedEvent(db, {
+      role: "user",
+      event_type: "message",
+      content: "I work at" + NUL + " Acme",
+      content_type: "text",
+      session_id: "conv-alex",
+      speaker: "Al" + NUL + "ex",
+      occurred_at: null,
+      project: null,
+      label_project: null,
+    });
+    const rows = (await db.prepare(`SELECT content, speaker FROM session_events`).all()) as Array<{ content: string; speaker: string | null }>;
+    expect(rows).toEqual([{ content: "I work at Acme", speaker: "Alex" }]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // extract, through consolidate with the HTTP provider
 // ---------------------------------------------------------------------------
@@ -250,7 +272,7 @@ const LINE_2 = "Robin has just started leading the design studio at Acme";
 const FACT_2 = "Robin leads the design studio at Acme";
 
 /** A fake OpenAI-compatible host: each extract call answers with `reply(call)`. */
-function fakeHost(reply: (call: number) => unknown[]): { fetch: HttpFetcher; prompts: string[] } {
+function fakeHost(reply: (call: number) => unknown[], extra: (call: number) => Record<string, unknown> = () => ({})): { fetch: HttpFetcher; prompts: string[] } {
   const prompts: string[] = [];
   const fetch: HttpFetcher = async (url, init) => {
     if (!String(url).endsWith("/chat/completions")) {
@@ -263,7 +285,7 @@ function fakeHost(reply: (call: number) => unknown[]): { fetch: HttpFetcher; pro
       status: 200,
       async text() {
         return JSON.stringify({
-          choices: [{ message: { content: JSON.stringify({ facts: reply(prompts.length) }) }, finish_reason: "stop" }],
+          choices: [{ message: { content: JSON.stringify({ facts: reply(prompts.length), ...extra(prompts.length) }) }, finish_reason: "stop" }],
           usage: { prompt_tokens: Math.ceil(prompt.length / 4) + 30, completion_tokens: 4 },
         });
       },
@@ -347,6 +369,43 @@ describe.each(ENGINES)("extract with a NUL in a model's fact text (%s)", (engine
   });
 });
 
+describe.each(ENGINES)("extract: the rest of a reply with a NUL (%s)", (engine) => {
+  it("session_now with a NUL: the run commits, and the situation is kept whole without the NUL", async () => {
+    const db = await store(engine);
+    await twoLines(db);
+    const { fetch, prompts } = fakeHost(
+      (call) => (call === 1 ? [{ content: FACT, domain: "work" }] : [{ content: FACT_2, domain: "work" }]),
+      (call) => (call === 1 ? { session_now: CONTEXT_NUL } : {}),
+    );
+    await consolidate(db, httpProvider(fetch), CONFIG as never, null, EXTRACT_ONLY);
+    expect(prompts).toHaveLength(2);
+    expect((await sessionFacts(db)).map((f) => f.content)).toEqual([FACT, FACT_2]);
+    const nows = (await db.prepare(`SELECT now FROM consolidations WHERE now IS NOT NULL`).all()) as Array<{ now: string }>;
+    expect(nows.map((r) => r.now)).toContain(CONTEXT);
+    for (const r of nows) expect(r.now).not.toContain(NUL);
+    await consolidate(db, httpProvider(fetch), CONFIG as never, null, EXTRACT_ONLY);
+    expect(prompts).toHaveLength(2);
+  });
+
+  it("a fact equal to its line but for a NUL: it keeps the line's speaker and its backing link", async () => {
+    const db = await store(engine);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content: FACT, speaker: "Alex" });
+    const { fetch } = fakeHost(() => [{ content: FACT + NUL, domain: "work" }]);
+    await consolidate(db, httpProvider(fetch), CONFIG as never, null, EXTRACT_ONLY);
+    const rows = (await db
+      .prepare(
+        `SELECT sf.content, sf.speaker, sf.speaker_role,
+                (SELECT COUNT(*) FROM session_fact_sources s WHERE s.session_fact_id = sf.id) AS links
+           FROM session_facts sf`,
+      )
+      .all()) as Array<{ content: string; speaker: string | null; speaker_role: string | null; links: number | string }>;
+    expect(rows.map((r) => ({ ...r, links: Number(r.links) }))).toEqual([
+      { content: FACT, speaker: "Alex", speaker_role: "user", links: 1 },
+    ]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Inferences and fact checks
 // ---------------------------------------------------------------------------
@@ -407,14 +466,14 @@ describe.each(ENGINES)("inference and check text with a NUL (%s)", (engine) => {
 /** A waiting session fact as 0.61.2 stored it: a plain INSERT, text as given. */
 async function insertOlderRow(
   db: Db,
-  row: { session_id: string; content: string; capture_context?: string | null; domain_hint?: string | null; subdomain_hint?: string | null },
+  row: { session_id: string; content: string; capture_context?: string | null; domain_hint?: string | null; subdomain_hint?: string | null; speaker?: string | null },
 ): Promise<void> {
   await db
     .prepare(
       `INSERT INTO session_facts
          (id, session_id, content, content_hash, source_origin, domain_hint, subdomain_hint,
-          capture_context, source_quality, consolidation_id, created_at)
-       VALUES (?, ?, ?, ?, 'inferred', ?, ?, ?, 'http', NULL, ?)`,
+          capture_context, speaker, source_quality, consolidation_id, created_at)
+       VALUES (?, ?, ?, ?, 'inferred', ?, ?, ?, ?, 'http', NULL, ?)`,
     )
     .run(
       randomUUID(),
@@ -424,6 +483,7 @@ async function insertOlderRow(
       row.domain_hint ?? null,
       row.subdomain_hint ?? null,
       row.capture_context ?? null,
+      row.speaker ?? null,
       new Date().toISOString(),
     );
 }
@@ -453,6 +513,8 @@ describe("integrate meets a waiting fact an older engine stored with a NUL (sqli
     expect(facts).toHaveLength(1);
     expect(facts[0]!.content).toBe(FACT);
     expect(facts[0]!.domain).not.toBe("wo");
+    // Refused, not stripped: the hint with its NUL removed is not used either.
+    expect(facts[0]!.domain).not.toBe("work_life");
     expect(facts[0]!.domain).not.toContain(NUL);
   });
 
@@ -465,7 +527,29 @@ describe("integrate meets a waiting fact an older engine stored with a NUL (sqli
     expect(facts).toEqual([{ domain: "work", subdomain: null }]);
   });
 
-  it("a row with no NUL integrates as before (the repair reads only rows holding one)", async () => {
+  it("a speaker holding a NUL: the fact keeps the whole name, without the NUL", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: session.id, content: "Robin leads the data team at Acme", domain_hint: "work", speaker: "Ro" + NUL + "bin" });
+    await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    const facts = (await db.prepare(`SELECT content, speaker FROM facts`).all()) as unknown[];
+    expect(facts).toEqual([{ content: "Robin leads the data team at Acme", speaker: "Robin" }]);
+  });
+
+  it("content that is only NULs: no fact is integrated, the run goes on, and the row is no longer waiting", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: session.id, content: NUL + NUL + NUL, domain_hint: "work" });
+    await insertOlderRow(db, { session_id: session.id, content: FACT, domain_hint: "work" });
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    expect(result.factsIntegrated).toBe(1);
+    const facts = (await db.prepare(`SELECT content FROM facts`).all()) as Array<{ content: string }>;
+    expect(facts.map((f) => f.content)).toEqual([FACT]);
+    const waiting = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`).get()) as { n: number | string };
+    expect(Number(waiting.n)).toBe(0);
+  });
+
+  it("a row with no NUL integrates as before (goes red if the repair changes any value of a row without a NUL)", async () => {
     const db = await store("sqlite");
     const session = await createSession(db, { source_tool: "test", project: null });
     await insertOlderRow(db, { session_id: session.id, content: FACT, capture_context: CONTEXT, domain_hint: "work", subdomain_hint: "data" });
