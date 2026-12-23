@@ -113,7 +113,9 @@ describe("moments", () => {
     expect(table).toContain(
       "| A Facthouse tool or resource is called | yes, if sources named and JSONL grew | no | no |",
     );
-    expect(table).toContain("| Facthouse MCP process exits | no | no | yes |");
+    // A client closing the connection never runs an integrate (measured,
+    // fix/shutdown-on-client-close): the table must not promise one at exit.
+    expect(table).not.toContain("| Facthouse MCP process exits |");
     expect(table).toContain("`consolidate`");
     expect(table).toContain("Caller waits.");
     expect(table).toContain("recommended PreCompact; we do not install");
@@ -133,6 +135,8 @@ describe("public when-table", () => {
       "utf-8",
     ).replace(/\r\n/g, "\n");
     expect(readme).toContain(pipelineWhenMarkdown());
+    // Nor may the prose around it: what waits at close is integrated at the next start.
+    expect(readme).not.toMatch(/integrate on a clean process exit/i);
     expect(readme).toContain(
       `${DEFAULT_CONFIG.consolidation.threshold} unexamined lines`,
     );

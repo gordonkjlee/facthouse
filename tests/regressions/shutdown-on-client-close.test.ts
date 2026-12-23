@@ -1,14 +1,18 @@
 /**
- * fix/shutdown-on-client-close: a client that closes the connection (ends the
- * server's stdin) must get the shutdown moment's integrate before the server
- * exits. Before the fix the stdio transport never noticed the end of stdin,
- * nothing else held the event loop, and the process exited within a tenth of
- * a second with every captured fact still pending.
+ * fix/shutdown-on-client-close: what the built server does when its client
+ * closes the connection (ends the server's stdin).
  *
- * Real surface: the built server over stdio, raw JSON-RPC and the SDK client,
- * on a synthetic store made by `init --yes` in one temp folder. No model: the
- * heuristic provider. `session_start` is taken out of the store's triggers so
- * no start-of-session run can integrate the captures and hide the bug.
+ * The decided behaviour: no integrate is started at close; the server leaves
+ * at once when nothing is running, and what waits is integrated by the next
+ * server start. A consolidate the assistant already started is not cut by the
+ * close: it finishes, integrates and answers before the server leaves.
+ *
+ * Real surface: the built server over stdio (raw JSON-RPC and the SDK
+ * client), synthetic stores made by `init --yes` in one temp folder, home
+ * variables inside it, every FACTHOUSE_* variable stripped. No model: the
+ * heuristic provider, or a fake OpenAI-compatible host in this process whose
+ * first answer the test holds. `session_start` is off where a start-of-session
+ * run would otherwise race the captures.
  *
  * Requires a build (CI runs `build` before `test`); skips when dist is absent.
  */
@@ -17,6 +21,8 @@ import { describe, it, expect, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -28,10 +34,10 @@ const SERVER = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
 const CLI = fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url));
 const runnable = existsSync(SERVER) && existsSync(CLI);
 
-/** Longest a server with nothing to do may take to leave after stdin ends. */
+/** Longest a server with nothing running may take to leave after stdin ends. */
 const IDLE_EXIT_MS = 1_500;
-/** Generous ceiling for the heuristic integrate of five facts, then exit. */
-const EXIT_CEILING_MS = 20_000;
+/** Ceiling on any wait for an exit or a store state: a hang fails, it does not stall. */
+const CEILING_MS = 30_000;
 
 const FACTS = [
   "The user prefers green tea in the afternoon.",
@@ -42,16 +48,28 @@ const FACTS = [
 ];
 
 let root: string | undefined;
+let host: Server | null = null;
 const children: ChildProcess[] = [];
+const clients: Client[] = [];
 
-afterEach(() => {
-  for (const c of children.splice(0)) if (c.exitCode === null) c.kill("SIGKILL");
+afterEach(async () => {
+  for (const c of clients.splice(0)) await c.close().catch(() => undefined);
+  for (const c of children.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
+  if (host) await new Promise<void>((r) => host!.close(() => r()));
+  host = null;
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
 
-/** A synthetic store and home inside one temp folder; session_start off. */
-function makeStore(): { dataDir: string; env: Record<string, string> } {
+type StoreConfig = {
+  consolidation: { triggers: string[] };
+  intelligence: Record<string, unknown>;
+  sources?: unknown[];
+  embedding?: Record<string, unknown>;
+};
+
+/** A synthetic store and home inside one temp folder. */
+function makeStore(edit: (config: StoreConfig) => void): { dataDir: string; env: Record<string, string> } {
   root = mkdtempSync(path.join(tmpdir(), "fh-shutdown-close-"));
   const home = path.join(root, "home");
   const dataDir = path.join(root, "store");
@@ -64,38 +82,57 @@ function makeStore(): { dataDir: string; env: Record<string, string> } {
   env.USERPROFILE = home;
   env.APPDATA = path.join(home, "AppData", "Roaming");
   env.LOCALAPPDATA = path.join(home, "AppData", "Local");
-  env.FACTHOUSE_PROVIDER = "heuristic";
   const init = spawnSync(process.execPath, [CLI, "init", dataDir, "--yes"], { env, encoding: "utf-8" });
   expect(init.status, init.stderr).toBe(0);
-  const configPath = path.join(dataDir, "config.json");
-  const config = JSON.parse(readFileSync(configPath, "utf-8")) as {
-    consolidation: { triggers: string[] };
-  };
-  config.consolidation.triggers = config.consolidation.triggers.filter((t) => t !== "session_start");
-  expect(config.consolidation.triggers).toContain("shutdown");
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  editConfig(dataDir, edit);
   env.FACTHOUSE_DATA = dataDir;
   return { dataDir, env };
 }
 
-function pendingFacts(dataDir: string): number {
+function editConfig(dataDir: string, edit: (config: StoreConfig) => void): void {
+  const configPath = path.join(dataDir, "config.json");
+  const config = JSON.parse(readFileSync(configPath, "utf-8")) as StoreConfig;
+  edit(config);
+  writeFileSync(configPath, JSON.stringify(config, null, 2));
+}
+
+const withoutSessionStart = (config: StoreConfig): void => {
+  config.consolidation.triggers = config.consolidation.triggers.filter((t) => t !== "session_start");
+};
+
+interface StoreCounts {
+  pending: number;
+  integrated: number;
+  /** Facts claimed by a run that left no consolidations row. */
+  stranded: number;
+}
+
+function counts(dataDir: string): StoreCounts {
   const db = new DatabaseSync(path.join(dataDir, "memory.db"), { readOnly: true });
   try {
-    const row = db
-      .prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`)
-      .get() as { n: number };
-    return Number(row.n);
+    const one = (sql: string) => Number((db.prepare(sql).get() as { n: number | null }).n ?? 0);
+    return {
+      pending: one(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`),
+      integrated: one(`SELECT SUM(facts_integrated) AS n FROM consolidations`),
+      stranded: one(
+        `SELECT COUNT(*) AS n FROM session_facts sf
+          WHERE sf.consolidation_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM consolidations c WHERE c.id = sf.consolidation_id)`,
+      ),
+    };
   } finally {
     db.close();
   }
 }
+
+type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
 
 /** A raw JSON-RPC client over the server's stdin/stdout. */
 function rawServer(env: Record<string, string>) {
   const child = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"] });
   children.push(child);
   let buffer = "";
-  const waiting = new Map<number, (msg: unknown) => void>();
+  const waiting = new Map<number, (msg: RpcReply) => void>();
   child.stdout.setEncoding("utf-8");
   child.stdout.on("data", (chunk: string) => {
     buffer += chunk;
@@ -104,7 +141,7 @@ function rawServer(env: Record<string, string>) {
       const line = buffer.slice(0, nl).trim();
       buffer = buffer.slice(nl + 1);
       if (!line) continue;
-      const msg = JSON.parse(line) as { id?: number };
+      const msg = JSON.parse(line) as RpcReply & { id?: number };
       if (typeof msg.id === "number") waiting.get(msg.id)?.(msg);
     }
   });
@@ -114,90 +151,184 @@ function rawServer(env: Record<string, string>) {
   );
   let nextId = 1;
   const request = (method: string, params: unknown) =>
-    new Promise<{ result?: { isError?: boolean; content?: Array<{ text?: string }> } }>((resolve) => {
+    new Promise<RpcReply>((resolve) => {
       const id = nextId++;
-      waiting.set(id, resolve as (msg: unknown) => void);
+      waiting.set(id, resolve);
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
-  const notify = (method: string) =>
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method }) + "\n");
-  return { child, request, notify, exited };
+  const start = async (name: string) => {
+    const init = await request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name, version: "1.0.0" },
+    });
+    expect(init.result).toBeDefined();
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+  };
+  const capture = async () => {
+    for (const content of FACTS) {
+      const saved = await request("tools/call", { name: "capture_fact", arguments: { content } });
+      expect(saved.result?.isError, saved.result?.content?.[0]?.text).toBeFalsy();
+    }
+  };
+  return { child, request, start, capture, exited };
 }
 
-/** Wait for exit, but never longer than `ms`: a hang is a failure, not a stall. */
-async function exitWithin(
-  exited: Promise<{ code: number | null; at: number }>,
-  ms: number,
-): Promise<{ code: number | null; at: number } | "timeout"> {
+/** Resolve with the value, or "timeout" after `ms`: a hang is a failure. */
+async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
   let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), ms);
-  });
   try {
-    return await Promise.race([exited, timeout]);
+    return await Promise.race([p, new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), ms)))]);
   } finally {
     clearTimeout(timer);
   }
 }
 
-describe.skipIf(!runnable)("shutdown integrate when the client closes the connection", () => {
-  it("raw JSON-RPC: ending stdin integrates the pending facts before the server exits", async () => {
-    const { dataDir, env } = makeStore();
-    const server = rawServer(env);
-    const init = await server.request("initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "shutdown-close", version: "1.0.0" },
-    });
-    expect(init.result).toBeDefined();
-    server.notify("notifications/initialized");
-    for (const content of FACTS) {
-      const saved = await server.request("tools/call", { name: "capture_fact", arguments: { content } });
-      expect(saved.result?.isError, saved.result?.content?.[0]?.text).toBeFalsy();
+/**
+ * A fake OpenAI-compatible host. It answers every integrate stage with a
+ * well-formed reply, but holds its FIRST chat request until `release()`.
+ * `firstRequest` resolves when that request has arrived (the run is in flight).
+ */
+async function heldHost() {
+  let markArrived!: () => void;
+  const firstRequest = new Promise<void>((r) => (markArrived = r));
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  let chats = 0;
+  host = createServer((req, res) => {
+    if (req.method === "GET" && req.url?.endsWith("/models")) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ object: "list", data: [{ id: "fake-local", object: "model" }] }));
+      return;
     }
-    // Precondition: the facts are waiting, so a pass below means the close ran integrate.
-    expect(pendingFacts(dataDir)).toBe(FACTS.length);
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const prompt = String(JSON.parse(body).messages?.[0]?.content ?? "");
+      const input = prompt.includes("INPUT:\n")
+        ? (JSON.parse(prompt.slice(prompt.indexOf("INPUT:\n") + 7)) as { facts?: Array<{ id: string }> })
+        : {};
+      const ids = (input.facts ?? []).map((f) => f.id);
+      const content = prompt.startsWith("You route already-extracted facts")
+        ? { classifications: ids.map((id) => ({ id, domain: "preferences", subdomain: null })) }
+        : prompt.startsWith("You identify the named things")
+          ? { facts: ids.map((id) => ({ id, entities: [] })) }
+          : { summary: "The user shared a few preferences.", openThreads: [] };
+      const answer = () => {
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(content) }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 10 },
+          }),
+        );
+      };
+      chats += 1;
+      if (chats === 1) {
+        markArrived();
+        void released.then(answer);
+      } else {
+        answer();
+      }
+    });
+  });
+  await new Promise<void>((r) => host!.listen(0, "127.0.0.1", () => r()));
+  const baseUrl = `http://127.0.0.1:${(host!.address() as AddressInfo).port}/v1`;
+  return { baseUrl, firstRequest, release, chats: () => chats };
+}
 
+describe.skipIf(!runnable)("the server when its client closes the connection", () => {
+  it("a consolidate already running when stdin ends still finishes, integrates and answers", async () => {
+    const fake = await heldHost();
+    const { dataDir, env } = makeStore((config) => {
+      withoutSessionStart(config);
+      config.sources = [];
+      config.embedding = { ...(config.embedding ?? {}), provider: null };
+      // Integrate's model stages go to the fake host; reconcile and supersede
+      // stay off any model, so no `claude` is ever started.
+      config.intelligence = {
+        ...config.intelligence,
+        provider: "cli",
+        http: { base_url: fake.baseUrl, model: "fake-local", timeout_ms: CEILING_MS },
+        stages: {
+          extract: { provider: "http" },
+          summarise: { provider: "http" },
+          reconcile: { provider: "heuristic" },
+          supersede: { provider: "heuristic" },
+        },
+      };
+    });
+    const server = rawServer(env);
+    await server.start("shutdown-close-running");
+    await server.capture();
+    expect(counts(dataDir).pending).toBe(FACTS.length);
+
+    const reply = server.request("tools/call", { name: "consolidate", arguments: {} });
+    // Precondition: the run is in flight, held inside a model call.
+    expect(await within(fake.firstRequest, CEILING_MS)).not.toBe("timeout");
     server.child.stdin.end();
-    const exit = await exitWithin(server.exited, EXIT_CEILING_MS);
-    expect(exit, "the server did not leave after its client closed stdin").not.toBe("timeout");
+    // Give a server that (wrongly) leaves on stdin end the time to do so
+    // before the held answer is released; a correct one keeps running.
+    await new Promise((r) => setTimeout(r, 500));
+    fake.release();
+
+    const answered = await within(reply, CEILING_MS);
+    expect(answered, "the consolidate the assistant started got no answer").not.toBe("timeout");
+    expect((answered as RpcReply).result?.isError, (answered as RpcReply).result?.content?.[0]?.text).toBeFalsy();
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "the server did not leave after the run").not.toBe("timeout");
     expect((exit as { code: number | null }).code).toBe(0);
-    expect(pendingFacts(dataDir)).toBe(0);
-  }, 60_000);
+    expect(fake.chats()).toBeGreaterThan(1);
+    expect(counts(dataDir)).toEqual({ pending: 0, integrated: FACTS.length, stranded: 0 });
+  }, 90_000);
 
-  it("SDK client close(): the pending facts are integrated before the server is gone", async () => {
-    const { dataDir, env } = makeStore();
-    const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
-    const client = new Client({ name: "shutdown-close-sdk", version: "1.0.0" }, { capabilities: {} });
-    await client.connect(transport);
-    for (const content of FACTS) {
-      const saved = await client.callTool({ name: "capture_fact", arguments: { content } });
-      expect((saved as { isError?: boolean }).isError).toBeFalsy();
-    }
-    expect(pendingFacts(dataDir)).toBe(FACTS.length);
-    // close() ends stdin, waits up to 2 s for the exit, then terminates.
-    await client.close();
-    expect(pendingFacts(dataDir)).toBe(0);
-  }, 60_000);
-
-  it("nothing pending: the server still leaves promptly after stdin ends", async () => {
-    const { env } = makeStore();
+  it("nothing running: the server leaves promptly and starts no integrate", async () => {
+    const { dataDir, env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
     const server = rawServer(env);
-    const init = await server.request("initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "shutdown-close-idle", version: "1.0.0" },
-    });
-    expect(init.result).toBeDefined();
-    server.notify("notifications/initialized");
-    // A round trip after `initialized`, so its handler has run.
+    await server.start("shutdown-close-idle");
+    await server.capture();
+    // A round trip after the captures, so every handler has returned.
     await server.request("tools/list", {});
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+
     const endedAt = Date.now();
     server.child.stdin.end();
-    const exit = await exitWithin(server.exited, EXIT_CEILING_MS);
+    const exit = await within(server.exited, CEILING_MS);
     expect(exit).not.toBe("timeout");
     const { code, at } = exit as { code: number | null; at: number };
     expect(code).toBe(0);
     expect(at - endedAt).toBeLessThan(IDLE_EXIT_MS);
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+  }, 60_000);
+
+  it("what a closed session left waiting is integrated when the next server starts", async () => {
+    const { dataDir, env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    const first = rawServer(env);
+    await first.start("shutdown-close-first");
+    await first.capture();
+    await first.request("tools/list", {});
+    first.child.stdin.end();
+    expect(await within(first.exited, CEILING_MS)).not.toBe("timeout");
+    expect(counts(dataDir).pending).toBe(FACTS.length);
+
+    editConfig(dataDir, (config) => {
+      config.consolidation.triggers = [...config.consolidation.triggers, "session_start"];
+    });
+    const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
+    const client = new Client({ name: "shutdown-close-next", version: "1.0.0" }, { capabilities: {} });
+    await client.connect(transport);
+    clients.push(client);
+
+    // The start-of-session run is asynchronous: wait on the store state the
+    // reader sees, with a ceiling.
+    const deadline = Date.now() + CEILING_MS;
+    let now = counts(dataDir);
+    while (now.integrated < FACTS.length && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+      now = counts(dataDir);
+    }
+    expect(now).toEqual({ pending: 0, integrated: FACTS.length, stranded: 0 });
   }, 60_000);
 });
