@@ -85,7 +85,7 @@ describe("the fact manager and the server's stop", () => {
     let copies = 0;
     const { facts } = await setup(stop.signal, counting.provider, async () => {
       copies += 1;
-      return null;
+      return { events_inserted: 0 };
     });
     stop.abort();
 
@@ -118,7 +118,7 @@ describe("the fact manager and the server's stop", () => {
   it("settled() resolves only after a run under way has settled", async () => {
     const stop = new AbortController();
     const counting = countingProvider(true);
-    const { facts } = await setup(stop.signal, counting.provider, async () => null);
+    const { facts } = await setup(stop.signal, counting.provider, async () => ({ events_inserted: 0 }));
 
     let runSettled = false;
     const run = facts.runConsolidate().then(
@@ -144,7 +144,7 @@ describe("the fact manager and the server's stop", () => {
 
   it("settled() with nothing running resolves at once", async () => {
     const stop = new AbortController();
-    const { facts } = await setup(stop.signal, countingProvider().provider, async () => null);
+    const { facts } = await setup(stop.signal, countingProvider().provider, async () => ({ events_inserted: 0 }));
     await expect(facts.settled()).resolves.toBeUndefined();
   });
 });

@@ -32,6 +32,7 @@ import {
 } from "../db/session-facts.js";
 import { getEventById } from "../db/sessions.js";
 import { toolError } from "./tool-error.js";
+import { ConsolidateAbortError, isConsolidateAbort } from "../intelligence/abort.js";
 import { loadStoreVocabulary } from "../db/domains.js";
 import { knownDomainNames, needsKnownDomains } from "../intelligence/stage-shapes.js";
 import { diskBudgetRefusedMessage, requireFactsAllowed } from "../db/disk-budget.js";
@@ -73,6 +74,13 @@ export interface FactManager {
     steps?: ConsolidateSteps,
     caller?: ConsolidateCaller,
   ): Promise<ConsolidationResult>;
+
+  /**
+   * Resolves when no run is in flight, and no consolidate tool call is still
+   * building its answer. Starts nothing. The server's stop waits here before
+   * it closes the store.
+   */
+  settled(): Promise<void>;
 
   /** Register capture_fact, get_session_context, and consolidate MCP tools. */
   registerTools(server: McpServer): void;
@@ -123,7 +131,29 @@ export interface FactManagerOpts {
    * result's `diskBudget`.
    */
   afterRun?: (result: ConsolidationResult) => Promise<void>;
+  /**
+   * Aborted when the server stops: every run in flight stops (at its next
+   * check, or inside the model call it is in), and no new run starts.
+   */
+  stop?: AbortSignal;
 }
+
+/** A run asked for after the server began to stop. Thrown before anything is copied, claimed or spent. */
+export class ServerStoppingError extends Error {
+  constructor() {
+    super(CONSOLIDATE_STOPPING_REFUSED);
+    this.name = "ServerStoppingError";
+  }
+}
+
+/** The consolidate tool's answer when the server is stopping and starts nothing. */
+export const CONSOLIDATE_STOPPING_REFUSED =
+  "Facthouse is stopping, so it started nothing. Facts waiting to be integrated still wait.";
+
+/** The consolidate tool's answer when a stop cut its run; the run's counts follow it. */
+export const CONSOLIDATE_STOPPED =
+  "Facthouse is stopping, so this consolidate stopped where it was. " +
+  "The counts below are what it finished; facts it had not integrated still wait.";
 
 /**
  * When to call check_fact. The answer is a label the store keeps; a denial
@@ -219,6 +249,52 @@ export function createFactManager(
   const intelligence = opts?.intelligence;
   const embedding = opts?.embedding ?? null;
   const serverConfig = opts?.serverConfig;
+  const stop = opts?.stop;
+
+  /**
+   * Every consolidate run in flight, and every consolidate tool call still
+   * building its answer. Both entry points (the scheduler and the tool) run
+   * through this manager, so it is the one owner the server's stop waits on.
+   */
+  const inFlight = new Set<Promise<unknown>>();
+  function track<T>(work: Promise<T>): Promise<T> {
+    inFlight.add(work);
+    const done = (): void => void inFlight.delete(work);
+    work.then(done, done);
+    return work;
+  }
+
+  /** One run: the caller's stop and the server's stop both reach consolidate's own checks. */
+  async function runOne(
+    provider: IntelligenceProvider,
+    steps: ConsolidateSteps,
+    caller: ConsolidateCaller,
+  ): Promise<ConsolidationResult> {
+    const session = sessionManager.getActiveSession();
+    const abort = caller.abort && stop ? AbortSignal.any([caller.abort, stop]) : (caller.abort ?? stop);
+    const result = await consolidate(db, provider, serverConfig, embedding, steps, {
+      // The copy step is the same heartbeat every tool read uses, so a
+      // consolidate never reads stale D and never walks the disk twice.
+      copy: caller.copy ?? opts?.copy,
+      extractLimit: caller.extractLimit,
+      trigger: caller.trigger ?? "mcp",
+      sourceTool: caller.sourceTool ?? session?.source_tool ?? null,
+      project: caller.project ?? envValue("PROJECT") ?? session?.project ?? null,
+      abort,
+    });
+    await opts?.afterRun?.(result);
+
+    // Skipped runs (lock contention, nothing pending) changed no knowledge,
+    // so there is nothing for subscribers to re-read.
+    if (!result.skipped && opts?.onConsolidated) {
+      try {
+        opts.onConsolidated(result);
+      } catch {
+        // A notification failure must never fail a committed consolidation.
+      }
+    }
+    return result;
+  }
 
   /**
    * Importance at capture is whatever the caller stated, or nothing.
@@ -346,42 +422,17 @@ export function createFactManager(
       steps: ConsolidateSteps = ALL_STEPS,
       caller: ConsolidateCaller = { trigger: "mcp" },
     ) {
+      // First, before the copy step (a store write) or any claim: a server
+      // that is stopping starts nothing.
+      if (stop?.aborted) throw new ServerStoppingError();
       if (!intelligence) {
         throw new Error("No intelligence provider configured for consolidation.");
       }
-      const session = sessionManager.getActiveSession();
-      const result = await consolidate(
-        db,
-        intelligence,
-        serverConfig,
-        embedding,
-        steps,
-        {
-          // The copy step is the same heartbeat every tool read uses, so a
-          // consolidate never reads stale D and never walks the disk twice.
-          copy: caller.copy ?? opts?.copy,
-          extractLimit: caller.extractLimit,
-          trigger: caller.trigger ?? "mcp",
-          sourceTool: caller.sourceTool ?? session?.source_tool ?? null,
-          project:
-            caller.project ??
-            envValue("PROJECT") ??
-            session?.project ??
-            null,
-        },
-      );
-      await opts?.afterRun?.(result);
+      return track(runOne(intelligence, steps, caller));
+    },
 
-      // Skipped runs (lock contention, nothing pending) changed no knowledge,
-      // so there is nothing for subscribers to re-read.
-      if (!result.skipped && opts?.onConsolidated) {
-        try {
-          opts.onConsolidated(result);
-        } catch {
-          // A notification failure must never fail a committed consolidation.
-        }
-      }
-      return result;
+    settled: async () => {
+      while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
     },
 
     registerTools(server) {
@@ -659,28 +710,38 @@ export function createFactManager(
               .optional()
               .describe("Extract at most this many of the oldest waiting lines"),
           },
-          async ({ all, limit }) => {
-            try {
-              // No beforeRead here: the copy step inside consolidate walks the
-              // sources itself, past the heartbeat debounce, so the result can
-              // report events_copied honestly.
-              const result = await manager.runConsolidate(ALL_STEPS, {
-                trigger: "mcp",
-                extractLimit: all ? null : limit,
-              });
+          // The whole answer is tracked, not only the run: the server's stop
+          // waits until the assistant's answer exists before it closes.
+          ({ all, limit }) =>
+            track(
+              (async () => {
+                try {
+                  // No beforeRead here: the copy step inside consolidate walks the
+                  // sources itself, past the heartbeat debounce, so the result can
+                  // report events_copied honestly.
+                  const result = await manager.runConsolidate(ALL_STEPS, {
+                    trigger: "mcp",
+                    extractLimit: all ? null : limit,
+                  });
 
-              return {
-                content: [
-                  {
-                    type: "text" as const,
-                    text: JSON.stringify(mcpConsolidatePayload(result)),
-                  },
-                ],
-              };
-            } catch (err: unknown) {
-              return toolError(err instanceof Error ? err.message : String(err));
-            }
-          },
+                  return {
+                    content: [
+                      {
+                        type: "text" as const,
+                        text: JSON.stringify(mcpConsolidatePayload(result)),
+                      },
+                    ],
+                  };
+                } catch (err: unknown) {
+                  if (err instanceof ServerStoppingError) return toolError(CONSOLIDATE_STOPPING_REFUSED);
+                  if (isConsolidateAbort(err) && stop?.aborted) {
+                    const partial = (err as ConsolidateAbortError).partial;
+                    return toolError(CONSOLIDATE_STOPPED, partial ? mcpConsolidatePayload(partial) : undefined);
+                  }
+                  return toolError(err instanceof Error ? err.message : String(err));
+                }
+              })(),
+            ),
         );
       }
     },

@@ -180,6 +180,8 @@ export function createSamplingProvider(
   fallback: IntelligenceProvider = createHeuristicProvider(),
   /** The store's configured vocabulary, named in the routing prompt. */
   vocabulary: DomainDef[] = [],
+  /** A stop: it cuts a request the client has not answered (ConsolidateAbortError). */
+  abort?: AbortSignal,
 ): IntelligenceProvider {
   // The names this store already routes to (stage-shapes.ts `usableDomain`).
   const known = knownDomainNames(vocabulary);
@@ -199,13 +201,16 @@ export function createSamplingProvider(
     const meter = requireRunMeter();
     const started = Date.now();
     try {
-      const result = await server.createMessage({
-        systemPrompt,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        messages: [
-          { role: "user", content: { type: "text", text: userText } },
-        ],
-      });
+      const result = await server.createMessage(
+        {
+          systemPrompt,
+          maxTokens: DEFAULT_MAX_TOKENS,
+          messages: [
+            { role: "user", content: { type: "text", text: userText } },
+          ],
+        },
+        abort ? { signal: abort } : undefined,
+      );
       const model =
         typeof (result as { model?: unknown }).model === "string"
           ? (result as { model: string }).model
@@ -221,6 +226,8 @@ export function createSamplingProvider(
         provider: "sampling",
         elapsed_ms: Date.now() - started,
       });
+      // Cut by the stop: the run stops, it does not fall back to the rules.
+      if (abort?.aborted) throw new ConsolidateAbortError();
       throw err;
     }
   }

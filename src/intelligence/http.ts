@@ -143,18 +143,22 @@ export async function probeHttpModels(
   baseUrl: string,
   fetchImpl: HttpFetcher = fetch,
   timeoutMs = HTTP_PROBE_TIMEOUT_MS,
+  /** A stop: a probe it cuts throws ConsolidateAbortError, never "host down". */
+  abort?: AbortSignal,
 ): Promise<{ ok: boolean; baseUrl: string; ids: string[] }> {
   const url = `${baseUrl.replace(/\/+$/, "")}/models`;
+  const timeout = AbortSignal.timeout(timeoutMs);
   try {
     const res = await fetchImpl(url, {
       method: "GET",
       headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: abort ? AbortSignal.any([timeout, abort]) : timeout,
     });
     if (!res.ok) return { ok: false, baseUrl, ids: [] };
     const ids = parseModelsList(await res.text());
     return { ok: true, baseUrl, ids };
   } catch {
+    if (abort?.aborted) throw new ConsolidateAbortError();
     return { ok: false, baseUrl, ids: [] };
   }
 }
@@ -322,8 +326,46 @@ export const HTTP_FACT_STAGE_BATCH = 10;
  */
 export const HTTP_FACT_STAGE_STRIKES = 2;
 
-const realSleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+/** A real pause; a stop clears its timer, so a stopped pause never holds the process open. */
+const realSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    const onAbort = (): void => clearTimeout(timer);
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+
+/**
+ * Wait `ms` with `sleep`, or stop at once when `abort` fires: a server that is
+ * stopping must not sit out a retry pause (an MCP client kills a server it has
+ * asked to stop within about two seconds). The one definition of a pause a
+ * stop cuts short; every retry pause here goes through it.
+ */
+export function pauseUnlessStopped(
+  /** Given the stop too, so a real timer is cleared (an injected one may ignore it). */
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+  ms: number,
+  abort?: AbortSignal,
+): Promise<void> {
+  if (!abort) return sleep(ms);
+  if (abort.aborted) return Promise.reject(new ConsolidateAbortError());
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => reject(new ConsolidateAbortError());
+    abort.addEventListener("abort", onAbort, { once: true });
+    sleep(ms, abort).then(
+      () => {
+        abort.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (err: unknown) => {
+        abort.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 function asFiniteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -390,9 +432,11 @@ export async function hostAnswersAgain(
   baseUrl: string,
   fetchImpl: HttpFetcher,
   sleep: (ms: number) => Promise<void>,
+  /** A stop cuts the pause and the probe short (ConsolidateAbortError). */
+  abort?: AbortSignal,
 ): Promise<boolean> {
-  await sleep(HTTP_RETRY_PAUSE_MS);
-  return (await probeHttpModels(baseUrl, fetchImpl)).ok;
+  await pauseUnlessStopped(sleep, HTTP_RETRY_PAUSE_MS, abort);
+  return (await probeHttpModels(baseUrl, fetchImpl, HTTP_PROBE_TIMEOUT_MS, abort)).ok;
 }
 
 export async function httpChatCall(opts: {
@@ -1333,7 +1377,7 @@ export function createHttpProvider(
       if (out.kind === "network") {
         if (!retriedTransient) {
           retriedTransient = true;
-          if (await hostAnswersAgain(baseUrl, fetchImpl, sleep)) continue;
+          if (await hostAnswersAgain(baseUrl, fetchImpl, sleep, userOpts.abort)) continue;
         }
         log(`unreachable — ${out.message}`);
         // The run's other stages on this host read the stop (classify and
@@ -1352,7 +1396,7 @@ export function createHttpProvider(
         }
         if (!retriedTransient) {
           retriedTransient = true;
-          await sleep(HTTP_RETRY_PAUSE_MS);
+          await pauseUnlessStopped(sleep, HTTP_RETRY_PAUSE_MS, userOpts.abort);
           continue;
         }
         counts.timeouts += 1;
@@ -1429,7 +1473,7 @@ export function createHttpProvider(
         }
         if (cls === "transient" && !retriedTransient) {
           retriedTransient = true;
-          await sleep(HTTP_RETRY_PAUSE_MS);
+          await pauseUnlessStopped(sleep, HTTP_RETRY_PAUSE_MS, userOpts.abort);
           continue;
         }
         counts.hostErrors += 1;
@@ -1707,7 +1751,8 @@ export function createHttpProvider(
     };
     const stop = currentRunMeter()?.hostStopped(baseUrl);
     let skipRest =
-      stop === "timeout" || (stop === "unreachable" && !(await probeHttpModels(baseUrl, fetchImpl)).ok);
+      stop === "timeout" ||
+      (stop === "unreachable" && !(await probeHttpModels(baseUrl, fetchImpl, HTTP_PROBE_TIMEOUT_MS, userOpts.abort)).ok);
     let strikes = 0;
     const out: R[] = [];
     for (let i = 0; i < facts.length; i += HTTP_FACT_STAGE_BATCH) {
@@ -1720,7 +1765,7 @@ export function createHttpProvider(
       }
       let call = await send(chunk);
       // The one resend: a network error on it is a strike at once.
-      if (!call.ok && call.kind === "network" && (await hostAnswersAgain(baseUrl, fetchImpl, sleep))) {
+      if (!call.ok && call.kind === "network" && (await hostAnswersAgain(baseUrl, fetchImpl, sleep, userOpts.abort))) {
         call = await send(chunk);
       }
       if (call.ok) {

@@ -48,7 +48,8 @@ import {
 import { loadStoreVocabulary } from "./db/domains.js";
 import { createEmbeddingProvider, semanticIntentOf } from "./embedding/provider.js";
 import { createSessionManager, registerSessionReadTools } from "./tools/session-manager.js";
-import { createFactManager } from "./tools/fact-manager.js";
+import { createFactManager, ServerStoppingError, type FactManager } from "./tools/fact-manager.js";
+import { ConsolidateAbortError, isConsolidateAbort } from "./intelligence/abort.js";
 import { createHeuristicProvider } from "./intelligence/heuristic.js";
 import { createIntelligenceProvider } from "./intelligence/provider.js";
 import { registerReadTools } from "./tools/read-tools.js";
@@ -97,21 +98,73 @@ try {
 
 let db: Db | undefined;
 let scheduler: Scheduler | undefined;
+/** The fact manager: every consolidate run goes through it, so the stop waits on it. */
+let runs: FactManager | undefined;
+let stdio: StdioServerTransport | undefined;
 let ipcListener: NotifyListener | null = null;
 
+/**
+ * The server's stop. Aborted only by shutdown(): every run in flight stops (at
+ * its next check, or inside its model call, through the provider) and no new
+ * run starts. Created before the provider, which is built with it.
+ */
+const runStop = new AbortController();
+
 // Stop path for the transport closing itself, SIGINT and SIGTERM. It starts
-// no run: a client may stop the server within seconds of closing, so work
-// begun now would be cut mid-way, and the next session start integrates what
-// waits. A run already under way is waited for. A second call returns at once
-// (a second Ctrl+C still quits).
+// no run, and it stops a run under way: a client that stops a server kills it
+// within seconds, so waiting would leave the run cut mid-way with its claims
+// held and its spend unrecorded. A stopped run hands its claims back and
+// settles its spend; what waits is there for the next run. The store closes
+// only once every run has settled.
 let shuttingDown = false;
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  runStop.abort();
   if (ipcListener) await ipcListener.close();
+  // Tool-started and scheduler runs alike (both run through the fact manager).
+  if (runs) await runs.settled();
+  // A gated moment between its count and its (refused) run.
   if (scheduler) await scheduler.idle();
   if (db) await closeDatabase(db);
 }
+
+/** How long the stop lets the event loop end by itself before forcing the exit. */
+const EXIT_FALLBACK_MS = 2_000;
+
+let leaving = false;
+/**
+ * The one way the server leaves on purpose. It stops (shutdown: every run in
+ * flight stopped and settled, the store closed), stops reading stdin, then
+ * lets the event loop end by itself: a forced exit straight after HTTP traffic
+ * can crash Node 24 on Windows (V8 is still finishing background work that a
+ * normal end of the loop waits for). Something this server does not own may
+ * still hold the loop: after EXIT_FALLBACK_MS it exits anyway, on a timer that
+ * never holds the loop itself.
+ */
+function leave(code: number): void {
+  if (leaving) return;
+  leaving = true;
+  void shutdown()
+    // One macrotask first: every microtask has then run, the SDK's write of a
+    // stopped consolidate's answer included, before the transport closes.
+    .then(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    .then(() => stdio?.close())
+    .catch((err: unknown) => {
+      console.error(`[facthouse] ${err instanceof Error ? err.message : String(err)}`);
+    })
+    .finally(() => {
+      process.exitCode = code;
+      setTimeout(() => process.exit(code), EXIT_FALLBACK_MS).unref();
+    });
+}
+
+// Stdout is the protocol channel: when it breaks, the client has stopped
+// listening and nothing more can be answered, so the server leaves. Stderr is
+// diagnostics: a client may never read it, so a failed write there is dropped
+// and the session goes on. Neither is ever an uncaught exception.
+process.stdout.on("error", () => leave(0));
+process.stderr.on("error", () => undefined);
 
 async function main() {
   // ---------------------------------------------------------------------------
@@ -244,6 +297,8 @@ async function main() {
     vocabulary: storeVocabulary,
     server: server.server,
     heuristic,
+    // The stop cuts a model call in flight (HTTP, claude -p, sampling).
+    abort: runStop.signal,
   });
 
   // Semantic search, if this store has opted in. Null is the shipped default and
@@ -312,7 +367,9 @@ async function main() {
     // Consolidation is the only thing that changes integrated knowledge, so it's
     // the only thing that can change what these resources render.
     onConsolidated: () => resources.notifyUpdated(),
+    stop: runStop.signal,
   });
+  runs = factManager;
   registerSessionReadTools(server, sessionManager, database, beforeRead);
   factManager.registerTools(server);
   if (config.inferences.enabled) {
@@ -363,6 +420,19 @@ async function main() {
         );
         return result;
       } catch (err) {
+        // Refused because the server is stopping: no run, nothing to say.
+        if (err instanceof ServerStoppingError) throw err;
+        // Stopped mid-way: the person is told from the run's own counts.
+        if (isConsolidateAbort(err) && (err as ConsolidateAbortError).partial) {
+          momentLog(
+            afterRunLines(
+              (err as ConsolidateAbortError).partial!,
+              { steps: MOMENT_POLICY[moment].steps, extractLimit: undefined, choice: "run" },
+              dataDir,
+            ),
+          );
+          throw err;
+        }
         onWriteError(err);
         throw err;
       }
@@ -372,6 +442,7 @@ async function main() {
   scheduler = sched;
 
   const transport = new StdioServerTransport();
+  stdio = transport;
 
   let upgradeStarted = false;
   startUpgradeOnce = () => {
@@ -492,11 +563,9 @@ async function main() {
 
   // Over stdio this fires only when the transport closes itself: a message
   // larger than its read buffer (10 MiB). A client ending stdin does not fire
-  // it; the process then leaves when nothing else is running. The SDK does not
-  // await this handler, so exit only once the stop path has finished.
-  server.server.onclose = () => {
-    void shutdown().then(() => process.exit(0));
-  };
+  // it; the process then leaves when nothing else is running. The stop's own
+  // `transport.close()` lands here too; `leave` runs once.
+  server.server.onclose = () => leave(0);
 
   await server.connect(transport);
   // A client that never sends `initialized` (and calls no tool) still gets
@@ -510,13 +579,16 @@ async function main() {
   }
 }
 
-// Graceful shutdown — same path for SIGINT and SIGTERM.
-process.on("SIGINT", () => {
-  void shutdown().then(() => process.exit(0));
-});
-process.on("SIGTERM", () => {
-  void shutdown().then(() => process.exit(0));
-});
+// SIGINT and SIGTERM: the stop, then leave by draining. A second one quits at
+// once (a second Ctrl+C still quits).
+let signals = 0;
+function onSignal(): void {
+  signals += 1;
+  if (signals > 1) process.exit(0);
+  else leave(0);
+}
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
 
 main().catch(async (error) => {
   console.error("Fatal error:", error);
