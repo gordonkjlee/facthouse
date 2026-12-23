@@ -3366,7 +3366,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<string
         speaker_role: speakerRoleOf(primary?.role),
         speaker: speakerNameOf(primary?.speaker),
         said_at: saidAtFor(primaryEventForFact(readFrom, item.content), readFrom),
-        // Unclaimed: a later integrate-only run (shutdown) picks these up.
+        // Unclaimed: a later run's integrate (this run's, or the next) picks these up.
         consolidation_id: null,
       });
 

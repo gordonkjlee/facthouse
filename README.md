@@ -136,7 +136,6 @@ A hook cannot call MCP tools — those exist only on the assistant’s connectio
 |------|------|---------------|-----------------|
 | Facthouse MCP server starts | yes | yes (cap 50) | yes |
 | A Facthouse tool or resource is called | yes, if sources named and JSONL grew | no | no |
-| Facthouse MCP process exits | no | no | yes |
 
 **Callable**
 
@@ -146,7 +145,7 @@ A hook cannot call MCP tools — those exist only on the assistant’s connectio
 | `facthouse notify compaction` | Other process (recommended PreCompact; we do not install). Does not wait. | yes | yes (cap 50) | yes |
 | `facthouse notify threshold` | Other process. Does not wait. Not a copy-store hook. | no | yes, if due (cap 50) | no |
 
-On a default copy store with no extra hooks, only the automatic table runs: Facthouse starts (all three), copy on each Facthouse tool or resource call if named sources grew, and integrate on a clean process exit. Closing a chat window may skip the exit row; the next start still consolidates. Due on threshold means at least 10 unexamined lines and two minutes since the last gated run. `consolidate --all` lifts the extract cap. Compaction is recommended PreCompact (`notify compaction`): same three steps as `consolidate`, on the running server, without waiting. We do not install the hook. Not a Stop hook. `record` wakes threshold extract on a record store — do not install record hooks on a copy store.
+On a default copy store with no extra hooks, only the automatic table runs: Facthouse starts (all three), and copy on each Facthouse tool or resource call if named sources grew. Nothing new starts when the assistant's tool closes the connection. Facthouse does not cut a run already under way, but the tool may stop the server within seconds of closing; anything still waiting, or cut short, is integrated the next time Facthouse starts, or by `consolidate`. Due on threshold means at least 10 unexamined lines and two minutes since the last gated run. `consolidate --all` lifts the extract cap. Compaction is recommended PreCompact (`notify compaction`): same three steps as `consolidate`, on the running server, without waiting. We do not install the hook. Not a Stop hook. `record` wakes threshold extract on a record store — do not install record hooks on a copy store.
 
 Storage needs Node. Intelligence needs a language model. By default that is the [Claude Code CLI](https://github.com/anthropics/claude-code) on your existing subscription. Without it, consolidation falls back to a built-in heuristic that **does not extract facts from transcripts**. `capture_fact` still stores facts, with no entities and no domain routing.
 
