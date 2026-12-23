@@ -76,6 +76,32 @@ export function usableSubdomain(raw: unknown, domain: string): string | null {
   return sub;
 }
 
+/**
+ * A stored domain / subdomain hint pair: each part usable or null. A subdomain
+ * is kept only beside a usable domain. The one rule for what a session fact's
+ * hint columns may hold, whoever sent the hint (a client or a model).
+ */
+export function usableHintPair(
+  domain: unknown,
+  subdomain: unknown,
+  known: ReadonlySet<string>,
+): { domain: string | null; subdomain: string | null } {
+  const usable = usableDomain(domain, known);
+  return { domain: usable, subdomain: usable === null ? null : usableSubdomain(subdomain, usable) };
+}
+
+/**
+ * Whether `usableDomain` could answer differently with the store's names than
+ * without them: only for a non-blank, NUL-free string the empty set refuses
+ * (too long for a new name, or no word in it), which the store may already
+ * route to. A caller that would otherwise read the vocabulary for every hint
+ * reads it only then; the answer is the same.
+ */
+export function needsKnownDomains(raw: unknown): boolean {
+  if (typeof raw !== "string" || raw.trim() === "" || hasNul(raw)) return false;
+  return usableDomain(raw, new Set()) === null;
+}
+
 const isObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
 

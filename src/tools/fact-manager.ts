@@ -32,6 +32,8 @@ import {
 } from "../db/session-facts.js";
 import { getEventById } from "../db/sessions.js";
 import { toolError } from "./tool-error.js";
+import { loadStoreVocabulary } from "../db/domains.js";
+import { knownDomainNames, needsKnownDomains } from "../intelligence/stage-shapes.js";
 import { diskBudgetRefusedMessage, requireFactsAllowed } from "../db/disk-budget.js";
 import {
   consolidate,
@@ -275,6 +277,14 @@ export function createFactManager(
         ? await getEventById(db, input.source_event_id)
         : null;
 
+      // The store's domain names, read only when they could change what the
+      // domain rule makes of this hint (a name too long for a new one, or with
+      // no word in it, that the store may already route to). The same names
+      // integrate under this config would accept, read outside the insert.
+      const known = needsKnownDomains(input.domain_hint)
+        ? knownDomainNames(await loadStoreVocabulary(db, serverConfig?.domains ?? []))
+        : new Set<string>();
+
       const fact = await insertSessionFact(db, {
         session_id: session.id,
         content: input.content,
@@ -306,7 +316,7 @@ export function createFactManager(
         // 'explicit' regardless of which intelligence provider is active —
         // they didn't come from regex extraction or LLM inference.
         source_quality: "explicit",
-      });
+      }, known);
 
       if (!fact) return null; // duplicate
 
@@ -422,12 +432,11 @@ export function createFactManager(
         async (args) => {
           try {
             await opts?.beforeRead?.();
-            // Normalise domain_hint to prevent silent domain proliferation from
-            // case/whitespace typos ("medicaL " → three silent sibling domains).
-            const normalisedHint = args.domain_hint?.toLowerCase().trim() || undefined;
+            // The hint is stored as the domain rule makes it (normalised, so
+            // "medicaL " cannot become a sibling domain; unusable → none).
             const fact = await manager.captureFact({
               content: args.content,
-              domain_hint: normalisedHint,
+              domain_hint: args.domain_hint,
               confidence: args.confidence,
               importance: args.importance,
               capture_context: args.capture_context,
