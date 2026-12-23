@@ -36,6 +36,8 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const { createSessionManager } = await import("../../src/tools/session-manager.js");
 const { createFactManager } = await import("../../src/tools/fact-manager.js");
 const { DOMAIN_MAX_CHARS } = await import("../../src/intelligence/stage-shapes.js");
+const { ensureDomain } = await import("../../src/db/domains.js");
+const { insertOlderSessionFact } = await import("../helpers/older-session-fact.js");
 
 type Engine = "sqlite" | "postgres";
 const ENGINES: Engine[] = ["sqlite", "postgres"];
@@ -72,7 +74,12 @@ async function hintsOf(db: Db): Promise<Array<{ content: string; domain_hint: st
 // capture_fact, through an MCP client
 // ---------------------------------------------------------------------------
 
-async function captureClient(db: Db, domains = PERSONAL_VOCABULARY) {
+/**
+ * The fact manager as server.ts builds it: `serverConfig` carries extraction,
+ * temporal and intelligence, never `domains`. A store's own domains are rows
+ * in `domains` (init writes them with ensureDomain).
+ */
+async function captureClient(db: Db) {
   const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -82,7 +89,7 @@ async function captureClient(db: Db, domains = PERSONAL_VOCABULARY) {
   const facts = createFactManager(db, sessions, {
     autoLinkEvents: 0,
     intelligence: createHeuristicProvider(),
-    serverConfig: { domains } as never,
+    serverConfig: { extraction: { enabled: true }, temporal: { mode: "default" }, intelligence: { provider: "heuristic" } } as never,
   });
   facts.registerTools(server);
   const [x, y] = InMemoryTransport.createLinkedPair();
@@ -119,12 +126,15 @@ describe.each(ENGINES)("capture_fact with an unusable domain_hint (%s)", (engine
     }
   });
 
-  it("a name already in the store's vocabulary is kept, whatever its length", async () => {
-    // The rule lets a known name past DOMAIN_MAX_CHARS (the store already routes
-    // to it); a write site that checks without the vocabulary would drop it.
+  it("a name already in the store's domains is kept, whatever its length", async () => {
+    // Green-guard: the rule lets a known name past DOMAIN_MAX_CHARS (the store
+    // already routes to it). A capture that checks without the store's domains
+    // — or with only the config's, which the server never hands the fact
+    // manager — drops it. Seeded as init seeds a store: a `domains` row.
     const known = "alex_" + "k".repeat(DOMAIN_MAX_CHARS);
     const db = await store(engine);
-    const { client, capture } = await captureClient(db, [...PERSONAL_VOCABULARY, { name: known, subdomains: [] }]);
+    await ensureDomain(db, known);
+    const { client, capture } = await captureClient(db);
     try {
       const r = await capture({ content: "Alex works at Acme as a data engineer", domain_hint: known });
       expect(r.isError).toBe(false);
@@ -307,5 +317,135 @@ describe.each(ENGINES)("extract with a hint that is not a string (%s)", (engine)
     const rows = await hintsOf(db);
     expect(rows.map((r) => r.content).sort()).toEqual([FACT_1, FACT_2].sort());
     for (const r of rows) expect(r.domain_hint).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The run's vocabulary across conversations (ownDomains → committedDomains)
+// ---------------------------------------------------------------------------
+
+describe.each(ENGINES)("extract across two conversations (%s)", (engine) => {
+  it("conversation A's over-long name never reaches B's prompt; A's usable new name does", async () => {
+    const db = await store(engine);
+    // One line each, A first: HTTP extract walks one conversation at a time,
+    // so A has committed before B's prompt is built.
+    for (const content of [LINE_1, LINE_2]) {
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content });
+    }
+    const { fetch, prompts } = fakeHost((call) =>
+      call === 1
+        ? [
+            { content: FACT_1, domain: LONG_DOMAIN },
+            { content: "Alex keeps bees at the allotment", domain: "beekeeping" },
+          ]
+        : [{ content: FACT_2, domain: "work" }],
+    );
+    const provider = createHttpProvider({ model: "qwen2.5:7b", fetch, sleep: async () => {} }, createHeuristicProvider(), PERSONAL_VOCABULARY);
+    await consolidate(db, provider, CONFIG as never, null, EXTRACT_ONLY);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain(LINE_1);
+    expect(prompts[1]).toContain(LINE_2);
+    // B's prompt carries no line of A, so a name in it came from the run's vocabulary.
+    expect(prompts[1]).not.toContain(LINE_1);
+    expect(prompts[0]).not.toContain("beekeeping");
+    expect(prompts[1]).toContain("beekeeping");
+    expect(prompts[1]).not.toContain(LONG_DOMAIN);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The extract write's known set
+// ---------------------------------------------------------------------------
+
+describe.each(ENGINES)("extract with a name already in the store's domains (%s)", (engine) => {
+  it("a known name longer than DOMAIN_MAX_CHARS is stored as the hint", async () => {
+    // Green-guard: an extract write that checks without the store's domains
+    // (an empty set) drops it.
+    const known = "alex_" + "k".repeat(DOMAIN_MAX_CHARS);
+    const db = await store(engine);
+    await ensureDomain(db, known);
+    await twoLines(db);
+    const { fetch } = fakeHost((call) =>
+      call === 1 ? [{ content: FACT_1, domain: known }] : [{ content: FACT_2, domain: "work" }],
+    );
+    const provider = createHttpProvider({ model: "qwen2.5:7b", fetch, sleep: async () => {} }, createHeuristicProvider(), PERSONAL_VOCABULARY);
+    await consolidate(db, provider, CONFIG as never, null, EXTRACT_ONLY);
+    const rows = await hintsOf(db);
+    expect(rows.find((r) => r.content === FACT_1)?.domain_hint).toBe(known);
+  });
+});
+
+describe.each(ENGINES)("the quarantine retry writes through the same rule (%s)", (engine) => {
+  it("a held chunk read again with a NUL domain and a known long name: both facts written, the NUL hint dropped", async () => {
+    const known = "alex_" + "k".repeat(DOMAIN_MAX_CHARS);
+    const db = await store(engine);
+    await ensureDomain(db, known);
+    // A held chunk needs a provider that works elsewhere in the run (an outage
+    // counts nothing), so a second conversation reads cleanly.
+    for (const content of [LINE_1, LINE_2]) {
+      const session = await createSession(db, { source_tool: "test", project: null });
+      await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content });
+    }
+    let failing = true;
+    const heuristic = createHeuristicProvider(PERSONAL_VOCABULARY);
+    const provider = {
+      ...heuristic,
+      async extractFactsFromEvents(events: Array<{ content?: string | null }>) {
+        const first = events.some((e) => e.content === LINE_1);
+        if (!first) return { facts: [], degraded: false };
+        if (failing) return { facts: [], degraded: true, degradedKind: "other" as const };
+        return {
+          facts: [
+            { content: FACT_1, domain_hint: NUL_DOMAIN, source_quality: "http" as const },
+            { content: FACT_2, domain_hint: known, source_quality: "http" as const },
+          ],
+          degraded: false,
+        };
+      },
+    };
+    const config = { ...CONFIG, extraction: { enabled: true, batch_size: 1, max_content_length: 60 } };
+    const { QUARANTINE_AFTER_RUNS } = await import("../../src/db/extract-quarantine.js");
+    for (let i = 0; i < QUARANTINE_AFTER_RUNS + 1; i++) {
+      await consolidate(db, provider as never, config as never, null, EXTRACT_ONLY);
+    }
+    const held = (await db.prepare(`SELECT quarantined_at FROM extract_quarantine`).all()) as Array<{ quarantined_at: string | null }>;
+    expect(held).toHaveLength(1);
+    expect(held[0]!.quarantined_at).not.toBeNull();
+    failing = false;
+    const retried = await consolidate(db, provider as never, config as never, null, EXTRACT_ONLY, { retryQuarantine: true });
+    expect(retried.quarantine).toMatchObject({ retried: 1, cleared: 1 });
+    const rows = await hintsOf(db);
+    expect(rows).toEqual([
+      { content: FACT_1, domain_hint: null, subdomain_hint: null },
+      { content: FACT_2, domain_hint: known, subdomain_hint: null },
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Integrate's read check, for rows an older engine stored
+// ---------------------------------------------------------------------------
+
+describe.each(ENGINES)("integrate meets an unusable hint an older engine stored (%s)", (engine) => {
+  it("an over-long new name: the fact integrates under a usable domain, never the stored hint", async () => {
+    // A NUL cannot be the seed: Postgres refuses it, and node:sqlite reads text
+    // only up to a NUL (measured: 'wo\u0000rk' reads back as 'wo'). The 3000-
+    // character PGlite rows in http-stage-reply-shapes are seeded the same way.
+    const db = await store(engine);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderSessionFact(db, { session_id: session.id, content: FACT_2, domain_hint: LONG_DOMAIN, subdomain_hint: "d".repeat(DOMAIN_MAX_CHARS + 1) });
+    expect((await hintsOf(db))[0]!.domain_hint, "precondition: the row holds the hint").toBe(LONG_DOMAIN);
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, {
+      copy: false,
+      extract: false,
+      integrate: true,
+    });
+    expect(result.factsIntegrated).toBe(1);
+    const facts = (await db.prepare(`SELECT domain, subdomain FROM facts`).all()) as Array<{ domain: string; subdomain: string | null }>;
+    expect(facts).toHaveLength(1);
+    expect(facts[0]!.domain).not.toBe(LONG_DOMAIN);
+    expect([...facts[0]!.domain].length).toBeLessThanOrEqual(DOMAIN_MAX_CHARS);
+    expect(facts[0]!.subdomain).toBeNull();
   });
 });
