@@ -57,6 +57,7 @@ import { createFactManager, ServerStoppingError, type FactManager } from "./tool
 import { ConsolidateAbortError, isConsolidateAbort } from "./intelligence/abort.js";
 import { createHeuristicProvider } from "./intelligence/heuristic.js";
 import { createIntelligenceProvider } from "./intelligence/provider.js";
+import { pauseUnlessStopped, realSleep } from "./intelligence/http.js";
 import { registerReadTools } from "./tools/read-tools.js";
 import { registerInferenceTools } from "./tools/inferences.js";
 import { briefingOptionsFor, registerResources, sessionInstructions } from "./tools/resources.js";
@@ -120,7 +121,7 @@ const runStop = new AbortController();
 const stopBegun = new Promise<void>((resolve) =>
   runStop.signal.addEventListener("abort", () => resolve(), { once: true }),
 );
-/** The deferred upgrade of an older store, once started; the stop waits for a step under way. */
+/** The deferred upgrade of an older store, once started; the stop waits for an attempt under way. */
 let upgrading: Promise<void> | undefined;
 
 // Stop path for the transport closing itself, SIGINT and SIGTERM. It starts
@@ -137,8 +138,10 @@ async function shutdown(): Promise<void> {
   // Start-of-session work under way returns at its next check (a listener it
   // bound after the stop is closed there); its session write finishes first.
   if (initializing) await initializing;
-  // An upgrade step under way finishes (it is never cut mid-transaction); a
-  // busy-retry pause ends at the stop and no further attempt starts.
+  // An upgrade attempt under way runs to its end (backup, every remaining
+  // step, the self entity; none of it is cancellable, so nothing is cut
+  // mid-transaction); a busy-retry pause ends at the stop and no further
+  // attempt starts.
   if (upgrading) await upgrading;
   if (ipcListener) await ipcListener.close();
   // Tool-started and scheduler runs alike (both run through the fact manager).
@@ -470,19 +473,15 @@ async function main() {
     upgradeStarted = true;
     upgrading = new Promise<void>((resolve) => setImmediate(resolve)).then(runDeferredUpgrade);
   };
-  /** A pause that ends early at the stop; true when it ran its full length. */
+  /** A pause that ends early at the stop (or at once if already stopping); true when it ran its full length. */
   const pauseUnlessStopping = (ms: number): Promise<boolean> =>
-    new Promise<boolean>((resolve) => {
-      const onStop = (): void => {
-        clearTimeout(timer);
-        resolve(false);
-      };
-      const timer = setTimeout(() => {
-        runStop.signal.removeEventListener("abort", onStop);
-        resolve(true);
-      }, ms);
-      runStop.signal.addEventListener("abort", onStop, { once: true });
-    });
+    pauseUnlessStopped(realSleep, ms, runStop.signal).then(
+      () => true,
+      (err: unknown) => {
+        if (isConsolidateAbort(err)) return false;
+        throw err;
+      },
+    );
   /**
    * Back up and upgrade an older store, then open the gate. Another app may
    * hold the store's write lock for a while: retry with a growing pause for up
@@ -491,6 +490,12 @@ async function main() {
    * it is busy.
    */
   const runDeferredUpgrade = async (): Promise<void> => {
+    // The stop can come between startUpgradeOnce and this turn: then no
+    // attempt starts, and tools still waiting are told why.
+    if (runStop.signal.aborted) {
+      gate.settle("refused", UPGRADE_STOPPED);
+      return;
+    }
     console.error("[facthouse] Upgrading this store; tools wait until it is done.");
     const started = Date.now();
     let pause = 250;

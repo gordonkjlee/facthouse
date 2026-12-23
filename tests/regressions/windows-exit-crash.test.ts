@@ -254,6 +254,10 @@ async function makeOlderStore(dataDir: string): Promise<void> {
 
 type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
 
+/** What a tool waiting on an older store's upgrade is told when the server stops first (server.ts). */
+const UPGRADE_STOPPED =
+  "Facthouse is stopping, so it stopped waiting to upgrade this store. The next start upgrades it.";
+
 /** What the preload prints, with the time, when it delivers the file-triggered Ctrl+C. */
 const SIGINT_MARK = "[test] sigint at ";
 
@@ -282,6 +286,13 @@ interface PreloadOpts {
    * stop begins while the start-of-session work is being set up.
    */
   sigintOnInitialized?: boolean;
+  /**
+   * Queue the SIGINT (one macrotask later) once the server has read the
+   * client's `notifications/initialized`: the stop lands after the start of
+   * the session has run its first synchronous part, before anything it
+   * deferred to the next turn.
+   */
+  sigintAfterInitialized?: boolean;
 }
 
 /**
@@ -315,7 +326,7 @@ function sigintPreload(trigger: string, stderrPing: string, opts: PreloadOpts): 
           `  return res;\n` +
           `};\n`
         : "") +
-      (opts.sigintOnInitialized
+      (opts.sigintOnInitialized || opts.sigintAfterInitialized
         ? `const realOn = process.stdin.on;\n` +
           `const realOff = process.stdin.off;\n` +
           `const wrapped = new WeakMap();\n` +
@@ -323,7 +334,9 @@ function sigintPreload(trigger: string, stderrPing: string, opts: PreloadOpts): 
           `process.stdin.on = function (event, listener) {\n` +
           `  if (event !== "data") return realOn.call(this, event, listener);\n` +
           `  const w = function (chunk) {\n` +
-          `    if (!fired && String(chunk).includes("notifications/initialized")) { fired = true; process.emit("SIGINT", "SIGINT"); }\n` +
+          `    if (!fired && String(chunk).includes("notifications/initialized")) { fired = true; ${
+            opts.sigintAfterInitialized ? `setImmediate(() => process.emit("SIGINT", "SIGINT"));` : `process.emit("SIGINT", "SIGINT");`
+          } }\n` +
           `    return listener.call(this, chunk);\n` +
           `  };\n` +
           `  wrapped.set(listener, w);\n` +
@@ -793,7 +806,13 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
       const deadline = Date.now() + CEILING_MS;
       while (!/Upgrading this store/.test(server.stderr()) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
       expect(server.stderr()).toMatch(/Upgrading this store/);
+      // A tool call waiting on the upgrade across the Ctrl+C.
+      const waiting = server.request("tools/call", { name: "capture_fact", arguments: { content: FACTS[0] } });
       server.sigint();
+      const answered = await within(waiting, CEILING_MS);
+      expect(answered, "the waiting tool call was not answered before the server left").not.toBe("timeout");
+      expect((answered as RpcReply).result?.isError).toBe(true);
+      expect(JSON.parse((answered as RpcReply).result?.content?.[0]?.text ?? "{}")).toEqual({ error: UPGRADE_STOPPED });
       const exit = await within(server.exited, CEILING_MS);
       expect(exit, "the stop waited for the busy upgrade").not.toBe("timeout");
       const { code, at } = exit as { code: number | null; at: number };
@@ -816,6 +835,21 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     await makeOlderStore(dataDir);
     const server = rawServer(env, { sigint: true, sigintOnInitialized: true });
     await server.start("exit-crash-older-initialized");
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "the server did not leave").not.toBe("timeout");
+    expect((exit as { code: number | null }).code, server.stderr()).toBe(0);
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    expect(server.stderr()).not.toMatch(/Upgrading this store/);
+    expect(storeFormat(dataDir)).toBe(35);
+  }, 60_000);
+
+  it("Ctrl+C just after the server read initialized on an older store: the deferred upgrade starts nothing, exit 0", async () => {
+    const { dataDir, env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    await makeOlderStore(dataDir);
+    const server = rawServer(env, { sigint: true, sigintAfterInitialized: true });
+    await server.start("exit-crash-older-after-initialized");
     const exit = await within(server.exited, CEILING_MS);
     expect(exit, "the server did not leave").not.toBe("timeout");
     expect((exit as { code: number | null }).code, server.stderr()).toBe(0);

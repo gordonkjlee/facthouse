@@ -327,7 +327,7 @@ export const HTTP_FACT_STAGE_BATCH = 10;
 export const HTTP_FACT_STAGE_STRIKES = 2;
 
 /** A real pause; a stop clears its timer, so a stopped pause never holds the process open. */
-const realSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+export const realSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve) => {
     const onAbort = (): void => clearTimeout(timer);
     const timer = setTimeout(() => {
