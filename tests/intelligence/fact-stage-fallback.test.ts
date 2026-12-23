@@ -17,6 +17,7 @@ import type { HttpFetcher } from "../../src/intelligence/http.js";
 import type { IntelligenceConfig } from "../../src/types/config.js";
 import type { SessionEvent } from "../../src/types/data.js";
 import { inRun } from "../helpers/run-meter.js";
+import { bindLoopback } from "../../src/loopback.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
@@ -562,8 +563,7 @@ async function realHost() {
       );
     });
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  const port = (server.address() as { port: number }).port;
+  const port = await bindLoopback(server);
   return {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     seen,
