@@ -21,11 +21,39 @@ import type {
 export const SUPERSESSION_CONTEXT_INSTRUCTION =
   'Each fact carries the project it was recorded in. Two statements may both be true in their own setting (a preference, a convention, a situational trait) whether or not the projects differ. When the new fact replaces the old one for the same specific thing — a named artefact, a state that cannot hold twice — say why: return basis: "correction" when the old statement was wrong all along (a misheard name, a mistaken date), or basis: "change" when it was true and has stopped being true (moved house, changed job). If you cannot tell which, return "change": calling a change a correction marks a true statement as an error. Return basis: "coexists" when both can hold in their own setting. Return basis: "uncertain" when you cannot tell a replacement from a contextual truth. A dated event (moved in March 2024, ran a race in 2023) stays true as history: a later event of the same kind does not replace it. A later event may replace a current state (a later move replaces "lives in Bath"), never the earlier dated event itself.';
 
-export function supersessionBasis(value: unknown): SupersessionBasis | undefined {
-  if (typeof value !== "string") return undefined;
+/** What a reply's `basis` says: a basis the store knows, none at all, or a value that cannot be read. */
+export type BasisReading =
+  | { kind: "given"; basis: SupersessionBasis }
+  | { kind: "missing" }
+  | { kind: "unreadable" };
+
+/**
+ * The one reader of a supersede reply's `basis`. A string is trimmed and
+ * lower-cased, then must be one of `SUPERSESSION_BASES` ("Coexists" is
+ * `coexists`). `update` is read as given although providers are offered only
+ * `PROVIDER_SUPERSESSION_BASES`: it is a replacement basis of the store's own
+ * ("replaced, cause unknown", what the built-in rules record and what every
+ * row written before correction and change were split means). Absent, null
+ * or blank is no basis. Anything else (another word, a NUL, a number, a list)
+ * cannot be read: it is doubt, never a replacement, and no synonym is guessed.
+ */
+export function readSupersessionBasis(raw: unknown): BasisReading {
+  if (raw === undefined || raw === null) return { kind: "missing" };
+  if (typeof raw !== "string") return { kind: "unreadable" };
+  if (raw.trim() === "") return { kind: "missing" };
+  if (raw.includes("\u0000")) return { kind: "unreadable" };
+  const value = raw.trim().toLowerCase();
   return (SUPERSESSION_BASES as readonly string[]).includes(value)
-    ? (value as SupersessionBasis)
-    : undefined;
+    ? { kind: "given", basis: value as SupersessionBasis }
+    : { kind: "unreadable" };
+}
+
+/**
+ * A reason a reply gave that can be stored, or null: a string with something
+ * besides spaces and no NUL (Postgres cannot store a NUL).
+ */
+export function usableReason(raw: unknown): string | null {
+  return typeof raw === "string" && raw.trim() !== "" && !raw.includes("\u0000") ? raw : null;
 }
 
 /** Remember who actually answered, including a decision not to propose. */
@@ -39,17 +67,14 @@ export function noteSupersessionAnswer(
 export function buildSupersessionCandidate(
   existingFactId: string,
   reason: unknown,
-  basis: unknown,
+  /** Already read by `readSupersessionBasis`; undefined when the reply gave none. */
+  basis: SupersessionBasis | undefined,
   sourceQuality: SourceQuality,
 ): SupersessionCandidate {
   return {
     existingFactId,
-    // A NUL cannot be stored on Postgres: such a reason is no reason.
-    reason:
-      typeof reason === "string" && reason.trim() !== "" && !reason.includes("\u0000")
-        ? reason
-        : "no reason returned",
-    basis: supersessionBasis(basis),
+    reason: usableReason(reason) ?? "no reason returned",
+    basis,
     source_quality: sourceQuality,
   };
 }

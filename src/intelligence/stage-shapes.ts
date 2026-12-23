@@ -9,15 +9,16 @@
  * NUL character or a value too long for a Postgres index. Anything that fails
  * a rule here is treated as no answer for that item and the provider's
  * existing no-answer branch (the built-in rules) takes it, or, for a
- * supersede reply, as "none". Nothing here throws and nothing invents a value.
+ * supersede reply, as "none" (a supersede basis that cannot be read retires
+ * nothing). Nothing here throws and nothing invents a value.
  */
 
 import { foldEntityToken } from "../db/entities.js";
 import { normaliseDomainName } from "../schemas/domains.js";
-import { isReplacementBasis } from "../types/data.js";
+import { isReplacementBasis, type SupersessionBasis } from "../types/data.js";
 import type { DomainDef } from "../types/config.js";
 import type { ReconcileDecision, SessionSummary } from "./types.js";
-import { supersessionBasis } from "./supersession.js";
+import { readSupersessionBasis, usableReason, type BasisReading } from "./supersession.js";
 
 // ---------------------------------------------------------------------------
 // Domains
@@ -134,11 +135,13 @@ export function reconcileDecisionOf(
 // Supersede
 // ---------------------------------------------------------------------------
 
-/** A replacement a supersede reply names for one new fact. */
+/** What a supersede reply says for one new fact: the old fact it names, why, and the basis as read. */
 export interface SupersessionHit {
   existingId: string;
+  /** The reply's own value; `buildSupersessionCandidate` turns an unusable one into "no reason returned". */
   reason: unknown;
-  basis: unknown;
+  /** Read once by `readSupersessionBasis`; undefined when the reply gave none. */
+  basis: SupersessionBasis | undefined;
 }
 
 /**
@@ -159,61 +162,130 @@ function supersessionRows(reply: unknown): unknown[] {
   return "new_id" in reply ? [reply] : [];
 }
 
-/** The bases with which a model keeps both facts, or cannot tell. */
-const KEEPS_BOTH = new Set(["coexists", "uncertain"]);
+/**
+ * The keep bases, strongest first: a model that cannot tell outranks one that
+ * says both hold, so a stated "cannot tell" always reaches the user.
+ */
+const KEEP_ORDER = ["uncertain", "coexists"] as const;
 
 /**
- * What a parsed supersede reply says about one new fact: a replacement, or
- * null for "none". Only a reply that did not parse reaches the rules; this
- * never sees one. When in doubt the answer is "none": a wrong supersession
- * retires a true fact from current reads; a missed one leaves a stale fact
- * current beside the new one.
+ * The replacement bases, preferred first, for rows about one old fact that
+ * disagree on why: `change` before `correction`, the prompt's own rule ("if
+ * you cannot tell which, return change": a correction marks a true statement
+ * as an error), and `update` (cause unknown) before `correction` too.
+ */
+const REPLACEMENT_ORDER = ["change", "update", "correction"] as const;
+
+/** One row of a supersede reply about the asked new fact, read once. */
+interface ReadRow {
+  /** An allowed existing fact, or null. */
+  target: string | null;
+  reading: BasisReading;
+  reason: unknown;
+}
+
+const givenBasis = (row: ReadRow): SupersessionBasis | null =>
+  row.reading.kind === "given" ? row.reading.basis : null;
+
+/**
+ * Among rows about one old fact, the rows giving the first basis of `order`
+ * that any of them gives; of those, the first with a usable reason (else the
+ * first). Null when none gives a basis of `order`.
+ */
+function strongest(rows: ReadRow[], order: readonly SupersessionBasis[]): SupersessionHit | null {
+  for (const basis of order) {
+    const same = rows.filter((row) => givenBasis(row) === basis);
+    if (same.length === 0) continue;
+    const row = same.find((r) => usableReason(r.reason) !== null) ?? same[0]!;
+    return { existingId: row.target!, reason: row.reason, basis };
+  }
+  return null;
+}
+
+/**
+ * What a parsed supersede reply says about one new fact: a replacement, a
+ * stated keep (`coexists` / `uncertain`, which integrate records and, for
+ * `uncertain`, asks the user about), or null for "none". Only a reply that
+ * did not parse reaches the rules; this never sees one. When in doubt the old
+ * fact is not retired: a wrong supersession retires a true fact from current
+ * reads; a missed one leaves a stale fact current beside the new one.
  *
  * `reply` is the whole parsed reply (`supersessionRows` reads its rows);
- * elements that are not objects are ignored. Among object rows whose `new_id`
- * is `newId`, the first one that names an allowed existing fact with a
- * replacement basis wins, unless another row for the same new fact names the
- * same existing fact as `coexists` or `uncertain`: a reply that both replaces
- * and keeps one pair contradicts itself, and that pair is "none". With no
- * such replacement, the first row naming the fact decides (an allowed fact
- * with any other or no basis, or "none"), unless the reply contradicted
- * itself about a pair, in which case it is "none".
+ * elements that are not objects are ignored, and so are rows for another new
+ * fact. Each row's basis is read once (`readSupersessionBasis`): a basis that
+ * cannot be read is no answer and doubts its pair. A pair is doubted when a
+ * row about it gives a keep basis or cannot be read.
+ *
+ * 1. The first row naming an allowed old fact with a replacement basis whose
+ *    pair is not doubted wins.
+ * 2. Else, when replacement rows were passed over because their pair has a
+ *    stated keep, that keep is the answer: the first such pair kept as
+ *    `uncertain`, else the first kept as `coexists`. A stated keep about a pair
+ *    always beats a replacement of it, whatever the order.
+ * 3. Else the first row whose basis can be read decides: its pair's stated
+ *    keep if it has one; "none" if its pair is doubted only by an unreadable
+ *    row; with no basis at all, that old fact (integrate's project rule
+ *    decides); anything else is "none".
+ *
+ * Within one pair the answer does not depend on row order: `uncertain` beats
+ * `coexists`, `change` beats `update` beats `correction`, and the reason is the
+ * first usable one among the rows giving the chosen basis. Across pairs with
+ * no replacement and no passed-over one, the first readable row decides.
  */
 export function supersessionVerdict(
   reply: unknown,
   newId: string,
   allowed: (id: string) => boolean,
 ): SupersessionHit | null {
-  const mine = supersessionRows(reply).filter(
-    (row): row is Record<string, unknown> => isObject(row) && row.new_id === newId,
-  );
-  const hit = (row: Record<string, unknown>): SupersessionHit | null =>
-    typeof row.existing_id === "string" && row.existing_id !== "" && allowed(row.existing_id)
-      ? { existingId: row.existing_id, reason: row.reason, basis: row.basis }
-      : null;
-  const kept = new Set(
-    mine
-      .filter((row) => typeof row.basis === "string" && KEEPS_BOTH.has(row.basis))
-      .map((row) => row.existing_id),
-  );
-  let contradicted = false;
-  for (const row of mine) {
-    const found = hit(row);
-    if (!found || !isReplacementBasis(supersessionBasis(found.basis))) continue;
-    if (kept.has(found.existingId)) {
-      contradicted = true;
-      continue;
-    }
-    return found;
+  const rows: ReadRow[] = supersessionRows(reply)
+    .filter((row): row is Record<string, unknown> => isObject(row) && row.new_id === newId)
+    .map((row) => ({
+      target:
+        typeof row.existing_id === "string" && row.existing_id !== "" && allowed(row.existing_id)
+          ? row.existing_id
+          : null,
+      reading: readSupersessionBasis(row.basis),
+      reason: row.reason,
+    }));
+  const about = (target: string) => rows.filter((row) => row.target === target);
+  const keepFor = (target: string) => strongest(about(target), KEEP_ORDER);
+  const unreadableAbout = (target: string) => about(target).some((row) => row.reading.kind === "unreadable");
+  const doubted = (target: string) => keepFor(target) !== null || unreadableAbout(target);
+  const replaces = (row: ReadRow) => {
+    const basis = givenBasis(row);
+    return row.target !== null && basis !== null && isReplacementBasis(basis);
+  };
+
+  // 1. A clear replacement.
+  const passedOver: string[] = [];
+  for (const row of rows) {
+    if (!replaces(row)) continue;
+    const target = row.target!;
+    if (!doubted(target)) return strongest(about(target), REPLACEMENT_ORDER);
+    if (!passedOver.includes(target)) passedOver.push(target);
   }
-  if (contradicted) return null;
-  return mine.length > 0 ? hit(mine[0]!) : null;
+
+  // 2. A stated keep beats a replacement of its pair: uncertain first.
+  const keeps = passedOver.map(keepFor).filter((keep): keep is SupersessionHit => keep !== null);
+  const kept = keeps.find((keep) => keep.basis === "uncertain") ?? keeps[0];
+  if (kept) return kept;
+
+  // 3. The first row whose basis can be read decides.
+  const first = rows.find((row) => row.reading.kind !== "unreadable");
+  if (!first || first.target === null) return null;
+  const keep = keepFor(first.target);
+  if (keep) return keep;
+  if (unreadableAbout(first.target)) return null;
+  return first.reading.kind === "missing"
+    ? { existingId: first.target, reason: first.reason, basis: undefined }
+    : null;
 }
 
 /**
  * The same rule for an MCP client's single-object reply
- * (`{existingFactId, reason, basis}` or null): a replacement only when the
- * object names an allowed fact; every other parsed value is "none".
+ * (`{existingFactId, reason, basis}` or null): an answer only when the object
+ * names an allowed fact and its basis is one the store knows or none at all;
+ * a basis that cannot be read, and every other parsed value, is "none".
  */
 export function samplingSupersessionVerdict(
   parsed: unknown,
@@ -222,7 +294,13 @@ export function samplingSupersessionVerdict(
   if (!isObject(parsed)) return null;
   const id = parsed.existingFactId;
   if (typeof id !== "string" || id === "" || !allowed(id)) return null;
-  return { existingId: id, reason: parsed.reason, basis: parsed.basis };
+  const reading = readSupersessionBasis(parsed.basis);
+  if (reading.kind === "unreadable") return null;
+  return {
+    existingId: id,
+    reason: parsed.reason,
+    basis: reading.kind === "given" ? reading.basis : undefined,
+  };
 }
 
 // ---------------------------------------------------------------------------

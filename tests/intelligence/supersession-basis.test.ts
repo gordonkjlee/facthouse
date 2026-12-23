@@ -50,3 +50,19 @@ describe("readSupersessionBasis", () => {
     },
   );
 });
+
+describe("usableReason", () => {
+  it("keeps a string with something besides spaces and no NUL, as given", async () => {
+    const { usableReason } = await import("../../src/intelligence/supersession.js");
+    expect(usableReason("Alex left Acme")).toBe("Alex left Acme");
+    expect(usableReason("  padded  ")).toBe("  padded  ");
+  });
+
+  it.each(([undefined, null, "", "   ", "\n", "a\u0000b", 7, true, {}, ["left"]] as unknown[]).map((v) => [v]))(
+    "%j is not a usable reason",
+    async (raw) => {
+      const { usableReason } = await import("../../src/intelligence/supersession.js");
+      expect(usableReason(raw)).toBeNull();
+    },
+  );
+});
