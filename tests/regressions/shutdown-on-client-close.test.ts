@@ -22,13 +22,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { bindLoopback } from "../../src/loopback.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { insertSessionFact } = await import("../../src/db/session-facts.js");
@@ -283,8 +283,7 @@ async function heldHost() {
       }
     });
   });
-  await new Promise<void>((r) => host!.listen(0, "127.0.0.1", () => r()));
-  const baseUrl = `http://127.0.0.1:${(host!.address() as AddressInfo).port}/v1`;
+  const baseUrl = `http://127.0.0.1:${await bindLoopback(host)}/v1`;
   return { baseUrl, firstRequest, release, chats: () => chats };
 }
 

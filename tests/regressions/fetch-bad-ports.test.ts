@@ -2,15 +2,18 @@
  * fix/web-form-port-flake — one definition of the ports a browser and Node's
  * fetch refuse ("bad ports", Fetch standard § port blocking), and every
  * loopback HTTP server goes through the one bind helper that avoids them.
+ *
+ * The source scans read the TypeScript syntax tree, not text, so a comment,
+ * a string holding "/*", or a variable name cannot hide or fake a call.
  */
 import { describe, expect, it } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import ts from "typescript";
 import { FETCH_BAD_PORTS, isFetchBadPort } from "../../src/loopback.js";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
-const SELF = fileURLToPath(import.meta.url);
 
 // The ports at or above 1024 on the Fetch standard's bad-port list — the only
 // ones an ephemeral bind can be handed (Windows hands out from 1024).
@@ -20,29 +23,177 @@ const SPEC_HIGH = [
   6666, 6667, 6668, 6669, 6679, 6697, 10080,
 ];
 
+/** The only src files that may call `.listen(`: the bind helper and the IPC pipe. */
+const SRC_LISTEN_ALLOWED = ["src/loopback.ts", "src/ipc/scheduler-ipc.ts"];
+/** The only test file that may call `.listen(` freely: the port-lying wrapper. */
+const TEST_LISTEN_EXEMPT = ["tests/helpers/lying-ports.ts"];
+
 function walk(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
     e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)],
   );
 }
 
-/** Code without comments, so neither a call nor a mention hides in one. */
-function code(file: string): string {
-  return readFileSync(file, "utf8")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
-}
-
-/** First argument text of every `.listen(` call in the source. */
-function listenArgs(src: string): string[] {
-  return [...src.matchAll(/\.listen\(\s*([^,)]*)/g)].map((m) => m[1]!.trim());
-}
-
-function servesHttp(src: string): boolean {
-  return /createServer/.test(src) && /["']node:https?["']/.test(src);
-}
-
 const rel = (f: string) => path.relative(ROOT, f).split(path.sep).join("/");
+
+function parse(name: string, text: string): ts.SourceFile {
+  return ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+}
+
+function each(node: ts.Node, visit: (n: ts.Node) => void): void {
+  visit(node);
+  node.forEachChild((c) => each(c, visit));
+}
+
+function unwrap(e: ts.Expression): ts.Expression {
+  let x = e;
+  for (;;) {
+    if (ts.isAwaitExpression(x) || ts.isParenthesizedExpression(x) || ts.isAsExpression(x) || ts.isNonNullExpression(x) || ts.isSatisfiesExpression(x)) {
+      x = x.expression;
+    } else {
+      return x;
+    }
+  }
+}
+
+function calleeName(call: ts.CallExpression): string | null {
+  const c = unwrap(call.expression);
+  if (ts.isIdentifier(c)) return c.text;
+  if (ts.isPropertyAccessExpression(c)) return c.name.text;
+  return null;
+}
+
+function isStringish(e: ts.Expression): boolean {
+  return ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e) || ts.isTemplateExpression(e);
+}
+
+type ArgKind = "pipe" | "chosen-port" | "bad";
+
+/** What a variable's initialiser holds: a pipe path, a port already chosen safely, or anything else. */
+function initKind(init: ts.Expression | undefined): ArgKind {
+  if (!init) return "bad";
+  const e = unwrap(init);
+  if (isStringish(e)) return "pipe";
+  if (ts.isCallExpression(e)) {
+    const name = calleeName(e);
+    if (name === "bindLoopback") return "chosen-port";
+    if (name === "join" || name === "resolve" || (name !== null && /Path$/.test(name))) return "pipe";
+    return "bad";
+  }
+  // `(server.address() as AddressInfo).port` — the port a bind already chose.
+  if (ts.isPropertyAccessExpression(e) && e.name.text === "port") {
+    const inner = unwrap(e.expression);
+    if (ts.isCallExpression(inner) && calleeName(inner) === "address") return "chosen-port";
+  }
+  return "bad";
+}
+
+/** The nearest function (or the file) a node is declared in: its scope here. */
+function scopeOf(n: ts.Node): ts.Node {
+  let p: ts.Node | undefined = n.parent;
+  while (p && !ts.isFunctionLike(p) && !ts.isSourceFile(p)) p = p.parent;
+  return p ?? n.getSourceFile();
+}
+
+function depth(n: ts.Node): number {
+  let d = 0;
+  for (let p = n.parent; p; p = p.parent) d += 1;
+  return d;
+}
+
+/**
+ * Classify the first argument of a `.listen(` call. An identifier resolves to
+ * its nearest declaration in scope (the innermost function or the file that
+ * declares it and holds the call); a parameter could hold anything.
+ */
+function listenArgKind(call: ts.CallExpression, sf: ts.SourceFile): ArgKind {
+  const arg = call.arguments[0];
+  if (!arg) return "bad";
+  const e = unwrap(arg);
+  if (isStringish(e) || ts.isCallExpression(e)) return initKind(e);
+  if (!ts.isIdentifier(e) || e.text === "undefined") return "bad";
+  let best: { d: number; kind: ArgKind } | null = null;
+  each(sf, (n) => {
+    const named =
+      (ts.isVariableDeclaration(n) || ts.isParameter(n)) && ts.isIdentifier(n.name) && n.name.text === e.text;
+    if (!named) return;
+    const scope = ts.isParameter(n) ? n.parent : scopeOf(n);
+    if (call.getStart(sf) < scope.getStart(sf) || call.getEnd() > scope.getEnd()) return;
+    const kind: ArgKind = ts.isParameter(n) ? "bad" : initKind((n as ts.VariableDeclaration).initializer);
+    const d = depth(scope);
+    if (!best || d > best.d) best = { d, kind };
+    else if (d === best.d && kind === "bad") best = { d, kind };
+  });
+  return best ? (best as { kind: ArgKind }).kind : "bad";
+}
+
+interface Finding {
+  line: number;
+  what: string;
+}
+
+/** Every `.listen(` call in a file, with how its argument classifies. */
+function listenCalls(sf: ts.SourceFile): { line: number; kind: ArgKind; text: string }[] {
+  const out: { line: number; kind: ArgKind; text: string }[] = [];
+  each(sf, (n) => {
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(unwrap(n.expression)) && calleeName(n) === "listen") {
+      out.push({
+        line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1,
+        kind: listenArgKind(n, sf),
+        text: n.getText(sf).slice(0, 80),
+      });
+    }
+  });
+  return out;
+}
+
+/** Does the file create an HTTP server (node:http or node:https), and does it call bindLoopback? */
+function httpUse(sf: ts.SourceFile): { servesHttp: boolean; binds: boolean } {
+  let importsHttp = false;
+  let creates = false;
+  let binds = false;
+  each(sf, (n) => {
+    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && /^(node:)?https?$/.test(n.moduleSpecifier.text)) {
+      importsHttp = true;
+    }
+    if (ts.isCallExpression(n)) {
+      const name = calleeName(n);
+      if (n.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const a = n.arguments[0];
+        if (a && ts.isStringLiteral(a) && /^(node:)?https?$/.test(a.text)) importsHttp = true;
+      }
+      if (name === "createServer") creates = true;
+      if (name === "bindLoopback") binds = true;
+    }
+  });
+  return { servesHttp: importsHttp && creates, binds };
+}
+
+/** The src rule: `.listen(` only in the allowlist, and there only on a pipe or a chosen port. */
+function srcFindings(file: string, text: string): Finding[] {
+  const sf = parse(file, text);
+  const out: Finding[] = [];
+  for (const c of listenCalls(sf)) {
+    if (!SRC_LISTEN_ALLOWED.includes(file)) out.push({ line: c.line, what: `listen outside the allowlist: ${c.text}` });
+    else if (file !== "src/loopback.ts" && c.kind === "bad") out.push({ line: c.line, what: `listen on a port: ${c.text}` });
+  }
+  const http = httpUse(sf);
+  if (http.servesHttp && !http.binds) out.push({ line: 0, what: "serves HTTP without bindLoopback" });
+  return out;
+}
+
+/** The tests rule: `.listen(` only on a pipe path or a port bindLoopback already chose. */
+function testFindings(file: string, text: string): Finding[] {
+  if (TEST_LISTEN_EXEMPT.includes(file)) return [];
+  const sf = parse(file, text);
+  const out: Finding[] = [];
+  for (const c of listenCalls(sf)) {
+    if (c.kind === "bad") out.push({ line: c.line, what: `listen on a port not chosen by bindLoopback: ${c.text}` });
+  }
+  const http = httpUse(sf);
+  if (http.servesHttp && !http.binds) out.push({ line: 0, what: "serves HTTP without bindLoopback" });
+  return out;
+}
 
 describe("FETCH_BAD_PORTS", () => {
   it("holds every bad port an ephemeral bind can be handed", () => {
@@ -71,41 +222,78 @@ describe("FETCH_BAD_PORTS", () => {
 });
 
 describe("every loopback server goes through bindLoopback", () => {
-  it("src: the only .listen( calls are bindLoopback's own and named pipe / socket paths", () => {
+  it("src: no finding in any file; web.ts serves HTTP through bindLoopback", () => {
     const files = walk(path.join(ROOT, "src")).filter((f) => f.endsWith(".ts"));
-    const found: string[] = [];
-    for (const f of files) {
-      if (rel(f) === "src/loopback.ts") continue;
-      for (const arg of listenArgs(code(f))) {
-        found.push(`${rel(f)}: ${arg}`);
-      }
-    }
-    // A named pipe or Unix socket has no port; any other listen — listen(0),
-    // listen(), listen(undefined), listen({ port: 0 }) — must be bindLoopback.
-    expect(found.filter((x) => !/:\s*\w*(socket|pipe)\w*$/i.test(x))).toEqual([]);
-    expect(found.length).toBeGreaterThan(0); // the IPC socket: the scan sees calls
-  });
-
-  it("src: every file that serves HTTP binds through bindLoopback", () => {
-    const files = walk(path.join(ROOT, "src")).filter((f) => f.endsWith(".ts"));
-    const http = files.filter((f) => servesHttp(code(f)));
-    expect(http.map(rel)).toContain("src/cli/web.ts");
-    for (const f of http) expect(code(f), rel(f)).toMatch(/\bbindLoopback\(/);
-  });
-
-  it("tests: a fake host binds through bindLoopback; a later .listen( only re-opens a port already chosen", () => {
-    const files = walk(path.join(ROOT, "tests")).filter(
-      (f) => f.endsWith(".ts") && f !== SELF && !rel(f).startsWith("tests/helpers/"),
+    const findings = files.flatMap((f) =>
+      srcFindings(rel(f), readFileSync(f, "utf8")).map((x) => `${rel(f)}:${x.line} ${x.what}`),
     );
-    const bad: string[] = [];
-    for (const f of files) {
-      const src = code(f);
-      for (const arg of listenArgs(src)) {
-        // A named port variable is a re-open of a port bindLoopback chose.
-        if (!/^[A-Za-z_$][\w$]*$/.test(arg) || arg === "undefined") bad.push(`${rel(f)}: listen(${arg}`);
-      }
-      if (servesHttp(src) && !/\bbindLoopback\(/.test(src)) bad.push(`${rel(f)}: serves HTTP without bindLoopback`);
+    expect(findings).toEqual([]);
+    // The scan sees real calls and the HTTP server it guards.
+    const ipc = parse("ipc", readFileSync(path.join(ROOT, "src/ipc/scheduler-ipc.ts"), "utf8"));
+    expect(listenCalls(ipc).map((c) => c.kind)).toEqual(["pipe"]);
+    const web = httpUse(parse("web", readFileSync(path.join(ROOT, "src/cli/web.ts"), "utf8")));
+    expect(web).toEqual({ servesHttp: true, binds: true });
+  });
+
+  it("tests: no finding in any file; the fake hosts are seen", () => {
+    const files = walk(path.join(ROOT, "tests")).filter((f) => f.endsWith(".ts"));
+    const findings = files.flatMap((f) =>
+      testFindings(rel(f), readFileSync(f, "utf8")).map((x) => `${rel(f)}:${x.line} ${x.what}`),
+    );
+    expect(findings).toEqual([]);
+    const serving = files.filter((f) => httpUse(parse(f, readFileSync(f, "utf8"))).servesHttp).map(rel);
+    for (const f of [
+      "tests/intelligence/fact-stage-fallback.test.ts",
+      "tests/regressions/http-stage-reply-shapes.test.ts",
+      "tests/regressions/local-integrate-batch-timeout.test.ts",
+      "tests/regressions/shutdown-on-client-close.test.ts",
+      "tests/regressions/untyped-entity.test.ts",
+    ]) {
+      expect(serving).toContain(f);
     }
-    expect(bad).toEqual([]);
+  });
+
+  describe("the scans catch every way round them", () => {
+    const http = `import { createServer } from "node:http";\nconst server = createServer(() => {});\n`;
+    const bypasses: [string, string][] = [
+      ["listen(0)", `${http}server.listen(0, "127.0.0.1");`],
+      ["host-less listen(0)", `${http}server.listen(0);`],
+      ["listen()", `${http}server.listen();`],
+      ["listen(undefined)", `${http}server.listen(undefined, "127.0.0.1");`],
+      ["listen({ port: 0 })", `${http}server.listen({ port: 0, host: "127.0.0.1" });`],
+      ["a variable holding 0", `${http}const p = 0;\nserver.listen(p, "127.0.0.1");`],
+      ["a socket-sounding name holding 0", `${http}const socketPath = 0;\nserver.listen(socketPath);`],
+      ["a parameter", `${http}export function up(port: number) { server.listen(port); }`],
+      ["a call hidden after a string holding /*", `${http}const a = "/*";\nserver.listen(0);\nconst b = "*/";`],
+      ["a port re-used from a bare listen", `${http}server.listen(0);\nconst port = (server.address() as { port: number }).port;\nserver.listen(port);`],
+    ];
+    for (const [label, text] of bypasses) {
+      it(`tests scan refuses ${label}`, () => {
+        expect(testFindings("tests/x.test.ts", text).length).toBeGreaterThan(0);
+      });
+    }
+
+    it("a helper file is not exempt unless it is the port-lying wrapper", () => {
+      expect(testFindings("tests/helpers/other.ts", `${http}server.listen(0);`).length).toBeGreaterThan(0);
+      expect(testFindings("tests/helpers/lying-ports.ts", `${http}server.listen(0);`)).toEqual([]);
+    });
+
+    it("src scan refuses a listen outside the allowlist, whatever its argument", () => {
+      expect(srcFindings("src/cli/other.ts", `${http}const socketPath = "/tmp/x.sock";\nserver.listen(socketPath);\nbindLoopback(server);`).length).toBeGreaterThan(0);
+      expect(srcFindings("src/ipc/scheduler-ipc.ts", `server.listen(0);`).length).toBeGreaterThan(0);
+      expect(srcFindings("src/cli/other.ts", http).length).toBeGreaterThan(0); // serves HTTP without bindLoopback
+    });
+
+    it("allows a pipe path and a port bindLoopback chose", () => {
+      const ok = [
+        `import path from "node:path";\nconst sock = path.join(dir, "x.sock");\nserver.listen(sock);`,
+        `server.listen(path.join(dir, "x.sock"));`,
+        "server.listen(`\\\\\\\\.\\\\pipe\\\\facthouse-${id}`);",
+        `const sock = schedulerIpcPath(dir);\nserver.listen(sock);`,
+        `${http}const port = await bindLoopback(server);\nserver.close();\nserver.listen(port, "127.0.0.1");`,
+      ];
+      for (const text of ok) expect(testFindings("tests/x.test.ts", text), text).toEqual([]);
+      expect(srcFindings("src/ipc/scheduler-ipc.ts", `const socketPath = schedulerIpcPath(dataDir);\nserver.listen(socketPath);`)).toEqual([]);
+    });
   });
 });

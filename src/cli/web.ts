@@ -10,6 +10,7 @@ import { requestUrl } from "../redact-url.js";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
+import { bindLoopback } from "../loopback.js";
 import {
   HTTP_DEFAULT_BASE_URL,
   INIT_PROMPTS,
@@ -156,18 +157,7 @@ export async function listenLoopback(opts: {
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        reject(new Error("loopback listen did not bind a port"));
-        return;
-      }
-      port = addr.port;
-      resolve();
-    });
-  });
+  port = await bindLoopback(server);
 
   async function close(): Promise<void> {
     await new Promise<void>((resolve, reject) => {

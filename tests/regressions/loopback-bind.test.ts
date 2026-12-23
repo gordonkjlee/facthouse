@@ -39,8 +39,11 @@ describe("bindLoopback", () => {
   it("a bad first port: listens again on the same server and returns a port fetch opens", async () => {
     portLies.queue = [6000];
     const server = hello();
+    const errorListeners = server.listenerCount("error");
     const port = await bindLoopback(server);
     expect(port).not.toBe(6000);
+    // Each bind's own error listener is removed: none piles up per attempt.
+    expect(server.listenerCount("error")).toBe(errorListeners);
     expect(portLies.listens).toBe(2);
     expect(portLies.servers).toEqual([server]);
     expect(server.listening).toBe(true);
@@ -51,8 +54,10 @@ describe("bindLoopback", () => {
   it("gets past the longest run of bad ports, 6665–6669", async () => {
     portLies.queue = [6665, 6666, 6667, 6668, 6669];
     const server = hello();
+    const errorListeners = server.listenerCount("error");
     const port = await bindLoopback(server);
     expect(portLies.listens).toBe(6);
+    expect(server.listenerCount("error")).toBe(errorListeners);
     const res = await fetch(`http://127.0.0.1:${port}/`);
     expect(res.status).toBe(200);
   });
@@ -62,7 +67,9 @@ describe("bindLoopback", () => {
     expect(LOOPBACK_BIND_ATTEMPTS).toBeLessThanOrEqual(10);
     portLies.always = 10080;
     const server = hello();
+    const errorListeners = server.listenerCount("error");
     await expect(bindLoopback(server)).rejects.toThrow();
+    expect(server.listenerCount("error")).toBe(errorListeners);
     expect(portLies.listens).toBe(LOOPBACK_BIND_ATTEMPTS);
     expect(server.listening).toBe(false);
   }, 10_000);

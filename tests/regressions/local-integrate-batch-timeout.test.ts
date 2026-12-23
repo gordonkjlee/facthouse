@@ -16,12 +16,12 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { bindLoopback } from "../../src/loopback.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { insertSessionFact } = await import("../../src/db/session-facts.js");
@@ -182,8 +182,7 @@ async function fakeHost(seen: Seen[], opts: HostOpts = {}): Promise<string> {
       next();
     });
   });
-  await new Promise<void>((r) => server!.listen(0, "127.0.0.1", () => r()));
-  return `http://127.0.0.1:${(server!.address() as AddressInfo).port}/v1`;
+  return `http://127.0.0.1:${await bindLoopback(server)}/v1`;
 }
 
 /** A store with FACTS pending facts, none with a domain or entities yet. */

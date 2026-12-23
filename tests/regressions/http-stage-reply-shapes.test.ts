@@ -29,7 +29,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -39,6 +38,7 @@ import type { HttpFetcher } from "../../src/intelligence/http.js";
 import type { IntelligenceConfig } from "../../src/types/config.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { bindLoopback } from "../../src/loopback.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
@@ -603,8 +603,7 @@ describe.runIf(existsSync(CLI))("consolidate --integrate on the command line, lo
         res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) }, finish_reason: "stop" }] }));
       });
     });
-    await new Promise<void>((r) => server!.listen(0, "127.0.0.1", () => r()));
-    return `http://127.0.0.1:${(server!.address() as AddressInfo).port}/v1`;
+    return `http://127.0.0.1:${await bindLoopback(server)}/v1`;
   }
 
   /** Every stage on the local host; a fake `claude` that records and fails, never a model. */
