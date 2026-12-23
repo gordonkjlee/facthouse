@@ -265,9 +265,9 @@ describe("scheduler", () => {
   // fix/compaction-after-threshold: a threshold moment the throttle refused
   // returned before the run's first await, so the in-flight slot was cleared
   // before it was assigned and kept a settled promise for ever. Every later
-  // moment — compaction, shutdown, threshold — was handed that `null`.
+  // moment — compaction, threshold — was handed that `null`.
   describe("a moment the throttle refuses leaves the scheduler free", () => {
-    const later = ["compaction", "shutdown", "session_start", "manual"] as const;
+    const later = ["compaction", "session_start", "manual"] as const;
     for (const moment of later) {
       it(`${moment} still runs after a throttled threshold`, async () => {
         const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
@@ -455,15 +455,70 @@ describe("scheduler", () => {
     scheduler.stop();
   });
 
-  it("shutdown integrates only: no model pass over D when the process is ending", async () => {
-    const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
-    const scheduler = startScheduler({ db, runConsolidate, threshold: 100 });
-    await scheduler.run("shutdown");
-    expect(runConsolidate).toHaveBeenCalledWith(
-      { copy: false, extract: false, integrate: true },
-      "shutdown",
-    );
-    scheduler.stop();
+  // fix/shutdown-on-client-close: a stopping server waits for work already
+  // begun and starts none of its own.
+  describe("idle()", () => {
+    it("with nothing running resolves at once and starts no run", async () => {
+      const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+      const scheduler = startScheduler({ db, runConsolidate, threshold: 100 });
+      await scheduler.idle();
+      expect(runConsolidate).not.toHaveBeenCalled();
+      scheduler.stop();
+    });
+
+    it("waits for the run in flight, then resolves without starting another", async () => {
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const runConsolidate = vi.fn(async () => {
+        await held;
+        return STUB_RESULT;
+      });
+      const scheduler = startScheduler({ db, runConsolidate, threshold: 100 });
+      const run = scheduler.run("session_start");
+      let idled = false;
+      const idle = scheduler.idle().then(() => {
+        idled = true;
+      });
+      await new Promise((r) => setImmediate(r));
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      expect(idled).toBe(false);
+      release();
+      await idle;
+      await run;
+      expect(idled).toBe(true);
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      scheduler.stop();
+    });
+
+    it("waits for a gated moment whose read is pending, and the run it starts", async () => {
+      const gate = fakeGateDb();
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const runConsolidate = vi.fn(async () => {
+        await held;
+        return STUB_RESULT;
+      });
+      const scheduler = startScheduler({ db: gate.db, runConsolidate, threshold: 5 });
+      const releaseRead = gate.holdNextCountRead();
+      const moment = scheduler.run("threshold");
+      let idled = false;
+      const idle = scheduler.idle().then(() => {
+        idled = true;
+      });
+      await new Promise((r) => setImmediate(r));
+      expect(idled).toBe(false);
+      releaseRead();
+      // The read settles and starts the run; idle keeps waiting for it.
+      for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      expect(idled).toBe(false);
+      release();
+      await idle;
+      await moment;
+      expect(idled).toBe(true);
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      scheduler.stop();
+    });
   });
 
   it("session_start runs every step, forced", async () => {

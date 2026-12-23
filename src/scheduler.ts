@@ -15,7 +15,7 @@
  *
  * Wake-up mechanisms live outside:
  *   - IPC moment from another process (src/ipc/scheduler-ipc.ts)
- *   - Lifecycle hooks in src/index.ts (session_start, shutdown)
+ *   - The server's session start (src/server.ts)
  *   - Manual calls via the `consolidate` MCP tool
  *
  * This module intentionally knows nothing about sockets, pipes, or fs events.
@@ -52,6 +52,11 @@ export const THRESHOLD_MIN_INTERVAL_MS = 120_000;
 export interface Scheduler {
   /** Run the steps MOMENT_POLICY assigns to this moment. */
   run(moment: Moment): Promise<ConsolidationResult | null>;
+  /**
+   * Resolves once no run is in flight and no gated moment is pending. Starts
+   * nothing: a server that is stopping waits here for work already begun.
+   */
+  idle(): Promise<void>;
   /** Release any internal resources. Idempotent. */
   stop(): void;
 }
@@ -131,8 +136,19 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
     return current;
   }
 
+  async function idle(): Promise<void> {
+    // A gated moment can start a run as its read settles, so look again
+    // after each wait until both slots are empty.
+    for (;;) {
+      const pending = inFlight ?? gating;
+      if (!pending) return;
+      await pending.catch(() => undefined);
+    }
+  }
+
   return {
     run,
+    idle,
     stop: () => {
       // Nothing to release now that the scheduler holds no timers or watchers.
     },

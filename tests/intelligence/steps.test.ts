@@ -63,10 +63,11 @@ describe("moments", () => {
       "session_start",
       "threshold",
       "compaction",
-      "shutdown",
       "manual",
     ]);
     for (const m of MOMENTS) expect(isMoment(m)).toBe(true);
+    // Retired: nothing runs at exit (fix/shutdown-on-client-close).
+    expect(isMoment("shutdown")).toBe(false);
     expect(isMoment("tick")).toBe(false);
     expect(isMoment("flush")).toBe(false);
   });
@@ -89,15 +90,12 @@ describe("moments", () => {
     }
   });
 
-  it("compaction runs everything; shutdown integrates only", () => {
+  it("compaction, session start and manual run everything; no moment runs at exit", () => {
     expect(MOMENT_POLICY.compaction.steps).toEqual(ALL_STEPS);
     expect(MOMENT_POLICY.session_start.steps).toEqual(ALL_STEPS);
     expect(MOMENT_POLICY.manual.steps).toEqual(ALL_STEPS);
-    expect(MOMENT_POLICY.shutdown.steps).toEqual({
-      copy: false,
-      extract: false,
-      integrate: true,
-    });
+    expect(Object.keys(MOMENT_POLICY).sort()).toEqual([...MOMENTS].sort());
+    expect(Object.keys(MOMENT_POLICY)).not.toContain("shutdown");
   });
 
   it("the extract cap is the documented 50 lines", () => {
@@ -113,9 +111,14 @@ describe("moments", () => {
     expect(table).toContain(
       "| A Facthouse tool or resource is called | yes, if sources named and JSONL grew | no | no |",
     );
-    // A client closing the connection never runs an integrate (measured,
-    // fix/shutdown-on-client-close): the table must not promise one at exit.
-    expect(table).not.toContain("| Facthouse MCP process exits |");
+    // A client closing the connection starts no integrate (measured,
+    // fix/shutdown-on-client-close): of the automatic rows, only the server
+    // starting integrates.
+    const automatic = table.slice(table.indexOf("**Automatic**"), table.indexOf("**Callable**"));
+    const rows = automatic.split("\n").filter((l) => l.startsWith("| ") && !l.startsWith("| When"));
+    expect(rows.length).toBeGreaterThan(0);
+    const integrating = rows.filter((l) => l.trimEnd().endsWith("| yes |")).map((l) => l.split(" | ")[0]);
+    expect(integrating).toEqual(["| Facthouse MCP server starts"]);
     expect(table).toContain("`consolidate`");
     expect(table).toContain("Caller waits.");
     expect(table).toContain("recommended PreCompact; we do not install");
@@ -135,8 +138,13 @@ describe("public when-table", () => {
       "utf-8",
     ).replace(/\r\n/g, "\n");
     expect(readme).toContain(pipelineWhenMarkdown());
-    // Nor may the prose around it: what waits at close is integrated at the next start.
-    expect(readme).not.toMatch(/integrate on a clean process exit/i);
+    // Nor may the prose: no sentence puts an integrate beside an exit, and
+    // it says what waits at close is integrated at the next start.
+    const sentences = readme.split("\n").flatMap((line) => line.split(/(?<=[.!?])\s+/));
+    const exitIntegrate = sentences.filter((x) => /\bintegrat/i.test(x) && /\bexits?\b/i.test(x));
+    expect(exitIntegrate).toEqual([]);
+    expect(readme).toContain("Nothing new starts when the assistant's tool closes the connection");
+    expect(readme).toContain("integrated the next time Facthouse starts");
     expect(readme).toContain(
       `${DEFAULT_CONFIG.consolidation.threshold} unexamined lines`,
     );

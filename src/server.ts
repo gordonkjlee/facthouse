@@ -92,19 +92,19 @@ try {
 
 let db: Db | undefined;
 let scheduler: Scheduler | undefined;
-let triggers = new Set<string>();
 let ipcListener: NotifyListener | null = null;
 
-// Idempotent shutdown path — may be invoked by MCP transport close, SIGINT,
-// or SIGTERM. Guards against double-run so concurrent signals don't race.
+// Stop path for the transport closing itself, SIGINT and SIGTERM. It starts
+// no run: a client may stop the server within seconds of closing, so work
+// begun now would be cut mid-way, and the next session start integrates what
+// waits. A run already under way is waited for. A second call returns at once
+// (a second Ctrl+C still quits).
 let shuttingDown = false;
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (ipcListener) await ipcListener.close();
-  if (scheduler && triggers.has("shutdown")) {
-    await scheduler.run("shutdown").catch(() => undefined);
-  }
+  if (scheduler) await scheduler.idle();
   if (db) await closeDatabase(db);
 }
 
@@ -217,7 +217,6 @@ async function main() {
       ? ensureBitemporalSince(dataDir, loadedConfig)
       : loadedConfig;
   const triggerSet = new Set(config.consolidation.triggers);
-  triggers = triggerSet;
 
   // Provider selector — heuristic is always the terminal fallback. Defaults to
   // the CLI provider: subprocess `claude -p` for real LLM consolidation
@@ -479,10 +478,10 @@ async function main() {
     }
   };
 
-  // The MCP SDK calls onclose synchronously and doesn't await our handler.
-  // Run the shutdown sequence explicitly and exit only after it completes —
-  // otherwise Node may exit before the shutdown-trigger integrate finishes
-  // its LLM calls and DB writes.
+  // Over stdio this fires only when the transport closes itself: a message
+  // larger than its read buffer (10 MiB). A client ending stdin does not fire
+  // it; the process then leaves when nothing else is running. The SDK does not
+  // await this handler, so exit only once the stop path has finished.
   server.server.onclose = () => {
     void shutdown().then(() => process.exit(0));
   };

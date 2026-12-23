@@ -27,8 +27,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+
+const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+const { insertSessionFact } = await import("../../src/db/session-facts.js");
 
 const SERVER = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
 const CLI = fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url));
@@ -94,6 +97,23 @@ function editConfig(dataDir: string, edit: (config: StoreConfig) => void): void 
   const config = JSON.parse(readFileSync(configPath, "utf-8")) as StoreConfig;
   edit(config);
   writeFileSync(configPath, JSON.stringify(config, null, 2));
+}
+
+/** Integrate's model stages go to the fake host; reconcile and supersede stay off any model, so no `claude` is ever started. */
+function onFakeHost(config: StoreConfig, baseUrl: string): void {
+  config.sources = [];
+  config.embedding = { ...(config.embedding ?? {}), provider: null };
+  config.intelligence = {
+    ...config.intelligence,
+    provider: "cli",
+    http: { base_url: baseUrl, model: "fake-local", timeout_ms: CEILING_MS },
+    stages: {
+      extract: { provider: "http" },
+      summarise: { provider: "http" },
+      reconcile: { provider: "heuristic" },
+      supersede: { provider: "heuristic" },
+    },
+  };
 }
 
 const withoutSessionStart = (config: StoreConfig): void => {
@@ -242,21 +262,7 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     const fake = await heldHost();
     const { dataDir, env } = makeStore((config) => {
       withoutSessionStart(config);
-      config.sources = [];
-      config.embedding = { ...(config.embedding ?? {}), provider: null };
-      // Integrate's model stages go to the fake host; reconcile and supersede
-      // stay off any model, so no `claude` is ever started.
-      config.intelligence = {
-        ...config.intelligence,
-        provider: "cli",
-        http: { base_url: fake.baseUrl, model: "fake-local", timeout_ms: CEILING_MS },
-        stages: {
-          extract: { provider: "http" },
-          summarise: { provider: "http" },
-          reconcile: { provider: "heuristic" },
-          supersede: { provider: "heuristic" },
-        },
-      };
+      onFakeHost(config, fake.baseUrl);
     });
     const server = rawServer(env);
     await server.start("shutdown-close-running");
@@ -331,4 +337,52 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     }
     expect(now).toEqual({ pending: 0, integrated: FACTS.length, stranded: 0 });
   }, 60_000);
+  it("Ctrl+C while a session-start run is integrating: the server waits for it, starts none, strands nothing", async () => {
+    const fake = await heldHost();
+    // Default triggers: session_start on, and no exit moment.
+    const { dataDir, env } = makeStore((config) => onFakeHost(config, fake.baseUrl));
+    const store = openDatabase(path.join(dataDir, "memory.db"));
+    try {
+      for (const content of FACTS) {
+        expect(await insertSessionFact(store, { session_id: "conv-alex", content, source_origin: "explicit" })).not.toBeNull();
+      }
+    } finally {
+      await closeDatabase(store);
+    }
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+
+    // Test-only seam: the preload turns a message from this test into the
+    // SIGINT a terminal's Ctrl+C delivers (Windows cannot send one to a child).
+    const preload = path.join(root!, "sigint-on-message.mjs");
+    writeFileSync(
+      preload,
+      `process.on("message", (m) => { if (m === "sigint") process.emit("SIGINT", "SIGINT"); });\n` +
+        `process.channel?.unref();\n`,
+    );
+    const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, SERVER], {
+      env,
+      stdio: ["pipe", "pipe", "pipe", "ipc"],
+    });
+    children.push(child);
+    child.stdout!.resume();
+    child.stderr!.resume();
+    const exited = new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
+    let nextId = 1;
+    const send = (msg: object) => child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+    send({ id: nextId++, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "shutdown-sigint", version: "1.0.0" } } });
+    send({ method: "notifications/initialized" });
+
+    // Precondition: the session-start run is in flight, held inside a model call.
+    expect(await within(fake.firstRequest, CEILING_MS)).not.toBe("timeout");
+    child.send("sigint");
+    // Give a server that does not wait (or starts its own run) the time to act
+    // before the held answer is released.
+    await new Promise((r) => setTimeout(r, 500));
+    fake.release();
+
+    expect(await within(exited, CEILING_MS), "the server did not leave after Ctrl+C").not.toBe("timeout");
+    // Store state, not the exit code: a Windows exit right after an HTTP run
+    // can end in a native crash after everything is written (its own row).
+    expect(counts(dataDir)).toEqual({ pending: 0, integrated: FACTS.length, stranded: 0 });
+  }, 90_000);
 });
