@@ -72,7 +72,7 @@ async function hintsOf(db: Db): Promise<Array<{ content: string; domain_hint: st
 // capture_fact, through an MCP client
 // ---------------------------------------------------------------------------
 
-async function captureClient(db: Db) {
+async function captureClient(db: Db, domains = PERSONAL_VOCABULARY) {
   const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -82,7 +82,7 @@ async function captureClient(db: Db) {
   const facts = createFactManager(db, sessions, {
     autoLinkEvents: 0,
     intelligence: createHeuristicProvider(),
-    serverConfig: { domains: PERSONAL_VOCABULARY } as never,
+    serverConfig: { domains } as never,
   });
   facts.registerTools(server);
   const [x, y] = InMemoryTransport.createLinkedPair();
@@ -114,6 +114,21 @@ describe.each(ENGINES)("capture_fact with an unusable domain_hint (%s)", (engine
       expect(await hintsOf(db)).toEqual([
         { content: "Alex works at Acme as a data engineer", domain_hint: null, subdomain_hint: null },
       ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("a name already in the store's vocabulary is kept, whatever its length", async () => {
+    // The rule lets a known name past DOMAIN_MAX_CHARS (the store already routes
+    // to it); a write site that checks without the vocabulary would drop it.
+    const known = "alex_" + "k".repeat(DOMAIN_MAX_CHARS);
+    const db = await store(engine);
+    const { client, capture } = await captureClient(db, [...PERSONAL_VOCABULARY, { name: known, subdomains: [] }]);
+    try {
+      const r = await capture({ content: "Alex works at Acme as a data engineer", domain_hint: known });
+      expect(r.isError).toBe(false);
+      expect((await hintsOf(db))[0]!.domain_hint).toBe(known);
     } finally {
       await client.close();
     }
