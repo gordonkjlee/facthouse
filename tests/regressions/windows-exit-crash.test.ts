@@ -6,8 +6,9 @@
  * the assistant started) at the model call it is in: the facts it claimed
  * wait again, its spend is recorded, nothing runs against a closed store,
  * and the process leaves by letting its loop drain (exit 0), never by a
- * forced exit. A client that stops reading stdout or stderr makes the server
- * leave the same way. Before the fix, on Windows with Node 24, a Ctrl+C
+ * forced exit. A client that stops reading stdout (the protocol channel)
+ * makes the server leave the same way; one that does not read stderr
+ * (diagnostics) does not end the session. Before the fix, on Windows with Node 24, a Ctrl+C
  * right after HTTP traffic ended in a native assertion in libuv
  * (`!(handle->flags & UV_HANDLE_CLOSING)`, src\win\async.c, exit
  * 0xC0000409), and a reply written into a destroyed pipe was an uncaught
@@ -165,6 +166,13 @@ function spendRows(dataDir: string): number {
   }
 }
 
+/**
+ * Longest a stop may take while a model call is held and never answered:
+ * far under the provider's timeout (`timeout_ms`, CEILING_MS here), so only
+ * a stop that cuts the call itself leaves in time.
+ */
+const HELD_STOP_MS = 5_000;
+
 /** Lines a run that kept going against a closed store prints. */
 const AFTER_CLOSE = /connection is closed|spend was not recorded/i;
 
@@ -186,15 +194,26 @@ type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string 
 /** What the preload prints when anything calls `process.exit` or `process.reallyExit`. */
 const EXIT_MARK = "[test] process.exit(";
 
+interface PreloadOpts {
+  /** Open one ref'd timer the server does not own (a handle that keeps a drained loop alive). */
+  hold?: boolean;
+  /**
+   * Emit the SIGINT inside the server right after its Nth model call (POST)
+   * has answered and before the caller sees the answer: the stop lands
+   * outside any model call, so only a run that checks its own stop sees it.
+   */
+  sigintAfterChat?: number;
+}
+
 /**
  * Test-only seam: a preload that emits the SIGINT a console Ctrl+C delivers
  * once `trigger` exists. Its timer is unref'd: it never keeps the server up
  * and adds no handle a real Ctrl+C would not have. It also reports every
  * `process.exit` and `process.reallyExit` call on stderr (either one forces
- * the exit that skips the drain), and with `hold` opens one ref'd timer the
- * server does not own (a handle that would keep a drained loop alive).
+ * the exit that skips the drain), and writes one line to stderr when
+ * `stderrPing` exists (a write into a stderr pipe the client may have closed).
  */
-function sigintPreload(trigger: string, hold: boolean): string {
+function sigintPreload(trigger: string, stderrPing: string, opts: PreloadOpts): string {
   const preload = path.join(root!, "sigint-on-file.mjs");
   writeFileSync(
     preload,
@@ -203,17 +222,33 @@ function sigintPreload(trigger: string, hold: boolean): string {
       `process.exit = function (code) { process.stderr.write(${JSON.stringify(EXIT_MARK)} + String(code) + ")\\n"); return realExit.call(process, code); };\n` +
       `const realReallyExit = process.reallyExit;\n` +
       `process.reallyExit = function (code) { process.stderr.write(${JSON.stringify(EXIT_MARK)} + "really " + String(code) + ")\\n"); return realReallyExit.call(process, code); };\n` +
-      (hold ? `setInterval(() => undefined, 60_000);\n` : "") +
+      (opts.hold ? `setInterval(() => undefined, 60_000);\n` : "") +
+      (opts.sigintAfterChat
+        ? `const realFetch = globalThis.fetch;\n` +
+          `let posts = 0;\n` +
+          `globalThis.fetch = async (url, init) => {\n` +
+          `  const res = await realFetch(url, init);\n` +
+          `  if (init?.method === "POST" && ++posts === ${opts.sigintAfterChat}) {\n` +
+          `    const body = await res.text();\n` +
+          `    process.emit("SIGINT", "SIGINT");\n` +
+          `    return new Response(body, { status: res.status, headers: res.headers });\n` +
+          `  }\n` +
+          `  return res;\n` +
+          `};\n`
+        : "") +
       `const t = setInterval(() => { if (existsSync(${JSON.stringify(trigger)})) { clearInterval(t); process.emit("SIGINT", "SIGINT"); } }, 20);\n` +
-      `t.unref();\n`,
+      `t.unref();\n` +
+      `const p = setInterval(() => { if (existsSync(${JSON.stringify(stderrPing)})) { clearInterval(p); process.stderr.write("[test] stderr ping\\n"); } }, 20);\n` +
+      `p.unref();\n`,
   );
   return pathToFileURL(preload).href;
 }
 
 /** A raw JSON-RPC client over the server's stdin/stdout. */
-function rawServer(env: Record<string, string>, opts: { sigint?: boolean; hold?: boolean } = {}) {
+function rawServer(env: Record<string, string>, opts: { sigint?: boolean } & PreloadOpts = {}) {
   const trigger = path.join(root!, "sigint-now");
-  const args = opts.sigint ? ["--import", sigintPreload(trigger, opts.hold ?? false), SERVER] : [SERVER];
+  const stderrPing = path.join(root!, "stderr-ping");
+  const args = opts.sigint ? ["--import", sigintPreload(trigger, stderrPing, opts), SERVER] : [SERVER];
   const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"] });
   children.push(child);
   let buffer = "";
@@ -259,7 +294,8 @@ function rawServer(env: Record<string, string>, opts: { sigint?: boolean; hold?:
     }
   };
   const sigint = () => writeFileSync(trigger, "");
-  return { child, request, start, capture, exited, sigint, stderr: () => stderr };
+  const pingStderr = () => writeFileSync(stderrPing, "");
+  return { child, request, start, capture, exited, sigint, pingStderr, stderr: () => stderr };
 }
 
 /** Resolve with the value, or "timeout" after `ms`: a hang is a failure. */
@@ -478,5 +514,92 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     expect(server.stderr()).not.toMatch(/EPIPE|Assertion failed/);
     expect(server.stderr()).not.toContain(EXIT_MARK);
     expect(counts(dataDir).stranded).toBe(0);
+  }, 60_000);
+
+  it("Ctrl+C while a model call is held and never answered: the call is cut, the assistant answered, exit 0", async () => {
+    const fake = await heldHost(2);
+    const { dataDir, env } = makeStore((config) => {
+      withoutSessionStart(config);
+      onFakeHost(config, fake.baseUrl);
+    });
+    const server = rawServer(env, { sigint: true });
+    await server.start("exit-crash-sigint-never");
+    await server.capture();
+
+    const reply = server.request("tools/call", { name: "consolidate", arguments: {} });
+    // Precondition: the run is in flight, inside its second model call,
+    // which this host never answers (it is not released in this test).
+    expect(await within(fake.firstRequest, CEILING_MS)).not.toBe("timeout");
+    const sentAt = Date.now();
+    server.sigint();
+
+    // Well under the provider's timeout: only cutting the call itself does this.
+    const answered = await within(reply, HELD_STOP_MS);
+    expect(answered, "the consolidate was not answered while its model call hung").not.toBe("timeout");
+    expect((answered as RpcReply).result?.isError, (answered as RpcReply).result?.content?.[0]?.text).toBe(true);
+    const exit = await within(server.exited, HELD_STOP_MS);
+    expect(exit, "the server waited on a model call that never answers").not.toBe("timeout");
+    const { code, at } = exit as { code: number | null; at: number };
+    expect(at - sentAt).toBeLessThan(HELD_STOP_MS);
+    expect(code, server.stderr()).toBe(0);
+    expect(fake.chats()).toBe(2);
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    // No forced exit: the 2 s fallback did not have to end it.
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+  }, 90_000);
+
+  it("a stop that lands between model calls: the run itself stops before integrating, exit 0", async () => {
+    // Never held: every call is answered. The preload emits the SIGINT the
+    // moment the second call (entities) has answered, before the run sees
+    // the answer, so no model call is in flight when the stop begins.
+    const fake = await heldHost(Number.POSITIVE_INFINITY);
+    const { dataDir, env } = makeStore((config) => {
+      withoutSessionStart(config);
+      onFakeHost(config, fake.baseUrl);
+    });
+    const server = rawServer(env, { sigint: true, sigintAfterChat: 2 });
+    await server.start("exit-crash-between-calls");
+    await server.capture();
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+
+    const reply = server.request("tools/call", { name: "consolidate", arguments: {} });
+    const answered = await within(reply, CEILING_MS);
+    expect(answered, "the consolidate got no answer before the server left").not.toBe("timeout");
+    expect((answered as RpcReply).result?.isError, (answered as RpcReply).result?.content?.[0]?.text).toBe(true);
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "the server did not leave after the stop").not.toBe("timeout");
+    // The run checked its own stop after the answer: nothing integrated,
+    // the claims returned, no further model call.
+    expect(fake.chats()).toBe(2);
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+    expect(spendRows(dataDir)).toBeGreaterThan(0);
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    expect((exit as { code: number | null }).code, server.stderr()).toBe(0);
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+  }, 90_000);
+
+  it("the client does not read stderr: the server keeps answering on stdout", async () => {
+    const { env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    const server = rawServer(env, { sigint: true });
+    await server.start("exit-crash-stderr-only");
+    await server.request("tools/list", {});
+    // Nobody reads stderr any more; stdin and stdout stay open.
+    server.child.stderr.destroy();
+    await new Promise((r) => setTimeout(r, 300));
+    // A line written into the broken stderr pipe.
+    server.pingStderr();
+    await new Promise((r) => setTimeout(r, 500));
+
+    // Stderr is diagnostics, not the protocol: the session goes on.
+    const listed = await within(server.request("tools/list", {}), CEILING_MS);
+    expect(listed, "the server stopped answering after a stderr write failed").not.toBe("timeout");
+    expect(server.child.exitCode).toBeNull();
+    // And it still leaves normally when the client closes.
+    server.child.stdin.end();
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit).not.toBe("timeout");
+    expect((exit as { code: number | null }).code).toBe(0);
   }, 60_000);
 });
