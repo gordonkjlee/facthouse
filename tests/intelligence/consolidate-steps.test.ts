@@ -58,7 +58,18 @@ async function seedConversation(n: number, session = "sess-aaa"): Promise<void> 
   }
 }
 
-const EXTRACT_ONLY = { copy: false, extract: true, integrate: false };
+/** Lines with neither session column: each is its own (unkeyed) conversation. */
+async function seedUnkeyed(n: number): Promise<void> {
+  for (let i = 0; i < n; i++) {
+    await insertEvent(db, {
+      event_type: "message",
+      role: "user",
+      content: `unkeyed line ${i + 1} about tea at Acme`,
+    });
+  }
+}
+
+const EXTRACT_ONLY ={ copy: false, extract: true, integrate: false };
 const CONFIG = { extraction: { enabled: true, batch_size: 100 } as never };
 
 describe("the copy step", () => {
@@ -164,6 +175,88 @@ describe("the extract cap", () => {
     });
     expect(await extractWatermark(db)).toBe(2);
     expect(await unexaminedEventCount(db)).toBe(3);
+  });
+
+  // fix/extract-cap-overrun: a line with neither session column (an older
+  // store's, or one merged in by `import --from`) is examined and declined,
+  // never sent. It is still a waiting line, so it takes a place under the cap
+  // like any other; before the fix the run declined every one of them.
+  it("an unkeyed waiting line takes a place under the cap", async () => {
+    await seedUnkeyed(EXTRACT_CAP_EVENTS + 10);
+    expect(await unexaminedEventCount(db)).toBe(EXTRACT_CAP_EVENTS + 10);
+    const { provider, examined } = counting();
+
+    const result = await consolidate(db, provider as never, CONFIG, null, EXTRACT_ONLY);
+
+    // Declined, never sent to the model.
+    expect(examined).toHaveLength(0);
+    expect(result.eventsExamined).toBe(EXTRACT_CAP_EVENTS);
+    expect(result.eventsRemaining).toBe(10);
+    expect(await unexaminedEventCount(db)).toBe(10);
+  });
+
+  it("extractLimit N counts unkeyed and keyed lines together, oldest first", async () => {
+    await seedUnkeyed(3);
+    await seedConversation(3, "sess-after");
+    const { provider, examined } = counting();
+
+    const result = await consolidate(db, provider as never, CONFIG, null, EXTRACT_ONLY, {
+      extractLimit: 4,
+    });
+
+    // Three declined, then the oldest line of the keyed conversation.
+    expect(examined).toEqual(["line 1 about oat milk at Acme"]);
+    expect(result.eventsExamined).toBe(4);
+    expect(result.eventsRemaining).toBe(2);
+    expect(await unexaminedEventCount(db)).toBe(2);
+  });
+
+  it("progress never reports more lines than the run's total", async () => {
+    await seedUnkeyed(EXTRACT_CAP_EVENTS + 10);
+    const { provider } = counting();
+    const reports: Array<[number, number]> = [];
+
+    await consolidate(db, provider as never, CONFIG, null, EXTRACT_ONLY, {
+      onExtractProgress: (n, total) => reports.push([n, total]),
+    });
+
+    expect(reports.length).toBeGreaterThan(1);
+    const [lastN, lastTotal] = reports.at(-1)!;
+    expect(lastTotal).toBe(EXTRACT_CAP_EVENTS);
+    expect(lastN).toBe(EXTRACT_CAP_EVENTS);
+    for (const [n, total] of reports) expect(n).toBeLessThanOrEqual(total);
+  });
+
+  // Planning runs ahead of commits when walks run side by side. The unkeyed
+  // line must be charged when it is planned: a charge at commit would let
+  // planning, held behind a slow conversation, take more than the cap.
+  it("a slow conversation side by side does not let unkeyed lines past the cap", async () => {
+    await seedConversation(1, "sess-slow");
+    await seedUnkeyed(EXTRACT_CAP_EVENTS + 20);
+    const total = 1 + EXTRACT_CAP_EVENTS + 20;
+    expect(await unexaminedEventCount(db)).toBe(total);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    const provider = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      extractConcurrency: 3,
+      async extractFactsFromEvents() {
+        calls++;
+        await held;
+        return { facts: [], degraded: false };
+      },
+    };
+
+    const run = consolidate(db, provider as never, CONFIG, null, EXTRACT_ONLY);
+    // Let planning run as far ahead as it will while the slow walk is held.
+    for (let i = 0; i < 500; i++) await new Promise<void>((r) => setImmediate(r));
+    expect(calls).toBe(1);
+    release();
+    const result = await run;
+
+    expect(result.eventsExamined).toBe(EXTRACT_CAP_EVENTS);
+    expect(await unexaminedEventCount(db)).toBe(total - EXTRACT_CAP_EVENTS);
   });
 
   it("integrate-only never touches the cap or the copier", async () => {

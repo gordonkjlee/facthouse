@@ -4358,7 +4358,13 @@ async function extractFactsFromEvents(
       if (budget <= 0) return null;
       const index = nextPlan++;
       const conv = conversations[index]!;
-      if (conv.kind === "unkeyed") return { index, plan: { kind: "unkeyed", conv } };
+      if (conv.kind === "unkeyed") {
+        // A line with no conversation is declined without a model call, but it
+        // is a waiting line: it takes its one place under the line budget here,
+        // when it is planned, since planning runs ahead of commits.
+        budget -= 1;
+        return { index, plan: { kind: "unkeyed", conv } };
+      }
       const ref: ConversationRef = { kind: conv.kind, id: conv.id };
       const through = await conversationExtractThrough(db, ref);
       const loaded = await loadConversationEventsAfter(db, ref, through, budget);
