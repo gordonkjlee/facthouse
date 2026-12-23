@@ -137,8 +137,9 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
   }
 
   async function idle(): Promise<void> {
-    // A gated moment can start a run as its read settles, so look again
-    // after each wait until both slots are empty.
+    // Look again after each wait until both slots are empty: while this waits
+    // on a gated read, a forced moment can start a run, and the read can then
+    // refuse, so the slot it waited on clears while a run is still in flight.
     for (;;) {
       const pending = inFlight ?? gating;
       if (!pending) return;

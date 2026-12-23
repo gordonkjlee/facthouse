@@ -145,6 +145,9 @@ describe("public when-table", () => {
     expect(exitIntegrate).toEqual([]);
     expect(readme).toContain("Nothing new starts when the assistant's tool closes the connection");
     expect(readme).toContain("integrated the next time Facthouse starts");
+    // A run under way finishes only if the tool lets it: say so, not "it finishes".
+    expect(readme).toContain("the tool may stop the server within seconds of closing");
+    expect(readme).not.toContain("a run already under way finishes");
     expect(readme).toContain(
       `${DEFAULT_CONFIG.consolidation.threshold} unexamined lines`,
     );

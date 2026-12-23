@@ -147,9 +147,39 @@ function counts(dataDir: string): StoreCounts {
 
 type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
 
-/** A raw JSON-RPC client over the server's stdin/stdout. */
-function rawServer(env: Record<string, string>) {
-  const child = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"] });
+/**
+ * Test-only seam: a preload that turns a message from this test into the
+ * SIGINT a terminal's Ctrl+C delivers (Windows cannot send one to a child).
+ * The IPC channel is unref'd so it never keeps the server up.
+ */
+function sigintPreload(): string {
+  const preload = path.join(root!, "sigint-on-message.mjs");
+  writeFileSync(
+    preload,
+    `process.on("message", (m) => { if (m === "sigint") process.emit("SIGINT", "SIGINT"); });\n` +
+      `process.channel?.unref();\n`,
+  );
+  return pathToFileURL(preload).href;
+}
+
+/** Five facts waiting for integrate, written straight into the store. */
+async function seedPending(dataDir: string): Promise<void> {
+  const store = openDatabase(path.join(dataDir, "memory.db"));
+  try {
+    for (const content of FACTS) {
+      expect(await insertSessionFact(store, { session_id: "conv-alex", content, source_origin: "explicit" })).not.toBeNull();
+    }
+  } finally {
+    await closeDatabase(store);
+  }
+  expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+}
+
+/** A raw JSON-RPC client over the server's stdin/stdout; `sigint` adds the Ctrl+C seam. */
+function rawServer(env: Record<string, string>, opts: { sigint?: boolean } = {}) {
+  const child = opts.sigint
+    ? spawn(process.execPath, ["--import", sigintPreload(), SERVER], { env, stdio: ["pipe", "pipe", "pipe", "ipc"] })
+    : spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"] });
   children.push(child);
   let buffer = "";
   const waiting = new Map<number, (msg: RpcReply) => void>();
@@ -191,7 +221,8 @@ function rawServer(env: Record<string, string>) {
       expect(saved.result?.isError, saved.result?.content?.[0]?.text).toBeFalsy();
     }
   };
-  return { child, request, start, capture, exited };
+  const sigint = () => child.send!("sigint");
+  return { child, request, start, capture, exited, sigint };
 }
 
 /** Resolve with the value, or "timeout" after `ms`: a hang is a failure. */
@@ -341,40 +372,14 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     const fake = await heldHost();
     // Default triggers: session_start on, and no exit moment.
     const { dataDir, env } = makeStore((config) => onFakeHost(config, fake.baseUrl));
-    const store = openDatabase(path.join(dataDir, "memory.db"));
-    try {
-      for (const content of FACTS) {
-        expect(await insertSessionFact(store, { session_id: "conv-alex", content, source_origin: "explicit" })).not.toBeNull();
-      }
-    } finally {
-      await closeDatabase(store);
-    }
-    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
-
-    // Test-only seam: the preload turns a message from this test into the
-    // SIGINT a terminal's Ctrl+C delivers (Windows cannot send one to a child).
-    const preload = path.join(root!, "sigint-on-message.mjs");
-    writeFileSync(
-      preload,
-      `process.on("message", (m) => { if (m === "sigint") process.emit("SIGINT", "SIGINT"); });\n` +
-        `process.channel?.unref();\n`,
-    );
-    const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, SERVER], {
-      env,
-      stdio: ["pipe", "pipe", "pipe", "ipc"],
-    });
-    children.push(child);
-    child.stdout!.resume();
-    child.stderr!.resume();
-    const exited = new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
-    let nextId = 1;
-    const send = (msg: object) => child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
-    send({ id: nextId++, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "shutdown-sigint", version: "1.0.0" } } });
-    send({ method: "notifications/initialized" });
+    await seedPending(dataDir);
+    const server = rawServer(env, { sigint: true });
+    await server.start("shutdown-sigint");
+    const exited = server.exited.then((e) => e.code);
 
     // Precondition: the session-start run is in flight, held inside a model call.
     expect(await within(fake.firstRequest, CEILING_MS)).not.toBe("timeout");
-    child.send("sigint");
+    server.sigint();
     // Give a server that does not wait (or starts its own run) the time to act
     // before the held answer is released.
     await new Promise((r) => setTimeout(r, 500));
@@ -385,4 +390,17 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     // can end in a native crash after everything is written (its own row).
     expect(counts(dataDir)).toEqual({ pending: 0, integrated: FACTS.length, stranded: 0 });
   }, 90_000);
+
+  it("Ctrl+C with facts waiting and nothing running: the server starts no run", async () => {
+    const { dataDir, env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    await seedPending(dataDir);
+    const server = rawServer(env, { sigint: true });
+    await server.start("shutdown-sigint-idle");
+    // A round trip after `initialized`, so its handler has run.
+    await server.request("tools/list", {});
+    server.sigint();
+    expect(await within(server.exited, CEILING_MS), "the server did not leave after Ctrl+C").not.toBe("timeout");
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+  }, 60_000);
 });

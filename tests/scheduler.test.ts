@@ -490,6 +490,40 @@ describe("scheduler", () => {
       scheduler.stop();
     });
 
+    it("looks again when a gated read refuses after a forced run started meanwhile", async () => {
+      const gate = fakeGateDb();
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const runConsolidate = vi.fn(async () => {
+        await held;
+        return STUB_RESULT;
+      });
+      // 20 lines waiting, threshold 100: the gated read will refuse.
+      const scheduler = startScheduler({ db: gate.db, runConsolidate, threshold: 100 });
+      const releaseRead = gate.holdNextCountRead();
+      const refused = scheduler.run("threshold");
+      let idled = false;
+      // idle() starts while only the gated read is pending, so it waits on that.
+      const idle = scheduler.idle().then(() => {
+        idled = true;
+      });
+      await new Promise((r) => setImmediate(r));
+      // A forced run starts while idle() waits on the read.
+      const forced = scheduler.run("compaction");
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      releaseRead();
+      expect(await refused).toBeNull();
+      for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
+      // The read refused, but the forced run is still in flight: idle() waits.
+      expect(idled).toBe(false);
+      release();
+      await idle;
+      await forced;
+      expect(idled).toBe(true);
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      scheduler.stop();
+    });
+
     it("waits for a gated moment whose read is pending, and the run it starts", async () => {
       const gate = fakeGateDb();
       let release!: () => void;
