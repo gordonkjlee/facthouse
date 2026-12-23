@@ -313,6 +313,14 @@ describe("supersessionVerdict", () => {
     expect(supersessionVerdict([row4("e1", undefined, ""), row4("e1", undefined, 7)], "n1", allowed)?.reason).toBe("");
   });
 
+  it("Addendum 2: a no-basis row never takes its reason from a row about another old fact", () => {
+    expect(supersessionVerdict([row4("e1", undefined, ""), row4("e2", undefined, "OTHER")], "n1", allowed)).toEqual({
+      existingId: "e1",
+      reason: "",
+      basis: undefined,
+    });
+  });
+
   it("C3-m4: the reason is the first row of the chosen basis with a usable reason, either order", () => {
     for (const bad of ["", "   ", 7, null, "a\u0000b"]) {
       for (const rows of [
