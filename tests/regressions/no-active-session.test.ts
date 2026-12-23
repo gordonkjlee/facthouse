@@ -273,7 +273,10 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
       expect(error).toMatch(/Tell the person/);
       expect(error).not.toMatch(/startSession|\bfacthouse\s+[a-z]/);
     } finally {
+      // Wait for the exit: on Windows the store's files stay locked until then.
+      const exited = new Promise<void>((r) => child.once("exit", () => r()));
       child.kill();
+      await exited;
     }
   }, 60_000);
 });
