@@ -54,7 +54,8 @@ async function makeStore(unkeyed: number): Promise<{ dataDir: string; env: Recor
   mkdirSync(home, { recursive: true });
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(withoutStoreEnv(process.env))) {
-    if (v !== undefined && !k.startsWith("FACTHOUSE_")) env[k] = v;
+    // CLAUDE_CONFIG_DIR can name a real profile whose sources point at a real store.
+    if (v !== undefined && !k.startsWith("FACTHOUSE_") && !k.startsWith("CLAUDE_")) env[k] = v;
   }
   env.HOME = home;
   env.USERPROFILE = home;
