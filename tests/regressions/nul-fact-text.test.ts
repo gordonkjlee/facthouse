@@ -1,0 +1,521 @@
+/**
+ * fix/nul-fact-text: a NUL character in text a client or a model writes.
+ *
+ * Postgres refuses a NUL in any text parameter (`invalid byte sequence for
+ * encoding "UTF8": 0x00`); node:sqlite stores it and reads the text back only
+ * up to it ("Alex works\0 at Acme" reads as "Alex works"). So, measured on
+ * a7602c5:
+ *
+ * - extract: a model's fact `content` or `capture_context` with a NUL fails the
+ *   conversation's commit on Postgres; the lines stay waiting and are asked
+ *   again every run, and nothing after it in the run happens. On SQLite the
+ *   fact integrates cut at the NUL.
+ * - `capture_fact`: a NUL in `content`, `capture_context` or `source_event_id`
+ *   returns the raw Postgres error and the fact is lost; on SQLite the fact is
+ *   kept cut at the NUL.
+ * - copy: a transcript line with `\u0000` fails every copy pass on Postgres;
+ *   `log_event` the same. On SQLite the line is kept cut.
+ * - `capture_inference` / `validate_inference` / `check_fact` text: the same.
+ * - SQLite rows an older engine stored with a NUL are read cut: a waiting fact
+ *   integrates cut, and a hint "wo\0rk_life" files it under "wo".
+ *
+ * Synthetic store, a fake OpenAI-compatible host (an in-process fetch), an
+ * in-memory MCP client, and the built server over stdio. Alex / Acme / Robin.
+ */
+
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomUUID, createHash } from "node:crypto";
+import type { Db } from "../../src/db/connection.js";
+import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
+import { openPgliteDatabase } from "../helpers/pglite-store.js";
+import type { HttpFetcher } from "../../src/intelligence/http.js";
+
+const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+const { applySchema } = await import("../../src/db/schema.js");
+const { createSession, insertEvent } = await import("../../src/db/sessions.js");
+const { insertSessionFact } = await import("../../src/db/session-facts.js");
+const { insertFact } = await import("../../src/db/facts.js");
+const { insertFactRelation } = await import("../../src/db/fact-relations.js");
+const { recordFactCheck } = await import("../../src/db/fact-checks.js");
+const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { createHttpProvider } = await import("../../src/intelligence/http.js");
+const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+const { createSessionManager } = await import("../../src/tools/session-manager.js");
+const { createFactManager } = await import("../../src/tools/fact-manager.js");
+const { registerInferenceTools } = await import("../../src/tools/inferences.js");
+const { copySources } = await import("../../src/sources/copy.js");
+
+type Engine = "sqlite" | "postgres";
+const ENGINES: Engine[] = ["sqlite", "postgres"];
+
+const open: Db[] = [];
+const scratchDirs: string[] = [];
+async function store(engine: Engine): Promise<Db> {
+  let db: Db;
+  if (engine === "sqlite") {
+    db = openDatabase(":memory:");
+    await applySchema(db);
+  } else {
+    db = await openPgliteDatabase();
+  }
+  open.push(db);
+  return db;
+}
+function scratch(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "fh-nul-text-"));
+  scratchDirs.push(dir);
+  return dir;
+}
+afterEach(async () => {
+  for (const db of open.splice(0)) await closeDatabase(db);
+  for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const NUL = "\u0000";
+const FACT = "Alex works at Acme as a data engineer";
+const FACT_NUL = "Alex works" + NUL + " at Acme as a data engineer";
+const CONTEXT = "talking about jobs";
+const CONTEXT_NUL = "talking about" + NUL + " jobs";
+
+async function sessionFacts(db: Db): Promise<Array<{ content: string; capture_context: string | null; source_event_id: string | null }>> {
+  return (await db
+    .prepare(`SELECT content, capture_context, source_event_id FROM session_facts ORDER BY content`)
+    .all()) as Array<{ content: string; capture_context: string | null; source_event_id: string | null }>;
+}
+
+// ---------------------------------------------------------------------------
+// capture_fact, through an in-memory MCP client
+// ---------------------------------------------------------------------------
+
+async function mcpClient(db: Db) {
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const server = new McpServer({ name: "facthouse-test", version: "0.0.0" });
+  const sessions = createSessionManager(db);
+  await sessions.startSession("test", null);
+  sessions.registerTools(server);
+  const facts = createFactManager(db, sessions, {
+    autoLinkEvents: 0,
+    intelligence: createHeuristicProvider(),
+    serverConfig: { extraction: { enabled: true }, temporal: { mode: "default" }, intelligence: { provider: "heuristic" } } as never,
+  });
+  facts.registerTools(server);
+  registerInferenceTools(server, db);
+  const [x, y] = InMemoryTransport.createLinkedPair();
+  await server.connect(x);
+  const client = new Client({ name: "t", version: "0" });
+  await client.connect(y);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const r = (await client.callTool({ name, arguments: args })) as {
+      content: Array<{ text: string }>;
+      isError?: boolean;
+    };
+    const text = r.content.map((c) => c.text).join("");
+    let body: Record<string, unknown>;
+    try {
+      body = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      body = { text };
+    }
+    return { isError: r.isError === true, body, text };
+  };
+  return { client, call };
+}
+
+describe.each(ENGINES)("capture_fact with a NUL in its text (%s)", (engine) => {
+  it("a NUL in content: the fact is captured whole, without the NUL", async () => {
+    const db = await store(engine);
+    const { client, call } = await mcpClient(db);
+    try {
+      const r = await call("capture_fact", { content: FACT_NUL });
+      expect(r.isError, r.text).toBe(false);
+      expect(typeof r.body.fact_id).toBe("string");
+      expect(await sessionFacts(db)).toEqual([{ content: FACT, capture_context: null, source_event_id: null }]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("a NUL in capture_context: the fact is captured, the context whole without the NUL", async () => {
+    const db = await store(engine);
+    const { client, call } = await mcpClient(db);
+    try {
+      const r = await call("capture_fact", { content: FACT, capture_context: CONTEXT_NUL });
+      expect(r.isError, r.text).toBe(false);
+      expect(await sessionFacts(db)).toEqual([{ content: FACT, capture_context: CONTEXT, source_event_id: null }]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("a NUL in source_event_id: the fact is captured, and names no line (no stored line id holds a NUL)", async () => {
+    const db = await store(engine);
+    const { client, call } = await mcpClient(db);
+    try {
+      const r = await call("capture_fact", { content: FACT, source_event_id: "line" + NUL + "-1" });
+      expect(r.isError, r.text).toBe(false);
+      expect(await sessionFacts(db)).toEqual([{ content: FACT, capture_context: null, source_event_id: null }]);
+      const links = (await db.prepare(`SELECT event_id FROM session_fact_sources`).all()) as unknown[];
+      expect(links).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("content that is only NULs is empty: refused with the empty-content message, nothing stored", async () => {
+    const db = await store(engine);
+    const { client, call } = await mcpClient(db);
+    try {
+      const r = await call("capture_fact", { content: NUL + NUL });
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("must not be empty");
+      expect(await sessionFacts(db)).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("the same fact with and without a NUL is one fact: the second capture is a duplicate", async () => {
+    const db = await store(engine);
+    const { client, call } = await mcpClient(db);
+    try {
+      expect((await call("capture_fact", { content: FACT })).body.duplicate).toBe(false);
+      const second = await call("capture_fact", { content: FACT_NUL });
+      expect(second.isError, second.text).toBe(false);
+      expect(second.body.duplicate).toBe(true);
+      expect(await sessionFacts(db)).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// log_event and copy: the line is kept, without the NUL
+// ---------------------------------------------------------------------------
+
+describe.each(ENGINES)("a line with a NUL (%s)", (engine) => {
+  it("log_event: the line is recorded whole, without the NUL, in content, speaker and content_ref", async () => {
+    const db = await store(engine);
+    const { client, call } = await mcpClient(db);
+    try {
+      const a = await call("log_event", { event_type: "message", role: "user", content: "I work at" + NUL + " Acme", speaker: "Al" + NUL + "ex" });
+      expect(a.isError, a.text).toBe(false);
+      const b = await call("log_event", { event_type: "artifact", role: "user", content: null, content_type: "image", content_ref: "file:///tmp/a" + NUL + "b.png" });
+      expect(b.isError, b.text).toBe(false);
+      const rows = (await db
+        .prepare(`SELECT content, speaker, content_ref FROM session_events ORDER BY sequence`)
+        .all()) as Array<{ content: string | null; speaker: string | null; content_ref: string | null }>;
+      expect(rows).toEqual([
+        { content: "I work at Acme", speaker: "Alex", content_ref: null },
+        { content: null, speaker: null, content_ref: "file:///tmp/ab.png" },
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("copy: a transcript line holding \\u0000 is copied without it, the next line too, and a second pass copies nothing", async () => {
+    const db = await store(engine);
+    const home = path.join(scratch(), "claude-home");
+    const file = path.join(home, "projects", "C--dev-acme", "sess-alex.jsonl");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({ type: "user", sessionId: "sess-alex", uuid: "u1", message: { role: "user", content: "I work at" + NUL + " Acme as a data engineer" } }),
+        JSON.stringify({ type: "user", sessionId: "sess-alex", uuid: "u2", message: { role: "user", content: "Robin leads the design team" } }),
+      ].join("\n") + "\n",
+    );
+    const first = await copySources(db, [{ kind: "claude-code", home }]);
+    expect(first.events_inserted).toBe(2);
+    const second = await copySources(db, [{ kind: "claude-code", home }]);
+    expect(second.events_inserted).toBe(0);
+    const rows = (await db.prepare(`SELECT content FROM session_events ORDER BY sequence`).all()) as Array<{ content: string }>;
+    expect(rows.map((r) => r.content)).toEqual(["I work at Acme as a data engineer", "Robin leads the design team"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// extract, through consolidate with the HTTP provider
+// ---------------------------------------------------------------------------
+
+const LINE_1 = "I work at Acme as a data engineer these days";
+const LINE_2 = "Robin has just started leading the design studio at Acme";
+const FACT_2 = "Robin leads the design studio at Acme";
+
+/** A fake OpenAI-compatible host: each extract call answers with `reply(call)`. */
+function fakeHost(reply: (call: number) => unknown[]): { fetch: HttpFetcher; prompts: string[] } {
+  const prompts: string[] = [];
+  const fetch: HttpFetcher = async (url, init) => {
+    if (!String(url).endsWith("/chat/completions")) {
+      return { ok: false, status: 404, async text() { return "not found"; } };
+    }
+    const prompt = String(JSON.parse(init?.body ?? "{}").messages?.map((m: { content?: string }) => m.content ?? "").join("\n") ?? "");
+    prompts.push(prompt);
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ facts: reply(prompts.length) }) }, finish_reason: "stop" }],
+          usage: { prompt_tokens: Math.ceil(prompt.length / 4) + 30, completion_tokens: 4 },
+        });
+      },
+    };
+  };
+  return { fetch, prompts };
+}
+
+const EXTRACT_ONLY = { copy: false, extract: true, integrate: false };
+const CONFIG = {
+  domains: PERSONAL_VOCABULARY,
+  intelligence: { provider: "http", api_key: null } as never,
+  // One line per chunk (lines are packed to batch_size * max_content_length characters).
+  extraction: { enabled: true, batch_size: 1, max_content_length: 60 } as never,
+};
+
+async function twoLines(db: Db): Promise<void> {
+  const session = await createSession(db, { source_tool: "test", project: null });
+  for (const content of [LINE_1, LINE_2]) {
+    await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content });
+  }
+}
+const httpProvider = (fetch: HttpFetcher) =>
+  createHttpProvider({ model: "qwen2.5:7b", fetch, sleep: async () => {} }, createHeuristicProvider(), PERSONAL_VOCABULARY);
+
+describe.each(ENGINES)("extract with a NUL in a model's fact text (%s)", (engine) => {
+  it("content and capture_context: both chunks' facts are written whole, without the NUL", async () => {
+    const db = await store(engine);
+    await twoLines(db);
+    const { fetch, prompts } = fakeHost((call) =>
+      call === 1
+        ? [{ content: FACT_NUL, capture_context: CONTEXT_NUL, domain: "work" }]
+        : [{ content: FACT_2, domain: "work" }],
+    );
+    const result = await consolidate(db, httpProvider(fetch), CONFIG as never, null, EXTRACT_ONLY);
+    expect(result.skipped ?? false).toBe(false);
+    expect(prompts).toHaveLength(2);
+    expect(await sessionFacts(db)).toEqual([
+      { content: FACT, capture_context: CONTEXT, source_event_id: null },
+      { content: FACT_2, capture_context: null, source_event_id: null },
+    ]);
+  });
+
+  it("the next run does not ask about the same lines again", async () => {
+    const db = await store(engine);
+    await twoLines(db);
+    // The model gives the same answer every time it is asked.
+    const { fetch, prompts } = fakeHost(() => [{ content: FACT_NUL, domain: "work" }]);
+    const first = await consolidate(db, httpProvider(fetch), CONFIG as never, null, EXTRACT_ONLY).then(
+      () => null,
+      (err: unknown) => (err instanceof Error ? err.message : String(err)),
+    );
+    expect(first).toBeNull();
+    expect(prompts).toHaveLength(2);
+    await consolidate(db, httpProvider(fetch), CONFIG as never, null, EXTRACT_ONLY);
+    expect(prompts).toHaveLength(2);
+  });
+
+  it("a full run integrates the fact whole, and another conversation's waiting fact too", async () => {
+    const db = await store(engine);
+    const other = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, { session_id: other.id, content: "Robin runs the Acme design studio", domain_hint: "work" }, new Set());
+    await twoLines(db);
+    const { fetch } = fakeHost((call) => (call === 1 ? [{ content: FACT_NUL, capture_context: CONTEXT_NUL, domain: "work" }] : []));
+    await consolidate(db, httpProvider(fetch), CONFIG as never);
+    const facts = (await db.prepare(`SELECT content, capture_context FROM facts ORDER BY content`).all()) as Array<{ content: string; capture_context: string | null }>;
+    expect(facts).toEqual([
+      { content: FACT, capture_context: CONTEXT },
+      { content: "Robin runs the Acme design studio", capture_context: null },
+    ]);
+  });
+
+  it("a fact whose content is only NULs is not written; the chunk's other fact is, and the run goes on", async () => {
+    const db = await store(engine);
+    await twoLines(db);
+    const { fetch } = fakeHost((call) =>
+      call === 1 ? [{ content: NUL + NUL + NUL, domain: "work" }, { content: FACT, domain: "work" }] : [{ content: FACT_2, domain: "work" }],
+    );
+    await consolidate(db, httpProvider(fetch), CONFIG as never, null, EXTRACT_ONLY);
+    expect((await sessionFacts(db)).map((f) => f.content)).toEqual([FACT, FACT_2]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Inferences and fact checks
+// ---------------------------------------------------------------------------
+
+describe.each(ENGINES)("inference and check text with a NUL (%s)", (engine) => {
+  it("capture_inference and validate_inference: the hypothesis and the reason are kept whole, and so is the confirmed fact", async () => {
+    const db = await store(engine);
+    const tea = await insertFact(db, { content: "Alex drinks tea every morning", domain: "preferences", source_type: "conversation" });
+    const { client, call } = await mcpClient(db);
+    try {
+      const captured = await call("capture_inference", { hypothesis: "Alex likes" + NUL + " hot drinks", evidence: [tea.id] });
+      expect(captured.isError, captured.text).toBe(false);
+      const validated = await call("validate_inference", {
+        inference_id: captured.body.inference_id,
+        confirmed: true,
+        reason: "Alex said" + NUL + " so",
+      });
+      expect(validated.isError, validated.text).toBe(false);
+      const row = (await db.prepare(`SELECT hypothesis, reason FROM inferences`).get()) as { hypothesis: string; reason: string | null };
+      expect(row).toEqual({ hypothesis: "Alex likes hot drinks", reason: "Alex said so" });
+      const fact = (await db.prepare(`SELECT content FROM facts WHERE id = ?`).get(validated.body.fact_id)) as { content: string };
+      expect(fact.content).toBe("Alex likes hot drinks");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("check_fact conditional: the situation is kept whole, without the NUL", async () => {
+    const db = await store(engine);
+    const bath = await insertFact(db, { content: "The user lives in Bath", domain: "profile", source_type: "conversation" });
+    const bristol = await insertFact(db, { content: "The user lives in Bristol", domain: "profile", source_type: "conversation" });
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const candidate = await insertSessionFact(db, { session_id: session.id, content: "candidate Bath Bristol" }, new Set());
+    await insertFactRelation(db, {
+      consolidationId: "run-1",
+      factId: bristol.id,
+      relatedFactId: bath.id,
+      sessionFactId: candidate!.id,
+      kind: "kept_alongside",
+      contextVerdict: "not_comparable",
+      factProject: null,
+      candidateProject: null,
+      basis: "uncertain",
+      reason: "could not tell",
+      decidedBy: null,
+    } as never);
+    const result = await recordFactCheck(db, { factId: bath.id, answer: "conditional", when: "for tax" + NUL + " purposes" });
+    expect(result.applies_when).toBe("for tax purposes");
+    const row = (await db.prepare(`SELECT applies_when FROM fact_checks`).get()) as { applies_when: string };
+    expect(row.applies_when).toBe("for tax purposes");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SQLite rows an older engine stored with a NUL
+// ---------------------------------------------------------------------------
+
+/** A waiting session fact as 0.61.2 stored it: a plain INSERT, text as given. */
+async function insertOlderRow(
+  db: Db,
+  row: { session_id: string; content: string; capture_context?: string | null; domain_hint?: string | null; subdomain_hint?: string | null },
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO session_facts
+         (id, session_id, content, content_hash, source_origin, domain_hint, subdomain_hint,
+          capture_context, source_quality, consolidation_id, created_at)
+       VALUES (?, ?, ?, ?, 'inferred', ?, ?, ?, 'http', NULL, ?)`,
+    )
+    .run(
+      randomUUID(),
+      row.session_id,
+      row.content,
+      createHash("sha256").update(row.content).digest("hex"),
+      row.domain_hint ?? null,
+      row.subdomain_hint ?? null,
+      row.capture_context ?? null,
+      new Date().toISOString(),
+    );
+}
+
+describe("integrate meets a waiting fact an older engine stored with a NUL (sqlite)", () => {
+  const integrateOnly = { copy: false, extract: false, integrate: true };
+
+  it("content and capture_context: the fact integrates whole, without the NUL", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: session.id, content: FACT_NUL, capture_context: CONTEXT_NUL, domain_hint: "work" });
+    // Precondition: node:sqlite reads the row cut at the NUL.
+    expect((await sessionFacts(db))[0]!.content).toBe("Alex works");
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    expect(result.factsIntegrated).toBe(1);
+    const facts = (await db.prepare(`SELECT content, capture_context, domain FROM facts`).all()) as Array<{ content: string; capture_context: string | null; domain: string }>;
+    expect(facts).toEqual([{ content: FACT, capture_context: CONTEXT, domain: "work" }]);
+  });
+
+  it("a domain hint holding a NUL is unusable: the fact is classified, never filed under the part before the NUL", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: session.id, content: FACT, domain_hint: "wo" + NUL + "rk_life" });
+    expect((await db.prepare(`SELECT domain_hint FROM session_facts`).get() as { domain_hint: string }).domain_hint).toBe("wo");
+    await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    const facts = (await db.prepare(`SELECT content, domain FROM facts`).all()) as Array<{ content: string; domain: string }>;
+    expect(facts).toHaveLength(1);
+    expect(facts[0]!.content).toBe(FACT);
+    expect(facts[0]!.domain).not.toBe("wo");
+    expect(facts[0]!.domain).not.toContain(NUL);
+  });
+
+  it("a subdomain hint holding a NUL beside a usable domain: the domain is kept, the subdomain is not", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: session.id, content: FACT, domain_hint: "work", subdomain_hint: "da" + NUL + "ta" });
+    await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    const facts = (await db.prepare(`SELECT domain, subdomain FROM facts`).all()) as Array<{ domain: string; subdomain: string | null }>;
+    expect(facts).toEqual([{ domain: "work", subdomain: null }]);
+  });
+
+  it("a row with no NUL integrates as before (the repair reads only rows holding one)", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: session.id, content: FACT, capture_context: CONTEXT, domain_hint: "work", subdomain_hint: "data" });
+    await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    const facts = (await db.prepare(`SELECT content, capture_context, domain, subdomain FROM facts`).all()) as unknown[];
+    expect(facts).toEqual([{ content: FACT, capture_context: CONTEXT, domain: "work", subdomain: "data" }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The surface a person sees: the built server over stdio (SQLite store)
+// ---------------------------------------------------------------------------
+
+const SERVER = path.resolve(fileURLToPath(new URL("../../dist/index.js", import.meta.url)));
+
+describe.runIf(existsSync(SERVER))("capture_fact over stdio, the built server (sqlite)", () => {
+  it("a NUL in content and capture_context: what search finds after consolidate is the whole fact, without the NUL", async () => {
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+    const root = scratch();
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined || k.startsWith("FACTHOUSE_") || k.startsWith("CLAUDE_")) continue;
+      env[k] = v;
+    }
+    for (const k of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) env[k] = root;
+    env.FACTHOUSE_DATA = path.join(root, "store");
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
+    const client = new Client({ name: "nul-test", version: "1.0.0" }, { capabilities: {} });
+    await client.connect(transport);
+    try {
+      const r = (await client.callTool({ name: "capture_fact", arguments: { content: FACT_NUL, capture_context: CONTEXT_NUL } })) as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      expect(r.isError ?? false, r.content[0]?.text).toBe(false);
+      // The server integrates the capture; search shows what it remembers.
+      await client.callTool({ name: "consolidate", arguments: {} });
+      const found = (await client.callTool({ name: "search_knowledge", arguments: { query: "Alex" } })) as { content: Array<{ text: string }> };
+      const body = JSON.parse(found.content[0]!.text) as {
+        results: Array<{ fact: { content: string; capture_context: string | null } }>;
+        pending: unknown[];
+      };
+      expect(body.pending).toEqual([]);
+      expect(body.results.map((r) => ({ content: r.fact.content, capture_context: r.fact.capture_context }))).toEqual([
+        { content: FACT, capture_context: CONTEXT },
+      ]);
+    } finally {
+      await client.close();
+    }
+  }, 60_000);
+});
