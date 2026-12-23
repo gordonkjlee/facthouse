@@ -114,7 +114,7 @@ async function keptRelations(db: Db): Promise<Array<{ basis: unknown; reason: st
  * one conflict for the user, `coexists` none. Null `basis`: no keep row, so
  * nothing is recorded and nothing opened ("none").
  */
-async function expectKept(db: Db, basis: "coexists" | "uncertain" | null): Promise<void> {
+async function expectKept(db: Db, basis: "coexists" | "uncertain" | null, reason = KEEP_REASON): Promise<void> {
   expect(await acmeStatus(db)).toBe("active");
   const kept = await keptRelations(db);
   if (basis === null) {
@@ -122,7 +122,7 @@ async function expectKept(db: Db, basis: "coexists" | "uncertain" | null): Promi
     expect(await openConflictCount(db)).toBe(0);
     return;
   }
-  expect(kept).toEqual([{ basis, reason: KEEP_REASON }]);
+  expect(kept).toEqual([{ basis, reason }]);
   expect(await openConflictCount(db)).toBe(basis === "uncertain" ? 1 : 0);
 }
 
@@ -142,7 +142,9 @@ const row = (ids: Ids, basis?: unknown): Record<string, unknown> => {
 
 /** The reason a keep row gives, so the recorded relation can be traced to that row. */
 const KEEP_REASON = "both can hold";
-const keep = (ids: Ids, basis: unknown): Record<string, unknown> => ({ ...row(ids, basis), reason: KEEP_REASON });
+const keep = (ids: Ids, basis: unknown, reason = KEEP_REASON): Record<string, unknown> => ({ ...row(ids, basis), reason });
+/** The reason an uncertain row gives where a reply also has a coexists row, to show which row was recorded. */
+const CANNOT_TELL = "cannot tell";
 
 type Input = { new?: Array<{ id: string }>; existing?: Array<{ id: string; content?: string }> };
 
@@ -433,6 +435,25 @@ describe("supersede: an unknown basis is not a replacement (HTTP, through integr
       const result = await runWith(rows);
       expect(result.supersessions).toBe(0);
       await expectKept(db, kept);
+    });
+  }
+
+  // Design v3 (C2-M2): the keep for a pair does not depend on row order. When
+  // rows about one pair include both uncertain and coexists, uncertain wins
+  // (a stated "cannot tell" reaches the user) with that row's reason.
+  for (const [name, rows] of [
+    ["[coexists, uncertain]", (ids: Ids) => [keep(ids, "coexists"), keep(ids, "uncertain", CANNOT_TELL)]],
+    ["[uncertain, coexists]", (ids: Ids) => [keep(ids, "uncertain", CANNOT_TELL), keep(ids, "coexists")]],
+    ["[change, coexists, uncertain]", (ids: Ids) => [row(ids, "change"), keep(ids, "coexists"), keep(ids, "uncertain", CANNOT_TELL)]],
+    ["[change, uncertain, coexists]", (ids: Ids) => [row(ids, "change"), keep(ids, "uncertain", CANNOT_TELL), keep(ids, "coexists")]],
+    ["[no basis, coexists, uncertain]", (ids: Ids) => [row(ids), keep(ids, "coexists"), keep(ids, "uncertain", CANNOT_TELL)]],
+    ["[no basis, uncertain, coexists]", (ids: Ids) => [row(ids), keep(ids, "uncertain", CANNOT_TELL), keep(ids, "coexists")]],
+    ["[Coexists, UNCERTAIN]", (ids: Ids) => [keep(ids, "Coexists"), keep(ids, "UNCERTAIN", CANNOT_TELL)]],
+  ] as const) {
+    it(`${name} about the same pair: Acme kept, the uncertain row recorded, one conflict`, async () => {
+      const result = await runWith(rows);
+      expect(result.supersessions).toBe(0);
+      await expectKept(db, "uncertain", CANNOT_TELL);
     });
   }
 });

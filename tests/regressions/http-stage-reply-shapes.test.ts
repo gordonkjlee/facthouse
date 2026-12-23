@@ -722,6 +722,24 @@ async function acmeStatus(db: Db): Promise<string> {
   return row.status;
 }
 
+/** Whether the supersede call is about the new fact with this content. */
+function asksAbout(input: Input, content: string): boolean {
+  return (input.new?.[0] as { content?: string } | undefined)?.content === content;
+}
+
+/** kept_alongside relations naming Acme, by the new fact's content, sorted. */
+async function keptAlongsideAcme(db: Db): Promise<Array<{ fact: string; basis: string }>> {
+  return (await db
+    .prepare(
+      `SELECT nf.content AS fact, r.basis AS basis FROM fact_relations r
+         JOIN facts f ON f.id = r.related_fact_id
+         JOIN facts nf ON nf.id = r.fact_id
+        WHERE r.kind = 'kept_alongside' AND f.content = ?
+        ORDER BY nf.content`,
+    )
+    .all(ACME_FACT)) as Array<{ fact: string; basis: string }>;
+}
+
 /** The supersede input's one new fact id, so a reply can name it. */
 function askedNewId(input: Input): string {
   const id = input.new?.[0]?.id;
@@ -1432,24 +1450,36 @@ describe("supersede v4: every parsed reply naming no usable replacement is 'none
     ["an uncertain row, then a change row", (i: Input) => [uncertainRow(askedNewId(i), acmeIdOf(i)), changeRow(askedNewId(i), acmeIdOf(i))]],
     ["a change row, then an uncertain row", (i: Input) => [changeRow(askedNewId(i), acmeIdOf(i)), uncertainRow(askedNewId(i), acmeIdOf(i))]],
   ] as const) {
-    // fix/supersede-unknown-basis Design v2 (CB-1): the keep row is the verdict,
-    // so the model's doubt is recorded (kept_alongside; uncertain opens a conflict).
+    // fix/supersede-unknown-basis Design v3 (CB-1, C2-M1): the keep row is the
+    // verdict, so the model's doubt is recorded (kept_alongside; uncertain opens
+    // a conflict). The seed leaves two new facts pending; the rows answer only
+    // the Initech fact's call ([] for Sam's), so exactly one keep is expected.
     it(`HTTP ${name} about the same pair: nothing is replaced, the keep row is recorded`, async () => {
-      const result = await runWith((input) => ({ supersessions: rows(input) }));
+      const result = await runWith((input) => ({ supersessions: asksAbout(input, INITECH_FACT) ? rows(input) : [] }));
       expect(result.supersessions).toBe(0);
       expect(await acmeStatus(db)).toBe("active");
-      const keptRows = (await db
-        .prepare(
-          `SELECT r.basis FROM fact_relations r JOIN facts f ON f.id = r.related_fact_id
-            WHERE r.kind = 'kept_alongside' AND f.content = ?`,
-        )
-        .all(ACME_FACT)) as Array<{ basis: string }>;
       const keepBasis = name.includes("uncertain") ? "uncertain" : "coexists";
-      expect(keptRows.map((r) => r.basis)).toEqual([keepBasis]);
+      expect(await keptAlongsideAcme(db)).toEqual([{ fact: INITECH_FACT, basis: keepBasis }]);
       const { openConflictCount } = await import("../../src/db/open-conflicts.js");
       expect(await openConflictCount(db)).toBe(keepBasis === "uncertain" ? 1 : 0);
     });
   }
+
+  // Design v3 §4: the same reply sent to BOTH new facts' calls records a keep
+  // per new fact (main recorded none): uncertain opens two conflicts.
+  it("HTTP an uncertain row and a change row sent for both new facts: a keep per new fact, two conflicts", async () => {
+    const result = await runWith((input) => ({
+      supersessions: [changeRow(askedNewId(input), acmeIdOf(input)), uncertainRow(askedNewId(input), acmeIdOf(input))],
+    }));
+    expect(result.supersessions).toBe(0);
+    expect(await acmeStatus(db)).toBe("active");
+    expect(await keptAlongsideAcme(db)).toEqual([
+      { fact: INITECH_FACT, basis: "uncertain" },
+      { fact: SAM_FACT, basis: "uncertain" },
+    ]);
+    const { openConflictCount } = await import("../../src/db/open-conflicts.js");
+    expect(await openConflictCount(db)).toBe(2);
+  });
 
   // Addendum 1: the row can arrive in other shapes a model uses; each is read, then the same rule.
   for (const [name, reply] of [

@@ -228,6 +228,24 @@ describe("supersessionVerdict", () => {
     }
   });
 
+  it("uncertain beats coexists for one pair, in every order and beside any other row (Design v3, C2-M2)", () => {
+    const unsure = { new_id: "n1", existing_id: "e1", reason: "cannot tell", basis: "uncertain" };
+    const both = keepRow("e1", "coexists");
+    const want = { existingId: "e1", reason: "cannot tell", basis: "uncertain" };
+    for (const rows of [
+      [both, unsure],
+      [unsure, both],
+      [hit("e1", "change"), both, unsure],
+      [hit("e1", "change"), unsure, both],
+      [hit("e1"), both, unsure],
+      [hit("e1"), unsure, both],
+      [hit("e1", "maybe"), both, unsure],
+      [unsure, hit("e1", "maybe"), both],
+    ]) {
+      expect(supersessionVerdict(rows, "n1", allowed), JSON.stringify(rows)).toEqual(want);
+    }
+  });
+
   it("a keep in another case or with spaces is that keep, normalised", () => {
     expect(supersessionVerdict([keepRow("e1", "Coexists")], "n1", allowed)).toEqual(kept("coexists"));
     expect(supersessionVerdict([hit("e1", "change"), keepRow("e1", " UNCERTAIN\n")], "n1", allowed)).toEqual(kept("uncertain"));
@@ -265,6 +283,20 @@ describe("supersessionVerdict", () => {
       existingId: "e2",
       reason: "r",
       basis: undefined,
+    });
+  });
+
+  // C2-m3, accepted (cross-pair, like CA-2): a replacement of e1 that an
+  // unreadable row doubts is no answer, and the first readable row decides —
+  // so an uncertain row about e2 is recorded only when it comes first. Main
+  // retired e1 in both orders. Pinned so a change is deliberate.
+  it("a doubted replacement of e1 beside an uncertain row about e2: the first readable row decides (accepted)", () => {
+    const unsureE2 = { new_id: "n1", existing_id: "e2", reason: "cannot tell", basis: "uncertain" };
+    expect(supersessionVerdict([hit("e1", "change"), hit("e1", "maybe"), unsureE2], "n1", allowed)).toBeNull();
+    expect(supersessionVerdict([unsureE2, hit("e1", "change"), hit("e1", "maybe")], "n1", allowed)).toEqual({
+      existingId: "e2",
+      reason: "cannot tell",
+      basis: "uncertain",
     });
   });
 
