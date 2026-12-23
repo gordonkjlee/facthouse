@@ -48,17 +48,17 @@ const STUB_RESULT = {
 };
 
 /**
- * A stand-in store for the scheduler's two gate reads (data_version, the
- * unexamined count), so a test can hold a read the way a Postgres round trip
- * would hold it. Nothing else is read through it.
+ * A stand-in store for the scheduler's gate read (the unexamined count), so a
+ * test can hold a read the way a Postgres round trip would hold it. It still
+ * answers `PRAGMA data_version` as SQLite does, and counts those reads, so a
+ * test can show the scheduler no longer sends one (fix/postgres-threshold-gate).
  */
 function fakeGateDb() {
   const state = {
     dataVersion: 1,
     unexamined: 20,
-    heldReads: 0,
+    versionReads: 0,
     countReads: 0,
-    holdNext: null as null | Promise<void>,
     holdNextCount: null as null | Promise<void>,
   };
   const db = {
@@ -67,12 +67,7 @@ function fakeGateDb() {
       return {
         async get() {
           if (sql.includes("data_version")) {
-            if (state.holdNext) {
-              const wait = state.holdNext;
-              state.holdNext = null;
-              state.heldReads += 1;
-              await wait;
-            }
+            state.versionReads += 1;
             return { data_version: state.dataVersion };
           }
           state.countReads += 1;
@@ -94,8 +89,8 @@ function fakeGateDb() {
     set dataVersion(v: number) {
       state.dataVersion = v;
     },
-    get heldReads() {
-      return state.heldReads;
+    get versionReads() {
+      return state.versionReads;
     },
     get countReads() {
       return state.countReads;
@@ -104,12 +99,6 @@ function fakeGateDb() {
     holdNextCountRead(): () => void {
       let release!: () => void;
       state.holdNextCount = new Promise<void>((r) => (release = r));
-      return release;
-    },
-    /** Hold the next data_version read until the returned function is called. */
-    holdNextDataVersionRead(): () => void {
-      let release!: () => void;
-      state.holdNext = new Promise<void>((r) => (release = r));
       return release;
     },
   };
@@ -171,9 +160,9 @@ describe("scheduler", () => {
     scheduler.stop();
   });
 
-  it("skips SQL work when data_version is unchanged between threshold moments", async () => {
-    // data_version only bumps when ANOTHER connection writes, so this test
-    // opens a second connection to represent the CLI's record writer.
+  it("a threshold runs once lines another connection wrote reach the threshold", async () => {
+    // A second connection stands in for the CLI's record writer, another
+    // process in production.
     const os = await import("node:os");
     const pathMod = await import("node:path");
     const fs = await import("node:fs");
@@ -207,8 +196,8 @@ describe("scheduler", () => {
     const scheduler = startScheduler({ db: readerDb, runConsolidate, threshold: 10 });
 
     await scheduler.run("threshold");
-    await scheduler.run("threshold"); // same version → fast path
-    expect(runConsolidate).not.toHaveBeenCalled();
+    await scheduler.run("threshold");
+    expect(runConsolidate).not.toHaveBeenCalled(); // 3 waiting < 10
 
     await writeEvents(10);
     await scheduler.run("threshold");
@@ -230,23 +219,25 @@ describe("scheduler", () => {
     // loaded CI runner, which failed the test step that gates npm publication.
   }, 30_000);
 
-  // fix/postgres-threshold-gate: the Postgres fix must not change SQLite. While
-  // no other connection has committed (data_version unchanged), a threshold
-  // after the window skips the count; a commit elsewhere brings it back.
-  it("on SQLite an unchanged data_version still skips the count", async () => {
+  // fix/postgres-threshold-gate (challenge 1, CA-1): "a threshold is due" is
+  // one definition on both engines: enough lines waiting, outside the
+  // throttle. data_version moves only for another connection's commits, so it
+  // skipped the count exactly when the server's own connection had added the
+  // lines (held lines), and Postgres refuses the PRAGMA. No data_version read,
+  // before or after a run; every gated moment outside the window counts.
+  it("every threshold outside the window counts, with no data_version read", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
     const fake = fakeGateDb();
     const scheduler = startScheduler({ db: fake.db, runConsolidate, threshold: 25, minIntervalMs: 0 });
 
     expect(await scheduler.run("threshold")).toBeNull(); // 20 waiting < 25
-    expect(fake.countReads).toBe(1);
-    expect(await scheduler.run("threshold")).toBeNull();
-    expect(fake.countReads).toBe(1); // nothing committed elsewhere: no count
-
-    fake.dataVersion += 1;
-    expect(await scheduler.run("threshold")).toBeNull();
+    expect(await scheduler.run("threshold")).toBeNull(); // nothing new committed elsewhere
     expect(fake.countReads).toBe(2);
-    expect(runConsolidate).not.toHaveBeenCalled();
+
+    expect(await scheduler.run("compaction")).toBe(STUB_RESULT); // a run, and its end
+    expect(await scheduler.run("threshold")).toBeNull();
+    expect(fake.countReads).toBe(3);
+    expect(fake.versionReads).toBe(0);
     scheduler.stop();
   });
 
@@ -334,8 +325,6 @@ describe("scheduler", () => {
       scheduler.stop();
     });
 
-    // Uses fakeGateDb, which answers PRAGMA data_version as SQLite does. On
-    // Postgres that PRAGMA throws and the gate never passes: a separate bug.
     it("a threshold after the window still extracts", async () => {
       const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
       const fake = fakeGateDb();
@@ -352,7 +341,6 @@ describe("scheduler", () => {
         expect(await scheduler.run("threshold")).toBeNull(); // inside the window
 
         now += 2_000;
-        fake.dataVersion += 1; // another connection committed lines
         expect(await scheduler.run("threshold")).toBe(STUB_RESULT);
         expect(runConsolidate).toHaveBeenLastCalledWith(
           { ...MOMENT_POLICY.threshold.steps },
@@ -372,12 +360,12 @@ describe("scheduler", () => {
   it("a forced moment arriving during a threshold's gate read runs at once", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
     const fake = fakeGateDb();
-    const release = fake.holdNextDataVersionRead();
+    const release = fake.holdNextCountRead();
     const scheduler = startScheduler({ db: fake.db, runConsolidate, threshold: 5 });
 
     const threshold = scheduler.run("threshold");
     await new Promise((r) => setImmediate(r)); // the gate read is now pending
-    expect(fake.heldReads).toBe(1);
+    expect(fake.countReads).toBe(1);
 
     const compaction = scheduler.run("compaction");
     await new Promise((r) => setImmediate(r));

@@ -8,6 +8,13 @@
  * read failed, the gate's catch said "nothing to do", and a threshold never
  * ran however many lines were waiting.
  *
+ * Challenge 1 (CA-1) found the same symptom on SQLite: data_version moves only
+ * for another connection's commits, so lines the server adds on its own
+ * connection (held lines, `ingestHeldEvents` just before the moment) never
+ * reached the count, and a store whose lines arrive that way never ran. A
+ * threshold is due when enough lines wait, outside the throttle, on both
+ * engines.
+ *
  * Real stores, real scheduler: SQLite through two connections on one file (the
  * scheduler's, and a writer standing in for `record`, as in production), and
  * Postgres through PGlite. Only `runConsolidate` is a stand-in: what is under
@@ -15,7 +22,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Db } from "../../src/db/connection.js";
@@ -25,6 +32,7 @@ const { openDatabase, closeDatabase } = await import("../../src/db/connection.js
 const { applySchema } = await import("../../src/db/schema.js");
 const { createSession, insertEvent } = await import("../../src/db/sessions.js");
 const { startScheduler } = await import("../../src/scheduler.js");
+const { holdEvent, ingestHeldEvents } = await import("../../src/db/held-events.js");
 const { MOMENT_POLICY } = await import("../../src/intelligence/steps.js");
 
 const STUB_RESULT = {
@@ -139,6 +147,67 @@ for (const dialect of DIALECTS) {
 
         expect(await scheduler.run("threshold")).toBeNull();
         expect(runConsolidate).not.toHaveBeenCalled();
+        expect(store.refused).toEqual([]);
+        scheduler.stop();
+      } finally {
+        await store.close();
+      }
+    });
+
+    // The server's path for a moment (src/server.ts): add held lines on its own
+    // connection, then run the moment.
+    async function heldThenThreshold(store: Store, scheduler: ReturnType<typeof startScheduler>, n: number) {
+      const dataDir = path.join(scratch, `data-${fileNo++}`);
+      mkdirSync(dataDir);
+      for (let k = 0; k < n; k++) {
+        const held = holdEvent(dataDir, {
+          role: "user",
+          event_type: "message",
+          content: `synthetic held line ${k}`,
+          content_type: "text",
+          session_id: "synthetic-conversation",
+          speaker: null,
+          occurred_at: null,
+          project: null,
+          label_project: null,
+        });
+        expect(held.held).toBe(true);
+      }
+      const ingest = await ingestHeldEvents(store.server, dataDir);
+      expect(ingest.inserted).toBe(n);
+      return scheduler.run("threshold");
+    }
+
+    it("lines the server adds itself (held lines) reach the threshold", async () => {
+      const store = await dialect.open();
+      try {
+        const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+        const scheduler = startScheduler({ db: store.server, runConsolidate, threshold: 5, minIntervalMs: 0 });
+
+        expect(await heldThenThreshold(store, scheduler, 6)).toBe(STUB_RESULT);
+        expect(runConsolidate).toHaveBeenCalledWith({ ...MOMENT_POLICY.threshold.steps }, "threshold");
+        expect(store.refused).toEqual([]);
+        scheduler.stop();
+      } finally {
+        await store.close();
+      }
+    });
+
+    it("3 recorded lines, then 4 held lines, at threshold 5: the threshold runs", async () => {
+      const store = await dialect.open();
+      try {
+        const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+        const scheduler = startScheduler({ db: store.server, runConsolidate, threshold: 5, minIntervalMs: 0 });
+
+        await store.record(3);
+        expect(await scheduler.run("threshold")).toBeNull(); // 3 waiting
+        expect(runConsolidate).not.toHaveBeenCalled();
+
+        expect(await heldThenThreshold(store, scheduler, 4)).toBe(STUB_RESULT); // 7 waiting
+        expect(runConsolidate).toHaveBeenCalledTimes(1);
+        // And a later moment with nothing new still sees them waiting.
+        expect(await scheduler.run("threshold")).toBe(STUB_RESULT);
+        expect(runConsolidate).toHaveBeenCalledTimes(2);
         expect(store.refused).toEqual([]);
         scheduler.stop();
       } finally {
