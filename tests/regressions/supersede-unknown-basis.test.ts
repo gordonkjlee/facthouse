@@ -53,6 +53,9 @@ const LEFT_FACT = "Alex no longer works at Acme as a data engineer";
 /** A second old fact in the same domain, so a reply can name two pairs (Design v4). */
 const MENTOR_FACT = "Alex mentors Sam on the platform team";
 
+/** A new fact with no negation word, so integrate's negation rule cannot decide a cross-project pair. */
+const MOVED_FACT = "Alex works at Initech as a data engineer";
+
 const INTEGRATE = { copy: false, extract: false, integrate: true } as const;
 
 /**
@@ -61,7 +64,12 @@ const INTEGRATE = { copy: false, extract: false, integrate: true } as const;
  * `different` when the projects differ); without, one session, no project
  * (verdict `not_comparable`).
  */
-async function seed(db: Db, projects?: { acme: string; left: string }, withMentor = false): Promise<void> {
+async function seed(
+  db: Db,
+  projects?: { acme: string; left: string },
+  withMentor = false,
+  newContent = LEFT_FACT,
+): Promise<void> {
   const first = await createSession(db, { source_tool: "test", project: projects?.acme ?? null });
   for (const content of withMentor ? [ACME_FACT, MENTOR_FACT] : [ACME_FACT]) {
     await insertSessionFact(db, {
@@ -78,7 +86,7 @@ async function seed(db: Db, projects?: { acme: string; left: string }, withMento
   const second = projects ? await createSession(db, { source_tool: "test", project: projects.left }) : first;
   await insertSessionFact(db, {
     session_id: second.id,
-    content: LEFT_FACT,
+    content: newContent,
     source_origin: "inferred",
     domain_hint: "work",
     consolidation_id: null,
@@ -678,4 +686,44 @@ describe("supersede v4: several pairs in one reply, ties within a pair (HTTP, th
       expect(await relationsFor(db, "kept_alongside", ACME_FACT)).toEqual([{ basis: "uncertain", reason: CANNOT_TELL }]);
     });
   }
+
+  // Addendum 2: a row with no basis records the first usable reason among the
+  // no-basis rows about its pair, in either order.
+  for (const [name, rows] of [
+    ["[no basis, no reason; no basis, 'left Acme']", (ids: Ids) => [on(ids, "acme", undefined, " "), on(ids, "acme", undefined, "left Acme")]],
+    ["[no basis, 'left Acme'; no basis, no reason]", (ids: Ids) => [on(ids, "acme", undefined, "left Acme"), on(ids, "acme", undefined, " ")]],
+  ] as const) {
+    it(`${name}: Acme replaced (project rule), the usable reason recorded`, async () => {
+      const result = await runWith(rows, false);
+      expect(result.supersessions).toBe(1);
+      expect(await relationsFor(db, "supersedes", ACME_FACT)).toEqual([{ basis: null, reason: "left Acme" }]);
+    });
+  }
+
+  // Addendum 3: across different projects with no negation word in the new
+  // fact, a miscased "Change" is read as change and replaces (main read it as
+  // no basis, and the project rule kept both).
+  it("cross-project, no negation word, basis \"Change\": Acme replaced, recorded as change", async () => {
+    await seed(db, { acme: "c-dev-work", left: "c-dev-home" }, false, MOVED_FACT);
+    const asked: string[] = [];
+    const result = await consolidate(
+      db,
+      httpRouter((ids) => [on(ids, "acme", "Change", "moved to Initech")], asked) as never,
+      undefined,
+      null,
+      INTEGRATE,
+    );
+    expect(asked, "precondition: supersede was asked").toContain("supersede");
+    expect(result.factsIntegrated).toBe(1);
+    expect(result.supersessions).toBe(1);
+    expect(await statusOf(db, ACME_FACT)).not.toBe("active");
+    const rel = (await db
+      .prepare(
+        `SELECT r.basis, r.reason, r.context_verdict FROM fact_relations r JOIN facts f ON f.id = r.related_fact_id
+          WHERE r.kind = 'supersedes' AND f.content = ?`,
+      )
+      .all(ACME_FACT)) as Array<{ basis: unknown; reason: string; context_verdict: string }>;
+    expect(rel).toEqual([{ basis: "change", reason: "moved to Initech", context_verdict: "different" }]);
+  });
 });
+

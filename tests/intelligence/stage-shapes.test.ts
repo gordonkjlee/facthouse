@@ -298,6 +298,21 @@ describe("supersessionVerdict", () => {
     }
   });
 
+  it("Addendum 2: a row with no basis records the first usable reason among the no-basis rows about its pair, either order", () => {
+    for (const bad of ["", "  ", 7, null, "a\u0000b"]) {
+      for (const rows of [
+        [hit("e1"), row4("e1", undefined, bad), row4("e1", undefined, "left")],
+        [row4("e1", undefined, bad), row4("e1", undefined, "left")],
+        [row4("e1", undefined, "left"), row4("e1", undefined, bad)],
+      ]) {
+        const reply = rows.map((r) => ({ ...r, reason: r.reason === "r" ? bad : r.reason }));
+        expect(supersessionVerdict(reply, "n1", allowed), JSON.stringify(reply)).toEqual({ existingId: "e1", reason: "left", basis: undefined });
+      }
+    }
+    // None usable: the first row's.
+    expect(supersessionVerdict([row4("e1", undefined, ""), row4("e1", undefined, 7)], "n1", allowed)?.reason).toBe("");
+  });
+
   it("C3-m4: the reason is the first row of the chosen basis with a usable reason, either order", () => {
     for (const bad of ["", "   ", 7, null, "a\u0000b"]) {
       for (const rows of [
