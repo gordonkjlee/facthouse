@@ -1,18 +1,23 @@
 /**
- * fix/windows-exit-crash: how the built server leaves when a model run over
- * HTTP is in flight and either (a) a Ctrl+C arrives, or (b) the client has
- * gone and destroyed its pipes before the run answers.
+ * fix/windows-exit-crash: how the built server leaves while a model run over
+ * HTTP is in flight, and when its client stops reading its pipes.
  *
- * Both must end with exit code 0 and the run's work in the store. Before the
- * fix, on Windows, (a) ended in a native assertion in libuv (`!(handle->flags
- * & UV_HANDLE_CLOSING)`, src\win\async.c, exit 0xC0000409) and (b) in an
- * uncaught EPIPE from the reply write (exit 1, then the same assertion).
+ * A Ctrl+C stops every run in flight (a session-start run or a consolidate
+ * the assistant started) at the model call it is in: the facts it claimed
+ * wait again, its spend is recorded, nothing runs against a closed store,
+ * and the process leaves by letting its loop drain (exit 0), never by a
+ * forced exit. A client that stops reading stdout or stderr makes the server
+ * leave the same way. Before the fix, on Windows with Node 24, a Ctrl+C
+ * right after HTTP traffic ended in a native assertion in libuv
+ * (`!(handle->flags & UV_HANDLE_CLOSING)`, src\win\async.c, exit
+ * 0xC0000409), and a reply written into a destroyed pipe was an uncaught
+ * EPIPE (exit 1, then the same assertion).
  *
  * Real surface: the built server over stdio with raw JSON-RPC, a synthetic
  * store made by `init --yes` in one temp folder, home variables inside it,
- * every FACTHOUSE_* variable stripped. No model: a fake OpenAI-compatible
- * host in this process holds its first chat request until the test releases
- * it (held promise), so the run is provably in flight.
+ * every FACTHOUSE_* and CLAUDE_* variable stripped. No model: a fake
+ * OpenAI-compatible host in this process holds one chat request until the
+ * test releases it (held promise), so the run is provably in flight.
  *
  * The Ctrl+C is a test-only `--import` preload that emits SIGINT when a file
  * the test names appears (Windows cannot send a console Ctrl+C to a child).
@@ -88,7 +93,7 @@ function makeStore(edit: (config: StoreConfig) => void): { dataDir: string; env:
   mkdirSync(home, { recursive: true });
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(withoutStoreEnv(process.env))) {
-    if (v !== undefined && !k.startsWith("FACTHOUSE_")) env[k] = v;
+    if (v !== undefined && !k.startsWith("FACTHOUSE_") && !k.startsWith("CLAUDE_")) env[k] = v;
   }
   env.HOME = home;
   env.USERPROFILE = home;
@@ -150,6 +155,19 @@ function counts(dataDir: string): StoreCounts {
   }
 }
 
+/** Spend rows the store holds (one per run that recorded a model call). */
+function spendRows(dataDir: string): number {
+  const db = new DatabaseSync(path.join(dataDir, "memory.db"), { readOnly: true });
+  try {
+    return Number((db.prepare(`SELECT COUNT(*) AS n FROM intelligence_runs`).get() as { n: number }).n);
+  } finally {
+    db.close();
+  }
+}
+
+/** Lines a run that kept going against a closed store prints. */
+const AFTER_CLOSE = /connection is closed|spend was not recorded/i;
+
 /** Five facts waiting for integrate, written straight into the store. */
 async function seedPending(dataDir: string): Promise<void> {
   const store = openDatabase(path.join(dataDir, "memory.db"));
@@ -165,14 +183,15 @@ async function seedPending(dataDir: string): Promise<void> {
 
 type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
 
-/** What the preload prints when anything calls `process.exit`. */
+/** What the preload prints when anything calls `process.exit` or `process.reallyExit`. */
 const EXIT_MARK = "[test] process.exit(";
 
 /**
  * Test-only seam: a preload that emits the SIGINT a console Ctrl+C delivers
  * once `trigger` exists. Its timer is unref'd: it never keeps the server up
  * and adds no handle a real Ctrl+C would not have. It also reports every
- * `process.exit` call on stderr, and with `hold` opens one ref'd timer the
+ * `process.exit` and `process.reallyExit` call on stderr (either one forces
+ * the exit that skips the drain), and with `hold` opens one ref'd timer the
  * server does not own (a handle that would keep a drained loop alive).
  */
 function sigintPreload(trigger: string, hold: boolean): string {
@@ -182,6 +201,8 @@ function sigintPreload(trigger: string, hold: boolean): string {
     `import { existsSync } from "node:fs";\n` +
       `const realExit = process.exit;\n` +
       `process.exit = function (code) { process.stderr.write(${JSON.stringify(EXIT_MARK)} + String(code) + ")\\n"); return realExit.call(process, code); };\n` +
+      `const realReallyExit = process.reallyExit;\n` +
+      `process.reallyExit = function (code) { process.stderr.write(${JSON.stringify(EXIT_MARK)} + "really " + String(code) + ")\\n"); return realReallyExit.call(process, code); };\n` +
       (hold ? `setInterval(() => undefined, 60_000);\n` : "") +
       `const t = setInterval(() => { if (existsSync(${JSON.stringify(trigger)})) { clearInterval(t); process.emit("SIGINT", "SIGINT"); } }, 20);\n` +
       `t.unref();\n`,
@@ -253,10 +274,11 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
 
 /**
  * A fake OpenAI-compatible host. It answers every integrate stage with a
- * well-formed reply, but holds its FIRST chat request until `release()`.
- * `firstRequest` resolves when that request has arrived (the run is in flight).
+ * well-formed reply, but holds chat request number `holdAt` (1 = the first)
+ * until `release()`. `firstRequest` resolves when that request has arrived
+ * (the run is in flight, inside a model call).
  */
-async function heldHost() {
+async function heldHost(holdAt = 1) {
   let markArrived!: () => void;
   const firstRequest = new Promise<void>((r) => (markArrived = r));
   let release!: () => void;
@@ -291,7 +313,7 @@ async function heldHost() {
         );
       };
       chats += 1;
-      if (chats === 1) {
+      if (chats === holdAt) {
         markArrived();
         void released.then(answer);
       } else {
@@ -305,8 +327,9 @@ async function heldHost() {
 }
 
 describe.skipIf(!runnable)("the server leaving while an HTTP model run is in flight", () => {
-  it("Ctrl+C during a session-start run over HTTP: waits for it, then exits 0", async () => {
-    const fake = await heldHost();
+  it("Ctrl+C during a session-start run over HTTP: stops the run cleanly, then exits 0", async () => {
+    // Held at the second call, so the run has recorded one call before the stop.
+    const fake = await heldHost(2);
     // Default triggers: session_start on.
     const { dataDir, env } = makeStore((config) => onFakeHost(config, fake.baseUrl));
     await seedPending(dataDir);
@@ -322,14 +345,52 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
 
     const exit = await within(server.exited, CEILING_MS);
     expect(exit, "the server did not leave after Ctrl+C").not.toBe("timeout");
-    // The run's work is in the store whatever the exit code says.
-    expect(fake.chats()).toBeGreaterThan(1);
-    expect(counts(dataDir)).toEqual({ pending: 0, integrated: FACTS.length, stranded: 0 });
+    // The stop cut the run: no model call after the one in flight; the facts
+    // it had claimed wait again for the next start; its spend is recorded.
+    expect(fake.chats()).toBe(2);
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+    expect(spendRows(dataDir)).toBeGreaterThan(0);
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
     // Windows, Node 24: process.exit right after HTTP traffic crashed here.
     expect((exit as { code: number | null }).code, server.stderr()).toBe(0);
     expect(server.stderr()).not.toMatch(/Assertion failed/);
-    // Every OS: the stop path ends by letting the loop drain, never by
-    // process.exit (which skips the drain of V8's background work).
+    // Every OS: the stop path ends by letting the loop drain, never by a
+    // forced exit (which skips the drain of V8's background work).
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+  }, 90_000);
+
+  it("Ctrl+C during a consolidate the assistant started over HTTP: stops it, answers, exits 0", async () => {
+    const fake = await heldHost(2);
+    const { dataDir, env } = makeStore((config) => {
+      withoutSessionStart(config);
+      onFakeHost(config, fake.baseUrl);
+    });
+    const server = rawServer(env, { sigint: true });
+    await server.start("exit-crash-sigint-tool");
+    await server.capture();
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+
+    const reply = server.request("tools/call", { name: "consolidate", arguments: {} });
+    // Precondition: the tool's run is in flight, held inside its second model call.
+    expect(await within(fake.firstRequest, CEILING_MS)).not.toBe("timeout");
+    server.sigint();
+    await new Promise((r) => setTimeout(r, 300));
+    fake.release();
+
+    // The assistant is told the run stopped, before the server leaves.
+    const answered = await within(reply, CEILING_MS);
+    expect(answered, "the consolidate got no answer before the server left").not.toBe("timeout");
+    expect((answered as RpcReply).result?.isError, (answered as RpcReply).result?.content?.[0]?.text).toBe(true);
+    expect((answered as RpcReply).result?.content?.[0]?.text ?? "").not.toMatch(AFTER_CLOSE);
+
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "the server did not leave after Ctrl+C").not.toBe("timeout");
+    expect(fake.chats()).toBe(2);
+    expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
+    expect(spendRows(dataDir)).toBeGreaterThan(0);
+    expect(server.stderr()).not.toMatch(AFTER_CLOSE);
+    expect((exit as { code: number | null }).code, server.stderr()).toBe(0);
+    // No forced exit, the 2 s fallback included: the stop settled the run first.
     expect(server.stderr()).not.toContain(EXIT_MARK);
   }, 90_000);
 
@@ -398,4 +459,24 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
     expect((exit as { code: number | null }).code, server.stderr()).toBe(0);
     expect(server.stderr()).not.toMatch(/EPIPE|Assertion failed/);
   }, 90_000);
+
+  it("the client stops reading stdout but keeps stdin open: the server leaves with exit 0", async () => {
+    const { dataDir, env } = makeStore(withoutSessionStart);
+    env.FACTHOUSE_PROVIDER = "heuristic";
+    const server = rawServer(env, { sigint: true });
+    await server.start("exit-crash-stdout-only");
+    await server.request("tools/list", {});
+    server.child.stdout.destroy();
+    await new Promise((r) => setTimeout(r, 300));
+    // A request whose answer has to be written into the broken pipe. stdin
+    // stays open: nothing but the broken pipe tells the server to leave.
+    server.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list", params: {} }) + "\n");
+
+    const exit = await within(server.exited, CEILING_MS);
+    expect(exit, "a server whose client stopped reading stayed up").not.toBe("timeout");
+    expect((exit as { code: number | null }).code, server.stderr()).toBe(0);
+    expect(server.stderr()).not.toMatch(/EPIPE|Assertion failed/);
+    expect(server.stderr()).not.toContain(EXIT_MARK);
+    expect(counts(dataDir).stranded).toBe(0);
+  }, 60_000);
 });
