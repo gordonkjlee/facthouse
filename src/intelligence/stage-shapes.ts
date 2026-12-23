@@ -164,7 +164,8 @@ function supersessionRows(reply: unknown): unknown[] {
 
 /**
  * The keep bases, strongest first: a model that cannot tell outranks one that
- * says both hold, so a stated "cannot tell" always reaches the user.
+ * says both hold, so within a pair, and among pairs whose replacement was
+ * passed over, a stated "cannot tell" beats "both hold".
  */
 const KEEP_ORDER = ["uncertain", "coexists"] as const;
 
@@ -225,7 +226,8 @@ function strongest(rows: ReadRow[], order: readonly SupersessionBasis[]): Supers
  * 3. Else the first row whose basis can be read decides: its pair's stated
  *    keep if it has one; "none" if its pair is doubted only by an unreadable
  *    row; with no basis at all, that old fact (integrate's project rule
- *    decides); anything else is "none".
+ *    decides), with the first usable reason among its rows that give no
+ *    basis; anything else is "none".
  *
  * Within one pair the answer does not depend on row order: `uncertain` beats
  * `coexists`, `change` beats `update` beats `correction`, and the reason is the
@@ -275,10 +277,11 @@ export function supersessionVerdict(
   if (!first || first.target === null) return null;
   const keep = keepFor(first.target);
   if (keep) return keep;
-  if (unreadableAbout(first.target)) return null;
-  return first.reading.kind === "missing"
-    ? { existingId: first.target, reason: first.reason, basis: undefined }
-    : null;
+  if (unreadableAbout(first.target) || first.reading.kind !== "missing") return null;
+  // The reason: the first usable one among the rows about this old fact that give no basis.
+  const reasonRow =
+    about(first.target).find((row) => row.reading.kind === "missing" && usableReason(row.reason) !== null) ?? first;
+  return { existingId: first.target, reason: reasonRow.reason, basis: undefined };
 }
 
 /**
