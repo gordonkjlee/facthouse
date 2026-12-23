@@ -16,6 +16,7 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { isStoreGuardError, type StoreMode } from "../db/store-guard.js";
+import { toolError } from "./tool-error.js";
 
 /** How long a tool waits for an upgrade before answering that it is running. */
 export const UPGRADE_WAIT_MS = 20_000;
@@ -29,6 +30,9 @@ export const WRITE_TOOLS: ReadonlySet<string> = new Set([
   "capture_inference",
   "validate_inference",
 ]);
+
+/** What a tool is told when the store is read-only and the gate holds no reason of its own. */
+export const READ_ONLY_FALLBACK = "This Facthouse can read this store but not change it.";
 
 export const UPGRADING_MESSAGE =
   "Facthouse is upgrading this store; try again in a moment.";
@@ -89,9 +93,7 @@ export function createStoreGate(initial: StoreMode, message: string | null = nul
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
 
-function errorResult(message: string): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify({ error: message }) }], isError: true };
-}
+const errorResult = toolError;
 
 /** Did a handler's own error result come from the store's write guard? */
 function resultIsGuardRefusal(result: unknown): boolean {
@@ -138,7 +140,7 @@ export function gateServer(
         if (gate.mode === "upgrading") return errorResult(UPGRADING_MESSAGE);
         if (gate.mode === "refused") return errorResult(gate.message ?? UPGRADING_MESSAGE);
         if (gate.mode === "read" && WRITE_TOOLS.has(name)) {
-          return errorResult(gate.message ?? "This Facthouse can read this store but not change it.");
+          return errorResult(gate.message ?? READ_ONLY_FALLBACK);
         }
         try {
           const result = await (handler as (...a: unknown[]) => unknown)(...callArgs);

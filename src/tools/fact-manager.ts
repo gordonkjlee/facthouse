@@ -31,6 +31,7 @@ import {
   speakerRoleOf,
 } from "../db/session-facts.js";
 import { getEventById } from "../db/sessions.js";
+import { toolError } from "./tool-error.js";
 import { loadStoreVocabulary } from "../db/domains.js";
 import { knownDomainNames, needsKnownDomains } from "../intelligence/stage-shapes.js";
 import { diskBudgetRefusedMessage, requireFactsAllowed } from "../db/disk-budget.js";
@@ -259,10 +260,8 @@ export function createFactManager(
 
   const manager: FactManager = {
     async captureFact(input) {
-      const session = await sessionManager.activeSession();
-      if (!session) {
-        throw new Error("No active session. Call startSession() first.");
-      }
+      // Starts the session if an earlier start failed; else says why not.
+      const session = await sessionManager.requireSession("capture_fact");
 
       if (!input.content.trim()) {
         throw new Error("Fact content must not be empty.");
@@ -469,13 +468,7 @@ export function createFactManager(
               ],
             };
           } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            return {
-              content: [
-                { type: "text" as const, text: JSON.stringify({ error: message }) },
-              ],
-              isError: true,
-            };
+            return toolError(err instanceof Error ? err.message : String(err));
           }
         },
       );
@@ -525,13 +518,7 @@ export function createFactManager(
               ],
             };
           } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            return {
-              content: [
-                { type: "text" as const, text: JSON.stringify({ error: message }) },
-              ],
-              isError: true,
-            };
+            return toolError(err instanceof Error ? err.message : String(err));
           }
         },
       );
@@ -552,17 +539,17 @@ export function createFactManager(
         },
         async (args) => {
           await opts?.beforeRead?.();
-          const facts = await manager.getSessionContext(args.session_id);
+          // One read of the session: the facts and session_id answer the same one.
+          const sessionId =
+            args.session_id ?? (await sessionManager.activeSession())?.id ?? null;
+          const facts = sessionId ? await manager.getSessionContext(sessionId) : [];
 
           return {
             content: [
               {
                 type: "text" as const,
                 text: JSON.stringify({
-                  session_id:
-                    args.session_id ??
-                    (await sessionManager.activeSession())?.id ??
-                    null,
+                  session_id: sessionId,
                   briefing: await buildBriefing(
                     db,
                     opts?.briefingTokens,
@@ -691,13 +678,7 @@ export function createFactManager(
                 ],
               };
             } catch (err: unknown) {
-              const message = err instanceof Error ? err.message : String(err);
-              return {
-                content: [
-                  { type: "text" as const, text: JSON.stringify({ error: message }) },
-                ],
-                isError: true,
-              };
+              return toolError(err instanceof Error ? err.message : String(err));
             }
           },
         );

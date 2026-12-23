@@ -104,12 +104,12 @@ describe("fact manager", () => {
     expect(fact!.session_id).toBe(sessionManager.getActiveSession()!.id);
   });
 
-  it("throws if no active session", async () => {
+  it("throws, saying why, if no session was ever asked for", async () => {
     const sessionManager = sessionMod.createSessionManager(db);
     const factManager = factMod.createFactManager(db, sessionManager);
 
     await expect(factManager.captureFact({ content: "orphan" })).rejects.toThrow(
-      "No active session",
+      /^The session has not started: .*This fact was not saved\./,
     );
   });
 
