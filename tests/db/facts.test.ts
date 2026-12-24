@@ -7,6 +7,7 @@ const { applySchema } = await import("../../src/db/schema.js");
 const {
   insertFact,
   getFact,
+  countFactsByDomain,
   getFactsByDomain,
   getFactsByEntity,
   getFactsAsOfSystemTime,
@@ -642,5 +643,22 @@ describe("sanitiseFtsQuery — adversarial inputs", () => {
     await expect(keywordSearch(db, sanitised)).resolves.toBeDefined();
     const results = await keywordSearch(db, sanitised);
     expect(results.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("countFactsByDomain", () => {
+  it("counts every fact ever filed under each spelling, whatever its status", async () => {
+    expect(await countFactsByDomain(db)).toEqual([]);
+    const old = await insertFact(db, { content: "Alex works at Acme", domain: "work", source_type: "test" });
+    await supersedeFact(db, old.id, { content: "Alex works at Initech", domain: "work", source_type: "test" });
+    await insertFact(db, { content: "Alex likes tea", domain: "preferences", source_type: "test" });
+    const rejected = await insertFact(db, { content: "Alex likes coffee", domain: "preferences", source_type: "test" });
+    await db.prepare(`UPDATE facts SET status = 'rejected', is_latest = 0 WHERE id = ?`).run(rejected.id);
+    const counts = (await countFactsByDomain(db)).sort((a, b) => a.domain.localeCompare(b.domain));
+    expect(counts).toEqual([
+      { domain: "preferences", count: 2 },
+      { domain: "work", count: 2 },
+    ]);
+    expect(typeof counts[0]!.count).toBe("number");
   });
 });

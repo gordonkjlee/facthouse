@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.61.3](https://github.com/gordonkjlee/facthouse/compare/v0.61.2...v0.61.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cli:** never print a form URL on a port browsers refuse ([#467](https://github.com/gordonkjlee/facthouse/issues/467)) ([0cfb540](https://github.com/gordonkjlee/facthouse/commit/0cfb5402f4a3ddf8a0b067d4da51a87b7e9db754))
+* **intelligence:** a line with no conversation takes its place under the extract cap ([#468](https://github.com/gordonkjlee/facthouse/issues/468)) ([235b248](https://github.com/gordonkjlee/facthouse/commit/235b2486b09e5c53d51ca98a8a3cd2fb4b7287f0))
+* **intelligence:** store a domain hint only as the domain rule allows ([#470](https://github.com/gordonkjlee/facthouse/issues/470)) ([d59028b](https://github.com/gordonkjlee/facthouse/commit/d59028b1f2078dc209c3ca04f9fe64f0b46e7d4b))
+* **server:** a failed session start is retried by the next save, and every tool says why there is no session ([#471](https://github.com/gordonkjlee/facthouse/issues/471)) ([a7602c5](https://github.com/gordonkjlee/facthouse/commit/a7602c5cd8bb6e9ff92a6a83286c02d78cb89aad))
+* **server:** leave cleanly on Ctrl+C or a broken pipe, and stop every run in flight ([#472](https://github.com/gordonkjlee/facthouse/issues/472)) ([b37ac6a](https://github.com/gordonkjlee/facthouse/commit/b37ac6a8373ca55641e9783b569f226e90c179e0))
+
 ## [0.61.2](https://github.com/gordonkjlee/facthouse/compare/v0.61.1...v0.61.2) (2026-12-23)
 
 

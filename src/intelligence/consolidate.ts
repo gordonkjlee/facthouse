@@ -53,7 +53,13 @@ import {
   carriedSummary,
   jaccardSimilarity,
 } from "./heuristic.js";
-import { knownDomainNames, usableDomain, usableHintPair } from "./stage-shapes.js";
+import {
+  domainSpellings,
+  knownDomainNames,
+  usableDomain,
+  usableHintPair,
+  usableSubdomain,
+} from "./stage-shapes.js";
 import { getProjectsForSessions } from "../db/sessions.js";
 import { insertFactRelation } from "../db/fact-relations.js";
 import { projectKey, projectRelation } from "../sources/resolve.js";
@@ -143,6 +149,7 @@ import {
 } from "../db/extract-quarantine.js";
 import {
   insertFact,
+  countFactsByDomain,
   getFactsByDomain,
   isFactActive,
   supersedeFact,
@@ -1556,10 +1563,22 @@ async function consolidateRun(
     // most distinctive thing about a fact that fits nothing else — discarding it
     // is the lossy step. Retrieval must therefore never depend on the label
     // matching exactly; see docs/design/data-model.md § Domains.
-    const classified = [...autoClassified, ...explicitClassified].map((cf) => ({
-      ...cf,
-      domain: normaliseDomainName(cf.domain),
-    }));
+    //
+    // A store an older engine wrote may file a name under a spelling that is
+    // not in Unicode NFC; new facts join the spelling its facts already use
+    // (`domainSpellings`), mapped here, before reconcile and supersession read
+    // the domain's facts. A subdomain is checked again beside that spelling,
+    // since the pair's byte bound counts what is written.
+    const spellings = domainSpellings(await countFactsByDomain(db));
+    const classified = [...autoClassified, ...explicitClassified].map((cf) => {
+      const name = normaliseDomainName(cf.domain);
+      const domain = spellings.get(name) ?? name;
+      return {
+        ...cf,
+        domain,
+        subdomain: domain === name ? cf.subdomain : usableSubdomain(cf.subdomain, domain),
+      };
+    });
 
     // Step 2: Build entity map. Prefer pre-extracted entities stored on the
     // session_fact (populated by stage 1's holistic extraction) — saves an LLM
@@ -1776,7 +1795,8 @@ async function consolidateRun(
       const resolvedImportance =
         sessionFact.importance ??
         sessionFact.importance_signal ??
-        defaultsByDomain[cf.domain] ??
+        // Keyed by the normalised name: the written spelling may be an older store's.
+        defaultsByDomain[normaliseDomainName(cf.domain)] ??
         DEFAULT_IMPORTANCE;
       toIntegrate.push({
         sessionFactId: cf.id,

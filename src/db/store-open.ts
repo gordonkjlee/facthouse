@@ -24,7 +24,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { pragmaWrite, SQLITE_BUSY_TIMEOUT_MS, type Db } from "./connection.js";
+import { isStoreBusyError, pragmaWrite, SQLITE_BUSY_TIMEOUT_MS, type Db } from "./connection.js";
 import { applySchema, getSchemaVersion, type AppliedSteps } from "./schema.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import {
@@ -189,19 +189,6 @@ export class StoreUpgradeError extends Error {
   }
 }
 
-/** SQLite or Postgres said another connection holds the write lock. */
-export function isBusyError(err: unknown): boolean {
-  const seen = new Set<unknown>();
-  let e: unknown = err;
-  while (e && !seen.has(e)) {
-    seen.add(e);
-    const message = e instanceof Error ? e.message : String(e);
-    if (/database is locked|SQLITE_BUSY|lock timeout|could not obtain lock/i.test(message)) return true;
-    e = e instanceof Error ? (e as Error & { cause?: unknown }).cause : undefined;
-  }
-  return false;
-}
-
 /** The one line a terminal shows when an upgrade starts. */
 export function upgradeStartLine(info: { from: number; to: number; backupDir: string | null }): string {
   return info.backupDir
@@ -245,7 +232,7 @@ export function mcpStoreMessage(err: unknown): string {
       `store's data${where} are safe. Reason: ${err.reason}. Tell the person.`
     );
   }
-  if (isBusyError(err)) return STORE_BUSY_MESSAGE;
+  if (isStoreBusyError(err)) return STORE_BUSY_MESSAGE;
   const reason = err instanceof Error ? err.message : String(err);
   return `Facthouse cannot use this store right now (${reason}). Tell the person.`;
 }
@@ -415,7 +402,7 @@ async function upgradeStore(
   try {
     ({ applied } = await applySchema(db, { engine: opts.engine, beforeOwnUpgrade }));
   } catch (err) {
-    if (isBusyError(err) || err instanceof StoreBackupError) throw err;
+    if (isStoreBusyError(err) || err instanceof StoreBackupError) throw err;
     const copy = (told as UpgradeOutcome["told"])?.backup ?? null;
     throw new StoreUpgradeError(err instanceof Error ? err.message : String(err), copy, {
       cause: err,
@@ -531,7 +518,7 @@ export async function afterRunRoom(
     // FACTHOUSE_DEBUG it is logged); anything else is logged once per
     // message, so a fault here is never silent and never repeated.
     const message = err instanceof Error ? err.message : String(err);
-    const expected = isBusyError(err);
+    const expected = isStoreBusyError(err);
     if (expected ? process.env.FACTHOUSE_DEBUG : !roomFaultsLogged.has(message)) {
       roomFaultsLogged.add(message);
       process.stderr.write(`${LOG_PREFIX} Making room after the run did not finish: ${message}\n`);

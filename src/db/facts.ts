@@ -252,6 +252,19 @@ export async function getFactsByIds(
   return rows.map(mapFact);
 }
 
+/**
+ * How many facts were ever filed under each stored domain spelling, whatever
+ * their status or validity (facts are never deleted, so a count only grows).
+ */
+export async function countFactsByDomain(
+  db: Db,
+): Promise<Array<{ domain: string; count: number }>> {
+  const rows = (await db
+    .prepare(`SELECT domain, COUNT(*) AS count FROM facts GROUP BY domain`)
+    .all()) as Array<{ domain: string; count: number | string | bigint }>;
+  return rows.map((r) => ({ domain: r.domain, count: Number(r.count) }));
+}
+
 /** Get all currently-true facts for a domain — or those believed at T. */
 export async function getFactsByDomain(
   db: Db,
