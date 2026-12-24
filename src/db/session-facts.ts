@@ -18,6 +18,7 @@ import { BACKING_TYPES } from "../types/data.js";
 import { pgAnyWord, type KeywordQuery } from "./keyword-query.js";
 import { saidNoLaterThan } from "../intelligence/line-time.js";
 import { usableHintPair } from "../intelligence/stage-shapes.js";
+import { hasText, storableText, storableTextOrNull, wholeSqliteText } from "./stored-text.js";
 
 const SPEAKER_ROLES: readonly SpeakerRole[] = [
   "user",
@@ -40,7 +41,7 @@ export function speakerRoleOf(role: string | null | undefined): SpeakerRole | nu
  */
 export function speakerNameOf(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const trimmed = value.trim();
+  const trimmed = storableText(value).trim();
   return trimmed === "" ? null : trimmed;
 }
 
@@ -129,15 +130,22 @@ export function computeContentHash(content: string): string {
  * store's domain names, which may be longer than a new name; it is required
  * so no caller forgets it. The fallback covers callers the type checker does
  * not see.
+ *
+ * The fact's text is stored as a store can hold it (`storableText`: every NUL
+ * removed), and the hash is of that text, so a fact with and without a NUL is
+ * one fact. Text that is blank once NULs are removed is no fact: nothing is
+ * written and null is returned.
  */
 export async function insertSessionFact(
   db: Db,
   fact: NewSessionFact,
   known: ReadonlySet<string>,
 ): Promise<SessionFact | null> {
+  if (!hasText(fact.content)) return null;
+  const content = storableText(fact.content);
   const id = randomUUID();
   const now = new Date().toISOString();
-  const contentHash = computeContentHash(fact.content);
+  const contentHash = computeContentHash(content);
   const sourceOrigin = fact.source_origin ?? "explicit";
   const sourceEventId = fact.source_event_id ?? null;
   const hints = usableHintPair(fact.domain_hint, fact.subdomain_hint, known ?? new Set<string>());
@@ -152,7 +160,7 @@ export async function insertSessionFact(
   const entitiesJson = fact.entities_json ?? null;
   const sourceQuality = fact.source_quality ?? "heuristic";
   const sourceTool = fact.source_tool ?? null;
-  const captureContext = fact.capture_context ?? null;
+  const captureContext = storableTextOrNull(fact.capture_context);
   const consolidationId = fact.consolidation_id ?? null;
   const speakerRole = fact.speaker_role ?? null;
   const speaker = speakerNameOf(fact.speaker);
@@ -171,7 +179,7 @@ export async function insertSessionFact(
     ).run(
       id,
       fact.session_id,
-      fact.content,
+      content,
       contentHash,
       sourceOrigin,
       sourceEventId,
@@ -201,7 +209,7 @@ export async function insertSessionFact(
     return {
       id,
       session_id: fact.session_id,
-      content: fact.content,
+      content,
       content_hash: contentHash,
       source_origin: sourceOrigin,
       source_event_id: sourceEventId,
@@ -323,16 +331,52 @@ export async function countClaimedFacts(
   return Number(row?.n ?? 0);
 }
 
-/** Retrieve all session facts claimed by a specific consolidation run. */
+/**
+ * Retrieve all session facts claimed by a specific consolidation run: every
+ * claimed row, so the run's claim count and what it read agree. A row an
+ * older SQLite engine stored with a NUL is read whole and given the text a
+ * write stores now (`olderSessionFactText`); its content may then be blank,
+ * which integrate treats as no fact.
+ */
 export async function getClaimedFacts(
   db: Db,
   consolidationId: string,
 ): Promise<SessionFact[]> {
-  return (await db
+  const rows = (await db
     .prepare(
       `SELECT * FROM session_facts WHERE consolidation_id = ? ORDER BY created_at ASC`,
     )
     .all(consolidationId)) as unknown as SessionFact[];
+  const whole = await wholeSqliteText(db, "session_facts", OLDER_TEXT_COLUMNS, "consolidation_id = ?", [consolidationId]);
+  if (whole.size === 0) return rows;
+  return rows.map((row) => {
+    const text = whole.get(row.id);
+    return text ? olderSessionFactText(row, text) : row;
+  });
+}
+
+/** The session fact columns an older engine may have stored with a NUL that integrate reads. */
+const OLDER_TEXT_COLUMNS = ["content", "capture_context", "speaker", "domain_hint", "subdomain_hint"] as const;
+
+/**
+ * A session fact an older SQLite engine stored with a NUL, given its whole
+ * text (`wholeSqliteText`): content, context and speaker as a write stores
+ * them now (NUL removed). The hints are handed on whole, NUL included, so
+ * integrate's one domain rule (`usableHintPair`) refuses them as it refuses
+ * any hint holding a NUL — read cut, "wo\0rk" would pass it as "wo".
+ */
+export function olderSessionFactText(
+  row: SessionFact,
+  whole: Record<string, string | null>,
+): SessionFact {
+  return {
+    ...row,
+    content: storableText(whole.content ?? row.content),
+    capture_context: storableTextOrNull(whole.capture_context),
+    speaker: speakerNameOf(whole.speaker),
+    domain_hint: whole.domain_hint,
+    subdomain_hint: whole.subdomain_hint,
+  };
 }
 
 // ---------------------------------------------------------------------------

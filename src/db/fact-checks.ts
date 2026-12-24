@@ -19,6 +19,7 @@ import {
 import type { ContextVerdict, Fact, SupersessionBasis } from "../types/data.js";
 import { isReplacementBasis } from "../types/data.js";
 import { insertFactRelation } from "./fact-relations.js";
+import { storableText } from "./stored-text.js";
 
 
 export const CHECK_ANSWERS = [
@@ -85,7 +86,8 @@ export class FactCheckInputError extends Error {
 
 /** The user's condition as stored: one line, single-spaced, or an error. */
 function conditionOf(answer: CheckAnswer, when: string | null | undefined): string | null {
-  const phrase = (when ?? "").replace(/\s+/g, " ").trim();
+  // As a store can hold it: every NUL removed (stored-text.ts).
+  const phrase = storableText(when ?? "").replace(/\s+/g, " ").trim();
   if (answer !== "conditional") {
     if (phrase !== "") {
       throw new FactCheckInputError(

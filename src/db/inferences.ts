@@ -12,6 +12,7 @@ import type { Db } from "./connection.js";
 import { getFact, insertFact } from "./facts.js";
 import { createSource } from "./sources.js";
 import { requireFactsAllowed } from "./disk-budget.js";
+import { storableText } from "./stored-text.js";
 import { recomputeConfidence } from "../intelligence/credence.js";
 import { getEntityById, recordSameAs } from "./entities.js";
 import type { Fact, Inference, InferenceStatus } from "../types/data.js";
@@ -115,7 +116,8 @@ export async function insertInference(
   db: Db,
   input: NewInference,
 ): Promise<Inference> {
-  const hypothesis = input.hypothesis.trim();
+  // As a store can hold it: every NUL removed (stored-text.ts).
+  const hypothesis = storableText(input.hypothesis).trim();
   if (!hypothesis) {
     throw new Error("Hypothesis must not be empty.");
   }
@@ -244,7 +246,7 @@ export async function validateInference(
     }
 
     const now = new Date().toISOString();
-    const reason = input.reason?.trim() || null;
+    const reason = storableText(input.reason ?? "").trim() || null;
 
     if (!input.confirmed) {
       const result = await db

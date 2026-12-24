@@ -3,6 +3,7 @@
  */
 
 import type { Db } from "./connection.js";
+import { storableTextOrNull } from "./stored-text.js";
 import type {
   Consolidation,
   Referent,
@@ -394,7 +395,8 @@ export async function insertSituationRow(
       sessionId,
       lastEventSequence,
       new Date().toISOString(),
-      situation.now,
+      // A model's own words: stored as a store can hold them (stored-text.ts).
+      storableTextOrNull(situation.now),
       situation.now_start_sequence,
       JSON.stringify(situation.referents),
       JSON.stringify(situation.segments),

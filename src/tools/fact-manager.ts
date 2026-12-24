@@ -31,6 +31,7 @@ import {
   speakerRoleOf,
 } from "../db/session-facts.js";
 import { getEventById } from "../db/sessions.js";
+import { hasText, storableId } from "../db/stored-text.js";
 import { toolError } from "./tool-error.js";
 import { ConsolidateAbortError, isConsolidateAbort } from "../intelligence/abort.js";
 import { loadStoreVocabulary } from "../db/domains.js";
@@ -344,9 +345,12 @@ export function createFactManager(
       // Starts the session if an earlier start failed; else says why not.
       const session = await sessionManager.requireSession("capture_fact");
 
-      if (!input.content.trim()) {
+      // Blank once NULs are removed is empty: the store keeps no NUL (stored-text.ts).
+      if (!hasText(input.content)) {
         throw new Error("Fact content must not be empty.");
       }
+      // A line id holding a NUL names no line the store holds.
+      const sourceEventId = storableId(input.source_event_id);
 
       const importance = resolveImportance(input.importance);
 
@@ -354,8 +358,8 @@ export function createFactManager(
       // knowledge is written (checked before anything is).
       await requireFactsAllowed(db);
 
-      const sourceEvent = input.source_event_id
-        ? await getEventById(db, input.source_event_id)
+      const sourceEvent = sourceEventId
+        ? await getEventById(db, sourceEventId)
         : null;
 
       // The store's domain names, read only when they could change what the
@@ -370,7 +374,7 @@ export function createFactManager(
         session_id: session.id,
         content: input.content,
         source_origin: "explicit",
-        source_event_id: input.source_event_id ?? null,
+        source_event_id: sourceEventId,
         speaker_role: speakerRoleOf(sourceEvent?.role),
         speaker: sourceEvent?.speaker ?? null,
         // The named line's time when it has one; otherwise now. This tool
@@ -402,10 +406,10 @@ export function createFactManager(
       if (!fact) return null; // duplicate
 
       // Link explicit source first (primary takes priority over contextual)
-      if (input.source_event_id) {
+      if (sourceEventId) {
         await linkFactSource(db, {
           session_fact_id: fact.id,
-          event_id: input.source_event_id,
+          event_id: sourceEventId,
           relevance: 1.0,
           extraction_type: "primary",
         });
