@@ -21,7 +21,8 @@ const { applySchema } = await import("../../src/db/schema.js");
 const { insertFact } = await import("../../src/db/facts.js");
 const { registerReadTools } = await import("../../src/tools/read-tools.js");
 const { runSearch } = await import("../../src/cli/query.js");
-const { structuredSearch } = await import("../../src/search/index.js");
+const { structuredSearch, hybridSearch } = await import("../../src/search/index.js");
+const { ensureDomain } = await import("../../src/db/domains.js");
 
 type Engine = "sqlite" | "postgres";
 const ENGINES: Engine[] = ["sqlite", "postgres"];
@@ -68,6 +69,11 @@ async function searchClient(db: Db) {
   await server.connect(x);
   const client = new Client({ name: "t", version: "0" });
   await client.connect(y);
+  const schemas = async (): Promise<string[]> => {
+    const r = (await client.callTool({ name: "get_schemas", arguments: {} })) as { content: Array<{ text: string }> };
+    const body = JSON.parse(r.content.map((c) => c.text).join("")) as { domains: Array<{ name: string }> };
+    return body.domains.map((d) => d.name);
+  };
   const search = async (args: Record<string, unknown>): Promise<string[]> => {
     const r = (await client.callTool({ name: "search_knowledge", arguments: args })) as {
       content: Array<{ text: string }>;
@@ -78,7 +84,7 @@ async function searchClient(db: Db) {
     const body = JSON.parse(text) as { results: Array<{ fact: { id: string } }> };
     return body.results.map((x) => x.fact.id);
   };
-  return { client, search };
+  return { client, search, schemas };
 }
 
 const FACTS: Array<[string, string]> = [
@@ -131,6 +137,27 @@ describe.each(ENGINES)("search's domain argument names the stored domain (%s)", 
     }
   });
 
+  it("a store already split between the two spellings: every spelling of the name brings in both halves", async () => {
+    // Facts under both spellings (only where an older engine split the name):
+    // two under the decomposed one, one under the precomposed one.
+    const db = await store(engine);
+    const ids = await seed(db, [
+      ["Alex meets clients at the corner cafe on Fridays", NFD],
+      ["Alex orders a flat white every morning", NFD],
+      ["Alex tips the barista in cash", NFC],
+    ]);
+    const all = [...ids.values()].sort();
+    const { client, search } = await searchClient(db);
+    try {
+      // The exact minority spelling found its fact before this fix; it must still, and the rest too.
+      for (const domain of [NFC, NFD, "CAF\u00c9", " Cafe\u0301 "]) {
+        expect((await search({ query: QUERY, domain })).sort(), JSON.stringify(domain)).toEqual(all);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
   it("a blank domain is no domain: it does not bring in the fallback domain's facts", async () => {
     const db = await store(engine);
     await seed(db, FACTS);
@@ -161,5 +188,64 @@ describe.each(ENGINES)("search's domain argument names the stored domain (%s)", 
     expect((await structuredSearch(db, { domain: NFC })).map((f) => f.id)).toEqual([
       ids.get("Alex meets clients at the corner cafe on Fridays"),
     ]);
+  });
+  it("past the cut: a newer fact under the less-used spelling still comes back, whichever spelling is sent", async () => {
+    // More facts under the precomposed spelling than either read keeps
+    // (hybridSearch's pool is 50, structuredSearch's limit 20), then one
+    // newer under the decomposed one. The newest must lead across spellings.
+    const db = await store(engine);
+    const many: Array<[string, string]> = [];
+    for (let i = 0; i < 60; i++) many.push([`Alex visited cafe number ${i}`, NFC]);
+    await seed(db, many);
+    await db.prepare(`UPDATE facts SET created_at = ?`).run("2026-01-01T00:00:00.000Z");
+    const ids = await seed(db, [["Alex tips the barista in cash", NFD]]);
+    const newest = ids.get("Alex tips the barista in cash")!;
+    for (const domain of [NFC, NFD, "CAF\u00c9"]) {
+      const found = (await hybridSearch(db, QUERY, { domain })).results.map((r) => r.fact.id);
+      expect(found, JSON.stringify(domain)).toContain(newest);
+      expect((await structuredSearch(db, { domain }))[0]?.id, JSON.stringify(domain)).toBe(newest);
+    }
+  });
+
+  it("the spelling get_schemas lists finds the domain's facts, even when init seeded it as written", async () => {
+    // init seeds `domains` from config names as written; facts are filed under the rule's spelling.
+    const db = await store(engine);
+    await ensureDomain(db, "Work Life");
+    const ids = await seed(db, [["Alex leads the platform team at Acme", "work_life"]]);
+    const { client, search, schemas } = await searchClient(db);
+    try {
+      expect(await schemas()).toContain("Work Life");
+      expect(await search({ query: QUERY, domain: "Work Life" })).toEqual([...ids.values()]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("a spelling the rule never makes (written verbatim by a merge's domain map) is found with the rule's spelling too", async () => {
+    const db = await store(engine);
+    const ids = await seed(db, [
+      ["Alex leads the platform team at Acme", "Work Life"],
+      ["Alex reviews budgets on Mondays", "work_life"],
+    ]);
+    const all = [...ids.values()].sort();
+    for (const domain of ["work_life", "Work Life", "WORK LIFE"]) {
+      const found = (await hybridSearch(db, QUERY, { domain })).results.map((r) => r.fact.id).sort();
+      expect(found, domain).toEqual(all);
+    }
+  });
+
+  it("structuredSearch: a domain that names nothing returns nothing, never every fact", async () => {
+    const db = await store(engine);
+    await seed(db, FACTS);
+    for (const domain of ["nosuch", "   ", "pref\u0000erences"]) {
+      expect(await structuredSearch(db, { domain }), JSON.stringify(domain)).toEqual([]);
+    }
+  });
+
+  it("a NUL in the domain argument is no stored domain: no error, no domain list", async () => {
+    const db = await store(engine);
+    await seed(db, FACTS);
+    const response = await hybridSearch(db, QUERY, { domain: "pref\u0000erences" });
+    expect(response.results).toEqual([]);
   });
 });
