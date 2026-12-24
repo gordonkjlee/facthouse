@@ -87,9 +87,10 @@ describe("wholeSqliteText", () => {
     await rawRow(db, session.id, "b", "Alex works at Acme", "über" + NUL + " jobs");
     await rawRow(db, session.id, "c", "Robin leads design", null);
     await rawRow(db, session.id, "d", NUL + "starts with one", NUL);
-    // Precondition: node:sqlite reads the text cut at the NUL.
-    const cut = (await db.prepare(`SELECT content FROM session_facts WHERE id = 'a'`).get()) as { content: string };
-    expect(cut.content).toBe("Zoë works");
+    // Precondition, on every runtime: the stored bytes hold the NUL (a plain
+    // read returns it cut on some node:sqlite releases and whole on others).
+    const at = (await db.prepare(`SELECT instr(CAST(content AS BLOB), x'00') AS at FROM session_facts WHERE id = 'a'`).get()) as { at: number | bigint };
+    expect(Number(at.at)).toBe(Buffer.byteLength("Zoë works") + 1);
 
     const whole = await wholeSqliteText(db, "session_facts", ["content", "capture_context"], "consolidation_id = ?", ["run-1"]);
     expect([...whole.keys()].sort()).toEqual(["a", "b", "d"]);

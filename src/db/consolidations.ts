@@ -282,7 +282,10 @@ export async function latestConversationSituation(
         | undefined);
   if (!row) return null;
   return {
-    now: row.now ?? null,
+    // A `now` an older engine stored with a NUL reads back with it on some
+    // node:sqlite releases: read as a write stores it now, so the summary
+    // rows that copy it forward never carry the NUL on.
+    now: storableTextOrNull(row.now),
     now_start_sequence: row.now_start_sequence ?? null,
     referents: parseReferents(row.now_referents) ?? [],
     segments: parseSegments(row.segments) ?? [],

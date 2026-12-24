@@ -576,6 +576,12 @@ describe.each(ENGINES)("inference and check text with a NUL (%s)", (engine) => {
 // SQLite rows an older engine stored with a NUL
 // ---------------------------------------------------------------------------
 
+/** Byte position (1-based) of the first NUL in the one session fact's column, read as stored bytes. */
+async function nulByteAt(db: Db, col: "content" | "domain_hint"): Promise<number> {
+  const row = (await db.prepare(`SELECT instr(CAST(${col} AS BLOB), x'00') AS at FROM session_facts`).get()) as { at: number | bigint };
+  return Number(row.at);
+}
+
 /** A waiting session fact as 0.61.2 stored it: a plain INSERT, text as given. */
 async function insertOlderRow(
   db: Db,
@@ -601,6 +607,62 @@ async function insertOlderRow(
     );
 }
 
+describe("other rows an older engine stored with a NUL, read back on any node:sqlite release (sqlite)", () => {
+  // A plain read returns such text cut at the NUL on some releases and whole,
+  // NUL included, on others. Whatever the release, nothing read from them may
+  // carry a NUL on into what the engine writes or returns.
+  it("a pending inference: confirming it writes a fact with no NUL, and listing it returns none", async () => {
+    const db = await store("sqlite");
+    const tea = await insertFact(db, { content: "Alex drinks tea every morning", domain: "preferences", source_type: "conversation" });
+    const id = randomUUID();
+    await db
+      .prepare(`INSERT INTO inferences (id, hypothesis, status, reason, fact_id, metadata, created_at, validated_at) VALUES (?, ?, 'pending', NULL, NULL, NULL, ?, NULL)`)
+      .run(id, "Alex likes" + NUL + " hot drinks", new Date().toISOString());
+    await db.prepare(`INSERT INTO inference_evidence (inference_id, fact_id) VALUES (?, ?)`).run(id, tea.id);
+    const { client, call } = await mcpClient(db);
+    try {
+      const listed = await call("list_inferences", {});
+      expect(listed.isError, listed.text).toBe(false);
+      expect(listed.text).toContain("Alex likes");
+      expect(listed.text).not.toContain("\\u0000");
+      const validated = await call("validate_inference", { inference_id: id, confirmed: true });
+      expect(validated.isError, validated.text).toBe(false);
+      const fact = (await db
+        .prepare(`SELECT content, instr(CAST(content AS BLOB), x'00') AS at FROM facts WHERE id = ?`)
+        .get(validated.body.fact_id)) as { content: string; at: number | bigint };
+      expect(fact.content.startsWith("Alex likes")).toBe(true);
+      expect(Number(fact.at)).toBe(0);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("a conversation's situation: the summary row that copies its now forward stores no NUL", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await db
+      .prepare(
+        `INSERT INTO consolidations
+           (id, session_id, facts_in, facts_integrated, facts_rejected, entities_created, entities_linked,
+            supersessions, summary, open_threads, last_event_sequence, created_at, now, now_start_sequence, now_referents, segments)
+         VALUES (?, ?, 0, 0, 0, 0, 0, 0, NULL, NULL, 0, ?, ?, 1, '[]', '[]')`,
+      )
+      .run(randomUUID(), session.id, "2026-01-01T00:00:00.000Z", CONTEXT_NUL);
+    await insertSessionFact(db, { session_id: session.id, content: FACT, domain_hint: "work" }, new Set());
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, { copy: false, extract: false, integrate: true });
+    expect(result.factsIntegrated).toBe(1);
+    const row = (await db
+      .prepare(
+        `SELECT now, instr(CAST(now AS BLOB), x'00') AS at FROM consolidations
+          WHERE session_id = ? AND summary IS NOT NULL`,
+      )
+      .get(session.id)) as { now: string | null; at: number | bigint };
+    // The summary row carries the conversation's situation forward.
+    expect(row.now?.startsWith("talking about")).toBe(true);
+    expect(Number(row.at)).toBe(0);
+  });
+});
+
 describe("integrate meets a waiting fact an older engine stored with a NUL (sqlite)", () => {
   const integrateOnly = { copy: false, extract: false, integrate: true };
 
@@ -608,8 +670,10 @@ describe("integrate meets a waiting fact an older engine stored with a NUL (sqli
     const db = await store("sqlite");
     const session = await createSession(db, { source_tool: "test", project: null });
     await insertOlderRow(db, { session_id: session.id, content: FACT_NUL, capture_context: CONTEXT_NUL, domain_hint: "work" });
-    // Precondition: node:sqlite reads the row cut at the NUL.
-    expect((await sessionFacts(db))[0]!.content).toBe("Alex works");
+    // Precondition, on every runtime: the stored bytes hold the NUL. (How a
+    // plain read returns it differs by node:sqlite release: cut at the NUL on
+    // some, whole on others. The outcome below must hold on both.)
+    expect(await nulByteAt(db, "content")).toBe(Buffer.byteLength("Alex works") + 1);
     const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
     expect(result.factsIntegrated).toBe(1);
     const facts = (await db.prepare(`SELECT content, capture_context, domain FROM facts`).all()) as Array<{ content: string; capture_context: string | null; domain: string }>;
@@ -620,7 +684,8 @@ describe("integrate meets a waiting fact an older engine stored with a NUL (sqli
     const db = await store("sqlite");
     const session = await createSession(db, { source_tool: "test", project: null });
     await insertOlderRow(db, { session_id: session.id, content: FACT, domain_hint: "wo" + NUL + "rk_life" });
-    expect((await db.prepare(`SELECT domain_hint FROM session_facts`).get() as { domain_hint: string }).domain_hint).toBe("wo");
+    // Precondition, on every runtime: the stored hint's bytes hold the NUL.
+    expect(await nulByteAt(db, "domain_hint")).toBe(3);
     await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
     const facts = (await db.prepare(`SELECT content, domain FROM facts`).all()) as Array<{ content: string; domain: string }>;
     expect(facts).toHaveLength(1);

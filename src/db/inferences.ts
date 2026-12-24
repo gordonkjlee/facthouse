@@ -12,7 +12,7 @@ import type { Db } from "./connection.js";
 import { getFact, insertFact } from "./facts.js";
 import { createSource } from "./sources.js";
 import { requireFactsAllowed } from "./disk-budget.js";
-import { storableText } from "./stored-text.js";
+import { storableText, storableTextOrNull } from "./stored-text.js";
 import { recomputeConfidence } from "../intelligence/credence.js";
 import { getEntityById, recordSameAs } from "./entities.js";
 import type { Fact, Inference, InferenceStatus } from "../types/data.js";
@@ -73,13 +73,16 @@ function mapInference(
   },
   evidence_fact_ids: string[],
 ): Inference {
+  // A row an older engine stored with a NUL reads back with it on some
+  // node:sqlite releases (and cut at it on others): read as a write stores it
+  // now, so a confirmed hypothesis never carries a NUL into a fact.
   return {
     id: row.id,
-    hypothesis: row.hypothesis,
+    hypothesis: storableText(row.hypothesis),
     status: row.status,
     evidence_fact_ids,
     entity_ids: parseInferenceMetadata(row.metadata).entity_ids,
-    reason: row.reason,
+    reason: storableTextOrNull(row.reason),
     fact_id: row.fact_id,
     created_at: row.created_at,
     validated_at: row.validated_at,
