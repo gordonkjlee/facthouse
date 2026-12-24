@@ -16,6 +16,7 @@ import {
   SAMPLING_REPLY_KEYS,
   SAMPLING_REPLY_SENTENCE,
   classificationsById,
+  domainSpellings,
   knownDomainNames,
   reconcileDecisionOf,
   samplingSupersessionVerdict,
@@ -583,5 +584,54 @@ describe("the rules' summary carries closed topics", () => {
     const full = await rules.summarise([], [fact], "Prior.", ["Gist two"]);
     expect(full.summary).toContain("Prior.");
     expect(full.summary).toContain("Closed topics: Gist two.");
+  });
+});
+
+describe("domainSpellings", () => {
+  const NFC = "caf\u00e9";
+  const NFD = "cafe\u0301";
+  const map = (rows: Array<[string, number]>) =>
+    Object.fromEntries(domainSpellings(rows.map(([domain, count]) => ({ domain, count }))));
+
+  it("maps the normalised name to an older store's non-NFC spelling", () => {
+    expect(map([[NFD, 1]])).toEqual({ [NFC]: NFD });
+  });
+
+  it("maps nothing when the store already uses the normalised name", () => {
+    expect(map([[NFC, 2]])).toEqual({});
+    expect(map([["work", 5]])).toEqual({});
+  });
+
+  it("the spelling with more facts ever filed wins; a tie goes to the normalised name", () => {
+    expect(map([[NFD, 3], [NFC, 2]])).toEqual({ [NFC]: NFD });
+    expect(map([[NFC, 3], [NFD, 2]])).toEqual({});
+    expect(map([[NFD, 2], [NFC, 2]])).toEqual({});
+    expect(map([[NFC, 2], [NFD, 2]])).toEqual({});
+  });
+
+  it("between two non-NFC spellings: more facts, then code-unit order", () => {
+    // Two spellings of one name, neither NFC: the marks in either order.
+    const a = "e\u0301\u0323".normalize("NFD"); // canonical order: dot below first
+    const b = "e\u0301\u0323"; // as typed, not in canonical order
+    const key = a.normalize("NFC");
+    expect(a).not.toBe(b);
+    expect(b.normalize("NFC")).toBe(key);
+    expect(map([[a, 1], [b, 2]])).toEqual({ [key]: b });
+    const first = a < b ? a : b;
+    expect(map([[a, 1], [b, 1]])).toEqual({ [key]: first });
+    expect(map([[b, 1], [a, 1]])).toEqual({ [key]: first });
+  });
+
+  it("a raw spelling the old rule could not have written never qualifies", () => {
+    // Capitals and spaces: `init` stores config names raw; facts were never filed there.
+    expect(map([["Cafe\u0301", 9]])).toEqual({});
+    expect(map([["garden plans", 9]])).toEqual({});
+  });
+
+  it("a spelling over the known-name byte bound as written does not qualify", () => {
+    const composed = "\uac01".repeat(300);
+    const decomposed = composed.normalize("NFD");
+    expect(Buffer.byteLength(decomposed, "utf8")).toBeGreaterThan(KNOWN_DOMAIN_MAX_BYTES);
+    expect(map([[decomposed, 1]])).toEqual({});
   });
 });

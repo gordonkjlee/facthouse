@@ -91,6 +91,47 @@ export function usableHintPair(
 }
 
 /**
+ * The spelling a store's facts already use for a domain, by its normalised
+ * name, where that differs from the normalised name. An older engine did not
+ * put names in Unicode NFC, so a store can hold facts under a decomposed
+ * `cafe\u0301`; integrate keeps filing there rather than opening a second,
+ * identical-looking domain beside it and leaving those facts out of its
+ * duplicate and supersession checks (which compare the exact spelling).
+ *
+ * `held` is every spelling facts are filed under, with how many facts were
+ * ever filed there (`countFactsByDomain`). A spelling qualifies when the old
+ * rule could have written it (its NFC form is its normalised name, so raw
+ * `domains` rows like `Café` never qualify) and it fits
+ * `KNOWN_DOMAIN_MAX_BYTES` as written. The most facts wins; a tie goes to the
+ * normalised name if it holds facts, else to the first in code-unit order.
+ * Counting every fact ever filed, never only current ones, keeps the choice
+ * from flipping as facts expire or are superseded: facts are never deleted
+ * and new ones go to the chosen spelling. A store already split (facts under
+ * both spellings) stays split: facts under the spelling not chosen stay out
+ * of those checks.
+ */
+export function domainSpellings(
+  held: Iterable<{ domain: string; count: number }>,
+): Map<string, string> {
+  const best = new Map<string, { domain: string; count: number }>();
+  for (const { domain, count } of held) {
+    const key = normaliseDomainName(domain);
+    if (domain.normalize("NFC") !== key || utf8Bytes(domain) > KNOWN_DOMAIN_MAX_BYTES) continue;
+    const current = best.get(key);
+    const wins =
+      current === undefined ||
+      count > current.count ||
+      (count === current.count &&
+        current.domain !== key &&
+        (domain === key || domain < current.domain));
+    if (wins) best.set(key, { domain, count });
+  }
+  const spellings = new Map<string, string>();
+  for (const [key, { domain }] of best) if (domain !== key) spellings.set(key, domain);
+  return spellings;
+}
+
+/**
  * Whether `usableDomain` could answer differently with the store's names than
  * without them: only for a non-blank, NUL-free string the empty set refuses
  * (too long for a new name, or no word in it), which the store may already

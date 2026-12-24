@@ -92,6 +92,35 @@ describe("normaliseDomainName", () => {
   it("is idempotent", () => {
     expect(normaliseDomainName(normaliseDomainName("Incidents"))).toBe("incidents");
   });
+
+  // Precomposed and decomposed spellings look identical: one domain.
+  const TRICKY = [
+    "caf\u00e9",
+    "Cafe\u0301 Bar",
+    "\u0130STANBUL", // dotted capital I lowercases to i + combining dot
+    "\u01c4", // DŽ digraph
+    "\u212b", // Angstrom sign (singleton to Å)
+    "\u2126", // Ohm sign (singleton to Ω)
+    "\u03a3\u0391\u03a3",
+    "e\u0301\u0323",
+    "e\u0323\u0301", // marks in the other order: canonically the same
+    "\u1100\u1161\u11a8", // Hangul jamo
+  ];
+
+  it("puts a name in Unicode NFC, whichever form arrives", () => {
+    expect(normaliseDomainName("cafe\u0301")).toBe("caf\u00e9");
+    for (const name of TRICKY) {
+      const out = normaliseDomainName(name);
+      expect(out, name).toBe(out.normalize("NFC"));
+      expect(normaliseDomainName(name.normalize("NFD")), name).toBe(out);
+      expect(normaliseDomainName(name.normalize("NFC")), name).toBe(out);
+      expect(normaliseDomainName(out), name).toBe(out);
+    }
+  });
+
+  it("leaves compatibility characters alone (NFC, not NFKC)", () => {
+    expect(normaliseDomainName("\ufb01nance")).toBe("\ufb01nance");
+  });
 });
 
 describe("compilePatterns", () => {

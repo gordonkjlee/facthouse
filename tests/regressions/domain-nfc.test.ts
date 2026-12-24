@@ -251,6 +251,27 @@ describe.each(ENGINES)("one domain whatever the Unicode spelling (%s)", (engine)
     expect(await factDomains(db)).toEqual([NFD]);
   });
 
+  it("a decomposed spelling whose only facts were superseded or rejected still decides the spelling", async () => {
+    // Counting only active facts would see none under the decomposed spelling
+    // and open a second domain beside it.
+    const db = await store(engine);
+    await ensureDomain(db, NFD);
+    const a = await insertFact(db, { content: "Alex meets clients at the corner cafe on Fridays", domain: NFD, source_type: "test" });
+    const b = await insertFact(db, { content: "Alex meets clients at the corner cafe on Mondays", domain: NFD, source_type: "test" });
+    await db.prepare(`UPDATE facts SET status = 'superseded', is_latest = 0 WHERE id = ?`).run(a.id);
+    await db.prepare(`UPDATE facts SET status = 'rejected', is_latest = 0 WHERE id = ?`).run(b.id);
+    const active = Number(((await db.prepare(`SELECT COUNT(*) AS n FROM facts WHERE status = 'active'`).get()) as { n: number | string }).n);
+    expect(active, "precondition: no active fact under the decomposed spelling").toBe(0);
+    const { client, capture } = await captureClient(db);
+    try {
+      await capture({ content: "Alex orders a flat white every morning", domain_hint: NFC });
+    } finally {
+      await client.close();
+    }
+    expect((await integrate(db)).factsIntegrated).toBe(1);
+    expect(await factDomains(db)).toEqual([NFD]);
+  });
+
   it("the pair bound is measured on the spelling written: a subdomain that fits beside the composed name but not the decomposed one is left out", async () => {
     // 288 distinct Hangul syllables with a final consonant: 864 bytes composed,
     // 2592 decomposed (within the known-name bound, so the decomposed spelling
