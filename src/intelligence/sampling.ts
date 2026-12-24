@@ -180,6 +180,8 @@ export function createSamplingProvider(
   fallback: IntelligenceProvider = createHeuristicProvider(),
   /** The store's configured vocabulary, named in the routing prompt. */
   vocabulary: DomainDef[] = [],
+  /** A stop: it cuts a request the client has not answered (ConsolidateAbortError). */
+  abort?: AbortSignal,
 ): IntelligenceProvider {
   // The names this store already routes to (stage-shapes.ts `usableDomain`).
   const known = knownDomainNames(vocabulary);
@@ -198,14 +200,25 @@ export function createSamplingProvider(
     // The run that owns this call, taken before anything is spent: no run, no call.
     const meter = requireRunMeter();
     const started = Date.now();
+    // One signal per call, chained to the stop for this call only: the SDK
+    // keeps listening on the signal a request is given, so the server-wide stop
+    // itself would collect a listener per call, and a stop would then cancel
+    // every request ever answered.
+    const call = abort ? new AbortController() : undefined;
+    const cut = (): void => call?.abort(abort?.reason);
+    if (abort?.aborted) cut();
+    else abort?.addEventListener("abort", cut, { once: true });
     try {
-      const result = await server.createMessage({
-        systemPrompt,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        messages: [
-          { role: "user", content: { type: "text", text: userText } },
-        ],
-      });
+      const result = await server.createMessage(
+        {
+          systemPrompt,
+          maxTokens: DEFAULT_MAX_TOKENS,
+          messages: [
+            { role: "user", content: { type: "text", text: userText } },
+          ],
+        },
+        call ? { signal: call.signal } : undefined,
+      );
       const model =
         typeof (result as { model?: unknown }).model === "string"
           ? (result as { model: string }).model
@@ -221,7 +234,11 @@ export function createSamplingProvider(
         provider: "sampling",
         elapsed_ms: Date.now() - started,
       });
+      // Cut by the stop: the run stops, it does not fall back to the rules.
+      if (abort?.aborted) throw new ConsolidateAbortError();
       throw err;
+    } finally {
+      abort?.removeEventListener("abort", cut);
     }
   }
 
