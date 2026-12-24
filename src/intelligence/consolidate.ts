@@ -2429,7 +2429,7 @@ async function consolidateRun(
         const factId = factIdBySessionFact.get(rel.sessionFactId);
         if (!factId) continue;
         const relatedFactId = storedId(rel.relatedFactId);
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId,
           relatedFactId,
@@ -2447,7 +2447,8 @@ async function consolidateRun(
           fact_id: factId,
           related_fact_id: relatedFactId,
           context_verdict: rel.verdict,
-          reason: rel.reason,
+          // The reason as stored: the payload and the row are one value.
+          reason: written.reason,
         });
       }
 
@@ -2458,8 +2459,7 @@ async function consolidateRun(
         const factId = factIdBySessionFact.get(clash.sessionFactId);
         const holder = await currentHeadOf(db, storedId(clash.targetId));
         if (!factId || !holder || holder === factId) continue;
-        const reason = `${REPLACEMENT_CLASH}would have replaced "${clash.targetedContent}", but ${clash.why}`;
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId,
           relatedFactId: holder,
@@ -2469,7 +2469,7 @@ async function consolidateRun(
           factProject: clash.factProject,
           candidateProject: null,
           basis: "uncertain",
-          reason,
+          reason: `${REPLACEMENT_CLASH}would have replaced "${clash.targetedContent}", but ${clash.why}`,
           decidedBy: null,
         });
         relations.push({
@@ -2477,7 +2477,7 @@ async function consolidateRun(
           fact_id: factId,
           related_fact_id: holder,
           context_verdict: "not_comparable",
-          reason,
+          reason: written.reason,
         });
       }
 
@@ -2489,7 +2489,7 @@ async function consolidateRun(
         candidateProject: string | null;
         reason: string;
       }) => {
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId: row.factId,
           relatedFactId: null,
@@ -2507,7 +2507,7 @@ async function consolidateRun(
           fact_id: row.factId,
           related_fact_id: null,
           context_verdict: row.verdict,
-          reason: row.reason,
+          reason: written.reason,
         });
       };
       for (const twin of batchTwins) {

@@ -3,8 +3,9 @@
  *
  * Neither engine can hold a NUL (U+0000) in a text value: Postgres refuses it
  * in any text parameter (`invalid byte sequence for encoding "UTF8": 0x00`),
- * and node:sqlite stores it but reads text back only up to it, so the rest is
- * silently lost. Text a client, a model or a copied transcript sends can hold
+ * and node:sqlite stores it but reads the text back cut at the NUL on some
+ * releases (the rest silently lost) and whole, NUL included, on others. Text a
+ * client, a model or a copied transcript sends can hold
  * one, so every write of such text passes through here:
  *
  * - free text (a fact, its context, a line, a speaker, a hypothesis, the
@@ -44,8 +45,9 @@ export function hasText(s: unknown): boolean {
 }
 
 /**
- * The whole text of SQLite rows an older engine stored with a NUL, which
- * node:sqlite reads only up to the NUL. For the rows of `from` matching
+ * The whole text of SQLite rows an older engine stored with a NUL, which a
+ * plain node:sqlite read returns cut at the NUL on some releases and whole on
+ * others; read as bytes, it is whole on every release. For the rows of `from` matching
  * `where` in which any of `cols` holds a NUL, each of `cols` read as bytes and
  * decoded (NUL kept), keyed by `id`. Postgres cannot hold a NUL: empty.
  * `from`, `cols` and `where` are SQL written by the caller, never input.

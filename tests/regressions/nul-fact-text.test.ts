@@ -637,6 +637,52 @@ describe("other rows an older engine stored with a NUL, read back on any node:sq
     }
   });
 
+  it("a condition on a fact check: a later plain answer keeps it without the NUL, in the new row and the answer", async () => {
+    const db = await store("sqlite");
+    const bath = await insertFact(db, { content: "The user lives in Bath", domain: "profile", source_type: "conversation" });
+    await db
+      .prepare(`INSERT INTO fact_checks (id, fact_id, answer, applies_when, session_id, created_at) VALUES (?, ?, 'confirmed', ?, NULL, ?)`)
+      .run(randomUUID(), bath.id, "for tax" + NUL + " purposes", "2026-01-01T00:00:00.000Z");
+    const result = await recordFactCheck(db, { factId: bath.id, answer: "confirmed" });
+    // The condition stays on the fact through a plain answer.
+    expect(result.applies_when?.startsWith("for tax")).toBe(true);
+    expect(result.applies_when).not.toContain(NUL);
+    const newest = (await db
+      .prepare(
+        `SELECT applies_when, instr(CAST(applies_when AS BLOB), x'00') AS at FROM fact_checks
+          WHERE fact_id = ? ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(bath.id)) as { applies_when: string | null; at: number | bigint };
+    expect(newest.applies_when?.startsWith("for tax")).toBe(true);
+    expect(Number(newest.at)).toBe(0);
+  });
+
+  it("a fact two conversations would replace: the clash reason quoting it stores and returns no NUL", async () => {
+    const db = await store("sqlite");
+    const a = await createSession(db, { source_tool: "test", project: null });
+    const b = await createSession(db, { source_tool: "test", project: null });
+    const older = await insertFact(db, { content: "I prefer dark roast" + NUL + " coffee", domain: "preferences", source_type: "conversation" });
+    await insertSessionFact(db, { session_id: a.id, content: "I no longer prefer dark roast coffee I prefer tea", domain_hint: "preferences" }, new Set());
+    await insertSessionFact(db, { session_id: b.id, content: "I stopped drinking dark roast coffee entirely", domain_hint: "preferences" }, new Set());
+    const heuristic = createHeuristicProvider(PERSONAL_VOCABULARY);
+    const alwaysReplacing = {
+      ...heuristic,
+      async detectSupersession() {
+        return { existingFactId: older.id, reason: "scripted", basis: "update" as const, source_quality: "heuristic" as const };
+      },
+    };
+    const result = await consolidate(db, alwaysReplacing as never, undefined, null, { copy: false, extract: false, integrate: true });
+    const clash = result.relations.filter((r) => r.kind === "kept_alongside");
+    expect(clash).toHaveLength(1);
+    expect(clash[0]!.reason).toContain("I prefer dark roast");
+    expect(clash[0]!.reason).not.toContain(NUL);
+    const row = (await db
+      .prepare(`SELECT reason, instr(CAST(reason AS BLOB), x'00') AS at FROM fact_relations WHERE kind = 'kept_alongside'`)
+      .get()) as { reason: string; at: number | bigint };
+    expect(row.reason).toContain("I prefer dark roast");
+    expect(Number(row.at)).toBe(0);
+  });
+
   it("a conversation's situation: the summary row that copies its now forward stores no NUL", async () => {
     const db = await store("sqlite");
     const session = await createSession(db, { source_tool: "test", project: null });

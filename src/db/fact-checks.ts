@@ -19,7 +19,7 @@ import {
 import type { ContextVerdict, Fact, SupersessionBasis } from "../types/data.js";
 import { isReplacementBasis } from "../types/data.js";
 import { insertFactRelation } from "./fact-relations.js";
-import { storableText } from "./stored-text.js";
+import { storableText, storableTextOrNull } from "./stored-text.js";
 
 
 export const CHECK_ANSWERS = [
@@ -166,12 +166,19 @@ export async function recordFactCheck(
       input.answer === "conditional" || input.answer === "unconditional"
         ? "confirmed"
         : input.answer;
-    const previous = (await db
+    const previousRow = (await db
       .prepare(
         `SELECT answer, applies_when FROM fact_checks WHERE fact_id = ?
          ORDER BY created_at DESC, id DESC LIMIT 1`,
       )
       .get(input.factId)) as { answer: StoredAnswer; applies_when: string | null } | undefined;
+    // A condition an older engine stored with a NUL reads back cut at it on
+    // some node:sqlite releases and whole on others: read as a write stores it
+    // now, so the row this answer writes, the answer itself and the "same
+    // condition again" test all use one text.
+    const previous = previousRow
+      ? { ...previousRow, applies_when: storableTextOrNull(previousRow.applies_when) }
+      : undefined;
     // The same condition reported again: nothing new to record.
     if (condition !== null && previous?.answer === "confirmed" && previous.applies_when === condition) {
       return { fact: current, answer: input.answer, retired: false, applies_when: condition };
