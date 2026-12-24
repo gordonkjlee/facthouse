@@ -49,6 +49,7 @@ const { createFactManager } = await import("../../src/tools/fact-manager.js");
 const { registerInferenceTools } = await import("../../src/tools/inferences.js");
 const { copySources } = await import("../../src/sources/copy.js");
 const { insertRecordedEvent } = await import("../../src/db/held-events.js");
+const { insertSituationRow } = await import("../../src/db/consolidations.js");
 
 type Engine = "sqlite" | "postgres";
 const ENGINES: Engine[] = ["sqlite", "postgres"];
@@ -214,7 +215,8 @@ describe.each(ENGINES)("a line with a NUL (%s)", (engine) => {
         .all()) as Array<{ content: string | null; speaker: string | null; content_ref: string | null }>;
       expect(rows).toEqual([
         { content: "I work at Acme", speaker: "Alex", content_ref: null },
-        { content: null, speaker: null, content_ref: "file:///tmp/ab.png" },
+        // A reference holding a NUL names nothing: stripping it would name another file.
+        { content: null, speaker: null, content_ref: null },
       ]);
     } finally {
       await client.close();
@@ -406,6 +408,46 @@ describe.each(ENGINES)("extract: the rest of a reply with a NUL (%s)", (engine) 
   });
 });
 
+describe.each(ENGINES)("extract: provenance of a fact with a NUL, among several lines (%s)", (engine) => {
+  it("it keeps its own line's said time and speaker, not a later line's", async () => {
+    const db = await store(engine);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content: FACT, speaker: "Alex", occurred_at: "2026-01-01T09:00:00.000Z" });
+    await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content: "Robin has just started leading the design studio", speaker: "Robin", occurred_at: "2026-06-01T09:00:00.000Z" });
+    const { fetch, prompts } = fakeHost(() => [{ content: FACT + NUL, domain: "work" }]);
+    // Both lines in one chunk: a said time read on the raw text falls back to the latest line.
+    await consolidate(db, httpProvider(fetch), { ...CONFIG, extraction: { enabled: true, batch_size: 100 } } as never, null, EXTRACT_ONLY);
+    expect(prompts).toHaveLength(1);
+    const rows = (await db.prepare(`SELECT content, speaker, said_at FROM session_facts`).all()) as Array<{ content: string; speaker: string | null; said_at: unknown }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.content).toBe(FACT);
+    expect(rows[0]!.speaker).toBe("Alex");
+    expect(new Date(rows[0]!.said_at as string).toISOString()).toBe("2026-01-01T09:00:00.000Z");
+  });
+});
+
+describe.each(ENGINES)("a conversation summary built from a closed topic an older engine stored with a NUL (%s)", (engine) => {
+  it("the stored summary and the run's summary are one value: the whole topic, without the NUL", async () => {
+    const db = await store(engine);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    // An older situation row: its segments JSON holds the NUL escaped, which reads back as a NUL.
+    await insertSituationRow(db, randomUUID(), session.id, {
+      now: null,
+      now_start_sequence: null,
+      referents: [],
+      segments: [{ start_sequence: 1, end_sequence: 1, gist: CONTEXT_NUL, referents: [], closed_at_sequence: 2 }],
+    } as never, 1);
+    await insertSessionFact(db, { session_id: session.id, content: FACT, domain_hint: "work" }, new Set());
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, { copy: false, extract: false, integrate: true });
+    expect(result.factsIntegrated).toBe(1);
+    const rows = (await db.prepare(`SELECT summary FROM consolidations WHERE summary IS NOT NULL`).all()) as Array<{ summary: string }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.summary).toContain(CONTEXT);
+    expect(rows[0]!.summary).not.toContain(NUL);
+    expect(result.summary).toBe(rows[0]!.summary);
+  });
+});
+
 describe.each(ENGINES)("extract through any provider: the sinks own the rule (%s)", (engine) => {
   it("a provider's reply with a NUL in content, capture_context and now: all kept whole, and the next run asks nothing", async () => {
     // Not the HTTP provider: a fix placed only in one provider's reply
@@ -592,6 +634,44 @@ describe("integrate meets a waiting fact an older engine stored with a NUL (sqli
     expect(facts.map((f) => f.content)).toEqual([FACT]);
     const waiting = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`).get()) as { n: number | string };
     expect(Number(waiting.n)).toBe(0);
+  });
+
+  it("a blank row beside a real fact: no model stage is given the blank row, and it is counted as rejected", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: session.id, content: NUL + NUL, domain_hint: null });
+    await insertOlderRow(db, { session_id: session.id, content: FACT, domain_hint: null });
+    const heuristic = createHeuristicProvider(PERSONAL_VOCABULARY);
+    const seen: Record<string, string[]> = { classify: [], entities: [], reconcile: [], summarise: [] };
+    const provider = {
+      ...heuristic,
+      async classifyFacts(facts: Array<{ content: string }>, ctx?: string) {
+        seen.classify!.push(...facts.map((f) => f.content));
+        return heuristic.classifyFacts(facts as never, ctx);
+      },
+      async extractEntities(facts: Array<{ content: string }>) {
+        seen.entities!.push(...facts.map((f) => f.content));
+        return heuristic.extractEntities(facts as never);
+      },
+      async reconcile(candidate: { content: string }, existing: unknown[]) {
+        seen.reconcile!.push(candidate.content);
+        return heuristic.reconcile(candidate as never, existing as never);
+      },
+      async summarise(facts: Array<{ content: string }>, integrated: unknown[], prior?: string | null, closed?: string[]) {
+        seen.summarise!.push(...facts.map((f) => f.content));
+        return heuristic.summarise(facts as never, integrated as never, prior, closed);
+      },
+    };
+    const result = await consolidate(db, provider as never, undefined, null, integrateOnly);
+    expect(result.factsIntegrated).toBe(1);
+    // Each stage was asked (so an empty list below can fail), never with the blank row.
+    for (const stage of ["classify", "entities", "reconcile", "summarise"]) {
+      expect(seen[stage], stage).toContain(FACT);
+      expect(seen[stage]!.filter((c) => c.trim() === ""), stage).toEqual([]);
+    }
+    expect(result.factsRejected).toBe(1);
+    const row = (await db.prepare(`SELECT facts_in, facts_rejected FROM consolidations WHERE facts_in > 0`).get()) as { facts_in: number; facts_rejected: number };
+    expect({ in: Number(row.facts_in), rejected: Number(row.facts_rejected) }).toEqual({ in: 2, rejected: 1 });
   });
 
   it("multibyte text around a NUL: content, context and speaker integrate whole", async () => {
