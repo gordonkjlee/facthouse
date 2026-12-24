@@ -7,8 +7,8 @@
  * silently lost. Text a client, a model or a copied transcript sends can hold
  * one, so every write of such text passes through here:
  *
- * - free text (a fact, its context, a line, a speaker, a hypothesis, a
- *   summary) has every NUL removed — the words are kept, and a fact is never
+ * - free text (a fact, its context, a line, a speaker, a hypothesis, the
+ *   summary the engine stores) has every NUL removed — the words are kept, and a fact is never
  *   lost or a run stopped for a character that carries no meaning in text;
  * - an id or a reference holding a NUL names nothing the store holds, so it
  *   is treated as absent (removing the NUL could name something else);

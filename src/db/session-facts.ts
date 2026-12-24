@@ -334,9 +334,10 @@ export async function countClaimedFacts(
 /**
  * Retrieve all session facts claimed by a specific consolidation run: every
  * claimed row, so the run's claim count and what it read agree. A row an
- * older SQLite engine stored with a NUL is read whole and given the text a
- * write stores now (`olderSessionFactText`); its content may then be blank,
- * which integrate treats as no fact.
+ * older SQLite engine stored with a NUL is read whole (`olderSessionFactText`):
+ * content, context and speaker as a write stores them now; hints whole, for
+ * the domain rule to refuse. Its content may then be blank, which integrate
+ * treats as no fact.
  */
 export async function getClaimedFacts(
   db: Db,

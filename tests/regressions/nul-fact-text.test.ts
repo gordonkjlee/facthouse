@@ -426,6 +426,33 @@ describe.each(ENGINES)("extract: provenance of a fact with a NUL, among several 
   });
 });
 
+describe.each(ENGINES)("open threads carried over from an older summary holding a NUL (%s)", (engine) => {
+  it("a conversation that integrates nothing carries its threads over whole, without the NUL, stored and returned", async () => {
+    const db = await store(engine);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertFact(db, { content: FACT, domain: "work", source_type: "conversation" });
+    // An older summary row: its open_threads JSON holds the NUL escaped, which reads back as a NUL.
+    await db
+      .prepare(
+        `INSERT INTO consolidations
+           (id, session_id, facts_in, facts_integrated, facts_rejected, entities_created, entities_linked,
+            supersessions, summary, open_threads, last_event_sequence, created_at)
+         VALUES (?, ?, 0, 0, 0, 0, 0, 0, ?, ?, 0, ?)`,
+      )
+      .run(randomUUID(), session.id, "Alex works at Acme.", JSON.stringify(["follow up" + NUL + " with Robin"]), "2026-01-01T00:00:00.000Z");
+    // The same fact again: integrate writes nothing for this conversation, so its summary is carried over.
+    await insertSessionFact(db, { session_id: session.id, content: FACT, domain_hint: "work" }, new Set());
+    const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, { copy: false, extract: false, integrate: true });
+    expect(result.factsIntegrated).toBe(0);
+    expect(result.openThreads).toEqual(["follow up with Robin"]);
+    const rows = (await db
+      .prepare(`SELECT open_threads FROM consolidations WHERE session_id = ? AND summary IS NOT NULL ORDER BY created_at DESC`)
+      .all(session.id)) as Array<{ open_threads: string }>;
+    expect(rows.length).toBe(2);
+    expect(JSON.parse(rows[0]!.open_threads)).toEqual(["follow up with Robin"]);
+  });
+});
+
 describe.each(ENGINES)("a conversation summary built from a closed topic an older engine stored with a NUL (%s)", (engine) => {
   it("the stored summary and the run's summary are one value: the whole topic, without the NUL", async () => {
     const db = await store(engine);
@@ -672,6 +699,53 @@ describe("integrate meets a waiting fact an older engine stored with a NUL (sqli
     expect(result.factsRejected).toBe(1);
     const row = (await db.prepare(`SELECT facts_in, facts_rejected FROM consolidations WHERE facts_in > 0`).get()) as { facts_in: number; facts_rejected: number };
     expect({ in: Number(row.facts_in), rejected: Number(row.facts_rejected) }).toEqual({ in: 2, rejected: 1 });
+  });
+
+  /** The heuristic provider with every summarise call's facts recorded. */
+  function recordingSummarise() {
+    const heuristic = createHeuristicProvider(PERSONAL_VOCABULARY);
+    const summarised: string[] = [];
+    const provider = {
+      ...heuristic,
+      async summarise(facts: Array<{ content: string }>, integrated: unknown[], prior?: string | null, closed?: string[]) {
+        summarised.push(...facts.map((f) => f.content));
+        return heuristic.summarise(facts as never, integrated as never, prior, closed);
+      },
+    };
+    return { provider, summarised };
+  }
+
+  it("two conversations, one with a blank row: each conversation's summary is never given the blank row", async () => {
+    const db = await store("sqlite");
+    const a = await createSession(db, { source_tool: "test", project: null });
+    const b = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: a.id, content: FACT, domain_hint: "work" });
+    await insertOlderRow(db, { session_id: b.id, content: "Robin leads the data team at Acme", domain_hint: "work" });
+    await insertOlderRow(db, { session_id: b.id, content: NUL + NUL, domain_hint: "work" });
+    const { provider, summarised } = recordingSummarise();
+    const result = await consolidate(db, provider as never, undefined, null, integrateOnly);
+    expect(result.factsIntegrated).toBe(2);
+    // Both conversations were summarised (so the empty list below can fail).
+    expect(summarised).toContain(FACT);
+    expect(summarised).toContain("Robin leads the data team at Acme");
+    expect(summarised.filter((c) => c.trim() === "")).toEqual([]);
+  });
+
+  it("a conversation with only a blank row does not make the run a two-conversation run", async () => {
+    const db = await store("sqlite");
+    const a = await createSession(db, { source_tool: "test", project: null });
+    const c = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: a.id, content: FACT, domain_hint: "work" });
+    await insertOlderRow(db, { session_id: c.id, content: NUL + NUL, domain_hint: "work" });
+    const { provider } = recordingSummarise();
+    const result = await consolidate(db, provider as never, undefined, null, integrateOnly);
+    expect(result.factsIntegrated).toBe(1);
+    // The run's own row is the one conversation with text, and it carries its summary.
+    expect(result.summary).not.toBeNull();
+    const runRow = (await db.prepare(`SELECT session_id FROM consolidations WHERE facts_in > 0`).get()) as { session_id: string | null };
+    expect(runRow.session_id).toBe(a.id);
+    const forC = (await db.prepare(`SELECT COUNT(*) AS n FROM consolidations WHERE session_id = ? AND summary IS NOT NULL`).get(c.id)) as { n: number | string };
+    expect(Number(forC.n)).toBe(0);
   });
 
   it("multibyte text around a NUL: content, context and speaker integrate whole", async () => {
