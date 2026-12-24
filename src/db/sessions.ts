@@ -7,6 +7,7 @@ import { withTransaction } from "./connection.js";
 import type { Db } from "./connection.js";
 import type { Session, SessionEvent } from "../types/data.js";
 import { speakerNameOf } from "./session-facts.js";
+import { storableId, storableTextOrNull } from "./stored-text.js";
 import {
   conversationKeyOf,
   DiskBudgetError,
@@ -280,7 +281,10 @@ async function writeEvent(
   const mcpSessionId = event.mcp_session_id || null;
   const clientSessionId = event.client_session_id || null;
   const contentType = event.content_type ?? "text";
-  const contentRef = event.content_ref ?? null;
+  // A line's text and speaker as a store can hold them (NUL removed); a
+  // reference holding a NUL names no file, so it is not kept (stored-text.ts).
+  const content = storableTextOrNull(event.content);
+  const contentRef = storableId(event.content_ref);
   const metadata = event.metadata ? JSON.stringify(event.metadata) : null;
   const occurredAt = event.occurred_at || null;
   const speaker = speakerNameOf(event.speaker);
@@ -312,7 +316,7 @@ async function writeEvent(
       event.event_type,
       event.role,
       contentType,
-      event.content,
+      content,
       contentRef,
       metadata,
       now,
@@ -336,7 +340,7 @@ async function writeEvent(
       event_type: event.event_type,
       role: event.role,
       content_type: contentType,
-      content: event.content,
+      content,
       content_ref: contentRef,
       metadata: event.metadata ?? null,
       created_at: now,

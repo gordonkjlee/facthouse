@@ -99,6 +99,7 @@ import {
 } from "../db/consolidations.js";
 import { normaliseForDedup } from "./heuristic.js";
 import { attachBackingSources } from "./backing.js";
+import { hasText, storableText, storableTextOrNull } from "../db/stored-text.js";
 import {
   claimForConsolidation,
   countClaimedFacts,
@@ -1508,6 +1509,11 @@ async function consolidateRun(
 
     // Build lookup map for O(1) access in Phase C and D
     const sessionFactMap = new Map(sessionFacts.map((f) => [f.id, f]));
+    // The claimed facts with text. A row an older engine stored as nothing
+    // but NULs reads blank once repaired (getClaimedFacts): it stays in the
+    // claim (the fence and the run's row see it, so it is settled) and counts
+    // as rejected, but no model stage, summary or record session sees it.
+    const withText = sessionFacts.filter((f) => hasText(f.content));
     const projectBySession = await getProjectsForSessions(
       db,
       [...new Set(sessionFacts.map((f) => f.session_id))],
@@ -1527,7 +1533,7 @@ async function consolidateRun(
     const knownDomains = knownDomainNames(storeVocabulary);
     const needsClassification: SessionFact[] = [];
     const autoClassified: ClassifiedFact[] = [];
-    for (const f of sessionFacts) {
+    for (const f of withText) {
       if (!f.domain_hint) {
         needsClassification.push(f);
         continue;
@@ -1583,7 +1589,7 @@ async function consolidateRun(
     // not counted: the stage's answer replaces it.
     const entityMap = new Map<string, { entities: ExtractedEntity[]; skipped: number }>();
     const needsEntityExtraction: SessionFact[] = [];
-    for (const sf of sessionFacts) {
+    for (const sf of withText) {
       if (sf.entities_json) {
         let stored: unknown;
         try {
@@ -1642,7 +1648,7 @@ async function consolidateRun(
       confidence: number;
       importance: number;
     }> = [];
-    let rejected = 0;
+    let rejected = sessionFacts.length - withText.length;
     /** Existing facts a candidate paraphrased ("enrich"). Not integrated as
      *  new facts; their scores are recomputed from the corroboration rows. */
     const enrichments: Array<{ existingFactId: string }> = [];
@@ -1806,7 +1812,7 @@ async function consolidateRun(
     // conversation. Mixed batches leave it null — per-session rolling
     // summaries are written as satellite consolidations rows below, not
     // dropped.
-    const uniqueSessionIds = new Set(sessionFacts.map((f) => f.session_id));
+    const uniqueSessionIds = new Set(withText.map((f) => f.session_id));
     const recordSessionId =
       uniqueSessionIds.size === 1 ? [...uniqueSessionIds][0] : null;
 
@@ -2423,7 +2429,7 @@ async function consolidateRun(
         const factId = factIdBySessionFact.get(rel.sessionFactId);
         if (!factId) continue;
         const relatedFactId = storedId(rel.relatedFactId);
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId,
           relatedFactId,
@@ -2441,7 +2447,8 @@ async function consolidateRun(
           fact_id: factId,
           related_fact_id: relatedFactId,
           context_verdict: rel.verdict,
-          reason: rel.reason,
+          // The reason as stored: the payload and the row are one value.
+          reason: written.reason,
         });
       }
 
@@ -2452,8 +2459,7 @@ async function consolidateRun(
         const factId = factIdBySessionFact.get(clash.sessionFactId);
         const holder = await currentHeadOf(db, storedId(clash.targetId));
         if (!factId || !holder || holder === factId) continue;
-        const reason = `${REPLACEMENT_CLASH}would have replaced "${clash.targetedContent}", but ${clash.why}`;
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId,
           relatedFactId: holder,
@@ -2463,7 +2469,7 @@ async function consolidateRun(
           factProject: clash.factProject,
           candidateProject: null,
           basis: "uncertain",
-          reason,
+          reason: `${REPLACEMENT_CLASH}would have replaced "${clash.targetedContent}", but ${clash.why}`,
           decidedBy: null,
         });
         relations.push({
@@ -2471,7 +2477,7 @@ async function consolidateRun(
           fact_id: factId,
           related_fact_id: holder,
           context_verdict: "not_comparable",
-          reason,
+          reason: written.reason,
         });
       }
 
@@ -2483,7 +2489,7 @@ async function consolidateRun(
         candidateProject: string | null;
         reason: string;
       }) => {
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId: row.factId,
           relatedFactId: null,
@@ -2501,7 +2507,7 @@ async function consolidateRun(
           fact_id: row.factId,
           related_fact_id: null,
           context_verdict: row.verdict,
-          reason: row.reason,
+          reason: written.reason,
         });
       };
       for (const twin of batchTwins) {
@@ -2604,24 +2610,29 @@ async function consolidateRun(
       const prior = await latestSessionSummaryRow(db, sessionId, consolidationId);
       const given = await closedGistsSince(db, sessionId);
       const gists = given.map((s) => s.gist);
+      // The summary is built from stored pieces: a closed topic's gist from
+      // segments an older engine stored can hold a NUL (JSON keeps it escaped).
+      // Made storable once, here, so the stored rows and the run's result
+      // carry one value.
+      const storable = (summary: string, openThreads: string[]) => ({
+        summary: storableText(summary),
+        openThreads: openThreads.map((t) => storableText(t)),
+        given,
+      });
       // The one owner of a conversation that integrated nothing: no provider is
       // asked; the prior summary, its open threads and the closed topics carry over.
       if (integrated.length === 0) {
-        return {
-          summary: carriedSummary(prior?.summary ?? null, gists),
-          openThreads: prior?.openThreads ?? [],
-          given,
-        };
+        return storable(carriedSummary(prior?.summary ?? null, gists), prior?.openThreads ?? []);
       }
       const result = await intelligence.summarise(facts, integrated, prior?.summary ?? null, gists);
-      return { ...result, given };
+      return storable(result.summary, result.openThreads);
     };
     let summaryText: string | null = null;
     let threads: string[] = [];
     if (recordSessionId) {
       try {
         caller.onIntegrateProgress?.(0, 1, "summarise");
-        const summaryResult = await summaryOf(recordSessionId, sessionFacts, integratedFacts);
+        const summaryResult = await summaryOf(recordSessionId, withText, integratedFacts);
         caller.onIntegrateProgress?.(1, 1, "summarise");
         await fencedWrite(db, integrateFence, async () => {
           await lockExtractCommit(db);
@@ -2652,7 +2663,7 @@ async function consolidateRun(
       for (const sessionId of uniqueSessionIds) {
         caller.onIntegrateProgress?.(summarised, uniqueSessionIds.size, "summarise");
         summarised += 1;
-        const factsFor = sessionFacts.filter((f) => f.session_id === sessionId);
+        const factsFor = withText.filter((f) => f.session_id === sessionId);
         const integratedFor = integratedFacts.filter(
           (f) => f.session_id === sessionId,
         );
@@ -3102,7 +3113,9 @@ function buildSituation(
   const prevNow = prev?.now ?? null;
   const prevStart = prev?.now_start_sequence ?? null;
   const referents = hasReferents ? capReferents(outcome.referents) : prevReferents;
-  const now = hasNow ? (outcome.now ?? null) : prevNow;
+  // A model's words enter the run once, as a store can hold them: the row,
+  // later prompts, a closed topic's gist and the summary all carry this text.
+  const now = hasNow ? storableTextOrNull(outcome.now) : prevNow;
 
   if (shifted && (prevNow != null || prevReferents.length > 0)) {
     const closed: TopicSegment = {
@@ -3380,13 +3393,16 @@ async function persistPending(
   };
   for (const { group, facts } of pending) {
     for (const item of facts) {
-      const primary = primaryEventForFact(group.events, item.content);
+      // The text as it will be stored (NUL removed), so the fact is matched
+      // to its line by what it says, not by a character no line keeps.
+      const content = storableText(item.content);
+      const primary = primaryEventForFact(group.events, content);
       // Said time is read from the lines this fact was extracted from: the
       // same sentence in another chunk of the conversation is another time.
       const readFrom = chunkLinesOf.get(item) ?? group.events;
       const fact = await insertSessionFact(db, {
         session_id: group.ref.id,
-        content: item.content,
+        content,
         source_origin: "inferred",
         domain_hint: item.domain_hint,
         subdomain_hint: item.subdomain_hint ?? null,
@@ -3399,7 +3415,7 @@ async function persistPending(
         source_quality: item.source_quality ?? "heuristic",
         speaker_role: speakerRoleOf(primary?.role),
         speaker: speakerNameOf(primary?.speaker),
-        said_at: saidAtFor(primaryEventForFact(readFrom, item.content), readFrom),
+        said_at: saidAtFor(primaryEventForFact(readFrom, content), readFrom),
         // Unclaimed: a later run's integrate (this run's, or the next) picks these up.
         consolidation_id: null,
       }, known);
@@ -3411,7 +3427,7 @@ async function persistPending(
         // Only lines the store holds now: a line deleted while the run was
         // reading it is never named as a source (the fact is kept without it).
         const window = await conversationOf(group.ref);
-        await linkExtractedFactToEvents(db, fact.id, item.content, window);
+        await linkExtractedFactToEvents(db, fact.id, content, window);
       }
     }
   }
