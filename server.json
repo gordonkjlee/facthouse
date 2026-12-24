@@ -7,12 +7,12 @@
     "url": "https://github.com/gordonkjlee/facthouse",
     "source": "github"
   },
-  "version": "0.61.3",
+  "version": "0.61.4",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@facthouse/mcp",
-      "version": "0.61.3",
+      "version": "0.61.4",
       "transport": {
         "type": "stdio"
       }
