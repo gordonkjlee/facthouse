@@ -398,6 +398,9 @@ describe("scheduler", () => {
     release();
     expect(await threshold).toBeNull();
     expect(runConsolidate.mock.calls.map((c) => c[1])).toEqual(["compaction"]);
+    // The refusal holds no slot: a later moment still runs.
+    expect(await scheduler.run("compaction")).toBe(STUB_RESULT);
+    expect(runConsolidate.mock.calls.map((c) => c[1])).toEqual(["compaction", "compaction"]);
     scheduler.stop();
   });
 

@@ -807,7 +807,16 @@ describe("v6.1 the refusal names the governing window", () => {
 describe("v6.1 a result line, then silence until the idle timeout", () => {
   it("keeps the result line's usage (507 per spawn): not an uncounted call", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const counter = path.join(scratch, "result-then-hang-spawns");
+    // Two marks per fake: `spawned` at its first statement, `reached` once its
+    // result line has been written to stdout. A spawn the idle timeout kills
+    // before its first line (a slow Node start on a loaded machine) reached no
+    // model and is not billed; one killed after writing but before its write
+    // callback ran was read and is billed. So the billed calls lie between the
+    // two counts under any interleaving: asserting equality with either one
+    // flakes. (A spawn that never started being billed is pinned by the (f)
+    // tests above; here every spawn normally starts.)
+    const spawned = path.join(scratch, "result-then-hang-spawned");
+    const reached = path.join(scratch, "result-then-hang-reached");
     const envelope = {
       type: "result",
       is_error: false,
@@ -820,20 +829,33 @@ describe("v6.1 a result line, then silence until the idle timeout", () => {
     };
     const hang = countingClaude(
       "result-then-hang",
-      counter,
+      spawned,
       `process.stdin.resume();\nprocess.stdin.on("end", () => {\n` +
-        `  process.stdout.write(${JSON.stringify(SYSTEM_INIT)} + "\\n" + ${JSON.stringify(JSON.stringify(envelope))} + "\\n");\n` +
+        `  process.stdout.write(${JSON.stringify(SYSTEM_INIT)} + "\\n" + ${JSON.stringify(JSON.stringify(envelope))} + "\\n", () => {\n` +
+        `    require("fs").appendFileSync(${JSON.stringify(reached)}, "x\\n");\n` +
+        `  });\n` +
         `  setInterval(() => {}, 1000);\n});\n`,
     );
     const provider = ownedByOneRun(createCliProvider({ command: hang, timeoutMs: 2_000 }));
-    await provider.extractFactsFromEvents([EVENT], []);
+    // Until a spawn has reached the model, by either side's account (at most
+    // five calls, two spawns each): only ten starved spawns in a row, about
+    // 20 s with no fake running, leave nothing to judge.
+    const billed = () => provider.peekUsage?.()?.calls ?? 0;
+    for (let call = 0; call < 5 && spawns(reached) === 0 && billed() === 0; call++) {
+      await provider.extractFactsFromEvents([EVENT], []);
+    }
     const usage = provider.takeUsage?.();
-    const n = spawns(counter);
-    // Precondition: the model was reached and the attempt recorded.
-    expect(n).toBeGreaterThan(0);
-    expect(usage?.calls ?? 0, JSON.stringify(usage)).toBe(n);
+    const calls = usage?.calls ?? 0;
+    // Precondition: the model was reached.
+    expect(calls, JSON.stringify(usage)).toBeGreaterThan(0);
+    // Every spawn that wrote its result line is a call; no spawn that never started is.
+    expect(calls, JSON.stringify(usage)).toBeGreaterThanOrEqual(spawns(reached));
+    expect(calls, JSON.stringify(usage)).toBeLessThanOrEqual(spawns(spawned));
+    // Each call kept its result line's usage.
+    expect(usage?.input_tokens, JSON.stringify(usage)).toBe(500 * calls);
+    expect(usage?.output_tokens, JSON.stringify(usage)).toBe(7 * calls);
     const view = budgetView(usage);
-    expect(view.used, JSON.stringify(usage)).toBe(507 * n);
+    expect(view.used, JSON.stringify(usage)).toBe(507 * calls);
     expect(view.unmetered, JSON.stringify(usage)).toBe(false);
   }, 60_000);
 });
