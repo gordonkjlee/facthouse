@@ -72,7 +72,7 @@ export function createIntelligenceProvider(
   if (type === "heuristic") return heuristic;
   if (type === "sampling") {
     return ctx.server
-      ? createSamplingProvider(ctx.server, heuristic, vocabulary)
+      ? createSamplingProvider(ctx.server, heuristic, vocabulary, ctx.abort)
       : heuristic;
   }
   if (type === "api") {

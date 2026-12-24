@@ -5,7 +5,10 @@
  * The decided behaviour: no integrate is started at close; the server leaves
  * at once when nothing is running, and what waits is integrated by the next
  * server start. A consolidate the assistant already started is not cut by the
- * close: it finishes, integrates and answers before the server leaves.
+ * close: it finishes, integrates and answers before the server leaves. A stop
+ * signal (Ctrl+C, SIGTERM) is different: it stops a run under way; that is
+ * tests/regressions/windows-exit-crash.test.ts. Here a Ctrl+C with nothing
+ * running starts nothing.
  *
  * Real surface: the built server over stdio (raw JSON-RPC and the SDK
  * client), synthetic stores made by `init --yes` in one temp folder, home
@@ -367,28 +370,8 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     }
     expect(now).toEqual({ pending: 0, integrated: FACTS.length, stranded: 0 });
   }, 60_000);
-  it("Ctrl+C while a session-start run is integrating: the server waits for it, starts none, strands nothing", async () => {
-    const fake = await heldHost();
-    // Default triggers: session_start on, and no exit moment.
-    const { dataDir, env } = makeStore((config) => onFakeHost(config, fake.baseUrl));
-    await seedPending(dataDir);
-    const server = rawServer(env, { sigint: true });
-    await server.start("shutdown-sigint");
-    const exited = server.exited.then((e) => e.code);
-
-    // Precondition: the session-start run is in flight, held inside a model call.
-    expect(await within(fake.firstRequest, CEILING_MS)).not.toBe("timeout");
-    server.sigint();
-    // Give a server that does not wait (or starts its own run) the time to act
-    // before the held answer is released.
-    await new Promise((r) => setTimeout(r, 500));
-    fake.release();
-
-    expect(await within(exited, CEILING_MS), "the server did not leave after Ctrl+C").not.toBe("timeout");
-    // Store state, not the exit code: a Windows exit right after an HTTP run
-    // can end in a native crash after everything is written (its own row).
-    expect(counts(dataDir)).toEqual({ pending: 0, integrated: FACTS.length, stranded: 0 });
-  }, 90_000);
+  // A Ctrl+C during a run under way stops that run (claims returned, spend
+  // settled) and leaves with exit 0: tests/regressions/windows-exit-crash.test.ts.
 
   it("Ctrl+C with facts waiting and nothing running: the server starts no run", async () => {
     const { dataDir, env } = makeStore(withoutSessionStart);
