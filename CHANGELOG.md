@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.61.4](https://github.com/gordonkjlee/facthouse/compare/v0.61.3...v0.61.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* **db:** one definition of a busy store ([b9ed390](https://github.com/gordonkjlee/facthouse/commit/b9ed390514835dcad78806181efd310917a28cf9))
+* **intelligence:** one domain whatever the Unicode spelling of its name ([#475](https://github.com/gordonkjlee/facthouse/issues/475)) ([a5a6b2d](https://github.com/gordonkjlee/facthouse/commit/a5a6b2dd2eaeecb445cfdd212feec719601d8e45))
+* **store:** keep text with a NUL whole without it, on both engines ([#477](https://github.com/gordonkjlee/facthouse/issues/477)) ([f56c436](https://github.com/gordonkjlee/facthouse/commit/f56c436cbcc19cef53021644bacb2d78cbedd94e))
+
 ## [0.61.3](https://github.com/gordonkjlee/facthouse/compare/v0.61.2...v0.61.3) (2026-12-23)
 
 
