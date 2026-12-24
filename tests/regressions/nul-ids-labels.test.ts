@@ -39,6 +39,9 @@ const { openDatabase, closeDatabase } = await import("../../src/db/connection.js
 const { applySchema } = await import("../../src/db/schema.js");
 const { createSession, ensureSession, insertEvent } = await import("../../src/db/sessions.js");
 const { insertFact } = await import("../../src/db/facts.js");
+const { createEntity, linkFactEntity, SUBJECT_OF } = await import("../../src/db/entities.js");
+const { recordEvent } = await import("../../src/cli/record.js");
+const { prepareStore } = await import("../../src/db/store-open.js");
 const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { createSessionManager, registerSessionReadTools } = await import("../../src/tools/session-manager.js");
@@ -133,7 +136,10 @@ async function mcpClient(db: Db, clientName = "test") {
 async function seeded(db: Db) {
   const alex = await insertFact(db, { content: "Alex works at Acme as a data engineer", domain: "work", source_type: "conversation" });
   await insertFact(db, { content: "Robin leads the design team at Acme", domain: "work", source_type: "conversation" });
-  return { factId: alex.id };
+  // An entity, so a name or topic lookup reaches the entity path (type filter, walk).
+  const entity = await createEntity(db, { type: "person", name: "Alex" });
+  await linkFactEntity(db, alex.id, entity.id, SUBJECT_OF);
+  return { factId: alex.id, entityId: entity.id };
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +256,7 @@ describe.each(ENGINES)("lookups with a NUL (%s)", (engine) => {
       expect(inference.isError, inference.text).toBe(false);
       const base: Record<string, Record<string, unknown>> = {
         search_knowledge: { query: "Alex works" },
-        get_entity: { name: "Alex" },
+        get_entity: { name: "Alex", type: "person" },
         get_context: { topic: "Alex" },
         check_fact: { fact_id: factId, answer: "confirmed" },
         capture_inference: { hypothesis: "Alex likes data work", evidence: [factId] },
@@ -279,6 +285,8 @@ describe.each(ENGINES)("lookups with a NUL (%s)", (engine) => {
           const r = await call(tool.name, { ...(base[tool.name] ?? {}), [key]: value });
           swept.push(`${tool.name}.${key}`);
           expect(r.text, `${tool.name}.${key}`).not.toMatch(DRIVER_ERROR);
+          // The tool's own JSON answer (a thrown error comes back as plain text).
+          expect(r.body.text, `${tool.name}.${key}: ${r.text}`).toBeUndefined();
         }
       }
       // The sweep reached the lookups this fix is about.
@@ -352,11 +360,15 @@ describe.each(ENGINES)("lookups with a NUL (%s)", (engine) => {
       expect(ids(plain.body, "results").length).toBeGreaterThan(0);
       expect(ids(nul.body, "results")).toEqual(ids(plain.body, "results"));
 
-      const entityPlain = await call("get_entity", { name: "Alex" });
-      const entityNul = await call("get_entity", { name: "Al" + NUL + "ex" });
-      expect(entityNul.isError, entityNul.text).toBe(false);
-      expect(ids(entityPlain.body, "facts").length).toBeGreaterThan(0);
-      expect(ids(entityNul.body, "facts")).toEqual(ids(entityPlain.body, "facts"));
+      for (const type of [undefined, "person"]) {
+        const entityPlain = await call("get_entity", { name: "Alex", ...(type ? { type } : {}) });
+        const entityNul = await call("get_entity", { name: "Al" + NUL + "ex", ...(type ? { type } : {}) });
+        expect(entityNul.isError, entityNul.text).toBe(false);
+        // The entity itself is found, not only facts mentioning the words.
+        expect(entityPlain.body.found).toBe(true);
+        expect(entityNul.body.found).toBe(true);
+        expect(ids(entityNul.body, "facts")).toEqual(ids(entityPlain.body, "facts"));
+      }
 
       const topicPlain = await call("get_context", { topic: "Alex" });
       const topicNul = await call("get_context", { topic: "Al" + NUL + "ex" });
@@ -424,6 +436,173 @@ describe("older SQLite rows holding a NUL (sqlite)", () => {
       expect(items.map((i) => i.hypothesis)).toEqual(["Alex likes data work"]);
     } finally {
       await client.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Design v2: tests for claims round 1 found untested
+// ---------------------------------------------------------------------------
+
+describe.each(ENGINES)("search embeds the words, not the NUL (%s)", (engine) => {
+  it("search_knowledge with an embedding provider: the query is embedded without the NUL", async () => {
+    const db = await store(engine);
+    await seeded(db);
+    const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const embedded: string[][] = [];
+    const provider = {
+      model: "stub-embed",
+      dimensions: 3,
+      defaultMinSimilarity: undefined,
+      async embed(texts: string[]) {
+        embedded.push(texts);
+        return { vectors: texts.map(() => new Float32Array([1, 0, 0])), model: "stub-embed", dimensions: 3 };
+      },
+    };
+    const server = new McpServer({ name: "facthouse-test", version: "0.0.0" });
+    registerReadTools(server, db, provider as never);
+    const [x, y] = InMemoryTransport.createLinkedPair();
+    await server.connect(x);
+    const client = new Client({ name: "t", version: "0" });
+    await client.connect(y);
+    try {
+      const r = (await client.callTool({ name: "search_knowledge", arguments: { query: "Alex" + NUL + " works" } })) as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      expect(r.isError ?? false, r.content[0]?.text).toBe(false);
+      expect(embedded).toEqual([["Alex works"]]);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("older SQLite rows holding a NUL, read into a write (sqlite)", () => {
+  it("validate_inference confirming an older inference with a NUL writes the whole hypothesis, without the NUL", async () => {
+    const db = await store("sqlite");
+    const { factId } = await seeded(db);
+    const id = randomUUID();
+    await db
+      .prepare(
+        `INSERT INTO inferences (id, hypothesis, status, reason, fact_id, metadata, created_at, validated_at)
+         VALUES (?, ?, 'pending', NULL, NULL, NULL, ?, NULL)`,
+      )
+      .run(id, "Alex likes" + NUL + " data work", new Date().toISOString());
+    await db.prepare(`INSERT INTO inference_evidence (inference_id, fact_id) VALUES (?, ?)`).run(id, factId);
+    expect(await holdsNul(db, "inferences", "hypothesis")).toBe(true);
+    const { client, call } = await mcpClient(db);
+    try {
+      const r = await call("validate_inference", { inference_id: id, confirmed: true });
+      expect(r.isError, r.text).toBe(false);
+      const fact = (await db.prepare(`SELECT content FROM facts WHERE id = ?`).get(r.body.fact_id as string)) as { content: string };
+      expect(fact.content).toBe("Alex likes data work");
+      expect(await holdsNul(db, "facts", "content")).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("capture_fact naming an older line whose speaker holds a NUL keeps the whole speaker, without the NUL", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const lineId = randomUUID();
+    await db
+      .prepare(
+        `INSERT INTO session_events (id, mcp_session_id, sequence, event_type, role, content_type, content, created_at, speaker)
+         VALUES (?, ?, 1, 'message', 'user', 'text', ?, ?, ?)`,
+      )
+      .run(lineId, session.id, "I work at Acme as a data engineer", new Date().toISOString(), "Al" + NUL + "ex");
+    expect(await holdsNul(db, "session_events", "speaker")).toBe(true);
+    const { client, call, sessions } = await mcpClient(db);
+    try {
+      await sessions.startSession("test", null);
+      const r = await call("capture_fact", { content: "Alex works at Acme as a data engineer", source_event_id: lineId });
+      expect(r.isError, r.text).toBe(false);
+      const row = (await db.prepare(`SELECT speaker, source_event_id FROM session_facts`).get()) as { speaker: string | null; source_event_id: string };
+      expect(row).toEqual({ speaker: "Alex", source_event_id: lineId });
+      expect(await holdsNul(db, "session_facts", "speaker")).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("an older id holding a NUL is still found on SQLite: get_events returns its line, ensureSession its row", async () => {
+    // A store written before this fix can hold such ids; SQLite binds and
+    // matches them exactly. Green on main; must stay green.
+    const db = await store("sqlite");
+    const key = "sess" + NUL + "-alex";
+    await db
+      .prepare(`INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at) VALUES (?, 'claude-code', NULL, ?, ?)`)
+      .run(key, new Date().toISOString(), new Date().toISOString());
+    await db
+      .prepare(
+        `INSERT INTO session_events (id, client_session_id, sequence, event_type, role, content_type, content, created_at)
+         VALUES (?, ?, 1, 'message', 'user', 'text', 'I work at Acme', ?)`,
+      )
+      .run(randomUUID(), key, new Date().toISOString());
+    const { client, call } = await mcpClient(db);
+    try {
+      const r = await call("get_events", { session_id: key });
+      expect(r.isError, r.text).toBe(false);
+      expect(r.body).toMatchObject({ total_events: 1, returned: 1 });
+    } finally {
+      await client.close();
+    }
+    const again = await ensureSession(db, { id: key, source_tool: "claude-code", project: null });
+    expect(again.started_at).toBeTruthy();
+    expect(Number(((await db.prepare(`SELECT COUNT(*) AS n FROM sessions`).get()) as { n: number }).n)).toBe(1);
+  });
+});
+
+describe("record: a held line whose hook session id holds a NUL (sqlite)", () => {
+  it("joins the session that was latest when it was held, not the latest when it is added", async () => {
+    const dataDir = scratch();
+    const file = path.join(dataDir, "memory.db");
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith("FACTHOUSE_") || k.startsWith("CLAUDE_")) delete env[k];
+    const { DatabaseSync } = await import("node:sqlite");
+    const { STORE_GUARD_FUNCTION } = await import("../../src/db/store-guard.js");
+    const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
+    let held: string;
+    {
+      const db = openDatabase(file);
+      await applySchema(db);
+      held = (await createSession(db, { source_tool: "test", project: null })).id;
+      await closeDatabase(db);
+    }
+    // Read-only for this Facthouse: record holds the line.
+    const setMin = (value: number) => {
+      const raw = new DatabaseSync(file);
+      raw.function(STORE_GUARD_FUNCTION, () => 999);
+      raw.exec(`UPDATE store_meta SET value = '${value}' WHERE key = 'min_write_schema'`);
+      raw.close();
+    };
+    setMin(SCHEMA_VERSION + 1);
+    const out = await recordEvent({
+      role: "user",
+      eventType: "message",
+      content: "I work at Acme",
+      sessionId: "conv" + NUL + "-alex",
+      dataDir,
+      env,
+    });
+    expect(out.kind).toBe("held");
+    setMin(SCHEMA_VERSION);
+    const db = openDatabase(file);
+    try {
+      // A later session, created before the held line is added.
+      await new Promise((r) => setTimeout(r, 5));
+      const later = await createSession(db, { source_tool: "test", project: null });
+      expect(later.id).not.toBe(held);
+      const state = await prepareStore(db, dataDir, { purpose: "write" });
+      expect(state.ingested).toBe(1);
+      const rows = (await db.prepare(`SELECT content, client_session_id, mcp_session_id FROM session_events`).all()) as Array<Record<string, string | null>>;
+      expect(rows).toEqual([{ content: "I work at Acme", client_session_id: null, mcp_session_id: held }]);
+    } finally {
+      await closeDatabase(db);
     }
   });
 });
