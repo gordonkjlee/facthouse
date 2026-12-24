@@ -194,13 +194,23 @@ export function openDatabase(dbPath: string): Db {
 export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
 /**
- * Another connection held the write lock past the busy timeout ("database is
- * locked"). A refusal for now, not a fault: a caller that can wait keeps its
- * work for the next try.
+ * Another connection held the lock too long: SQLite past its busy timeout
+ * ("database is locked", SQLITE_BUSY), Postgres past a `lock_timeout` or a
+ * NOWAIT ("lock timeout", "could not obtain lock"). The error or any error in
+ * its cause chain counts (a transaction a lock timeout ended is busy too). A
+ * refusal for now, not a fault: a caller that can wait keeps its work for the
+ * next try.
  */
 export function isStoreBusyError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  return /database is locked|SQLITE_BUSY/i.test(message);
+  const seen = new Set<unknown>();
+  let e: unknown = err;
+  while (e && !seen.has(e)) {
+    seen.add(e);
+    const message = e instanceof Error ? e.message : String(e);
+    if (/database is locked|SQLITE_BUSY|lock timeout|could not obtain lock/i.test(message)) return true;
+    e = e instanceof Error ? (e as Error & { cause?: unknown }).cause : undefined;
+  }
+  return false;
 }
 
 /**

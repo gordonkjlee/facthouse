@@ -3,8 +3,7 @@
  * Provides the log_event MCP tool and the withEventLogging wrapper.
  */
 
-import { pragmaWrite, SQLITE_BUSY_TIMEOUT_MS, type Db } from "../db/connection.js";
-import { isBusyError } from "../db/store-open.js";
+import { isStoreBusyError, pragmaWrite, SQLITE_BUSY_TIMEOUT_MS, type Db } from "../db/connection.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { toolError } from "./tool-error.js";
 import { z } from "zod";
@@ -126,7 +125,7 @@ export function sessionUnavailableMessage(use: SessionTool, cause: NoSessionCaus
       `${notSaved}. If this keeps happening, tell the person; restarting the AI tool may help.`
     );
   }
-  if (isBusyError(cause.err)) {
+  if (isStoreBusyError(cause.err)) {
     const head = "The session could not be started: another app was changing this store.";
     if (use === "get_events") {
       return `${head} ${notSaved}; saving a fact or line with capture_fact or log_event can start the session.`;
@@ -188,7 +187,7 @@ export function createSessionManager(
           project: want.conversationProject,
         });
       } catch (err) {
-        if (isBusyError(err)) throw err;
+        if (isStoreBusyError(err)) throw err;
         console.error(
           `[facthouse] Could not record the client conversation's project: ${err instanceof Error ? err.message : String(err)}`,
         );
