@@ -406,6 +406,50 @@ describe.each(ENGINES)("extract: the rest of a reply with a NUL (%s)", (engine) 
   });
 });
 
+describe.each(ENGINES)("extract through any provider: the sinks own the rule (%s)", (engine) => {
+  it("a provider's reply with a NUL in content, capture_context and now: all kept whole, and the next run asks nothing", async () => {
+    // Not the HTTP provider: a fix placed only in one provider's reply
+    // normaliser leaves the CLI and sampling replies stalling the store.
+    const db = await store(engine);
+    await twoLines(db);
+    let calls = 0;
+    const heuristic = createHeuristicProvider(PERSONAL_VOCABULARY);
+    const provider = {
+      ...heuristic,
+      async extractFactsFromEvents() {
+        calls += 1;
+        return {
+          facts: [{ content: FACT_NUL, capture_context: CONTEXT_NUL, domain_hint: "work", source_quality: "cli" as const }],
+          degraded: false,
+          now: CONTEXT_NUL,
+        };
+      },
+    };
+    const config = { ...CONFIG, extraction: { enabled: true, batch_size: 100 } };
+    await consolidate(db, provider as never, config as never, null, EXTRACT_ONLY);
+    expect(calls).toBe(1);
+    expect(await sessionFacts(db)).toEqual([{ content: FACT, capture_context: CONTEXT, source_event_id: null }]);
+    const nows = (await db.prepare(`SELECT now FROM consolidations WHERE now IS NOT NULL`).all()) as Array<{ now: string }>;
+    expect(nows.map((r) => r.now)).toEqual([CONTEXT]);
+    await consolidate(db, provider as never, config as never, null, EXTRACT_ONLY);
+    expect(calls).toBe(1);
+  });
+
+  it("a NUL now, then a topic shift: the closed topic reaches the conversation summary whole, without the NUL", async () => {
+    const db = await store(engine);
+    await twoLines(db);
+    const { fetch } = fakeHost(
+      (call) => (call === 1 ? [{ content: FACT, domain: "work" }] : [{ content: FACT_2, domain: "work" }]),
+      (call) => (call === 1 ? { session_now: CONTEXT_NUL } : { topic_shifted: true, session_now: "the design studio" }),
+    );
+    await consolidate(db, httpProvider(fetch), CONFIG as never);
+    const summaries = (await db.prepare(`SELECT summary FROM consolidations WHERE summary IS NOT NULL`).all()) as Array<{ summary: string }>;
+    expect(summaries.length).toBeGreaterThan(0);
+    expect(summaries.some((r) => r.summary.includes(CONTEXT))).toBe(true);
+    for (const r of summaries) expect(r.summary).not.toContain(NUL);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Inferences and fact checks
 // ---------------------------------------------------------------------------
@@ -542,9 +586,41 @@ describe("integrate meets a waiting fact an older engine stored with a NUL (sqli
     await insertOlderRow(db, { session_id: session.id, content: NUL + NUL + NUL, domain_hint: "work" });
     await insertOlderRow(db, { session_id: session.id, content: FACT, domain_hint: "work" });
     const result = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    expect(result.skipped ?? false).toBe(false);
     expect(result.factsIntegrated).toBe(1);
     const facts = (await db.prepare(`SELECT content FROM facts`).all()) as Array<{ content: string }>;
     expect(facts.map((f) => f.content)).toEqual([FACT]);
+    const waiting = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`).get()) as { n: number | string };
+    expect(Number(waiting.n)).toBe(0);
+  });
+
+  it("multibyte text around a NUL: content, context and speaker integrate whole", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, {
+      session_id: session.id,
+      content: "Zoë works" + NUL + " at the Café in Köln 😀",
+      capture_context: "über" + NUL + " jobs",
+      domain_hint: "work",
+      speaker: "Rö" + NUL + "bin",
+    });
+    await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    const facts = (await db.prepare(`SELECT content, capture_context, speaker FROM facts`).all()) as unknown[];
+    expect(facts).toEqual([{ content: "Zoë works at the Café in Köln 😀", capture_context: "über jobs", speaker: "Röbin" }]);
+  });
+
+  it("content that is only NULs, alone: the claim is settled — a later run recovers nothing and nothing waits", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertOlderRow(db, { session_id: session.id, content: NUL + NUL, domain_hint: "work" });
+    const first = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    expect(first.skipped ?? false).toBe(false);
+    expect(first.factsIntegrated).toBe(0);
+    const second = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY) as never, undefined, null, integrateOnly);
+    expect(second.skipped ?? false).toBe(false);
+    expect(second.recoveredClaims ?? 0).toBe(0);
+    const facts = (await db.prepare(`SELECT COUNT(*) AS n FROM facts`).get()) as { n: number | string };
+    expect(Number(facts.n)).toBe(0);
     const waiting = (await db.prepare(`SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`).get()) as { n: number | string };
     expect(Number(waiting.n)).toBe(0);
   });
