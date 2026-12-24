@@ -247,6 +247,63 @@ describe("import --from: an older store's rows holding a NUL", () => {
     expect(summary.facts).toMatchObject({ present: 1, conflicts: 0, added: 0 });
   });
 
+  it("folds a fact the target holds under another id with the same NUL bytes into it", async () => {
+    const from = await sourceStore();
+    const dataDir = await newStore("target");
+    await withStore(dataDir, async (db) => {
+      await db.prepare(`INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at) VALUES ('conv-t', 'claude-code', 'C--dev-app', ?, ?)`).run(T, T);
+      await db
+        .prepare(
+          `INSERT INTO facts (id, content, domain, confidence, importance, source_type, status, is_latest, created_at,
+             session_id, access_count, source_quality)
+           VALUES ('t1', ?, 'people', 0.7, 0.5, 'conversation', 'active', 1, ?, 'conv-t', 0, 'cli')`,
+        )
+        .run(`Robin likes${N} green tea`, T);
+      expect(await nulAt(db, "facts", "content", "t1")).toBe(12);
+    });
+    const run = io();
+    expect(await runMerge({ ...base(from, dataDir), json: true, io: run.io })).toBe(0);
+    const summary = JSON.parse(run.out.join("")).summary as { facts: { absorbed: number; added: number } };
+    expect(summary.facts).toMatchObject({ absorbed: 1, added: 0 });
+    await withStore(dataDir, async (db) => {
+      expect(await count(db, `SELECT COUNT(*) AS n FROM facts WHERE status = 'active' AND is_latest = 1`)).toBe(1);
+    });
+  });
+
+  it("stores a speaker by the one speaker rule: no NUL, trimmed, blank is none", async () => {
+    const from = await sourceStore();
+    await withStore(from, async (db) => {
+      await db.prepare(`UPDATE facts SET speaker = ? WHERE id = 'f1'`).run(`Rob${N}in `);
+      await db.prepare(`UPDATE session_facts SET speaker = ? WHERE id = 'sf1'`).run(N);
+      expect(await nulAt(db, "facts", "speaker", "f1")).toBe(4);
+      expect(await nulAt(db, "session_facts", "speaker", "sf1")).toBe(1);
+    });
+    const dataDir = await newStore("target");
+    expect(await runMerge({ ...base(from, dataDir), io: io().io })).toBe(0);
+    await withStore(dataDir, async (db) => {
+      expect(await storedText(db, "facts", "speaker", "f1")).toBe("Robin");
+      expect(await storedText(db, "session_facts", "speaker", "sf1")).toBeNull();
+    });
+  });
+
+  it("leaves a fact an earlier merge already stored cut, and says the source's whole one differs", async () => {
+    const from = await sourceStore();
+    const dataDir = await newStore("target");
+    expect(await runMerge({ ...base(from, dataDir), io: io().io })).toBe(0);
+    // What a merge before this fix left on a runtime that reads text cut at the NUL.
+    await withStore(dataDir, async (db) => {
+      await db.prepare(`UPDATE facts SET content = 'Robin likes' WHERE id = 'f1'`).run();
+    });
+    const again = io();
+    expect(await runMerge({ ...base(from, dataDir), json: true, io: again.io })).toBe(0);
+    const summary = JSON.parse(again.out.join("")).summary as { facts: { conflicts: number; added: number } };
+    expect(summary.facts).toMatchObject({ conflicts: 1, added: 0 });
+    await withStore(dataDir, async (db) => {
+      expect(await storedText(db, "facts", "content", "f1")).toBe("Robin likes");
+    });
+  });
+
+  // Guard (green before the fix too): a repair must give the same rows on every run.
   it("a second run finds nothing new and takes no backup", async () => {
     const from = await sourceStore();
     const dataDir = await newStore("target");

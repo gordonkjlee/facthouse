@@ -22,8 +22,11 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { closeDatabase, openDatabase, type Db } from "../../src/db/connection.js";
 import { applySchema } from "../../src/db/schema.js";
-import { BACKUPS_DIR } from "../../src/db/store-open.js";
-import { MERGE_PROMPTS } from "../../src/cli/merge.js";
+import { MERGE_PROMPTS, runMerge } from "../../src/cli/merge.js";
+import { BACKUPS_DIR, prepareStore } from "../../src/db/store-open.js";
+import { STORE_ENV_KEYS } from "../../src/identity.js";
+import { DEFAULT_CONFIG } from "../../src/types/config.js";
+import type { ServerConfig } from "../../src/types/config.js";
 
 const CLI = fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url));
 const FACTS = 40;
@@ -31,14 +34,23 @@ const T = (n: number) => `2026-11-${String(10 + (n % 15)).padStart(2, "0")}T10:0
 
 let root: string;
 let tmp: string;
+const saved: Record<string, string | undefined> = {};
+const HOMES = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
 
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "fh-merge-ctrlc-"));
+  for (const k of [...STORE_ENV_KEYS, ...HOMES]) saved[k] = process.env[k];
+  for (const k of STORE_ENV_KEYS) delete process.env[k];
+  for (const k of HOMES) process.env[k] = path.join(root, "home");
   tmp = path.join(root, "tmp");
   mkdirSync(tmp, { recursive: true });
   mkdirSync(path.join(root, "home"), { recursive: true });
 });
 afterEach(() => {
+  for (const [k, v] of Object.entries(saved)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -128,7 +140,7 @@ describe("import --from <store>: Ctrl+C", () => {
     const r = cli(["import", "--from", from, "--data", data], ctrlCPreload(DURING_DRY_PASS(tmp)));
     expect(r.stderr).toContain("[test] ctrl-c");
     expect(r.status).toBe(130);
-    expect(r.stderr).toContain(MERGE_PROMPTS.stoppedUnchanged);
+    expect(r.stderr).toContain(MERGE_PROMPTS.stoppedBefore);
     expect(workFolders()).toEqual([]);
     expect(fileHash(path.join(data, "memory.db"))).toBe(before);
     expect(existsSync(path.join(data, BACKUPS_DIR))).toBe(false);
@@ -156,7 +168,100 @@ describe("import --from <store>: Ctrl+C", () => {
     const r = cli(["import", "--from", from, "--data", data, "--dry-run"], ctrlCPreload(DURING_DRY_PASS(tmp)));
     expect(r.stderr).toContain("[test] ctrl-c");
     expect(r.status).toBe(130);
-    expect(r.stderr).toContain(MERGE_PROMPTS.stoppedUnchanged);
+    expect(r.stderr).toContain(MERGE_PROMPTS.stoppedBefore);
+    // Stopped inside the pass: it never reached its report.
+    expect(r.stdout).not.toContain("Dry run:");
     expect(workFolders()).toEqual([]);
+  });
+});
+
+function config(): ServerConfig {
+  return {
+    ...(DEFAULT_CONFIG as ServerConfig),
+    storage: { provider: "sqlite" },
+    temporal: { mode: "simple", bitemporal_since: null },
+  } as ServerConfig;
+}
+
+function io() {
+  const out: string[] = [];
+  const err: string[] = [];
+  return { io: { out: { write: (c: string) => void out.push(c) }, err: { write: (c: string) => void err.push(c) } }, out, err };
+}
+
+async function openTarget(dir: string): Promise<Db> {
+  const db = openDatabase(path.join(dir, "memory.db"));
+  await prepareStore(db, dir, { purpose: "write" });
+  return db;
+}
+
+describe("runMerge: where a stop is honoured", () => {
+  it("a stop asked after the target is opened and before the backup merges nothing and takes no backup", async () => {
+    const { from, data } = await stores();
+    const before = fileHash(path.join(data, "memory.db"));
+    const stop = new AbortController();
+    let probes = 0;
+    const run = io();
+    const code = await runMerge({
+      from,
+      dataDir: data,
+      dryRun: false,
+      json: false,
+      io: run.io,
+      config: config(),
+      openTarget,
+      // The second probe is the re-check after the lease: real I/O, where a Ctrl+C can be handled.
+      isListening: async () => {
+        if (++probes === 2) stop.abort();
+        return false;
+      },
+      tmpRoot: tmp,
+      cwd: root,
+      signal: stop.signal,
+    });
+    expect(probes).toBe(2);
+    expect(code).toBe(130);
+    expect(run.err.join("")).toContain(MERGE_PROMPTS.stoppedBefore);
+    expect(existsSync(path.join(data, BACKUPS_DIR)) ? readdirSync(path.join(data, BACKUPS_DIR)) : []).toEqual([]);
+    expect(fileHash(path.join(data, "memory.db"))).toBe(before);
+    expect(await count(data, `SELECT COUNT(*) AS n FROM consolidation_lock`)).toBe(0);
+    expect(workFolders()).toEqual([]);
+  });
+
+  it("a stop asked after the last chunk lets the finished merge report as finished", async () => {
+    const { from, data } = await stores();
+    // Count the real run's chunks on a twin target first.
+    const twin = path.join(root, "twin");
+    mkdirSync(twin, { recursive: true });
+    await withStore(twin, (db) => applySchema(db));
+    const probe = io();
+    expect(await runMerge({ from, dataDir: twin, dryRun: false, json: true, io: probe.io, config: config(), openTarget, isListening: async () => false, tmpRoot: tmp, cwd: root, chunkMs: 0 })).toBe(0);
+    const total = (JSON.parse(probe.out.join("")) as { summary: { chunks: number } }).summary.chunks;
+    expect(total).toBeGreaterThan(1);
+
+    const stop = new AbortController();
+    const run = io();
+    const code = await runMerge({
+      from,
+      dataDir: data,
+      dryRun: false,
+      json: true,
+      io: run.io,
+      config: config(),
+      openTarget,
+      isListening: async () => false,
+      tmpRoot: tmp,
+      cwd: root,
+      chunkMs: 0,
+      signal: stop.signal,
+      afterChunk: (n) => {
+        if (n === total) stop.abort();
+      },
+    });
+    expect(stop.signal.aborted).toBe(true);
+    expect(code).toBe(0);
+    expect(run.err.join("")).toBe("");
+    expect((JSON.parse(run.out.join("")) as { changes: boolean }).changes).toBe(true);
+    expect(await count(data, `SELECT COUNT(*) AS n FROM facts`)).toBe(FACTS);
   });
 });

@@ -319,6 +319,31 @@ describe("re-runs and crashes", () => {
     }
   });
 
+  it("a merge stopped at any chunk is completed by running it again, scores included", async () => {
+    const a = await newStore("a");
+    await seedSource(a.db);
+    const clean = await newStore("clean");
+    const total = (await merge(a.dir, clean.db, { chunkMs: 0 })).chunks;
+    expect(total).toBeGreaterThan(20);
+    const scores = (db: Db) =>
+      db.prepare(`SELECT id, status, superseded_by, is_latest, confidence FROM facts ORDER BY id`).all();
+    // The check confirms f2: its score must differ from an unchecked one, or this test proves nothing.
+    expect(await count(clean.db, `SELECT COUNT(*) AS n FROM fact_checks WHERE fact_id = 'f2'`)).toBe(1);
+    for (let stopAt = 1; stopAt < total; stopAt++) {
+      const b = await newStore(`s${stopAt}`);
+      await expect(
+        merge(a.dir, b.db, {
+          chunkMs: 0,
+          afterChunk: (n) => {
+            if (n === stopAt) throw new Error("simulated crash");
+          },
+        }),
+      ).rejects.toThrow("simulated crash");
+      await merge(a.dir, b.db, { chunkMs: 0 });
+      expect({ stopAt, facts: await scores(b.db) }).toEqual({ stopAt, facts: await scores(clean.db) });
+    }
+  });
+
   it("moves a fact on when the source later superseded it (forward only)", async () => {
     const a = await newStore("a");
     await seedSource(a.db);
