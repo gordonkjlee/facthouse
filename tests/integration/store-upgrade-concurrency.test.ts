@@ -80,14 +80,18 @@ for (const step of MIGRATIONS) {
 }
 // Hold the write lock inside the last step until the other process has read
 // where the store starts, so it read the old version and is now waiting for
-// the lock (or about to ask for it).
+// the lock (or about to ask for it). A process that must copy the store
+// first decides so inside a step's lock, then copies outside any lock: so if
+// the other process decided to copy, hold until that copy is finished too,
+// or this commit could land in the middle of it.
 const last = MIGRATIONS[MIGRATIONS.length - 1];
 const apply = last.apply;
+const has = (name) => existsSync(path.join(dir, name));
 last.apply = async (db, from) => {
   const until = Date.now() + 20000;
-  while (!existsSync(path.join(dir, "read-" + other))) {
+  while (!has("read-" + other) || (has("copying-" + other) && !has("copied-" + other))) {
     if (readdirSync(dir).some((n) => n.startsWith("failed-"))) { console.error("sibling failed"); process.exit(3); }
-    if (Date.now() > until) { console.error("sibling never read the store"); process.exit(2); }
+    if (Date.now() > until) { console.error("sibling never read the store or finished its copy"); process.exit(2); }
     await new Promise((r) => setTimeout(r, 5));
   }
   writeFileSync(path.join(dir, "held-" + me), "");
@@ -103,6 +107,19 @@ try {
   console.error(err);
   process.exit(1);
 }
+// A step that hands back for the copy says so while it still holds the lock
+// (so the other process, waiting for that lock, sees it before it can
+// commit); this process's next transaction starts only after the copy.
+const transaction = db.transaction.bind(db);
+let copying = false;
+db.transaction = (fn) => {
+  if (copying) { copying = false; writeFileSync(path.join(dir, "copied-" + me), ""); }
+  return transaction(async () => {
+    const outcome = await fn();
+    if (outcome && outcome.kind === "hook") { copying = true; writeFileSync(path.join(dir, "copying-" + me), ""); }
+    return outcome;
+  });
+};
 writeFileSync(path.join(dir, "ready-" + me), "");
 const until = Date.now() + 20000;
 for (;;) {
