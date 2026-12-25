@@ -189,7 +189,17 @@ describe.skipIf(!runnable)("extract cap on lines with no conversation", () => {
     await connecting;
 
     expect(await within(runEnded, CEILING_MS), "the session-start run did not end").not.toBe("timeout");
-    expect(ended).toBe(1);
+    // Then end the server's stdin and wait for it to leave by itself: a
+    // second run reading past the cap (one more session-start pass) would
+    // have to happen before that, so the count below is the server's last.
+    const child = (transport as unknown as { _process?: import("node:child_process").ChildProcess })._process;
+    expect(child, "the SDK transport's child process").toBeDefined();
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) =>
+      child!.once("close", (code, signal) => r({ code, signal })),
+    );
+    child!.stdin?.end();
+    expect(await within(closed, CEILING_MS), "the server did not leave by itself").toEqual({ code: 0, signal: null });
+    expect(ended, "one run").toBe(1);
     expect(await waiting(dataDir)).toBe(UNKEYED - EXTRACT_CAP_EVENTS);
   });
 });
