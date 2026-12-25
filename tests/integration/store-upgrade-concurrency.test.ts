@@ -967,7 +967,9 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
         { step: 36, write: "s-copied", waitFor: "a-holds", afterCopy: true },
         { step: 36, write: "s-busy", waitFor: "a-done" },
       ],
-      stopAfterMs: 3000,
+      // Stopped once it has said how the upgrade ended (no time margin).
+      stopAfterMs: 500,
+      stopOnErr: "Another Facthouse finished upgrading",
     };
     const raced = await inLockRace(35, [server, a]);
     expect(raced.history).toEqual([{ engine: "a", from: 35, to: 37 }]);
@@ -992,7 +994,9 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
         // The re-run's end: its busy wait failed (the holder lets go only now).
         { step: 36, write: "s-busy", waitFor: "s-busy" },
       ],
-      stopAfterMs: 3000,
+      // Stopped once it has said how the upgrade ended (no time margin).
+      stopAfterMs: 500,
+      stopOnErr: "Store upgraded",
     };
     const holder: InLockChild = { last: 37, waitBefore: "s-copied", holdLockMs: 1, holdUntil: "s-busy", write: "p-holds", insert: "held-row" };
     const raced = await inLockRace(35, [server, holder]);
@@ -1018,7 +1022,9 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
         // The re-run's end: its busy wait failed (the holder lets go only now).
         { step: 36, write: "s-busy", waitFor: "s-busy" },
       ],
-      stopAfterMs: 3000,
+      // Stopped once it has said how the upgrade ended (no time margin).
+      stopAfterMs: 500,
+      stopOnErr: "Store upgraded",
     };
     const holder: InLockChild = { last: 37, waitBefore: "s-copied", holdLockMs: 1, holdUntil: "s-busy", write: "p-holds" };
     const raced = await inLockRace(35, [server, holder]);
@@ -1069,7 +1075,9 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
       mcpInit: true,
       waitBefore: "a-holds",
       beforeStep: [{ step: 36, write: "s-at-36", waitFor: "a-done" }],
-      stopAfterMs: 3000,
+      // Stopped once it has said how the upgrade ended (no time margin).
+      stopAfterMs: 500,
+      stopOnErr: "Another Facthouse finished upgrading",
     };
     const raced = await inLockRace(35, [a, server]);
     expect(raced.history).toEqual([{ engine: "a", from: 35, to: 37 }]);
@@ -1093,7 +1101,9 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
         { step: 37, write: "s-at-37", waitFor: "p-holds" },
         { step: 37, write: "s-busy", waitFor: "s-busy" },
       ],
-      stopAfterMs: 3000,
+      // Stopped once it has said how the upgrade ended (no time margin).
+      stopAfterMs: 500,
+      stopOnErr: "Store upgraded",
     };
     const holder: InLockChild = { last: 37, waitBefore: "s-at-37", holdLockMs: 1, holdUntil: "s-busy", write: "p-holds", insert: "held-row" };
     const raced = await inLockRace(35, [server, holder]);
@@ -1104,6 +1114,30 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
     const before = raced.copies.find((c) => c.header === 35)!.name;
     expect(err).toContain(`Store upgraded; a copy from before is at`);
     expect(err).toMatch(new RegExp(`a copy from before is at [^\\n]*${before.replace(/\./g, "\\.")}`));
+  }, 60_000);
+
+  it("a retry that crosses a format reuses its copy when nobody wrote to the store meanwhile", async () => {
+    // Attempt 1 copies the store at 35 and applies 36; step 37 meets a holder
+    // that writes nothing. Attempt 2 (at 36) needs no new copy: the store
+    // differs from the first only by this server's own step.
+    const server: InLockChild = {
+      last: 37,
+      server: true,
+      mcpInit: true,
+      beforeStep: [
+        { step: 37, write: "s-at-37", waitFor: "p-holds" },
+        { step: 37, write: "s-busy", waitFor: "s-busy" },
+      ],
+      stopAfterMs: 500,
+      stopOnErr: "Store upgraded",
+    };
+    const holder: InLockChild = { last: 37, waitBefore: "s-at-37", holdLockMs: 1, holdUntil: "s-busy", write: "p-holds" };
+    const raced = await inLockRace(35, [server, holder]);
+    expect(existsSync(path.join(dir!, "s-busy"))).toBe(true);
+    const err = raced.outs[0]!.err;
+    expect(raced.copies.map((c) => c.header)).toEqual([35]);
+    expect(err).toContain(`Store upgraded; a copy from before is at`);
+    expect(err).toContain(raced.backups[0]!);
   }, 60_000);
 
   it("a retry whose copy cannot be made says the steps an earlier attempt made stand", async () => {
