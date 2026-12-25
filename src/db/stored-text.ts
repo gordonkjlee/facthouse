@@ -12,7 +12,11 @@
  *   summary the engine stores) has every NUL removed — the words are kept, and a fact is never
  *   lost or a run stopped for a character that carries no meaning in text;
  * - an id or a reference holding a NUL names nothing the store holds, so it
- *   is treated as absent (removing the NUL could name something else);
+ *   is treated as absent (removing the NUL could name something else) — except
+ *   where an older SQLite store already holds that exact id (`lookupId`);
+ * - a label (a client's name, a project) is text: every NUL removed;
+ * - lookup text (a search, a name, a topic) is matched as it is stored: every
+ *   NUL removed;
  * - text with nothing but spaces once NULs are removed is no text.
  *
  * Fields with a shape of their own keep their own rule, which refuses a NUL:
@@ -37,6 +41,17 @@ export function storableTextOrNull<T>(s: T | null | undefined): T | null {
 /** An id or reference as given; null when absent, not a string, or holding a NUL. */
 export function storableId(s: unknown): string | null {
   return typeof s === "string" && s !== "" && !s.includes(NUL) ? s : null;
+}
+
+/**
+ * An id a lookup binds, or null when nothing on this store can match it (no
+ * query). Postgres holds no NUL, so an id holding one names nothing there. A
+ * SQLite store written before NULs were removed can hold ids with one, and
+ * SQLite matches a bound id exactly, so there the id is looked up as given.
+ */
+export function lookupId(db: Pick<Db, "dialect">, id: unknown): string | null {
+  if (typeof id !== "string") return null;
+  return db.dialect === "sqlite" ? id : storableId(id);
 }
 
 /** A string with something other than spaces once NULs are removed. */

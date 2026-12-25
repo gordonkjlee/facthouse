@@ -397,21 +397,52 @@ async function runMergeCmd(from: string, values: Record<string, unknown>) {
     process.exit(1);
   }
   const config = loadShippedStoreConfig(dataDir);
-  const code = await runMerge({
-    from,
-    dataDir,
-    dryRun: Boolean(values["dry-run"]),
-    domainMapPath: values["domain-map"] as string | undefined,
-    json: Boolean(values.json),
-    io: { out: process.stdout, err: process.stderr },
-    config,
-    openTarget: async (dir) => {
-      const db = await openStore(dir, config);
-      await prepareForCli(db, dir, "write");
-      return db;
-    },
-    isListening: (dir) => isServerListening(dir),
-  });
+  // Ctrl+C: before the merge writes it stops (exit 130, its work folder
+  // removed); once it is writing it says it will finish first. A second press
+  // quits at once. One press can arrive as two events, so the quit is armed
+  // only once the event loop has been free for ABORT_SECOND_KEYPRESS_MS after
+  // the first: a write chunk is synchronous (about a second), and a press
+  // that arrived during it is handled only when it ends, so the time a press
+  // is handled says nothing about when it was made. The timer fires in the
+  // timers phase of the first free turn after the window; a press queued
+  // meanwhile is handled in that turn's poll phase, before the check phase
+  // where the immediate arms the quit.
+  const stop = new AbortController();
+  let quitArmed = false;
+  const onSigint = () => {
+    if (!stop.signal.aborted) {
+      stop.abort();
+      setTimeout(() => {
+        setImmediate(() => {
+          quitArmed = true;
+        }).unref();
+      }, ABORT_SECOND_KEYPRESS_MS).unref();
+      return;
+    }
+    if (quitArmed) process.exit(130);
+  };
+  process.on("SIGINT", onSigint);
+  let code: number;
+  try {
+    code = await runMerge({
+      from,
+      dataDir,
+      dryRun: Boolean(values["dry-run"]),
+      domainMapPath: values["domain-map"] as string | undefined,
+      json: Boolean(values.json),
+      io: { out: process.stdout, err: process.stderr },
+      config,
+      openTarget: async (dir) => {
+        const db = await openStore(dir, config);
+        await prepareForCli(db, dir, "write");
+        return db;
+      },
+      isListening: (dir) => isServerListening(dir),
+      signal: stop.signal,
+    });
+  } finally {
+    process.off("SIGINT", onSigint);
+  }
   process.exit(code);
 }
 

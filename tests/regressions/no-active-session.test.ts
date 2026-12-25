@@ -213,25 +213,48 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
   }, 90_000);
 
   it("a store busy for a second when the client connects still gets its session, as before", async () => {
-    const { env, data } = setUp();
-    const raw = holdWriteLock(data);
-    const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
-    const client = new Client({ name: CLIENT_NAME, version: "1.0.0" }, { capabilities: {} });
-    await client.connect(transport);
-    clients.push(client);
-    // The start at connect is waiting on the lock; free the store a second later.
-    await new Promise((r) => setTimeout(r, 1_000));
-    raw.exec("ROLLBACK");
+    // The connect-time start stamps `started_at` just before the INSERT that
+    // waits on the lock (createSession), and nothing else writes the session
+    // first here (no tool is called until the store is free). So a row
+    // started before the rollback is a start that waited on the lock; one
+    // started after it never met the lock (a server slow to begin), which
+    // proves nothing either way: try again on a fresh store, at most three
+    // times. Only three slow starts in a row leave nothing to judge.
+    let waited = false;
+    for (let attempt = 0; attempt < 3 && !waited; attempt++) {
+      if (attempt > 0) {
+        for (const c of clients.splice(0)) await c.close().catch(() => undefined);
+        for (const l of locks.splice(0)) l.close();
+        rmSync(root!, { recursive: true, force: true });
+      }
+      const { env, data } = setUp();
+      const raw = holdWriteLock(data);
+      const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
+      const client = new Client({ name: CLIENT_NAME, version: "1.0.0" }, { capabilities: {} });
+      await client.connect(transport);
+      clients.push(client);
+      // The start at connect is waiting on the lock; free the store a second later.
+      await new Promise((r) => setTimeout(r, 1_000));
+      const rollbackAt = Date.now();
+      raw.exec("ROLLBACK");
 
-    const context = await client.callTool({ name: "get_session_context", arguments: {} });
-    expect(isError(context), text(context)).toBe(false);
-    const sessionId = (JSON.parse(text(context)) as { session_id: string | null }).session_id;
-    expect(sessionId).not.toBeNull();
-    const rows = raw.prepare("SELECT id, source_tool FROM sessions").all() as Array<{ id: string; source_tool: string | null }>;
-    expect(rows).toHaveLength(1);
-    expect(rows[0].id).toBe(sessionId);
-    expect(rows[0].source_tool).toBe(CLIENT_NAME);
-  }, 60_000);
+      const context = await client.callTool({ name: "get_session_context", arguments: {} });
+      expect(isError(context), text(context)).toBe(false);
+      const sessionId = (JSON.parse(text(context)) as { session_id: string | null }).session_id;
+      expect(sessionId).not.toBeNull();
+      const rows = raw.prepare("SELECT id, source_tool, started_at FROM sessions").all() as Array<{
+        id: string;
+        source_tool: string | null;
+        started_at: string;
+      }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0].id).toBe(sessionId);
+      expect(rows[0].source_tool).toBe(CLIENT_NAME);
+      waited = Date.parse(rows[0].started_at) < rollbackAt;
+    }
+    // Precondition: the start really met the held lock and waited it out.
+    expect(waited, "the session start never began while the store was busy").toBe(true);
+  }, 120_000);
 
   it("get_events on a store this build may only read answers the store's own sentence, in the same shape", async () => {
     const { env, data } = setUp();

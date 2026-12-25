@@ -499,6 +499,16 @@ describe("PR 2: single after-run owner", () => {
     });
   });
 
+  /** Resolve with the value, or "timeout" after `ms`: a hang fails, it does not stall. */
+  async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([p, new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), ms)))]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   describe.skipIf(!serverRunnable)("A2-1 server: session_start with the capped CLI on extract's route", () => {
     it("refuses integrate too (its entities/classify calls ride extract's route), says so, spawns nothing, and does not say lines are still waiting", async () => {
       const dir = path.join(scratch, "store-a21-server");
@@ -537,8 +547,18 @@ describe("PR 2: single after-run owner", () => {
       const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "pipe" });
       let stderr = "";
       transport.stderr?.on("data", (b: Buffer) => (stderr += b.toString()));
+      // The server's stderr ends when the process has gone: every line it
+      // printed has been read, and nothing more can change the store.
+      const stderrEnded = new Promise<void>((r) => transport.stderr?.once("end", () => r()));
       const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
       await client.connect(transport);
+      // The server process itself: the SDK's close() ends stdin but kills a
+      // server still up 2 s later, which would hide one that lingers.
+      const child = (transport as unknown as { _process?: import("node:child_process").ChildProcess })._process;
+      expect(child, "the SDK transport's child process").toBeDefined();
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        child!.once("exit", (code, signal) => resolve({ code, signal })),
+      );
       const namesIntegrateRefusal = (text: string) =>
         text.split(/\r?\n/).some((l) => /integrat/i.test(l) && /budget|cap/i.test(l));
       try {
@@ -552,8 +572,15 @@ describe("PR 2: single after-run owner", () => {
             if (integrated > 0 || namesIntegrateRefusal(stderr)) break;
             await new Promise((r) => setTimeout(r, 200));
           }
-          // The run's result handler prints right after the run.
-          await new Promise((r) => setTimeout(r, 1500));
+          // The refusal is the run's own after-run line, printed once the run
+          // has ended. End the server's stdin (it starts nothing and leaves by
+          // itself) and wait for it to exit cleanly and its stderr to end, so
+          // what follows reads everything it printed and its final store.
+          child!.stdin?.end();
+          const exit = await within(exited, 30_000);
+          expect(exit, "the server did not leave").not.toBe("timeout");
+          expect(exit, stderr).toEqual({ code: 0, signal: null });
+          expect(await within(stderrEnded, 30_000), "the server's stderr did not end").not.toBe("timeout");
           integrated = ((await store.prepare("SELECT COUNT(*) AS n FROM facts").get()) as { n: number }).n;
           // No billed CLI call after the gate refused the CLI.
           expect(spawns(counter), stderr).toBe(0);

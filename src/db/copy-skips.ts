@@ -9,6 +9,7 @@
  */
 
 import type { Db } from "./connection.js";
+import { storableTextOrNull } from "./stored-text.js";
 
 export type CopySkipReason = "entrypoint" | "temp-folder";
 
@@ -58,7 +59,8 @@ export async function recordCopySkip(
       skip.conversation_key,
       skip.path,
       skip.reason,
-      skip.marker,
+      // A label read from the transcript (its entrypoint), as a store can hold it.
+      storableTextOrNull(skip.marker),
       new Date().toISOString(),
     );
 }

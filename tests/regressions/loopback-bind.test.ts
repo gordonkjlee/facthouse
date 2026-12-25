@@ -62,6 +62,19 @@ describe("bindLoopback", () => {
     expect(res.status).toBe(200);
   });
 
+  it("a listen error that is not a bad port (EACCES, EADDRINUSE) rejects after one listen and leaves no error listener", async () => {
+    for (const code of ["EACCES", "EADDRINUSE"]) {
+      resetPortLies();
+      portLies.failWith = code;
+      const server = hello();
+      const errorListeners = server.listenerCount("error");
+      await expect(bindLoopback(server)).rejects.toMatchObject({ code });
+      expect(portLies.listens, code).toBe(1);
+      expect(server.listenerCount("error"), code).toBe(errorListeners);
+      expect(server.listening, code).toBe(false);
+    }
+  });
+
   it("gives up after LOOPBACK_BIND_ATTEMPTS binds, more than the longest bad run, and leaves the server closed", async () => {
     expect(LOOPBACK_BIND_ATTEMPTS).toBeGreaterThanOrEqual(6);
     expect(LOOPBACK_BIND_ATTEMPTS).toBeLessThanOrEqual(10);

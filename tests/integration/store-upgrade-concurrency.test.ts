@@ -4,7 +4,9 @@
  *
  * Real child processes, not two handles in one process: the lock that
  * matters is SQLite's file lock between processes. A barrier makes both
- * children reach the open before either starts upgrading.
+ * children reach the open before either starts upgrading, and the process
+ * applying the last step holds it until the other has read where the store
+ * starts: the overlap is a fact of each run, not a matter of timing.
  *
  * Requires a build (CI runs `build` before `test`); skips when dist is absent.
  */
@@ -59,12 +61,40 @@ const [dir, distDb, me] = process.argv.slice(2);
 const { openDatabase, closeDatabase } = await import(new URL("connection.js", distDb));
 const { prepareStore } = await import(new URL("store-open.js", distDb));
 const { MIGRATIONS } = await import(new URL("schema.js", distDb));
-// Hold the write lock a while inside the last step, so the other process,
-// which read the old version at the same moment, is still waiting for it.
+const other = me === "a" ? "b" : "a";
+// runStep reads a step's foreignKeysOff after applySchema has read where the
+// store starts and before the step's transaction begins: say so, once.
+let told = false;
+for (const step of MIGRATIONS) {
+  if (step.to <= 35) continue;
+  const value = step.foreignKeysOff;
+  Object.defineProperty(step, "foreignKeysOff", {
+    get() {
+      if (!told) {
+        told = true;
+        writeFileSync(path.join(dir, "read-" + me), "");
+      }
+      return value;
+    },
+  });
+}
+// Hold the write lock inside the last step until the other process has read
+// where the store starts, so it read the old version and is now waiting for
+// the lock (or about to ask for it). A process that must copy the store
+// first decides so inside a step's lock, then copies outside any lock: so if
+// the other process decided to copy, hold until that copy is finished too,
+// or this commit could land in the middle of it.
 const last = MIGRATIONS[MIGRATIONS.length - 1];
 const apply = last.apply;
+const has = (name) => existsSync(path.join(dir, name));
 last.apply = async (db, from) => {
-  await new Promise((r) => setTimeout(r, 400));
+  const until = Date.now() + 20000;
+  while (!has("read-" + other) || (has("copying-" + other) && !has("copied-" + other))) {
+    if (readdirSync(dir).some((n) => n.startsWith("failed-"))) { console.error("sibling failed"); process.exit(3); }
+    if (Date.now() > until) { console.error("sibling never read the store or finished its copy"); process.exit(2); }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  writeFileSync(path.join(dir, "held-" + me), "");
   return apply(db, from);
 };
 let db;
@@ -77,6 +107,19 @@ try {
   console.error(err);
   process.exit(1);
 }
+// A step that hands back for the copy says so while it still holds the lock
+// (so the other process, waiting for that lock, sees it before it can
+// commit); this process's next transaction starts only after the copy.
+const transaction = db.transaction.bind(db);
+let copying = false;
+db.transaction = (fn) => {
+  if (copying) { copying = false; writeFileSync(path.join(dir, "copied-" + me), ""); }
+  return transaction(async () => {
+    const outcome = await fn();
+    if (outcome && outcome.kind === "hook") { copying = true; writeFileSync(path.join(dir, "copying-" + me), ""); }
+    return outcome;
+  });
+};
 writeFileSync(path.join(dir, "ready-" + me), "");
 const until = Date.now() + 20000;
 for (;;) {
@@ -120,6 +163,9 @@ describe.skipIf(!haveDist)("two processes upgrading one store", () => {
     // open says why here, before its sibling's barrier message.
     expect([a.code, b.code], `a: ${a.err}\nb: ${b.err}`).toEqual([0, 0]);
     expect(a.err + b.err).not.toMatch(/barrier timed out/);
+    // The overlap happened: one process held the last step until the other
+    // had read where the store starts.
+    expect(readdirSync(dir).filter((n) => n.startsWith("held-"))).toHaveLength(1);
     expect(JSON.parse(a.out).mode).toBe("write");
     expect(JSON.parse(b.out).mode).toBe("write");
 
