@@ -675,3 +675,106 @@ describe.each(ENGINES)("ensureSession fills a null project without the NUL (%s)"
     expect(rows).toEqual([{ project: "acme" }]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Design v4: a client id an older SQLite store already holds is kept
+// ---------------------------------------------------------------------------
+
+describe("an older SQLite conversation keyed under a NUL id continues (sqlite)", () => {
+  const hex = async (db: Db, sql: string) =>
+    ((await db.prepare(sql).all()) as Array<{ h: string | null }>).map((r) => r.h);
+  async function olderConversation(db: Db, key: string): Promise<void> {
+    const now = new Date().toISOString();
+    await db
+      .prepare(`INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at) VALUES (?, 'claude-code', NULL, ?, ?)`)
+      .run(key, now, now);
+    await db
+      .prepare(
+        `INSERT INTO session_events (id, client_session_id, sequence, event_type, role, content_type, content, created_at)
+         VALUES (?, ?, 1, 'message', 'user', 'text', 'I work at Acme', ?)`,
+      )
+      .run(randomUUID(), key, now);
+  }
+
+  it("record: the next line with that hook id stays in its conversation", async () => {
+    const db = await store("sqlite");
+    const key = "conv" + NUL + "-alex";
+    await olderConversation(db, key);
+    const event = await insertRecordedEvent(db, {
+      role: "user",
+      event_type: "message",
+      content: "Robin leads the design team",
+      content_type: "text",
+      session_id: key,
+      speaker: null,
+      occurred_at: null,
+      project: null,
+      label_project: null,
+    });
+    expect(event.mcp_session_id).toBeNull();
+    expect(await hex(db, `SELECT hex(client_session_id) AS h FROM session_events ORDER BY sequence`)).toEqual([
+      "636F6E76002D616C6578",
+      "636F6E76002D616C6578",
+    ]);
+    expect(await hex(db, `SELECT hex(id) AS h FROM sessions`)).toEqual(["636F6E76002D616C6578"]);
+    const { client, call } = await mcpClient(db);
+    try {
+      const r = await call("get_events", { session_id: key });
+      expect(r.body).toMatchObject({ total_events: 2, returned: 2 });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("copy: a transcript whose sessionId already names that conversation continues it, in one conversation", async () => {
+    const db = await store("sqlite");
+    const key = "sess" + NUL + "-alex";
+    await olderConversation(db, key);
+    const home = path.join(scratch(), "claude-home");
+    transcript(home, "sess-alex", [
+      { type: "user", sessionId: key, uuid: "u2", message: { role: "user", content: "Robin leads the design team" } },
+    ]);
+    const copied = await copySources(db, [{ kind: "claude-code", home }]);
+    expect(copied.events_inserted).toBe(1);
+    expect(await hex(db, `SELECT hex(client_session_id) AS h FROM session_events ORDER BY sequence`)).toEqual([
+      "73657373002D616C6578",
+      "73657373002D616C6578",
+    ]);
+    expect(await hex(db, `SELECT hex(id) AS h FROM sessions`)).toEqual(["73657373002D616C6578"]);
+  });
+});
+
+describe("older SQLite lines past the first 500 an extract read loads (sqlite)", () => {
+  it("a fact equal to the whole text of an older line at position 500 is linked to it", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const now = new Date().toISOString();
+    const insert = db.prepare(
+      `INSERT INTO session_events (id, mcp_session_id, sequence, event_type, role, content_type, content, created_at)
+       VALUES (?, ?, ?, 'message', 'user', 'text', ?, ?)`,
+    );
+    let target = "";
+    for (let seq = 1; seq <= 520; seq++) {
+      const id = randomUUID();
+      // Index 499 of the loaded lines: the last of the first 500.
+      const content = seq === 500 ? "I work at" + NUL + " Acme as a data engineer" : `Filler line number ${seq}`;
+      if (seq === 500) target = id;
+      await insert.run(id, session.id, seq, content, now);
+    }
+    const provider = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents() {
+        return { facts: [{ content: "I work at Acme as a data engineer", domain_hint: "work", source_quality: "cli" as const }], degraded: false };
+      },
+    };
+    await consolidate(
+      db,
+      provider as never,
+      { domains: PERSONAL_VOCABULARY, intelligence: { provider: "http", api_key: null }, extraction: { enabled: true, batch_size: 100 } } as never,
+      null,
+      { copy: false, extract: true, integrate: false },
+    );
+    const links = (await db.prepare(`SELECT event_id, extraction_type FROM session_fact_sources`).all()) as Array<{ event_id: string; extraction_type: string }>;
+    expect(links).toContainEqual({ event_id: target, extraction_type: "primary" });
+  });
+});
