@@ -33,6 +33,7 @@ import {
 import path from "node:path";
 import { isSqliteFullError, isStoreBusyError, type Db } from "./connection.js";
 import {
+  clientSessionId,
   createSession,
   ensureSession,
   getLatestSession,
@@ -88,20 +89,23 @@ export function heldEventsPath(dataDir: string): string {
  * a store that has none): see `recordEvent` for why that fallback exists.
  */
 export async function insertRecordedEvent(db: Db, ev: RecordedEvent): Promise<SessionEvent> {
+  // The hook's conversation id as this store keeps it; one that names nothing
+  // is a line with no id (a held file from an older engine can carry one).
+  const sessionId = await clientSessionId(db, ev.session_id);
   const held = ev.fallback_session_id ? await getSession(db, ev.fallback_session_id) : null;
-  const mcpSessionId = ev.session_id
+  const mcpSessionId = sessionId
     ? null
     : held
       ? held.id
       : await resolveOwnSession(db, ev.label_project);
-  if (ev.session_id) {
-    await ensureSession(db, { id: ev.session_id, source_tool: "cli", project: ev.project });
+  if (sessionId) {
+    await ensureSession(db, { id: sessionId, source_tool: "cli", project: ev.project });
   }
   return insertEvent(db, {
     id: ev.id,
     created_at: ev.created_at,
     mcp_session_id: mcpSessionId,
-    client_session_id: ev.session_id,
+    client_session_id: sessionId,
     event_type: ev.event_type,
     role: ev.role,
     content: ev.content,
