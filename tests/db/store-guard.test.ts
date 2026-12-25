@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -818,6 +818,83 @@ describe("one record across a caller's attempts (busy retry)", () => {
       expect(state.upgraded?.beforeSteps).toBe(true);
     } finally {
       step.apply = original;
+    }
+  });
+
+  it("a copy that is gone is not reused: the next attempt copies again and names the new copy", async () => {
+    const old = await storeAt(dbPath, 35);
+    const step = MIGRATIONS.find((m) => m.to === guard.GUARD_SINCE) as { apply: (db: Db, from: number) => Promise<void> };
+    const original = step.apply;
+    let calls = 0;
+    step.apply = async (db, from) => {
+      calls += 1;
+      if (calls === 1) throw new Error("database is locked");
+      return original(db, from);
+    };
+    try {
+      const record = newUpgradeRecord();
+      await expect(prepareStore(old, dir, { purpose: "write", record })).rejects.toThrow(/database is locked/);
+      const [first] = readdirSync(path.join(dir, BACKUPS_DIR));
+      expect(first).toBeDefined();
+      // Nobody wrote, but the copy is gone (deleted by hand, or rotated out).
+      unlinkSync(path.join(dir, BACKUPS_DIR, first!));
+      const state = await prepareStore(old, dir, { purpose: "write", record });
+      const after = readdirSync(path.join(dir, BACKUPS_DIR));
+      expect(after).toHaveLength(1);
+      expect(after[0]).not.toBe(first);
+      expect(path.basename(state.upgraded?.backup ?? "")).toBe(after[0]);
+    } finally {
+      step.apply = original;
+    }
+  });
+
+  it("a copy that cannot be made names the copy an earlier attempt took, which is still there", async () => {
+    const old = await storeAt(dbPath, 35);
+    const other = openAt(dbPath);
+    const step = MIGRATIONS.find((m) => m.to === guard.GUARD_SINCE) as { apply: (db: Db, from: number) => Promise<void> };
+    const original = step.apply;
+    step.apply = async () => {
+      throw new Error("database is locked");
+    };
+    try {
+      const record = newUpgradeRecord();
+      await expect(prepareStore(old, dir, { purpose: "write", record })).rejects.toThrow(/database is locked/);
+      const [first] = readdirSync(path.join(dir, BACKUPS_DIR));
+      // The earlier copy is kept elsewhere; no further copy can be made in backups/.
+      const keptDir = path.join(dir, "kept");
+      mkdirSync(keptDir);
+      const kept = path.join(keptDir, first!);
+      renameSync(path.join(dir, BACKUPS_DIR, first!), kept);
+      record.copies[0]!.file = kept;
+      rmSync(path.join(dir, BACKUPS_DIR), { recursive: true });
+      writeFileSync(path.join(dir, BACKUPS_DIR), "in the way");
+      // Another app writes, so the kept copy is no longer current: a fresh one is needed.
+      await addSession(other, "written-between");
+      const err = await prepareStore(old, dir, { purpose: "write", record }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(StoreBackupError);
+      expect((err as Error).message).toContain(
+        `A copy of the store at format 35, taken earlier, is at ${kept.replace(/\\/g, "/")}.`,
+      );
+    } finally {
+      step.apply = original;
+    }
+  });
+
+  it("on Postgres, a deferred open reports the upgrade it made itself (steps come from the return value)", async () => {
+    const pg = await openPgliteDatabase();
+    try {
+      await applySchema(pg);
+      // Back to the format before this engine's last step.
+      await pg.exec(`DELETE FROM schema_migrations WHERE version = ${SCHEMA_VERSION}`);
+      await pg.exec(`INSERT INTO schema_migrations (version) VALUES (${SCHEMA_VERSION - 1}) ON CONFLICT DO NOTHING`);
+      expect(await getSchemaVersion(pg)).toBe(SCHEMA_VERSION - 1);
+      const record = newUpgradeRecord();
+      const state = await prepareStore(pg, dir, { purpose: "write", record });
+      expect(await getSchemaVersion(pg)).toBe(SCHEMA_VERSION);
+      expect(state.upgraded?.applied).toBe(true);
+      expect(upgradeOutcome(state, "server-deferred").lines).toEqual(["[facthouse] Store upgraded."]);
+    } finally {
+      await closeDatabase(pg);
     }
   });
 
