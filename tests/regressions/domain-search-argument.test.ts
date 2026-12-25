@@ -21,7 +21,7 @@ const { applySchema } = await import("../../src/db/schema.js");
 const { insertFact } = await import("../../src/db/facts.js");
 const { registerReadTools } = await import("../../src/tools/read-tools.js");
 const { runSearch } = await import("../../src/cli/query.js");
-const { structuredSearch, hybridSearch } = await import("../../src/search/index.js");
+const { structuredSearch, hybridSearch, storedDomainSpellings } = await import("../../src/search/index.js");
 const { ensureDomain } = await import("../../src/db/domains.js");
 
 type Engine = "sqlite" | "postgres";
@@ -262,5 +262,23 @@ describe.each(ENGINES)("search's domain argument names the stored domain (%s)", 
     await seed(db, FACTS);
     const response = await hybridSearch(db, QUERY, { domain: "pref\u0000erences" });
     expect(response.results).toEqual([]);
+  });
+  it("storedDomainSpellings: the stored spellings of the name plus the argument as sent", async () => {
+    const db = await store(engine);
+    await seed(db, [
+      ["Alex visits the cafe", NFC],
+      ["Alex tips the barista", NFD],
+      ["Alex leads the platform team at Acme", "Work Life"],
+      ["Alex prefers tea", "preferences"],
+    ]);
+    const sorted = async (raw: string | undefined) => (await storedDomainSpellings(db, raw)).sort();
+    expect(await sorted(undefined)).toEqual([]);
+    expect(await sorted("")).toEqual([]);
+    expect(await sorted("   ")).toEqual(["   "]);
+    expect(await sorted("CAF\u00c9")).toEqual(["CAF\u00c9", NFC, NFD].sort());
+    expect(await sorted(NFD)).toEqual([NFC, NFD].sort());
+    expect(await sorted("work_life")).toEqual(["Work Life", "work_life"]);
+    expect(await sorted("nosuch")).toEqual(["nosuch"]);
+    expect(await sorted("pref\u0000erences")).toEqual([]);
   });
 });
