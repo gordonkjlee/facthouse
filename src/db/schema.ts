@@ -144,6 +144,13 @@ export interface ApplySchemaOptions {
    * done.
    */
   beforeOwnUpgrade?: (info: { found: number; appliedSoFar: AppliedSteps | null }) => Promise<void>;
+  /**
+   * Told after each step this call applied has committed (SQLite), with the
+   * step itself, so a caller keeps what was applied even when a later step
+   * fails. Postgres applies every step in one transaction and reports them
+   * only by its return value.
+   */
+  onApplied?: (step: AppliedSteps) => void;
 }
 
 /** Steps this process applied: from the schema its first step found, to the last it reached. */
@@ -223,6 +230,7 @@ export async function applySchema(db: Db, opts: ApplySchemaOptions = {}): Promis
         run.otherUpgraded = null;
       } else {
         run.applied = { from: run.applied?.from ?? outcome.found, to: step.to };
+        opts.onApplied?.({ from: outcome.found, to: step.to });
       }
       break;
     }

@@ -25,6 +25,7 @@ import {
   afterRunRoom,
   inspectStore,
   mcpStoreMessage,
+  newUpgradeRecord,
   prepareStore,
   setReadOnly,
   upgradeOutcome,
@@ -501,9 +502,13 @@ async function main() {
     // Said once, as soon as an open returns, so a retry for a later busy
     // write (the self entity) neither repeats nor contradicts it.
     let reported = false;
+    // One record for every attempt: a copy taken before a busy store is named
+    // (or reused) by the attempt that finishes, and an attempt that finds the
+    // store current knows whether an earlier one of its own did the work.
+    const record = newUpgradeRecord();
     for (;;) {
       try {
-        const state = await prepareStore(database, dataDir, { purpose: "write" });
+        const state = await prepareStore(database, dataDir, { purpose: "write", record });
         if (!reported) {
           reported = true;
           for (const line of upgradeOutcome(state, "server-deferred").lines) console.error(line);
