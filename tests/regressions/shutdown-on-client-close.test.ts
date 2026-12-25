@@ -315,13 +315,16 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     // Precondition: the run is in flight, held inside a model call.
     expect(await within(fake.firstRequest, CEILING_MS)).not.toBe("timeout");
     server.child.stdin.end();
-    // Release the held answer only once the server has seen its stdin end: a
-    // server that (wrongly) stops or leaves on it has done so by then; a
-    // correct one keeps running.
+    // Release the held answer only once the server has seen its stdin end,
+    // and then a while longer: a server that (wrongly) stops or leaves on it,
+    // at once or a little later, has done so by then; a correct one keeps
+    // running. The hold can only make a wrong server more visible: it cannot
+    // fail a correct one, so it is not a margin a slow machine can trip.
     expect(
       await within(Promise.race([server.stdinEnded, server.exited]), CEILING_MS),
       "the server never saw its stdin end",
     ).not.toBe("timeout");
+    await new Promise((r) => setTimeout(r, 1_000));
     fake.release();
 
     const answered = await within(reply, CEILING_MS);

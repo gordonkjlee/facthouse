@@ -68,17 +68,51 @@ function calleeName(call: ts.CallExpression): string | null {
   return null;
 }
 
-/** A method call on an object: `o.f()` or `o["f"]()`. */
-function isMemberCall(call: ts.CallExpression): boolean {
-  const c = unwrap(call.expression);
-  return ts.isPropertyAccessExpression(c) || ts.isElementAccessExpression(c);
+/** The name a member access reads: `o.f` and `o["f"]` name `f`; a computed key (`o[k]`) names anything (null). */
+function memberName(e: ts.Expression): string | null | undefined {
+  const x = unwrap(e);
+  if (ts.isPropertyAccessExpression(x)) return x.name.text;
+  if (ts.isElementAccessExpression(x)) {
+    const key = unwrap(x.argumentExpression);
+    return ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key) ? key.text : null;
+  }
+  return undefined; // not a member access
+}
+
+/** The object a member access reads from (`o` in `o.f` / `o["f"]`). */
+function memberOwner(e: ts.Expression): ts.Expression {
+  const x = unwrap(e) as ts.PropertyAccessExpression | ts.ElementAccessExpression;
+  return x.expression;
+}
+
+/** Is `n` a non-import declaration of `name` (variable, parameter, function, class)? */
+function declares(n: ts.Node, name: string): boolean {
+  return (
+    (ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) &&
+    n.name !== undefined &&
+    ts.isIdentifier(n.name) &&
+    n.name.text === name
+  );
+}
+
+/** Does a declaration of `name` other than an import reach `at` (a local that shadows an import)? */
+function shadowed(name: string, at: ts.Node): boolean {
+  const sf = at.getSourceFile();
+  let found = false;
+  each(sf, (n) => {
+    if (found || !declares(n, name)) return;
+    const scope = ts.isParameter(n) ? n.parent : scopeOf(n);
+    if (at.getStart(sf) >= scope.getStart(sf) && at.getEnd() <= scope.getEnd()) found = true;
+  });
+  return found;
 }
 
 /**
  * Is this `join(...)` / `resolve(...)` node:path's? The module bound by a
  * default or namespace import (`path.join`, `path.posix.join`), or a named
- * import of `join` / `resolve` (under any local name). Any other `join` or
- * `resolve` (a Promise's, a local function) could return a port.
+ * import of `join` / `resolve` (under any local name), not shadowed by a
+ * local of the same name. Any other `join` or `resolve` (a Promise's, a local
+ * function) could return a port.
  */
 function isPathModuleCall(call: ts.CallExpression): boolean {
   const sf = call.getSourceFile();
@@ -101,14 +135,28 @@ function isPathModuleCall(call: ts.CallExpression): boolean {
     }
   }
   const c = unwrap(call.expression);
-  if (ts.isIdentifier(c)) return named.has(c.text);
+  if (ts.isIdentifier(c)) return named.has(c.text) && !shadowed(c.text, call);
   if (ts.isPropertyAccessExpression(c)) {
     if (c.name.text !== "join" && c.name.text !== "resolve") return false;
     let owner = unwrap(c.expression);
     if (ts.isPropertyAccessExpression(owner) && (owner.name.text === "posix" || owner.name.text === "win32")) {
       owner = unwrap(owner.expression);
     }
-    return ts.isIdentifier(owner) && modules.has(owner.text);
+    return ts.isIdentifier(owner) && modules.has(owner.text) && !shadowed(owner.text, call);
+  }
+  return false;
+}
+
+/**
+ * A string that names a pipe or socket path. Node reads a numeric string
+ * (`"0"`, `` `${port}` ``) as a TCP port, so a string counts only when its
+ * literal text holds something other than digits and spaces.
+ */
+function isPipeString(e: ts.Expression): boolean {
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return !/^\s*\d*\s*$/.test(e.text);
+  if (ts.isTemplateExpression(e)) {
+    const text = e.head.text + e.templateSpans.map((s) => s.literal.text).join("");
+    return /[^\d\s]/.test(text);
   }
   return false;
 }
@@ -123,7 +171,7 @@ type ArgKind = "pipe" | "chosen-port" | "bad";
 function initKind(init: ts.Expression | undefined): ArgKind {
   if (!init) return "bad";
   const e = unwrap(init);
-  if (isStringish(e)) return "pipe";
+  if (isStringish(e)) return isPipeString(e) ? "pipe" : "bad";
   if (ts.isCallExpression(e)) {
     const name = calleeName(e);
     if (name === "bindLoopback") return "chosen-port";
@@ -154,17 +202,35 @@ function depth(n: ts.Node): number {
   return d;
 }
 
+/** Is `name` assigned after its declaration anywhere in the file (`x = …`, `x += …`)? */
+function reassigned(name: string, sf: ts.SourceFile): boolean {
+  let found = false;
+  each(sf, (n) => {
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      ts.isIdentifier(unwrap(n.left)) &&
+      (unwrap(n.left) as ts.Identifier).text === name
+    ) {
+      found = true;
+    }
+  });
+  return found;
+}
+
 /**
- * Classify the first argument of a `.listen(` call. An identifier resolves to
- * its nearest declaration in scope (the innermost function or the file that
- * declares it and holds the call); a parameter could hold anything.
+ * Classify the port argument of a listen call. An identifier resolves to its
+ * nearest declaration in scope (the innermost function or the file that
+ * declares it and holds the call); a parameter could hold anything, and so
+ * could a variable assigned again after its declaration.
  */
-function listenArgKind(call: ts.CallExpression, sf: ts.SourceFile): ArgKind {
-  const arg = call.arguments[0];
+function listenArgKind(arg: ts.Expression | undefined, call: ts.CallExpression, sf: ts.SourceFile): ArgKind {
   if (!arg) return "bad";
   const e = unwrap(arg);
   if (isStringish(e) || ts.isCallExpression(e)) return initKind(e);
   if (!ts.isIdentifier(e) || e.text === "undefined") return "bad";
+  if (reassigned(e.text, sf)) return "bad";
   let best: { d: number; kind: ArgKind } | null = null;
   each(sf, (n) => {
     const named =
@@ -185,17 +251,53 @@ interface Finding {
   what: string;
 }
 
-/** Every `.listen(` call in a file, with how its argument classifies. */
+/** Does the file hold "listen" as a string (a literal or a template's text)? */
+function spellsListen(sf: ts.SourceFile): boolean {
+  let found = false;
+  each(sf, (n) => {
+    if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && n.text === "listen") found = true;
+  });
+  return found;
+}
+
+/**
+ * The port argument of a call that may be a listen, or `undefined` when the
+ * call is not one: `o.listen(p)`, `o["listen"](p)`, `o[k](p)` in a file that
+ * spells "listen" as a string (the only way a computed key can name it),
+ * `o.listen.call(o, p)`, `o.listen.apply(o, [p])`, and
+ * `o.listen.bind(o, …)(…)`. `null` stands for an argument the scan cannot see
+ * (a spread, a non-literal argument list): always a finding.
+ */
+function listenArgument(call: ts.CallExpression): ts.Expression | null | undefined {
+  const callee = unwrap(call.expression);
+  const direct = memberName(callee);
+  if (direct === "listen" || (direct === null && spellsListen(call.getSourceFile()))) return call.arguments[0] ?? null;
+  if ((direct === "call" || direct === "apply") && memberName(memberOwner(callee)) === "listen") {
+    if (direct === "call") return call.arguments[1] ?? null;
+    const list = call.arguments[1] ? unwrap(call.arguments[1]) : undefined;
+    return list && ts.isArrayLiteralExpression(list) ? (list.elements[0] ?? null) : null;
+  }
+  if (ts.isCallExpression(callee)) {
+    const inner = unwrap(callee.expression);
+    if (memberName(inner) === "bind" && memberName(memberOwner(inner)) === "listen") {
+      return callee.arguments[1] ?? call.arguments[0] ?? null;
+    }
+  }
+  return undefined;
+}
+
+/** Every listen call in a file, with how its argument classifies. */
 function listenCalls(sf: ts.SourceFile): { line: number; kind: ArgKind; text: string }[] {
   const out: { line: number; kind: ArgKind; text: string }[] = [];
   each(sf, (n) => {
-    if (ts.isCallExpression(n) && isMemberCall(n) && calleeName(n) === "listen") {
-      out.push({
-        line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1,
-        kind: listenArgKind(n, sf),
-        text: n.getText(sf).slice(0, 80),
-      });
-    }
+    if (!ts.isCallExpression(n)) return;
+    const arg = listenArgument(n);
+    if (arg === undefined) return;
+    out.push({
+      line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1,
+      kind: arg === null || ts.isSpreadElement(arg) ? "bad" : listenArgKind(arg, n, sf),
+      text: n.getText(sf).slice(0, 80),
+    });
   });
   return out;
 }
@@ -327,6 +429,15 @@ describe("every loopback server goes through bindLoopback", () => {
       ["a local join() returning a port", `${bound}const join = (n: number) => n;\nserver.listen(join(0));`],
       ["a Promise's resolve()", `${bound}server.listen(Promise.resolve(0) as never);`],
       ["a bare resolve() not from node:path", `${bound}new Promise((resolve) => server.listen(resolve(0) as never));`],
+      ["a numeric string (Node reads it as a port)", `${bound}server.listen("0", "127.0.0.1");`],
+      ["a template holding only a number", `${bound}const port = 0;\nserver.listen(\`\${port}\`);`],
+      ["a variable holding a numeric string", `${bound}const sock = "0";\nserver.listen(sock);`],
+      ["listen.call", `${bound}server.listen.call(server, 0);`],
+      ["listen.apply", `${bound}server.listen.apply(server, [0]);`],
+      ["listen.bind", `${bound}server.listen.bind(server)(0);`],
+      ["a computed key", `${bound}const k = "listen";\n(server as never as Record<string, (p: number) => void>)[k](0);`],
+      ["a node:path import shadowed by a local", `import path from "node:path";\n${bound}function up() { const path = { join: (n: number) => n };\nserver.listen(path.join(0)); }`],
+      ["a pipe-path variable assigned a port later", `${bound}let sock = "x.sock";\nsock = 0 as never;\nserver.listen(sock);`],
     ];
     for (const [label, text] of bypasses) {
       it(`tests scan refuses ${label}`, () => {

@@ -17,11 +17,13 @@ const listeners: NotifyListener[] = [];
 /**
  * How long a test's `notifyServer` waits for the listener, which runs in this
  * same process. The listener calls onMoment before it ends the connection, and
- * `notifyServer` resolves true only once that end arrives, so a delivered
- * moment has already been received: no sleep is needed after it. What can
- * drop a moment on a loaded runner is the product's 500 ms default (the
- * hook's budget) running out before this process's own event loop answers;
- * the tests give it longer and assert every delivery.
+ * `notifyServer` resolves true once that end arrives, so a delivered moment
+ * has normally been received already: no sleep would help after it. Two
+ * windows of the product's own can still lose a moment when this process's
+ * event loop stalls, and no wait in a test can recover one: `notifyServer`'s
+ * 500 ms default (the hook's budget; the tests give it longer and assert every
+ * delivery) and the listener's 1 s idle timeout, which ends a connection it
+ * has not read — `notifyServer` then reports it delivered (a stall over 1 s).
  */
 const NOTIFY_WAIT_MS = 10_000;
 const notify = (moment: NotifiableMoment) => notifyServer(dir, moment, NOTIFY_WAIT_MS);

@@ -31,7 +31,9 @@ let db: Db;
  * How long a test's `notifyServer` waits for the listener (in this same
  * process) to answer. The product's 500 ms default is the hook's budget; on a
  * loaded runner this process's own event loop can miss it, and a moment that
- * was never written is not a wiring bug.
+ * was never written is not a wiring bug. (The listener's own 1 s idle timeout
+ * can still end a connection it has not read, under a stall over 1 s; no wait
+ * here can recover that moment. See tests/ipc/scheduler-ipc.test.ts.)
  */
 const NOTIFY_WAIT_MS = 10_000;
 let sessionId: string;

@@ -552,6 +552,13 @@ describe("PR 2: single after-run owner", () => {
       const stderrEnded = new Promise<void>((r) => transport.stderr?.once("end", () => r()));
       const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
       await client.connect(transport);
+      // The server process itself: the SDK's close() ends stdin but kills a
+      // server still up 2 s later, which would hide one that lingers.
+      const child = (transport as unknown as { _process?: import("node:child_process").ChildProcess })._process;
+      expect(child, "the SDK transport's child process").toBeDefined();
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        child!.once("exit", (code, signal) => resolve({ code, signal })),
+      );
       const namesIntegrateRefusal = (text: string) =>
         text.split(/\r?\n/).some((l) => /integrat/i.test(l) && /budget|cap/i.test(l));
       try {
@@ -566,11 +573,14 @@ describe("PR 2: single after-run owner", () => {
             await new Promise((r) => setTimeout(r, 200));
           }
           // The refusal is the run's own after-run line, printed once the run
-          // has ended. Close the connection (stdin ends: the server starts
-          // nothing and leaves) and wait for its stderr to end, so what follows
-          // reads everything it printed and its final store.
-          await client.close();
-          expect(await within(stderrEnded, 30_000), "the server did not leave").not.toBe("timeout");
+          // has ended. End the server's stdin (it starts nothing and leaves by
+          // itself) and wait for it to exit cleanly and its stderr to end, so
+          // what follows reads everything it printed and its final store.
+          child!.stdin?.end();
+          const exit = await within(exited, 30_000);
+          expect(exit, "the server did not leave").not.toBe("timeout");
+          expect(exit, stderr).toEqual({ code: 0, signal: null });
+          expect(await within(stderrEnded, 30_000), "the server's stderr did not end").not.toBe("timeout");
           integrated = ((await store.prepare("SELECT COUNT(*) AS n FROM facts").get()) as { n: number }).n;
           // No billed CLI call after the gate refused the CLI.
           expect(spawns(counter), stderr).toBe(0);
