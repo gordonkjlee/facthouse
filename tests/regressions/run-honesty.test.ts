@@ -416,12 +416,20 @@ describe("(f) recorded usage of failed CLI attempts", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const started = path.join(scratch, "silent-started");
     const provider = ownedByOneRun(createCliProvider({ command: fakeClaude("silent", startedThenHang(started)), timeoutMs: 2_000 }));
-    await provider.extractFactsFromEvents([EVENT], []);
-    expect(existsSync(started)).toBe(true);
+    // The idle window also runs while the fake's Node starts: on a loaded
+    // machine a spawn can be killed before it opens a session, and is rightly
+    // not recorded. So call until a spawn has opened one, by either side's
+    // account (its marker, or a recorded call), at most five calls of two
+    // spawns each: only ten starved spawns in a row leave nothing to judge.
+    const recorded = () => provider.peekUsage?.()?.calls ?? 0;
+    for (let call = 0; call < 5 && !existsSync(started) && recorded() === 0; call++) {
+      await provider.extractFactsFromEvents([EVENT], []);
+    }
     const usage = provider.takeUsage?.();
+    // Precondition: a session was opened, and recorded as a call.
     expect(usage?.calls ?? 0, JSON.stringify(usage)).toBeGreaterThan(0);
     expect(budgetView(usage).unmetered, JSON.stringify(usage)).toBe(true);
-  }, 30_000);
+  }, 60_000);
 
   it("an integrate run refused for unmetered CLI usage names integrate, not extract", async () => {
     await seedPendingFact();

@@ -18,6 +18,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Db, Statement } from "../../src/db/connection.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { PGlite } from "@electric-sql/pglite";
+import pg from "pg";
 import { openPgliteDatabase } from "../helpers/pglite-store.js";
 
 const { openDatabase, closeDatabase, withTransaction } = await import("../../src/db/connection.js");
@@ -747,6 +748,40 @@ describe("a closed handle", () => {
   }, 60_000);
 });
 
+/**
+ * Resolves when a `pg` client in this process first hears that its connection
+ * ended (it emits "error", or "end"): the moment the driver itself learns of a
+ * server-side kill. Wraps the prototype's `emit` until `restore()`.
+ */
+function firstClientLoss(): { heard: Promise<void>; restore: () => void } {
+  const proto = pg.Client.prototype as unknown as { emit: (event: unknown, ...rest: unknown[]) => boolean };
+  const own = Object.prototype.hasOwnProperty.call(proto, "emit");
+  const emit = proto.emit;
+  let mark!: () => void;
+  const heard = new Promise<void>((r) => (mark = r));
+  proto.emit = function (this: unknown, event: unknown, ...rest: unknown[]) {
+    if (event === "error" || event === "end") mark();
+    return emit.call(this, event, ...rest);
+  };
+  return {
+    heard,
+    restore: () => {
+      if (own) proto.emit = emit;
+      else delete (proto as { emit?: unknown }).emit;
+    },
+  };
+}
+
+/** Resolve with the value, or "timeout" after `ms`: a hang fails, it does not stall. */
+async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 describe.skipIf(!liveUrl)("Postgres (live): a session the server ends", () => {
   // A pg client with no "error" listener turns a dropped connection into an
   // uncaught exception; a dead second session must not leave reads broken.
@@ -764,18 +799,21 @@ describe.skipIf(!liveUrl)("Postgres (live): a session the server ends", () => {
     const db = await connectPostgres(liveUrl as string);
     const admin = await connectPostgres(liveUrl as string);
     const table = uniq("fh_killed");
+    const loss = firstClientLoss();
     try {
       await db.exec(`CREATE TABLE ${table} (x INTEGER)`);
       const reader = (await db.prepare("SELECT pg_backend_pid() AS pid").get()) as { pid: number };
       await admin.exec(`SELECT pg_terminate_backend(${Number(reader.pid)})`);
-      // Let the client see its connection close (a server event, not a race
-      // this test orders).
-      await new Promise((r) => setTimeout(r, 300));
+      // Wait until the killed session's client has heard of it while idle
+      // (the moment a client with no "error" listener throws uncaught), then
+      // read: the read meets a session already known to be gone.
+      expect(await within(loss.heard, 20_000), "no client heard the kill").not.toBe("timeout");
       const read = (await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()) as { n: number | string };
       expect(Number(read.n)).toBe(0);
       await db.prepare(`INSERT INTO ${table} VALUES (1)`).run();
       expect(uncaught).toEqual([]);
     } finally {
+      loss.restore();
       await admin.exec(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
       await closeDatabase(admin).catch(() => undefined);
       await closeDatabase(db).catch(() => undefined);
@@ -1072,8 +1110,12 @@ describe.skipIf(!liveUrl)("Postgres (live): losing the consolidation lock's sess
         .get()) as { pid: number } | undefined;
       expect(row).toBeDefined();
       await admin.exec(`SELECT pg_terminate_backend(${Number(row!.pid)})`);
-      // The client learns of the closed connection from the server.
-      await new Promise((r) => setTimeout(r, 300));
+      // The client learns of the closed connection from the server, and says
+      // so: wait for that line, with a ceiling.
+      const deadline = Date.now() + 20_000;
+      while (!errors.some((e) => /consolidation lock/.test(e)) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       expect(errors.some((e) => /consolidation lock/.test(e))).toBe(true);
       expect(errors.filter((e) => /Lost the Postgres connection/.test(e))).toEqual([]);
       await releaseLock(db, "holder-a").catch(() => undefined);

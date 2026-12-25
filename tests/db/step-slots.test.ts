@@ -26,6 +26,7 @@ const {
   takeStep,
   waitForStep,
   STALE_LOCK_MS,
+  SLOT_WAIT_POLL_MS,
 } = await import("../../src/db/consolidation-lock.js");
 const { pruneSkippedEvents, SkippedPruneBusyError } = await import("../../src/db/prune.js");
 const { machineIdentity } = await import("../../src/process-identity.js");
@@ -223,20 +224,27 @@ describe("a person's run waiting for an automatic holder that dies", () => {
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     await new Promise((r) => child.once("spawn", r));
     try {
+      // The wait's polls run on faked timers: each advance below is exactly
+      // one look at the holder, whatever the machine's load. The holder's
+      // process stays real.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
       await holderRow({ pid: child.pid!, machine: machineIdentity() });
       expect(await takeStep(db, "person", "extract", "cli")).toMatchObject({ held: false, wait: { by: "server" } });
       const wait = waitForStep(db, "person", "extract");
-      await new Promise((r) => setTimeout(r, 1_500));
-      expect(await stillWaiting(wait)).toBe(true);
+      // Three looks while the holder's process is alive: the step stays its.
+      for (let look = 0; look < 3; look++) {
+        await vi.advanceTimersByTimeAsync(SLOT_WAIT_POLL_MS);
+        expect(await stillWaiting(wait)).toBe(true);
+      }
+      expect((await doc())?.steps.extract?.id).toBe("auto");
 
       child.kill();
       await new Promise((r) => child.once("exit", r));
-      // One poll (a second), never the two-minute window.
-      const outcome = await Promise.race([
-        wait,
-        new Promise((r) => setTimeout(() => r("still waiting after 5 s"), 5_000)),
-      ]);
-      expect(outcome).toEqual({ held: true });
+      // The next look takes it, never the two-minute window.
+      await vi.advanceTimersByTimeAsync(SLOT_WAIT_POLL_MS);
+      expect(await stillWaiting(wait)).toBe(false);
+      expect(await wait).toEqual({ held: true });
+      expect((await doc())?.steps.extract?.id).toBe("person");
     } finally {
       child.kill();
     }
