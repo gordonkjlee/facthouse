@@ -25,6 +25,7 @@ import { applySchema } from "../../src/db/schema.js";
 import { MERGE_PROMPTS, runMerge } from "../../src/cli/merge.js";
 import { BACKUPS_DIR, prepareStore } from "../../src/db/store-open.js";
 import { STORE_ENV_KEYS } from "../../src/identity.js";
+import { storeDigest } from "../../src/db/store-merge.js";
 import { DEFAULT_CONFIG } from "../../src/types/config.js";
 import type { ServerConfig } from "../../src/types/config.js";
 
@@ -144,6 +145,8 @@ describe("import --from <store>: Ctrl+C", () => {
     expect(workFolders()).toEqual([]);
     expect(fileHash(path.join(data, "memory.db"))).toBe(before);
     expect(existsSync(path.join(data, BACKUPS_DIR))).toBe(false);
+    expect(r.stdout).not.toContain("Merged ");
+    expect(r.stdout).not.toContain("Nothing new");
   });
 
   it("while writing: keeps what was merged, releases the lease, leaves no work folder, and a re-run finishes", async () => {
@@ -198,7 +201,8 @@ async function openTarget(dir: string): Promise<Db> {
 describe("runMerge: where a stop is honoured", () => {
   it("a stop asked after the target is opened and before the backup merges nothing and takes no backup", async () => {
     const { from, data } = await stores();
-    const before = fileHash(path.join(data, "memory.db"));
+    // Rows, not file bytes: taking and giving back the lease rewrites the file.
+    const before = storeDigest(path.join(data, "memory.db"));
     const stop = new AbortController();
     let probes = 0;
     const run = io();
@@ -223,7 +227,7 @@ describe("runMerge: where a stop is honoured", () => {
     expect(code).toBe(130);
     expect(run.err.join("")).toContain(MERGE_PROMPTS.stoppedBefore);
     expect(existsSync(path.join(data, BACKUPS_DIR)) ? readdirSync(path.join(data, BACKUPS_DIR)) : []).toEqual([]);
-    expect(fileHash(path.join(data, "memory.db"))).toBe(before);
+    expect(storeDigest(path.join(data, "memory.db"))).toBe(before);
     expect(await count(data, `SELECT COUNT(*) AS n FROM consolidation_lock`)).toBe(0);
     expect(workFolders()).toEqual([]);
   });

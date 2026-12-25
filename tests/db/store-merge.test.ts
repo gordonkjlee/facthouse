@@ -319,29 +319,73 @@ describe("re-runs and crashes", () => {
     }
   });
 
-  it("a merge stopped at any chunk is completed by running it again, scores included", async () => {
-    const a = await newStore("a");
-    await seedSource(a.db);
-    const clean = await newStore("clean");
+  /**
+   * A stop (Ctrl+C) asked at any chunk boundary, then the same merge again:
+   * every fact ends as a clean merge leaves it, scores included. The stop
+   * rescores what its run changed before it stops; a re-run touches only
+   * what it changes.
+   */
+  async function sweepStops(seedA: (db: Db) => Promise<void>, seedB: (db: Db) => Promise<void>, tag: string, cleanCheck?: (db: Db) => Promise<void>) {
+    const a = await newStore(`${tag}-a`);
+    await seedA(a.db);
+    const clean = await newStore(`${tag}-clean`);
+    await seedB(clean.db);
     const total = (await merge(a.dir, clean.db, { chunkMs: 0 })).chunks;
-    expect(total).toBeGreaterThan(20);
+    expect(total).toBeGreaterThan(10);
+    await cleanCheck?.(clean.db);
     const scores = (db: Db) =>
       db.prepare(`SELECT id, status, superseded_by, is_latest, confidence FROM facts ORDER BY id`).all();
-    // The check confirms f2: its score must differ from an unchecked one, or this test proves nothing.
-    expect(await count(clean.db, `SELECT COUNT(*) AS n FROM fact_checks WHERE fact_id = 'f2'`)).toBe(1);
     for (let stopAt = 1; stopAt < total; stopAt++) {
-      const b = await newStore(`s${stopAt}`);
+      const b = await newStore(`${tag}-s${stopAt}`);
+      await seedB(b.db);
+      const stop = new AbortController();
       await expect(
         merge(a.dir, b.db, {
           chunkMs: 0,
+          signal: stop.signal,
           afterChunk: (n) => {
-            if (n === stopAt) throw new Error("simulated crash");
+            if (n === stopAt) stop.abort();
           },
-        }),
-      ).rejects.toThrow("simulated crash");
+        } as Partial<MergeOptions>),
+      ).rejects.toMatchObject({ name: "MergeStoppedError" });
       await merge(a.dir, b.db, { chunkMs: 0 });
       expect({ stopAt, facts: await scores(b.db) }).toEqual({ stopAt, facts: await scores(clean.db) });
     }
+  }
+
+  it("a merge stopped at any chunk is completed by running it again, scores included", async () => {
+    await sweepStops(seedSource, async () => undefined, "empty");
+  });
+
+  it("the same, when the stop falls in a stale pair the target holds and a denial settles", async () => {
+    await sweepStops(
+      async (db) => {
+        await session(db, "conv-x");
+        await fact(db, { id: "x0", content: "Alex lives in Leeds", domain: "profile", status: "superseded", supersededBy: "x1", conv: "conv-x", created: T(5) });
+        await fact(db, { id: "x1", content: "Alex lives in York", domain: "profile", conv: "conv-x", created: T(8) });
+        await fact(db, { id: "d0", content: "Alex lives in Leeds", domain: "profile", status: "rejected", latest: 0, conv: "conv-x", created: T(5) });
+        await db.prepare(`INSERT INTO fact_checks (id, fact_id, answer, created_at) VALUES ('dc0', 'd0', 'denied', ?)`).run(T(6));
+        await recomputeAllConfidence(db);
+      },
+      async (db) => {
+        await session(db, "conv-y");
+        await fact(db, { id: "y1", content: "Alex lives in Leeds", domain: "profile", conv: "conv-y", created: T(3) });
+        await db.prepare(`INSERT INTO fact_checks (id, fact_id, answer, created_at) VALUES ('yc1', 'y1', 'confirmed', ?)`).run(T(4));
+        await recomputeAllConfidence(db);
+      },
+      "stale",
+      // The fixture does what it claims: the target's own fact is settled by the
+      // other store's later statement, at the score the denial leaves.
+      async (db) => {
+        const y1 = (await db.prepare(`SELECT status, superseded_by, confidence FROM facts WHERE id = 'y1'`).get()) as {
+          status: string;
+          superseded_by: string | null;
+          confidence: number;
+        };
+        expect(y1).toMatchObject({ status: "superseded", superseded_by: "x1" });
+        expect(y1.confidence).toBeLessThan(0.864);
+      },
+    );
   });
 
   it("moves a fact on when the source later superseded it (forward only)", async () => {

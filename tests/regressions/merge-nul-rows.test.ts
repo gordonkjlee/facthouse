@@ -290,17 +290,23 @@ describe("import --from: an older store's rows holding a NUL", () => {
     const from = await sourceStore();
     const dataDir = await newStore("target");
     expect(await runMerge({ ...base(from, dataDir), io: io().io })).toBe(0);
+    const backupDir = path.join(dataDir, BACKUPS_DIR);
+    const backupsBefore = readdirSync(backupDir).sort();
     // What a merge before this fix left on a runtime that reads text cut at the NUL.
     await withStore(dataDir, async (db) => {
       await db.prepare(`UPDATE facts SET content = 'Robin likes' WHERE id = 'f1'`).run();
     });
     const again = io();
     expect(await runMerge({ ...base(from, dataDir), json: true, io: again.io })).toBe(0);
-    const summary = JSON.parse(again.out.join("")).summary as { facts: { conflicts: number; added: number } };
-    expect(summary.facts).toMatchObject({ conflicts: 1, added: 0 });
+    const result = JSON.parse(again.out.join("")) as { changes: boolean; backup: string | null; summary: { facts: { conflicts: number; added: number } } };
+    expect(result.summary.facts).toMatchObject({ conflicts: 1, added: 0 });
+    // Nothing new: no write, so no backup.
+    expect(result.changes).toBe(false);
+    expect(result.backup).toBeNull();
     await withStore(dataDir, async (db) => {
       expect(await storedText(db, "facts", "content", "f1")).toBe("Robin likes");
     });
+    expect(readdirSync(backupDir).sort()).toEqual(backupsBefore);
   });
 
   // Guard (green before the fix too): a repair must give the same rows on every run.
