@@ -11,7 +11,7 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -358,7 +358,9 @@ function waitForSync(name) {
   while (!has(name)) { check(name); Atomics.wait(cell, 0, 0, 5); }
 }
 function hold(h) {
-  writeFileSync(path.join(dir, h.write), "");
+  // A hook that fires after a copy records which copies existed then.
+  const content = h.afterCopy ? readdirSync(path.join(dir, "backups")).filter((n) => n.endsWith(".db")).join("\\n") : "";
+  writeFileSync(path.join(dir, h.write), content);
   waitForSync(h.waitFor);
 }
 MIGRATIONS.splice(MIGRATIONS.findIndex((m) => m.to === o.last) + 1);
@@ -409,7 +411,8 @@ if (o.holdLockMs) {
     raw.prepare("INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at) VALUES (?, 'holder', NULL, 'x', 'x')").run(o.insert);
   }
   writeFileSync(path.join(dir, o.write), "");
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, o.holdLockMs);
+  if (o.holdUntil) waitForSync(o.holdUntil);
+  else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, o.holdLockMs);
   // Before letting go: no further copy can be made (the copies so far move aside).
   if (o.blockBackups) {
     renameSync(path.join(dir, "backups"), path.join(dir, "backups-away"));
@@ -474,6 +477,8 @@ interface InLockChild {
   expectError?: boolean;
   holdLockMs?: number;
   write?: string;
+  /** With `holdLockMs`: hold until this file exists instead of for that long (the other process's busy wait has failed). */
+  holdUntil?: string;
   /** With `holdLockMs`: a session row (this id) written while the lock is held. */
   insert?: string;
   /** With `holdLockMs`: before letting go, move backups/ to backups-away/ and put a file in its place. */
@@ -949,7 +954,7 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
       last: 37,
       backup: false,
       waitBefore: "s-copied",
-      inStep: [{ step: 36, write: "a-holds", holdMs: 8000 }],
+      inStep: [{ step: 36, write: "a-holds", waitFor: "s-busy" }],
       done: "a-done",
     };
     const server: InLockChild = {
@@ -982,11 +987,16 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
       last: 37,
       server: true,
       mcpInit: true,
-      beforeStep: [{ step: 36, write: "s-copied", waitFor: "p-holds", afterCopy: true }],
+      beforeStep: [
+        { step: 36, write: "s-copied", waitFor: "p-holds", afterCopy: true },
+        // The re-run's end: its busy wait failed (the holder lets go only now).
+        { step: 36, write: "s-busy", waitFor: "s-busy" },
+      ],
       stopAfterMs: 3000,
     };
-    const holder: InLockChild = { last: 37, waitBefore: "s-copied", holdLockMs: 8000, write: "p-holds", insert: "held-row" };
+    const holder: InLockChild = { last: 37, waitBefore: "s-copied", holdLockMs: 1, holdUntil: "s-busy", write: "p-holds", insert: "held-row" };
     const raced = await inLockRace(35, [server, holder]);
+    expect(existsSync(path.join(dir!, "s-busy"))).toBe(true);
     const err = raced.outs[0]!.err;
     expect(err).toContain("Store upgraded; a copy from before is at");
     // One copy at 35 (the one taken before the row was written is replaced),
@@ -1003,26 +1013,38 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
       last: 37,
       server: true,
       mcpInit: true,
-      beforeStep: [{ step: 36, write: "s-copied", waitFor: "p-holds", afterCopy: true }],
+      beforeStep: [
+        { step: 36, write: "s-copied", waitFor: "p-holds", afterCopy: true },
+        // The re-run's end: its busy wait failed (the holder lets go only now).
+        { step: 36, write: "s-busy", waitFor: "s-busy" },
+      ],
       stopAfterMs: 3000,
     };
-    const holder: InLockChild = { last: 37, waitBefore: "s-copied", holdLockMs: 8000, write: "p-holds" };
+    const holder: InLockChild = { last: 37, waitBefore: "s-copied", holdLockMs: 1, holdUntil: "s-busy", write: "p-holds" };
     const raced = await inLockRace(35, [server, holder]);
+    expect(existsSync(path.join(dir!, "s-busy"))).toBe(true);
     const err = raced.outs[0]!.err;
-    expect(raced.copies.map((c) => c.header)).toEqual([35]);
+    // The copy the first attempt took (listed when it finished) is the one kept and named.
+    const first = readFileSync(path.join(dir!, "s-copied"), "utf8").split("\n").filter(Boolean);
+    expect(first).toHaveLength(1);
+    expect(raced.backups).toEqual(first);
     expect(err).toContain(`Store upgraded; a copy from before is at`);
-    expect(err).toContain(raced.backups[0]!);
+    expect(err).toContain(first[0]!);
   }, 60_000);
 
   it("a CLI verb that copied and then met a busy store names its copy as it exits", async () => {
     const verb: InLockChild = {
       last: 37,
       argv: ["stats"],
-      beforeStep: [{ step: 36, write: "b-copied", waitFor: "p-holds", afterCopy: true }],
+      beforeStep: [
+        { step: 36, write: "b-copied", waitFor: "p-holds", afterCopy: true },
+        { step: 36, write: "b-busy", waitFor: "b-busy" },
+      ],
       exitCode: 1,
     };
-    const holder: InLockChild = { last: 37, waitBefore: "b-copied", holdLockMs: 8000, write: "p-holds" };
+    const holder: InLockChild = { last: 37, waitBefore: "b-copied", holdLockMs: 1, holdUntil: "b-busy", write: "p-holds" };
     const raced = await inLockRace(35, [verb, holder], false, { format: 35 });
+    expect(existsSync(path.join(dir!, "b-busy"))).toBe(true);
     const err = raced.outs[0]!.err;
     expect(err).toContain("Upgrading this store (format 35 to 37)");
     expect(err).toMatch(/database is locked/i);
@@ -1067,11 +1089,15 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
       last: 37,
       server: true,
       mcpInit: true,
-      beforeStep: [{ step: 37, write: "s-at-37", waitFor: "p-holds" }],
+      beforeStep: [
+        { step: 37, write: "s-at-37", waitFor: "p-holds" },
+        { step: 37, write: "s-busy", waitFor: "s-busy" },
+      ],
       stopAfterMs: 3000,
     };
-    const holder: InLockChild = { last: 37, waitBefore: "s-at-37", holdLockMs: 8000, write: "p-holds", insert: "held-row" };
+    const holder: InLockChild = { last: 37, waitBefore: "s-at-37", holdLockMs: 1, holdUntil: "s-busy", write: "p-holds", insert: "held-row" };
     const raced = await inLockRace(35, [server, holder]);
+    expect(existsSync(path.join(dir!, "s-busy"))).toBe(true);
     const err = raced.outs[0]!.err;
     // Precondition: the retry did copy again, at 36.
     expect(raced.copies.map((c) => c.header).sort()).toEqual([35, 36]);
@@ -1089,19 +1115,24 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
       last: 37,
       server: true,
       mcpInit: true,
-      beforeStep: [{ step: 37, write: "s-at-37", waitFor: "p-holds" }],
+      beforeStep: [
+        { step: 37, write: "s-at-37", waitFor: "p-holds" },
+        { step: 37, write: "s-busy", waitFor: "s-busy" },
+      ],
       stopAfterMs: 500,
       stopOnErr: "could not back up",
     };
     const holder: InLockChild = {
       last: 37,
       waitBefore: "s-at-37",
-      holdLockMs: 8000,
+      holdLockMs: 1,
+      holdUntil: "s-busy",
       write: "p-holds",
       insert: "held-row",
       blockBackups: true,
     };
     const raced = await inLockRace(35, [server, holder], false, { format: 36 });
+    expect(existsSync(path.join(dir!, "s-busy"))).toBe(true);
     const err = raced.outs[0]!.err;
     expect(err).toContain("could not back up this store");
     expect(err).not.toContain("has not changed it");
