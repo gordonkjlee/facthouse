@@ -1058,6 +1058,28 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
     expect(raced.backups).toEqual([]);
   }, 60_000);
 
+  it("a retry that copies again at a later format still names the copy from before the upgrade", async () => {
+    // Attempt 1 copies the store at 35 and applies 36; step 37 meets the
+    // holder, which writes a row at 36. Attempt 2 takes a fresh copy at 36
+    // (the row is not in the first) and finishes. The copy from before this
+    // upgrade began is the one at 35.
+    const server: InLockChild = {
+      last: 37,
+      server: true,
+      mcpInit: true,
+      beforeStep: [{ step: 37, write: "s-at-37", waitFor: "p-holds" }],
+      stopAfterMs: 3000,
+    };
+    const holder: InLockChild = { last: 37, waitBefore: "s-at-37", holdLockMs: 8000, write: "p-holds", insert: "held-row" };
+    const raced = await inLockRace(35, [server, holder]);
+    const err = raced.outs[0]!.err;
+    // Precondition: the retry did copy again, at 36.
+    expect(raced.copies.map((c) => c.header).sort()).toEqual([35, 36]);
+    const before = raced.copies.find((c) => c.header === 35)!.name;
+    expect(err).toContain(`Store upgraded; a copy from before is at`);
+    expect(err).toMatch(new RegExp(`a copy from before is at [^\\n]*${before.replace(/\./g, "\\.")}`));
+  }, 60_000);
+
   it("a retry whose copy cannot be made says the steps an earlier attempt made stand", async () => {
     // Attempt 1 copies the store at 35 and applies 36; step 37 meets the
     // holder, which writes a row at 36 and, before letting go, leaves no room
