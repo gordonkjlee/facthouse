@@ -189,22 +189,37 @@ describe.each(ENGINES)("search's domain argument names the stored domain (%s)", 
       ids.get("Alex meets clients at the corner cafe on Fridays"),
     ]);
   });
-  it("past the cut: a newer fact under the less-used spelling still comes back, whichever spelling is sent", async () => {
-    // More facts under the precomposed spelling than either read keeps
-    // (hybridSearch's pool is 50, structuredSearch's limit 20), then one
-    // newer under the decomposed one. The newest must lead across spellings.
+  it.each([
+    ["precomposed", NFC, NFD],
+    ["decomposed", NFD, NFC],
+  ] as const)("past the cut: a newer fact under the less-used spelling comes back first, the many filed %s", async (_label, manySpelling, newSpelling) => {
+    // More facts under one spelling than either read keeps (hybridSearch's
+    // pool is 50, structuredSearch's limit 20), then one newer under the
+    // other. Both directions, so no fixed spelling order can pass both.
     const db = await store(engine);
     const many: Array<[string, string]> = [];
-    for (let i = 0; i < 60; i++) many.push([`Alex visited cafe number ${i}`, NFC]);
+    for (let i = 0; i < 60; i++) many.push([`Alex visited cafe number ${i}`, manySpelling]);
     await seed(db, many);
     await db.prepare(`UPDATE facts SET created_at = ?`).run("2026-01-01T00:00:00.000Z");
-    const ids = await seed(db, [["Alex tips the barista in cash", NFD]]);
+    const ids = await seed(db, [["Alex tips the barista in cash", newSpelling]]);
     const newest = ids.get("Alex tips the barista in cash")!;
     for (const domain of [NFC, NFD, "CAF\u00c9"]) {
       const found = (await hybridSearch(db, QUERY, { domain })).results.map((r) => r.fact.id);
       expect(found, JSON.stringify(domain)).toContain(newest);
       expect((await structuredSearch(db, { domain }))[0]?.id, JSON.stringify(domain)).toBe(newest);
     }
+  });
+
+  it.each([
+    ["whitespace only", "   ", "   "],
+    // A lone surrogate is stored as U+FFFD; the argument as sent still matches it, as on main.
+    ["holding a lone surrogate", "x\ud800y", "x\ud800y"],
+  ] as const)("a stored spelling %s the rule never makes: its exact argument still finds it", async (_label, stored, argument) => {
+    const db = await store(engine);
+    const ids = await seed(db, [["Alex keeps a spare key with a neighbour", stored]]);
+    const found = (await hybridSearch(db, QUERY, { domain: argument })).results.map((r) => r.fact.id);
+    expect(found).toEqual([...ids.values()]);
+    expect((await structuredSearch(db, { domain: argument })).map((f) => f.id)).toEqual([...ids.values()]);
   });
 
   it("the spelling get_schemas lists finds the domain's facts, even when init seeded it as written", async () => {
