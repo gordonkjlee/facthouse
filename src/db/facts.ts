@@ -10,6 +10,7 @@ import type { Fact, EntityFact, SpeakerRole, SourceQuality } from "../types/data
 // second copy of a magic string is a second definition with its own future.
 import { SUBJECT_OF } from "./entities.js";
 import { speakerNameOf } from "./session-facts.js";
+import { lookupId } from "./stored-text.js";
 import { ftsQueryText, pgAnyWord, type KeywordQuery } from "./keyword-query.js";
 import { saidNoLaterThan } from "../intelligence/line-time.js";
 
@@ -215,7 +216,10 @@ export async function insertFact(db: Db, fact: NewFact): Promise<Fact> {
 
 /** Retrieve a fact by ID. */
 export async function getFact(db: Db, id: string): Promise<Fact | null> {
-  const row = (await db.prepare(`SELECT * FROM facts WHERE id = ?`).get(id)) as
+  // A client's id (check_fact, inference evidence): one this store cannot hold names nothing.
+  const key = lookupId(db, id);
+  if (key === null) return null;
+  const row = (await db.prepare(`SELECT * FROM facts WHERE id = ?`).get(key)) as
     | FactRow
     | undefined;
   if (!row) return null;

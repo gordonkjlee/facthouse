@@ -60,7 +60,7 @@ import {
   usableHintPair,
   usableSubdomain,
 } from "./stage-shapes.js";
-import { getProjectsForSessions } from "../db/sessions.js";
+import { getProjectsForSessions, wholeLines } from "../db/sessions.js";
 import { insertFactRelation } from "../db/fact-relations.js";
 import { projectKey, projectRelation } from "../sources/resolve.js";
 import {
@@ -2900,6 +2900,16 @@ async function latestSessionSummaryRow(
 
 type EventGroup = { ref: ConversationRef; events: SessionEvent[] };
 
+/**
+ * The one read of lines for extract: every loader below ends here, so each
+ * line reaches the model, provenance and backing as the line write stores it
+ * now (`wholeLines`: an older SQLite line holding a NUL read whole, without it).
+ */
+async function readLines(db: Db, sql: string, params: Array<string | number>): Promise<SessionEvent[]> {
+  const rows = (await db.prepare(sql).all(...params)) as SessionEventRow[];
+  return wholeLines(db, rows.map(parseEventRow));
+}
+
 /** A `session_events` row (unaliased) skipped by the person's choice. */
 const NOT_SKIPPED_ROW = SKIPPED_SQL("session_events");
 
@@ -2932,8 +2942,7 @@ async function loadSessionWindow(
     fromSequence != null
       ? [watermark, ref.id, fromSequence, limit]
       : [watermark, ref.id, limit];
-  const rows = (await db.prepare(sql).all(...params)) as SessionEventRow[];
-  return rows.map(parseEventRow).reverse();
+  return (await readLines(db, sql, params)).reverse();
 }
 
 /**
@@ -2951,8 +2960,7 @@ async function loadConversationEvents(
       : `SELECT * FROM session_events
          WHERE client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`;
-  const rows = (await db.prepare(sql).all(ref.id)) as SessionEventRow[];
-  return rows.map(parseEventRow);
+  return readLines(db, sql, [ref.id]);
 }
 
 async function loadConversationEventsAfter(
@@ -2974,10 +2982,11 @@ async function loadConversationEventsAfter(
       : `SELECT * FROM session_events
          WHERE sequence > ? AND client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`) + (bounded ? ` LIMIT ?` : ``);
-  const rows = (bounded
-    ? await db.prepare(sql).all(afterSequence, ref.id, Math.max(0, Math.floor(limit)))
-    : await db.prepare(sql).all(afterSequence, ref.id)) as SessionEventRow[];
-  return rows.map(parseEventRow);
+  return readLines(
+    db,
+    sql,
+    bounded ? [afterSequence, ref.id, Math.max(0, Math.floor(limit))] : [afterSequence, ref.id],
+  );
 }
 
 /** One conversation's lines in `[from, to]` not skipped by choice, for a quarantine retry. */
@@ -2995,8 +3004,7 @@ async function loadConversationEventsBetween(
       : `SELECT * FROM session_events
          WHERE sequence BETWEEN ? AND ? AND client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`;
-  const rows = (await db.prepare(sql).all(from, to, ref.id)) as SessionEventRow[];
-  return rows.map(parseEventRow);
+  return readLines(db, sql, [from, to, ref.id]);
 }
 
 async function linkExtractedFactToEvents(

@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { withTransaction } from "./connection.js";
 import type { Db, SqlParam } from "./connection.js";
 import type { Entity, EntityEdge, Fact } from "../types/data.js";
+import { lookupId, storableText } from "./stored-text.js";
 
 // ---------------------------------------------------------------------------
 // Input types
@@ -88,9 +89,12 @@ export async function getEntityById(
   db: Db,
   id: string,
 ): Promise<Entity | null> {
+  // A client's id (capture_inference entity_ids): one this store cannot hold names nothing.
+  const key = lookupId(db, id);
+  if (key === null) return null;
   const row = (await db
     .prepare(`SELECT * FROM entities WHERE id = ?`)
-    .get(id)) as
+    .get(key)) as
     | (Omit<Entity, "metadata"> & { metadata: string | null })
     | undefined;
   if (!row) return null;
@@ -154,8 +158,10 @@ export async function findEntitiesByName(
  */
 export async function resolveEntityFamily(
   db: Db,
-  name: string,
+  given: string,
 ): Promise<Entity[]> {
+  // A name to look up is matched as stored text is stored: no NUL (stored-text.ts).
+  const name = storableText(given);
   const exact = await findEntitiesByName(db, name);
   let seeds = exact;
   if (seeds.length === 0) {

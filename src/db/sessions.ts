@@ -7,7 +7,7 @@ import { withTransaction } from "./connection.js";
 import type { Db } from "./connection.js";
 import type { Session, SessionEvent } from "../types/data.js";
 import { speakerNameOf } from "./session-facts.js";
-import { storableId, storableTextOrNull } from "./stored-text.js";
+import { lookupId, storableId, storableTextOrNull, wholeSqliteText } from "./stored-text.js";
 import {
   conversationKeyOf,
   DiskBudgetError,
@@ -94,16 +94,19 @@ export async function createSession(
 ): Promise<Session> {
   const id = randomUUID();
   const now = new Date().toISOString();
+  // Labels as a store can hold them: a client's own name can hold a NUL.
+  const sourceTool = storableTextOrNull(opts.source_tool);
+  const project = storableTextOrNull(opts.project);
 
   await db.prepare(
     `INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at)
      VALUES (?, ?, ?, ?, ?)`,
-  ).run(id, opts.source_tool, opts.project, now, now);
+  ).run(id, sourceTool, project, now, now);
 
   return {
     id,
-    source_tool: opts.source_tool,
-    project: opts.project,
+    source_tool: sourceTool,
+    project,
     started_at: now,
     last_activity_at: now,
   };
@@ -124,13 +127,17 @@ export async function ensureSession(
   db: Db,
   opts: { id: string; source_tool: string | null; project: string | null },
 ): Promise<Session> {
+  // Labels as a store can hold them (stored-text.ts). The id is the caller's:
+  // a client-minted one has been through `clientSessionId`.
+  const sourceTool = storableTextOrNull(opts.source_tool);
+  const project = storableTextOrNull(opts.project);
   const existing = await getSession(db, opts.id);
   if (existing) {
-    if (existing.project == null && opts.project != null) {
+    if (existing.project == null && project != null) {
       await db.prepare(
         `UPDATE sessions SET project = ? WHERE id = ? AND project IS NULL`,
-      ).run(opts.project, opts.id);
-      return { ...existing, project: opts.project };
+      ).run(project, opts.id);
+      return { ...existing, project };
     }
     return existing;
   }
@@ -139,12 +146,12 @@ export async function ensureSession(
   await db.prepare(
     `INSERT INTO sessions (id, source_tool, project, started_at, last_activity_at)
      VALUES (?, ?, ?, ?, ?)`,
-  ).run(opts.id, opts.source_tool, opts.project, now, now);
+  ).run(opts.id, sourceTool, project, now, now);
 
   return {
     id: opts.id,
-    source_tool: opts.source_tool,
-    project: opts.project,
+    source_tool: sourceTool,
+    project,
     started_at: now,
     last_activity_at: now,
   };
@@ -194,6 +201,24 @@ export async function getSession(
 ): Promise<Session | null> {
   const row = await db.prepare(`SELECT * FROM sessions WHERE id = ?`).get(sessionId);
   return (row as unknown as Session) ?? null;
+}
+
+/**
+ * A conversation id a client minted (a transcript's `sessionId`, a hook
+ * payload's `session_id`) as this store keeps it, or null when it names
+ * nothing and the caller's fallback for a missing id applies. An id holding a
+ * NUL is kept only where a session with exactly that id already exists — an
+ * older SQLite store keyed the conversation that way, and its next line
+ * belongs with it (`lookupId`); anywhere else it would be a new id no engine
+ * holds safely (stored-text.ts).
+ */
+export async function clientSessionId(db: Db, id: string | null | undefined): Promise<string | null> {
+  if (!id) return null;
+  if (storableId(id) !== null) return id;
+  const held = lookupId(db, id);
+  if (held === null) return null;
+  const row = await db.prepare(`SELECT 1 AS found FROM sessions WHERE id = ?`).get(held);
+  return row ? held : null;
 }
 
 /** Get the most recently active session, or null if none exist. */
@@ -352,7 +377,7 @@ async function writeEvent(
   return result;
 }
 
-/** Look up one event by id. */
+/** Look up one event by id, read as the line write stores it (`wholeLines`). */
 export async function getEventById(db: Db, id: string): Promise<SessionEvent | null> {
   const row = (await db
     .prepare(`SELECT * FROM session_events WHERE id = ?`)
@@ -360,12 +385,49 @@ export async function getEventById(db: Db, id: string): Promise<SessionEvent | n
     | (Omit<SessionEvent, "metadata"> & { metadata: string | null })
     | undefined;
   if (!row) return null;
-  return {
-    ...row,
-    metadata: row.metadata
-      ? (JSON.parse(row.metadata) as Record<string, unknown>)
-      : null,
-  };
+  const [event] = await wholeLines(db, [
+    {
+      ...row,
+      metadata: row.metadata
+        ? (JSON.parse(row.metadata) as Record<string, unknown>)
+        : null,
+    },
+  ]);
+  return event ?? null;
+}
+
+/** How many line ids one whole re-read binds. */
+const WHOLE_LINES_CHUNK = 500;
+
+/**
+ * Lines as the line write stores them now: text and speaker with no NUL. The
+ * one read of lines that become model input or a new write (extract's loads,
+ * `getEventById`). A line an older SQLite engine stored with a NUL reads back
+ * cut at it on some node:sqlite releases and whole on others; read as bytes
+ * (`wholeSqliteText`) it is whole on every release, then stripped. The stored
+ * line is not changed.
+ */
+export async function wholeLines<T extends SessionEvent>(db: Db, events: T[]): Promise<T[]> {
+  const whole = new Map<string, Record<string, string | null>>();
+  if (db.dialect === "sqlite") {
+    for (let i = 0; i < events.length; i += WHOLE_LINES_CHUNK) {
+      const ids = events.slice(i, i + WHOLE_LINES_CHUNK).map((e) => e.id);
+      const found = await wholeSqliteText(
+        db,
+        "session_events",
+        ["content", "speaker"],
+        `id IN (${ids.map(() => "?").join(", ")})`,
+        ids,
+      );
+      for (const [id, text] of found) whole.set(id, text);
+    }
+  }
+  return events.map((event) => {
+    const text = whole.get(event.id);
+    const content = text ? text.content : event.content;
+    const speaker = text ? text.speaker : event.speaker;
+    return { ...event, content: storableTextOrNull(content), speaker: speakerNameOf(speaker) };
+  });
 }
 
 /** Retrieve events for a session, ordered by sequence. */
@@ -376,6 +438,9 @@ export async function getEvents(
 ): Promise<SessionEvent[]> {
   const afterSeq = opts?.after_sequence ?? 0;
   const limit = opts?.limit ?? 1000;
+  // A client's lookup: an id this store cannot hold names no session.
+  const id = lookupId(db, sessionId);
+  if (id === null) return [];
 
   const rows = (await db
     .prepare(
@@ -384,7 +449,7 @@ export async function getEvents(
        ORDER BY sequence ASC
        LIMIT ?`,
     )
-    .all(sessionId, sessionId, afterSeq, limit)) as Array<
+    .all(id, id, afterSeq, limit)) as Array<
     Omit<SessionEvent, "metadata"> & { metadata: string | null }
   >;
 
@@ -399,11 +464,13 @@ export async function getEventCount(
   db: Db,
   sessionId: string,
 ): Promise<number> {
+  const id = lookupId(db, sessionId);
+  if (id === null) return 0;
   const row = (await db
     .prepare(
       `SELECT COUNT(*) AS count FROM session_events
        WHERE mcp_session_id = ? OR client_session_id = ?`,
     )
-    .get(sessionId, sessionId)) as { count: number };
+    .get(id, id)) as { count: number };
   return row.count;
 }

@@ -39,6 +39,7 @@ import { interlocutorRankMultiplier } from "./interlocutor-rank.js";
 import type { InterlocutorConfig } from "../types/config.js";
 import { EPISODE_NOTE, EPISODE_REFINEMENT, searchEpisodes } from "./episodes.js";
 import type { EmbeddingProvider } from "../embedding/types.js";
+import { storableText } from "../db/stored-text.js";
 
 /** The any-word keyword list's name in the rank merge. */
 const ANY_WORD_LIST = "fts5_any";
@@ -314,10 +315,12 @@ export function computeRetrievalQuality(
  */
 export async function searchWithProvider(
   db: Db,
-  query: string,
+  given: string,
   provider: EmbeddingProvider | null,
   opts?: HybridSearchOpts & { tuning?: VectorSearchOpts },
 ): Promise<SearchResponse> {
+  // Matched (and embedded) as stored text is stored: no NUL (stored-text.ts).
+  const query = storableText(given);
   if (!provider) return await hybridSearch(db, query, opts);
 
   try {
@@ -407,9 +410,12 @@ export interface HybridSearchOpts {
  */
 export async function hybridSearch(
   db: Db,
-  query: string,
+  given: string,
   opts?: HybridSearchOpts,
 ): Promise<SearchResponse> {
+  // Matched as stored text is stored: no NUL (stored-text.ts). FTS5 stops at
+  // one ("unterminated string") and Postgres refuses it.
+  const query = storableText(given);
   const limit = opts?.limit ?? 20;
   const domain = opts?.domain;
   const asOf = opts?.asOfSystemTime;

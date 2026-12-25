@@ -18,7 +18,7 @@ import { BACKING_TYPES } from "../types/data.js";
 import { pgAnyWord, type KeywordQuery } from "./keyword-query.js";
 import { saidNoLaterThan } from "../intelligence/line-time.js";
 import { usableHintPair } from "../intelligence/stage-shapes.js";
-import { hasText, storableText, storableTextOrNull, wholeSqliteText } from "./stored-text.js";
+import { hasText, lookupId, storableText, storableTextOrNull, wholeSqliteText } from "./stored-text.js";
 
 const SPEAKER_ROLES: readonly SpeakerRole[] = [
   "user",
@@ -262,13 +262,16 @@ export async function getUnconsolidatedSessionFacts(
   db: Db,
   sessionId: string,
 ): Promise<SessionFact[]> {
+  // A client's session id (get_session_context): one this store cannot hold names nothing.
+  const id = lookupId(db, sessionId);
+  if (id === null) return [];
   return (await db
     .prepare(
       `SELECT * FROM session_facts
        WHERE session_id = ? AND consolidation_id IS NULL
        ORDER BY created_at ASC`,
     )
-    .all(sessionId)) as unknown as SessionFact[];
+    .all(id)) as unknown as SessionFact[];
 }
 
 /**

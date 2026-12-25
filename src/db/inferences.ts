@@ -12,7 +12,7 @@ import type { Db } from "./connection.js";
 import { getFact, insertFact } from "./facts.js";
 import { createSource } from "./sources.js";
 import { requireFactsAllowed } from "./disk-budget.js";
-import { storableText, storableTextOrNull } from "./stored-text.js";
+import { lookupId, storableText, storableTextOrNull, wholeSqliteText } from "./stored-text.js";
 import { recomputeConfidence } from "../intelligence/credence.js";
 import { getEntityById, recordSameAs } from "./entities.js";
 import type { Fact, Inference, InferenceStatus } from "../types/data.js";
@@ -173,8 +173,11 @@ export async function insertInference(
 
 export async function getInference(
   db: Db,
-  id: string,
+  given: string,
 ): Promise<Inference | null> {
+  // A client's id (validate_inference): one this store cannot hold names nothing.
+  const id = lookupId(db, given);
+  if (id === null) return null;
   const row = (await db
     .prepare(
       `SELECT id, hypothesis, status, reason, fact_id, metadata, created_at, validated_at
@@ -193,7 +196,24 @@ export async function getInference(
       }
     | undefined;
   if (!row) return null;
-  return mapInference(row, await loadEvidence(db, id));
+  const whole = await wholeInferenceText(db, "id = ?", [id]);
+  return mapInference({ ...row, ...whole.get(row.id) }, await loadEvidence(db, id));
+}
+
+/**
+ * Hypotheses and reasons an older SQLite engine stored with a NUL, read whole
+ * (node:sqlite reads them cut at the NUL on some releases); `mapInference`
+ * then removes the NUL as a write does now. Empty on Postgres.
+ */
+async function wholeInferenceText(
+  db: Db,
+  where: string,
+  params: Array<string | number | null>,
+): Promise<Map<string, { hypothesis: string; reason: string | null }>> {
+  const found = await wholeSqliteText(db, "inferences", ["hypothesis", "reason"], where, params);
+  const out = new Map<string, { hypothesis: string; reason: string | null }>();
+  for (const [id, text] of found) out.set(id, { hypothesis: text.hypothesis ?? "", reason: text.reason });
+  return out;
 }
 
 export async function listInferences(
@@ -215,9 +235,10 @@ export async function listInferences(
     created_at: string;
     validated_at: string | null;
   }>;
+  const whole = await wholeInferenceText(db, "status = ?", [status]);
   const out: Inference[] = [];
   for (const row of rows) {
-    out.push(mapInference(row, await loadEvidence(db, row.id)));
+    out.push(mapInference({ ...row, ...whole.get(row.id) }, await loadEvidence(db, row.id)));
   }
   return out;
 }
