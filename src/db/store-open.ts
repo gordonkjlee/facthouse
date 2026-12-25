@@ -24,7 +24,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { isStoreBusyError, pragmaWrite, SQLITE_BUSY_TIMEOUT_MS, type Db } from "./connection.js";
+import { isStoreBusyError, pragmaRead, pragmaWrite, SQLITE_BUSY_TIMEOUT_MS, type Db } from "./connection.js";
 import { applySchema, getSchemaVersion, type AppliedSteps } from "./schema.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import {
@@ -79,6 +79,8 @@ export interface StoreUpgrade {
   backup: string | null;
   /** The schema that copy holds (its own header), or null. */
   backupFormat: number | null;
+  /** That copy was taken before this caller applied any step (it is "from before"). */
+  beforeSteps: boolean;
   /** This open applied at least one step. */
   applied: boolean;
   /** This open said an upgrade starts (and took its copy, when copying). */
@@ -115,6 +117,67 @@ export interface PrepareStoreOptions {
   onUpgradeStart?: (info: { from: number; to: number; backupDir: string | null }) => void;
   /** Who reads the refusal: a tool's answer (`app`, default) or a terminal (`cli`). */
   audience?: "app" | "cli";
+  /**
+   * What this caller did about an upgrade, kept across its attempts (a caller
+   * that retries a busy open passes the same record to every attempt). Without
+   * one, the open keeps its own.
+   */
+  record?: UpgradeRecord;
+}
+
+/** One copy an upgrade took, as its caller recorded it. */
+interface RecordedCopy {
+  file: string;
+  /** The schema the copy holds (its own header). */
+  format: number;
+  /** The connection it was taken on, and that connection's data_version read just before. */
+  db: Db;
+  dataVersion: number;
+  /** Taken before this caller applied any step. */
+  beforeSteps: boolean;
+}
+
+/** The copy an opener names. */
+export interface NamedCopy {
+  file: string;
+  format: number;
+  beforeSteps: boolean;
+}
+
+/**
+ * What one caller did about an upgrade, across every attempt of one unit of
+ * work (the server's busy retries; a single CLI open). Each fact has one
+ * writer: the start line (`told`, said once, apart from any copy), each copy
+ * (added only once it exists), each step applied (once committed).
+ */
+export interface UpgradeRecord {
+  /** The format the start line named; null until it is said. */
+  told: number | null;
+  /** Copies taken, oldest first. */
+  copies: RecordedCopy[];
+  /** Steps applied, as runs of consecutive steps. */
+  applied: AppliedSteps[];
+}
+
+export function newUpgradeRecord(): UpgradeRecord {
+  return { told: null, copies: [], applied: [] };
+}
+
+/** Add a step (or Postgres's whole stretch) this caller applied. */
+function noteApplied(record: UpgradeRecord, step: AppliedSteps): void {
+  const last = record.applied.at(-1);
+  if (last && last.to === step.from) last.to = step.to;
+  else record.applied.push({ from: step.from, to: step.to });
+}
+
+/**
+ * The one copy a caller names: the newest copy from before its own steps
+ * that still exists, else the newest that still exists, else none.
+ */
+export function namedCopy(record: UpgradeRecord): NamedCopy | null {
+  const live = record.copies.filter((c) => existsSync(c.file));
+  const pick = [...live].reverse().find((c) => c.beforeSteps) ?? live.at(-1);
+  return pick ? { file: pick.file, format: pick.format, beforeSteps: pick.beforeSteps } : null;
 }
 
 /** The schema and stamps of an open store, without changing anything. */
@@ -142,16 +205,51 @@ export class StoreBackupError extends Error {
   readonly stepsMade: AppliedSteps | null;
   /** The store's format when the copy failed (read inside the step's lock), or null. */
   readonly storeFormat: number | null;
+  /** A copy this caller had already taken (an earlier attempt), or null. */
+  readonly kept: NamedCopy | null;
   constructor(
     readonly dataDir: string,
     readonly reason: string,
-    options?: { cause?: unknown; stepsMade?: AppliedSteps | null; storeFormat?: number | null },
+    options?: {
+      cause?: unknown;
+      stepsMade?: AppliedSteps | null;
+      storeFormat?: number | null;
+      kept?: NamedCopy | null;
+    },
   ) {
-    super(backupFailedMessage(dataDir, reason, options?.stepsMade ?? null, options?.storeFormat ?? null), {
-      cause: options?.cause,
-    });
+    super(
+      backupFailedMessage(
+        dataDir,
+        reason,
+        options?.stepsMade ?? null,
+        options?.storeFormat ?? null,
+        options?.kept ?? null,
+      ),
+      { cause: options?.cause },
+    );
     this.stepsMade = options?.stepsMade ?? null;
     this.storeFormat = options?.storeFormat ?? null;
+    this.kept = options?.kept ?? null;
+  }
+}
+
+/**
+ * The store stayed busy after this caller had copied it: the busy error, plus
+ * where its copy is. Not a {@link StoreUpgradeError}: it is a busy store
+ * (`isStoreBusyError` follows `cause`), so a caller that waits still retries
+ * and a tool still says the store is busy.
+ */
+export class StoreUpgradeBusyError extends Error {
+  constructor(
+    readonly copy: NamedCopy,
+    options: { cause: unknown },
+  ) {
+    const reason = options.cause instanceof Error ? options.cause.message : String(options.cause);
+    super(
+      `${reason.replace(/\.?\s*$/, ".")} The upgrade did not finish; a copy of the store at format ` +
+        `${copy.format} is at ${humanPath(copy.file)}.`,
+      options,
+    );
   }
 }
 
@@ -176,16 +274,23 @@ function stepsMadeSentence(steps: AppliedSteps, storeFormat: number | null, audi
 
 /** Raised when an upgrade step failed. That step rolled back; earlier ones stand. */
 export class StoreUpgradeError extends Error {
+  /** The copy's format when it is not from before this caller's steps (then named by its format); else null. */
+  readonly copyFormat: number | null;
   constructor(
     readonly reason: string,
     readonly backup: string | null,
-    options?: { cause?: unknown },
+    options?: { cause?: unknown; copyFormat?: number | null },
   ) {
-    const where = backup ? ` A copy from before the upgrade is at ${humanPath(backup)}.` : "";
-    super(
-      `Upgrading this store stopped: ${reason}. Nothing past the last whole step changed.${where}`,
-      options,
-    );
+    const copyFormat = options?.copyFormat ?? null;
+    const where = !backup
+      ? ""
+      : copyFormat === null
+        ? ` A copy from before the upgrade is at ${humanPath(backup)}.`
+        : ` A copy of the store at format ${copyFormat} is at ${humanPath(backup)}.`;
+    super(`Upgrading this store stopped: ${reason}. Nothing past the last whole step changed.${where}`, {
+      cause: options?.cause,
+    });
+    this.copyFormat = copyFormat;
   }
 }
 
@@ -213,20 +318,25 @@ export function mcpStoreMessage(err: unknown): string {
     const ask = isNoSpace(err.reason)
       ? `to free some disk space beside ${folder}`
       : `about this error (the copy goes to ${folder})`;
+    const kept = err.kept ? ` A copy of the store at format ${err.kept.format} is at ${humanPath(err.kept.file)}.` : "";
     if (err.stepsMade) {
       return (
         `Facthouse could not back up this store before upgrading it further (${err.reason}), so ` +
-        `memory is unavailable here for now. ${stepsMadeSentence(err.stepsMade, err.storeFormat, "app")} ` +
+        `memory is unavailable here for now. ${stepsMadeSentence(err.stepsMade, err.storeFormat, "app")}${kept} ` +
         `Tell the person ${ask}, then restart this app.`
       );
     }
     return (
       `Facthouse could not back up this store before upgrading it (${err.reason}), so nothing ` +
-      `changed and memory is unavailable here for now. Tell the person ${ask}, then restart this app.`
+      `changed and memory is unavailable here for now.${kept} Tell the person ${ask}, then restart this app.`
     );
   }
   if (err instanceof StoreUpgradeError) {
-    const where = err.backup ? ` and the copy taken before the upgrade at ${humanPath(err.backup)}` : "";
+    const where = !err.backup
+      ? ""
+      : err.copyFormat === null
+        ? ` and the copy taken before the upgrade at ${humanPath(err.backup)}`
+        : ` and the copy of it at format ${err.copyFormat} at ${humanPath(err.backup)}`;
     return (
       `Facthouse could not finish upgrading this store, so memory is unavailable here. The ` +
       `store's data${where} are safe. Reason: ${err.reason}. Tell the person.`
@@ -254,13 +364,15 @@ export async function prepareStore(
   opts: PrepareStoreOptions,
 ): Promise<StoreState> {
   const engine = opts.engine === undefined ? packageVersion() : opts.engine;
+  const record = opts.record ?? newUpgradeRecord();
   const first = await inspectStore(db);
   const audience = opts.audience ?? "app";
   const base = {
     storeSchema: first.storeSchema,
     format: first.storeSchema,
     meta: first.meta,
-    upgraded: null,
+    // What this caller did on earlier attempts, if any: reported where it finishes.
+    upgraded: storeUpgrade(record, first.storeSchema),
     ingested: 0,
     heldWaiting: 0,
   };
@@ -286,10 +398,11 @@ export async function prepareStore(
     // Whether to say an upgrade starts and to copy the store first is decided
     // inside the step's lock (see upgradeStore). A hook's `record` never
     // copies: a copy does not fit in a hook.
-    const outcome = await upgradeStore(db, dataDir, {
+    await upgradeStore(db, dataDir, {
       backup: opts.backup !== false && opts.purpose !== "record",
       engine,
       onUpgradeStart: opts.onUpgradeStart,
+      record,
     });
     const after = await inspectStore(db);
     const held =
@@ -301,7 +414,7 @@ export async function prepareStore(
       format: after.storeSchema,
       meta: after.meta,
       mode: after.mode,
-      upgraded: storeUpgrade(outcome, after.storeSchema),
+      upgraded: storeUpgrade(record, after.storeSchema),
       ...held,
       message: after.mode === "write" ? null : storeTooNewMessage(after.meta, engine, "read", audience),
     };
@@ -328,23 +441,18 @@ function ingestQuietly(result: IngestResult): { ingested: number; heldWaiting: n
   return { ingested: result.inserted, heldWaiting: result.waiting };
 }
 
-/** What upgradeStore did: whether it said an upgrade starts (and its copy), and what it applied. */
-interface UpgradeOutcome {
-  told: { from: number; backup: string | null } | null;
-  applied: AppliedSteps | null;
-}
-
-/** This open's {@link StoreUpgrade}, or null when it neither said nor applied anything. */
-function storeUpgrade(outcome: UpgradeOutcome | null, formatNow: number): StoreUpgrade | null {
-  if (!outcome || (!outcome.told && !outcome.applied)) return null;
-  const backup = outcome.told?.backup ?? null;
+/** This caller's {@link StoreUpgrade}, or null when it neither said an upgrade starts nor applied a step. */
+function storeUpgrade(record: UpgradeRecord, formatNow: number): StoreUpgrade | null {
+  if (record.told === null && record.applied.length === 0) return null;
+  const copy = namedCopy(record);
   return {
-    from: outcome.told?.from ?? outcome.applied!.from,
+    from: record.told ?? record.applied[0]!.from,
     to: formatNow,
-    backup,
-    backupFormat: backup ? backupFormat(backup) : null,
-    applied: outcome.applied !== null,
-    told: outcome.told !== null,
+    backup: copy?.file ?? null,
+    backupFormat: copy?.format ?? null,
+    beforeSteps: copy?.beforeSteps ?? false,
+    applied: record.applied.length > 0,
+    told: record.told !== null,
   };
 }
 
@@ -353,8 +461,10 @@ function storeUpgrade(outcome: UpgradeOutcome | null, formatNow: number): StoreU
  * and to copy the store first is decided inside the first step's lock, from
  * whether another release may have upgraded the store before this process's
  * own steps (`otherMayHaveUpgraded`): a store only this release made gets
- * neither. The disk budget never refuses the steps: it is checked by
- * Facthouse for new lines and knowledge only, and sets no SQLite page limit.
+ * neither. What it says, copies and applies goes on the caller's record, so
+ * a caller that retries after a busy store keeps it. The disk budget never
+ * refuses the steps: it is checked by Facthouse for new lines and knowledge
+ * only, and sets no SQLite page limit.
  */
 async function upgradeStore(
   db: Db,
@@ -363,56 +473,97 @@ async function upgradeStore(
     backup: boolean;
     engine: string | null;
     onUpgradeStart?: PrepareStoreOptions["onUpgradeStart"];
+    record: UpgradeRecord;
   },
-): Promise<UpgradeOutcome | null> {
+): Promise<void> {
   // Another opener may have upgraded it since this one looked: then there is
   // nothing to say and nothing to do.
-  if ((await getSchemaVersion(db)) >= SCHEMA_VERSION) return null;
+  if ((await getSchemaVersion(db)) >= SCHEMA_VERSION) return;
+  const record = opts.record;
   const sqlite = db.dialect === "sqlite";
   const backupDir = sqlite && opts.backup ? path.join(dataDir, BACKUPS_DIR) : null;
-  let told: UpgradeOutcome["told"] = null;
   const onUpgradeStart = opts.onUpgradeStart;
   const beforeOwnUpgrade =
     backupDir || onUpgradeStart
-      ? async ({ found, appliedSoFar }: { found: number; appliedSoFar: AppliedSteps | null }) => {
-          onUpgradeStart?.({ from: found, to: SCHEMA_VERSION, backupDir });
-          let backup: string | null = null;
-          if (backupDir) {
-            // One copy per process per format it holds: a retry after a busy
-            // lock reuses it instead of copying the whole store again. Set
-            // only once a copy exists, so a failed copy is never taken.
-            const key = `${path.resolve(dataDir)}|${found}`;
-            const taken = backupsThisProcess.get(key);
-            try {
-              backup =
-                taken && existsSync(taken) ? taken : await backupStore(db, backupDir, undefined, { prune: false });
-            } catch (err) {
-              throw new StoreBackupError(dataDir, humanPath(err instanceof Error ? err.message : String(err)), {
-                cause: err,
-                stepsMade: appliedSoFar,
-                storeFormat: found,
-              });
-            }
-            backupsThisProcess.set(`${path.resolve(dataDir)}|${backupFormat(backup)}`, backup);
+      ? async ({ found }: { found: number }) => {
+          // The start line is said once per caller, whatever happens to the copy.
+          if (record.told === null) {
+            onUpgradeStart?.({ from: found, to: SCHEMA_VERSION, backupDir });
+            record.told = found;
           }
-          told = { from: found, backup };
+          if (backupDir) await copyForUpgrade(db, dataDir, backupDir, record, found);
         }
       : undefined;
   let applied: AppliedSteps | null;
   try {
-    ({ applied } = await applySchema(db, { engine: opts.engine, beforeOwnUpgrade }));
+    ({ applied } = await applySchema(db, {
+      engine: opts.engine,
+      beforeOwnUpgrade,
+      onApplied: (step) => noteApplied(record, step),
+    }));
   } catch (err) {
-    if (isStoreBusyError(err) || err instanceof StoreBackupError) throw err;
-    const copy = (told as UpgradeOutcome["told"])?.backup ?? null;
-    throw new StoreUpgradeError(err instanceof Error ? err.message : String(err), copy, {
+    if (err instanceof StoreBackupError) throw err;
+    const copy = namedCopy(record);
+    if (isStoreBusyError(err)) {
+      if (copy) throw new StoreUpgradeBusyError(copy, { cause: err });
+      throw err;
+    }
+    throw new StoreUpgradeError(err instanceof Error ? err.message : String(err), copy?.file ?? null, {
       cause: err,
+      copyFormat: copy && !copy.beforeSteps ? copy.format : null,
     });
   }
+  // Postgres applies every step in one transaction and reports them only here.
+  if (applied && !sqlite) noteApplied(record, applied);
   // Older copies rotate out only once this process changed the store: a
   // copy that turned out unneeded (another process did the work) is kept
   // beside them.
   if (applied && backupDir) pruneBackups(backupDir);
-  return { told, applied };
+}
+
+/**
+ * The copy before this caller's own steps. A copy this caller took on the
+ * same connection is reused only while no other connection has committed
+ * since (`data_version`, read just before that copy began, is unchanged):
+ * then the store differs from it only by this caller's own steps. Otherwise a
+ * fresh copy; it replaces this caller's last copy when that holds the same
+ * format (possible only with no own step between, so it is still from before
+ * them), and is added beside a copy of another format. A copy is recorded only
+ * once it exists, so a failed copy is never counted as taken.
+ */
+async function copyForUpgrade(
+  db: Db,
+  dataDir: string,
+  backupDir: string,
+  record: UpgradeRecord,
+  found: number,
+): Promise<void> {
+  const dataVersion = await pragmaRead(db, "data_version");
+  const last = record.copies.at(-1);
+  if (last && last.db === db && last.dataVersion === dataVersion && existsSync(last.file)) return;
+  let file: string;
+  try {
+    file = await backupStore(db, backupDir, undefined, { prune: false });
+  } catch (err) {
+    throw new StoreBackupError(dataDir, humanPath(err instanceof Error ? err.message : String(err)), {
+      cause: err,
+      stepsMade: record.applied.at(-1) ?? null,
+      storeFormat: found,
+      kept: namedCopy(record),
+    });
+  }
+  const format = backupFormat(file) ?? found;
+  let beforeSteps = record.applied.length === 0;
+  if (last && last.db === db && last.format === format) {
+    record.copies.pop();
+    beforeSteps = last.beforeSteps;
+    try {
+      unlinkSync(last.file);
+    } catch {
+      // Gone already, or held open: it is only an older copy of the same format.
+    }
+  }
+  record.copies.push({ file, format, db, dataVersion, beforeSteps });
 }
 
 /**
@@ -422,9 +573,11 @@ async function upgradeStore(
  * - `inline`: a CLI verb or init that upgraded on its way (stderr; its start
  *   line already said where the copy goes);
  * - `server`: the MCP server's first open (stderr);
- * - `server-deferred`: the server's open after the handshake (stderr). A
- *   retry that finds the store current says nothing: it may be this same
- *   server's own upgrade, finished on the attempt before.
+ * - `server-deferred`: the server's open after the handshake (stderr). Its
+ *   attempts share one record, so when nothing is recorded another process
+ *   did the whole upgrade, and it says so (its start line is answered).
+ * A copy is "from before" only when it was taken before this caller's own
+ * steps; otherwise it is named by its format.
  * `transition` is the line for older tools, when this open raised the stamp
  * over a store another release upgraded (a notice above where this open's
  * upgrade started; an older one is not this open's to repeat); the caller
@@ -439,10 +592,13 @@ export function upgradeOutcome(
   const transition =
     u?.applied && u.told && notice && notice.min_write > u.from ? transitionLine(notice.engine) : null;
   if (!u) {
-    return {
-      lines: voice === "upgrade" ? [`This store is already at format ${state.format}; nothing to upgrade.`] : [],
-      transition: null,
-    };
+    const lines =
+      voice === "upgrade"
+        ? [`This store is already at format ${state.format}; nothing to upgrade.`]
+        : voice === "server-deferred"
+          ? [`${LOG_PREFIX} Another Facthouse finished upgrading this store to format ${state.format} meanwhile.`]
+          : [];
+    return { lines, transition: null };
   }
   const copy = u.backup ? humanPath(u.backup) : null;
   const server = voice === "server" || voice === "server-deferred";
@@ -461,14 +617,16 @@ export function upgradeOutcome(
     if (copy) lines.push(`A copy of it at format ${u.backupFormat} is at ${copy}.`);
     return { lines, transition };
   }
+  // A copy taken after this caller's own first steps is not "from before".
+  const which = u.beforeSteps ? "from before" : `of it at format ${u.backupFormat}`;
   if (voice === "upgrade") {
     const lines = [`Upgraded this store to format ${u.to}.`];
-    if (copy) lines.push(`The copy from before is at ${copy}.`);
+    if (copy) lines.push(u.beforeSteps ? `The copy from before is at ${copy}.` : `A copy ${which} is at ${copy}.`);
     return { lines, transition };
   }
   if (voice === "server-deferred" || (voice === "server" && u.told)) {
     return {
-      lines: [`${LOG_PREFIX} Store upgraded` + (copy ? `; a copy from before is at ${copy}.` : ".")],
+      lines: [`${LOG_PREFIX} Store upgraded` + (copy ? `; a copy ${which} is at ${copy}.` : ".")],
       transition,
     };
   }
@@ -528,9 +686,6 @@ export async function afterRunRoom(
 
 /** afterRunRoom faults already logged in this process, by message. */
 const roomFaultsLogged = new Set<string>();
-
-/** The copy this process took of each store before upgrading it from a format. */
-const backupsThisProcess = new Map<string, string>();
 
 /**
  * Copy the store before upgrading it: `VACUUM INTO` writes a consistent
@@ -638,21 +793,24 @@ export function backupFailedMessage(
   reason: string,
   stepsMade: AppliedSteps | null = null,
   storeFormat: number | null = null,
+  kept: NamedCopy | null = null,
 ): string {
   const folder = humanPath(path.join(dataDir, BACKUPS_DIR));
   const fix = isNoSpace(reason)
     ? `Free some disk space beside ${folder}`
     : `Fix the error above (the copy goes to ${folder})`;
+  // A copy an earlier attempt of this caller took is still there.
+  const held = kept ? ` A copy of the store at format ${kept.format}, taken earlier, is at ${humanPath(kept.file)}.` : "";
   if (stepsMade) {
     return (
       `Facthouse could not back up this store before upgrading it further (${reason}). ` +
-      `${stepsMadeSentence(stepsMade, storeFormat, "cli")} ${fix}, or upgrade without a backup (there is then no way ` +
+      `${stepsMadeSentence(stepsMade, storeFormat, "cli")}${held} ${fix}, or upgrade without a backup (there is then no way ` +
       `back to the old format): ${storeCommand("upgrade --no-backup", dataDir)}.`
     );
   }
   return (
     `Facthouse could not back up this store before upgrading it (${reason}), so it ` +
-    `has not changed it. ${fix}, or upgrade without a backup (there is then no way ` +
+    `has not changed it.${held} ${fix}, or upgrade without a backup (there is then no way ` +
     `back to the old format): ${storeCommand("upgrade --no-backup", dataDir)}.`
   );
 }

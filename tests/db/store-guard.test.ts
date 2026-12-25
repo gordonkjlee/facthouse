@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -36,7 +36,11 @@ const {
   backupFailedMessage,
   upgradeOutcome,
   backupFormat,
+  newUpgradeRecord,
+  namedCopy,
+  StoreUpgradeBusyError,
 } = await import("../../src/db/store-open.js");
+const { isStoreBusyError } = await import("../../src/db/connection.js");
 const { CLI_NAME } = await import("../../src/identity.js");
 const { UPGRADING_MESSAGE } = await import("../../src/tools/store-gate.js");
 const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
@@ -499,10 +503,12 @@ describe("polish: one copy per process, stale copies, wording", () => {
       return original(db, from);
     };
     try {
-      await expect(prepareStore(old, dir, { purpose: "write" })).rejects.toThrow(/database is locked/);
+      // One record across the attempts, as a caller that retries passes it.
+      const record = newUpgradeRecord();
+      await expect(prepareStore(old, dir, { purpose: "write", record })).rejects.toThrow(/database is locked/);
       const first = readdirSync(path.join(dir, BACKUPS_DIR));
       expect(first).toHaveLength(1);
-      const state = await prepareStore(old, dir, { purpose: "write" });
+      const state = await prepareStore(old, dir, { purpose: "write", record });
       expect(state.mode).toBe("write");
       expect(readdirSync(path.join(dir, BACKUPS_DIR))).toEqual(first);
       expect(path.basename(state.upgraded?.backup ?? "")).toBe(first[0]);
@@ -592,7 +598,7 @@ describe("what an opener says after an upgrade", () => {
     format: 37,
     meta: { minWrite: 37, minRead: 0, upgradedBy: [], transition: withTransition ? transition : null },
     upgraded: upgraded
-      ? { from: 35, to: 37, backup: null, backupFormat: null, applied: true, told: true, ...upgraded }
+      ? { from: 35, to: 37, backup: null, backupFormat: null, beforeSteps: true, applied: true, told: true, ...upgraded }
       : null,
   });
   const copy = "/tmp/store/backups/memory.v35.x.db";
@@ -601,8 +607,11 @@ describe("what an opener says after an upgrade", () => {
     expect(upgradeOutcome(state(null), "upgrade").lines).toEqual(["This store is already at format 37; nothing to upgrade."]);
     expect(upgradeOutcome(state(null), "inline").lines).toEqual([]);
     expect(upgradeOutcome(state(null), "server").lines).toEqual([]);
-    // A deferred retry that finds the store current may be this server's own upgrade.
-    expect(upgradeOutcome(state(null), "server-deferred").lines).toEqual([]);
+    // The deferred server's attempts share one record: nothing recorded means
+    // another process did the whole upgrade, and its start line is answered.
+    expect(upgradeOutcome(state(null), "server-deferred").lines).toEqual([
+      "[facthouse] Another Facthouse finished upgrading this store to format 37 meanwhile.",
+    ]);
   });
 
   it("says another process finished an upgrade this open started, and names its copy by the format it holds", () => {
@@ -779,3 +788,102 @@ describe("copies named by the format they hold", () => {
   });
 });
 
+describe("one record across a caller's attempts (busy retry)", () => {
+  it("reuses the copy while nobody else wrote, and copies again (replacing it) once someone did", async () => {
+    const old = await storeAt(dbPath, 35);
+    const other = openAt(dbPath);
+    const step = MIGRATIONS.find((m) => m.to === guard.GUARD_SINCE) as { apply: (db: Db, from: number) => Promise<void> };
+    const original = step.apply;
+    let calls = 0;
+    step.apply = async (db, from) => {
+      calls += 1;
+      if (calls <= 2) throw new Error("database is locked");
+      return original(db, from);
+    };
+    try {
+      const record = newUpgradeRecord();
+      await expect(prepareStore(old, dir, { purpose: "write", record })).rejects.toThrow(/database is locked/);
+      const first = readdirSync(path.join(dir, BACKUPS_DIR));
+      expect(first).toHaveLength(1);
+      // Nobody wrote: the same copy.
+      await expect(prepareStore(old, dir, { purpose: "write", record })).rejects.toThrow(/database is locked/);
+      expect(readdirSync(path.join(dir, BACKUPS_DIR))).toEqual(first);
+      // Another connection writes: a fresh copy replaces the first.
+      await addSession(other, "written-between");
+      const state = await prepareStore(old, dir, { purpose: "write", record });
+      const after = readdirSync(path.join(dir, BACKUPS_DIR));
+      expect(after).toHaveLength(1);
+      expect(after).not.toEqual(first);
+      expect(path.basename(state.upgraded?.backup ?? "")).toBe(after[0]);
+      expect(state.upgraded?.beforeSteps).toBe(true);
+    } finally {
+      step.apply = original;
+    }
+  });
+
+  it("names the newest copy from before this caller's steps that still exists", () => {
+    const db = {} as Db;
+    const record = newUpgradeRecord();
+    expect(namedCopy(record)).toBeNull();
+    const a = path.join(dir, "a.db");
+    const b = path.join(dir, "b.db");
+    const c = path.join(dir, "c.db");
+    for (const f of [a, b, c]) writeFileSync(f, "");
+    record.copies.push(
+      { file: a, format: 35, db, dataVersion: 1, beforeSteps: true },
+      { file: b, format: 36, db, dataVersion: 2, beforeSteps: true },
+      { file: c, format: 37, db, dataVersion: 3, beforeSteps: false },
+    );
+    expect(namedCopy(record)).toEqual({ file: b, format: 36, beforeSteps: true });
+    unlinkSync(b);
+    expect(namedCopy(record)?.file).toBe(a);
+    unlinkSync(a);
+    expect(namedCopy(record)).toEqual({ file: c, format: 37, beforeSteps: false });
+    unlinkSync(c);
+    expect(namedCopy(record)).toBeNull();
+  });
+
+  it("a busy store after a copy names the copy and is still a busy store", () => {
+    const copy = { file: path.join(dir, "memory.v35.x.db"), format: 35, beforeSteps: true };
+    const err = new StoreUpgradeBusyError(copy, { cause: new Error("database is locked") });
+    expect(isStoreBusyError(err)).toBe(true);
+    expect(mcpStoreMessage(err)).toBe(STORE_BUSY_MESSAGE);
+    expect(err).not.toBeInstanceOf(StoreUpgradeError);
+    expect(err.message).toBe(
+      `database is locked. The upgrade did not finish; a copy of the store at format 35 is at ${copy.file.replace(/\\/g, "/")}.`,
+    );
+  });
+
+  it("names a copy by its format, not as from before, when it was taken after this caller's own steps", () => {
+    const later = path.join(dir, "memory.v36.x.db");
+    const e = new StoreUpgradeError("step 37 failed", later, { copyFormat: 36 });
+    expect(e.message).toContain("A copy of the store at format 36 is at");
+    expect(e.message).not.toContain("from before");
+    expect(mcpStoreMessage(e)).toContain("the copy of it at format 36 at");
+    expect(new StoreUpgradeError("step 37 failed", later).message).toContain("A copy from before the upgrade is at");
+  });
+
+  it("a copy that cannot be made names the copy an earlier attempt took", () => {
+    const kept = { file: path.join(dir, "memory.v35.x.db"), format: 35, beforeSteps: true };
+    const named = `A copy of the store at format 35, taken earlier, is at ${kept.file.replace(/\\/g, "/")}.`;
+    expect(new StoreBackupError(dir, "EACCES", { kept }).message).toContain(named);
+    expect(new StoreBackupError(dir, "EACCES", { kept, stepsMade: { from: 35, to: 36 }, storeFormat: 36 }).message).toContain(named);
+    expect(mcpStoreMessage(new StoreBackupError(dir, "EACCES", { kept }))).toContain("A copy of the store at format 35 is at");
+    expect(new StoreBackupError(dir, "EACCES").message).not.toContain("taken earlier");
+  });
+
+  it("says a copy taken after this caller's own steps by its format after an upgrade", () => {
+    const s = {
+      format: 37,
+      meta: { minWrite: 37, minRead: 0, upgradedBy: [], transition: null },
+      upgraded: { from: 35, to: 37, backup: "/s/backups/memory.v36.x.db", backupFormat: 36, beforeSteps: false, applied: true, told: true },
+    };
+    expect(upgradeOutcome(s, "upgrade").lines).toEqual([
+      "Upgraded this store to format 37.",
+      "A copy of it at format 36 is at /s/backups/memory.v36.x.db.",
+    ]);
+    expect(upgradeOutcome(s, "server-deferred").lines).toEqual([
+      "[facthouse] Store upgraded; a copy of it at format 36 is at /s/backups/memory.v36.x.db.",
+    ]);
+  });
+});
