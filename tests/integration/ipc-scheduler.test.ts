@@ -3,6 +3,11 @@
  *
  * Unit tests cover each layer in isolation. This test composes them
  * together to catch wiring bugs that don't surface in isolation.
+ *
+ * The listener hands each moment to `scheduler.run`, which returns a promise
+ * that settles when the moment's run (or refusal) is done. The tests hold
+ * those promises and wait on them, never on a sleep: under load a sleep ends
+ * before a run that is merely slow, and a refusal that came late would pass.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -21,6 +26,14 @@ const { startNotifyListener, notifyServer } = await import(
 
 let dir: string;
 let db: Db;
+
+/**
+ * How long a test's `notifyServer` waits for the listener (in this same
+ * process) to answer. The product's 500 ms default is the hook's budget; on a
+ * loaded runner this process's own event loop can miss it, and a moment that
+ * was never written is not a wiring bug.
+ */
+const NOTIFY_WAIT_MS = 10_000;
 let sessionId: string;
 
 const STUB_RESULT = {
@@ -74,22 +87,33 @@ async function writeEventsFromAnotherConnection(n: number) {
   await closeDatabase(writerDb);
 }
 
+/**
+ * A listener that hands each delivered moment to the scheduler and keeps the
+ * promise `scheduler.run` returned, so a test can wait for that run to end.
+ */
+async function listenInto(scheduler: { run: (m: "threshold" | "compaction") => Promise<unknown> }) {
+  const runs: Promise<unknown>[] = [];
+  const listener = await startNotifyListener(dir, (moment) => {
+    runs.push(scheduler.run(moment));
+  });
+  return { listener, runs };
+}
+
 describe("notify → scheduler integration", () => {
   it("a threshold moment above threshold runs extract", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
     const scheduler = startScheduler({ db, runConsolidate, threshold: 5 });
-    const listener = await startNotifyListener(dir, (moment) => {
-      void scheduler.run(moment);
-    });
+    const { listener, runs } = await listenInto(scheduler);
 
     try {
       await writeEventsFromAnotherConnection(5);
 
-      const delivered = await notifyServer(dir, "threshold");
+      const delivered = await notifyServer(dir, "threshold", NOTIFY_WAIT_MS);
       expect(delivered).toBe(true);
 
-      // Give the listener's async callback time to reach runConsolidate.
-      await new Promise((r) => setTimeout(r, 100));
+      // "delivered" means the listener took the moment: its run is held.
+      expect(runs).toHaveLength(1);
+      expect(await runs[0]).toEqual(STUB_RESULT);
       expect(runConsolidate).toHaveBeenCalledTimes(1);
       expect(runConsolidate).toHaveBeenCalledWith(
         { copy: false, extract: true, integrate: false },
@@ -104,14 +128,14 @@ describe("notify → scheduler integration", () => {
   it("a threshold moment below threshold does nothing", async () => {
     const runConsolidate = vi.fn();
     const scheduler = startScheduler({ db, runConsolidate, threshold: 100 });
-    const listener = await startNotifyListener(dir, (moment) => {
-      void scheduler.run(moment);
-    });
+    const { listener, runs } = await listenInto(scheduler);
 
     try {
       await writeEventsFromAnotherConnection(1);
-      await notifyServer(dir, "threshold");
-      await new Promise((r) => setTimeout(r, 100));
+      expect(await notifyServer(dir, "threshold", NOTIFY_WAIT_MS)).toBe(true);
+      // The moment's gate has read the count and refused: nothing ran.
+      expect(runs).toHaveLength(1);
+      expect(await runs[0]).toBeNull();
       expect(runConsolidate).not.toHaveBeenCalled();
     } finally {
       await listener.close();
@@ -122,15 +146,14 @@ describe("notify → scheduler integration", () => {
   it("a compaction moment runs every step regardless of threshold", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
     const scheduler = startScheduler({ db, runConsolidate, threshold: 1000 });
-    const listener = await startNotifyListener(dir, (moment) => {
-      void scheduler.run(moment);
-    });
+    const { listener, runs } = await listenInto(scheduler);
 
     try {
       // Zero events — compaction still fires, and copies first.
-      const delivered = await notifyServer(dir, "compaction");
+      const delivered = await notifyServer(dir, "compaction", NOTIFY_WAIT_MS);
       expect(delivered).toBe(true);
-      await new Promise((r) => setTimeout(r, 100));
+      expect(runs).toHaveLength(1);
+      expect(await runs[0]).toEqual(STUB_RESULT);
       expect(runConsolidate).toHaveBeenCalledTimes(1);
       expect(runConsolidate).toHaveBeenCalledWith(
         { copy: true, extract: true, integrate: true },

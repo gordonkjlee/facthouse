@@ -14,6 +14,18 @@ import type { NotifiableMoment } from "../../src/intelligence/steps.js";
 let dir: string;
 const listeners: NotifyListener[] = [];
 
+/**
+ * How long a test's `notifyServer` waits for the listener, which runs in this
+ * same process. The listener calls onMoment before it ends the connection, and
+ * `notifyServer` resolves true only once that end arrives, so a delivered
+ * moment has already been received: no sleep is needed after it. What can
+ * drop a moment on a loaded runner is the product's 500 ms default (the
+ * hook's budget) running out before this process's own event loop answers;
+ * the tests give it longer and assert every delivery.
+ */
+const NOTIFY_WAIT_MS = 10_000;
+const notify = (moment: NotifiableMoment) => notifyServer(dir, moment, NOTIFY_WAIT_MS);
+
 beforeEach(() => {
   dir = mkdtempSync(path.join(tmpdir(), "om-ipc-"));
 });
@@ -45,11 +57,8 @@ describe("notify IPC", () => {
     listeners.push(listener);
     expect(listener.bound).toBe(true);
 
-    const ok = await notifyServer(dir, "threshold");
+    const ok = await notify("threshold");
     expect(ok).toBe(true);
-
-    // Give the async data handler a moment to run.
-    await new Promise((r) => setTimeout(r, 50));
     expect(received).toEqual(["threshold"]);
   });
 
@@ -60,10 +69,9 @@ describe("notify IPC", () => {
     });
     listeners.push(listener);
 
-    await notifyServer(dir, "compaction");
-    await notifyServer(dir, "threshold");
-    await notifyServer(dir, "compaction");
-    await new Promise((r) => setTimeout(r, 50));
+    expect(await notify("compaction")).toBe(true);
+    expect(await notify("threshold")).toBe(true);
+    expect(await notify("compaction")).toBe(true);
 
     expect(received).toEqual(["compaction", "threshold", "compaction"]);
   });
@@ -76,10 +84,8 @@ describe("notify IPC", () => {
     listeners.push(listener);
 
     const N = 20;
-    await Promise.all(
-      Array.from({ length: N }, () => notifyServer(dir, "threshold")),
-    );
-    await new Promise((r) => setTimeout(r, 100));
+    const delivered = await Promise.all(Array.from({ length: N }, () => notify("threshold")));
+    expect(delivered.every((ok) => ok)).toBe(true);
 
     expect(received).toHaveLength(N);
     expect(received.every((m) => m === "threshold")).toBe(true);
@@ -98,8 +104,10 @@ describe("notify IPC", () => {
     });
     listeners.push(listener);
     expect(await isServerListening(dir)).toBe(true);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(received).toEqual([]);
+    // A moment sent after the probe, received in order: had the probe written
+    // a byte, the listener would have read it before this later connection's.
+    expect(await notify("compaction")).toBe(true);
+    expect(received).toEqual(["compaction"]);
   });
 
   it("accepts the 0.25 bytes 't' and 'f' as threshold and compaction", async () => {
@@ -116,9 +124,10 @@ describe("notify IPC", () => {
         c.once("close", () => resolve());
         c.once("error", () => resolve());
       });
+    // sendRaw settles when the connection has closed, which the listener does
+    // only after onMoment returned.
     await sendRaw("t");
     await sendRaw("f");
-    await new Promise((r) => setTimeout(r, 50));
     expect(received).toEqual(["threshold", "compaction"]);
   });
 
@@ -153,9 +162,8 @@ describe("notify IPC", () => {
     });
     listeners.push(listener);
 
-    await notifyServer(dir, "threshold");
-    await notifyServer(dir, "threshold");
-    await new Promise((r) => setTimeout(r, 50));
+    expect(await notify("threshold")).toBe(true);
+    expect(await notify("threshold")).toBe(true);
 
     expect(callCount).toBe(2);
     // Listener should still be bound and usable.

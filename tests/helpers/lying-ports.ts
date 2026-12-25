@@ -6,7 +6,9 @@
  * is luck; this makes it a choice. Each `listen` call takes the next entry of
  * `portLies.queue` (or `portLies.always`), still binds a real ephemeral port
  * (so nothing collides), and `address()` reports the lie until the next
- * `listen`. Use it from a test file:
+ * `listen`. `portLies.failWith` makes every `listen` fail instead, the way
+ * the OS refuses a bind (EACCES, EADDRINUSE): no port is bound and the server
+ * emits "error" on a later tick. Use it from a test file:
  *
  *   vi.mock("node:http", async (orig) =>
  *     (await import("../helpers/lying-ports.js")).lyingHttp(await orig()));
@@ -18,6 +20,8 @@ export const portLies = {
   queue: [] as number[],
   /** When set, every `listen` reports this port. */
   always: null as number | null,
+  /** When set, every `listen` binds nothing and the server emits an error with this code. */
+  failWith: null as string | null,
   /** Every server created through the wrapped `createServer`. */
   servers: [] as Server[],
   /** How many times `listen` was called, across all servers. */
@@ -27,6 +31,7 @@ export const portLies = {
 export function resetPortLies(): void {
   portLies.queue = [];
   portLies.always = null;
+  portLies.failWith = null;
   portLies.servers = [];
   portLies.listens = 0;
 }
@@ -46,6 +51,12 @@ export function lyingHttp(real: typeof import("node:http")): typeof import("node
     const realAddress = server.address;
     server.listen = function (this: Server, ...a: unknown[]) {
       portLies.listens += 1;
+      const code = portLies.failWith;
+      if (code !== null) {
+        const err = Object.assign(new Error(`listen ${code}: synthetic refusal`), { code, syscall: "listen" });
+        process.nextTick(() => this.emit("error", err));
+        return this;
+      }
       lie = portLies.always ?? portLies.queue.shift();
       return (realListen as (...x: unknown[]) => Server).apply(this, a);
     } as Server["listen"];

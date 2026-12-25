@@ -151,15 +151,19 @@ function counts(dataDir: string): StoreCounts {
 type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
 
 /**
- * Test-only seam: a preload that turns a message from this test into the
- * SIGINT a terminal's Ctrl+C delivers (Windows cannot send one to a child).
+ * Test-only seams, as a preload: a message from this test becomes the SIGINT
+ * a terminal's Ctrl+C delivers (Windows cannot send one to a child), and the
+ * server says when its stdin has ended — one turn after the end was
+ * dispatched, so whatever the server does at once about it (a stop, an exit)
+ * has already happened. The preload's listener does not start stdin reading.
  * The IPC channel is unref'd so it never keeps the server up.
  */
-function sigintPreload(): string {
-  const preload = path.join(root!, "sigint-on-message.mjs");
+function seamsPreload(): string {
+  const preload = path.join(root!, "server-seams.mjs");
   writeFileSync(
     preload,
     `process.on("message", (m) => { if (m === "sigint") process.emit("SIGINT", "SIGINT"); });\n` +
+      `process.stdin.once("end", () => setImmediate(() => process.send?.("stdin-ended")));\n` +
       `process.channel?.unref();\n`,
   );
   return pathToFileURL(preload).href;
@@ -178,12 +182,17 @@ async function seedPending(dataDir: string): Promise<void> {
   expect(counts(dataDir)).toEqual({ pending: FACTS.length, integrated: 0, stranded: 0 });
 }
 
-/** A raw JSON-RPC client over the server's stdin/stdout; `sigint` adds the Ctrl+C seam. */
-function rawServer(env: Record<string, string>, opts: { sigint?: boolean } = {}) {
-  const child = opts.sigint
-    ? spawn(process.execPath, ["--import", sigintPreload(), SERVER], { env, stdio: ["pipe", "pipe", "pipe", "ipc"] })
+/** A raw JSON-RPC client over the server's stdin/stdout; `seams` adds the Ctrl+C and stdin-ended seams. */
+function rawServer(env: Record<string, string>, opts: { seams?: boolean } = {}) {
+  const child = opts.seams
+    ? spawn(process.execPath, ["--import", seamsPreload(), SERVER], { env, stdio: ["pipe", "pipe", "pipe", "ipc"] })
     : spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"] });
   children.push(child);
+  const stdinEnded = new Promise<void>((resolve) => {
+    child.on("message", (m) => {
+      if (m === "stdin-ended") resolve();
+    });
+  });
   let buffer = "";
   const waiting = new Map<number, (msg: RpcReply) => void>();
   child.stdout.setEncoding("utf-8");
@@ -225,7 +234,7 @@ function rawServer(env: Record<string, string>, opts: { sigint?: boolean } = {})
     }
   };
   const sigint = () => child.send!("sigint");
-  return { child, request, start, capture, exited, sigint };
+  return { child, request, start, capture, exited, sigint, stdinEnded };
 }
 
 /** Resolve with the value, or "timeout" after `ms`: a hang is a failure. */
@@ -297,7 +306,7 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
       withoutSessionStart(config);
       onFakeHost(config, fake.baseUrl);
     });
-    const server = rawServer(env);
+    const server = rawServer(env, { seams: true });
     await server.start("shutdown-close-running");
     await server.capture();
     expect(counts(dataDir).pending).toBe(FACTS.length);
@@ -306,9 +315,13 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     // Precondition: the run is in flight, held inside a model call.
     expect(await within(fake.firstRequest, CEILING_MS)).not.toBe("timeout");
     server.child.stdin.end();
-    // Give a server that (wrongly) leaves on stdin end the time to do so
-    // before the held answer is released; a correct one keeps running.
-    await new Promise((r) => setTimeout(r, 500));
+    // Release the held answer only once the server has seen its stdin end: a
+    // server that (wrongly) stops or leaves on it has done so by then; a
+    // correct one keeps running.
+    expect(
+      await within(Promise.race([server.stdinEnded, server.exited]), CEILING_MS),
+      "the server never saw its stdin end",
+    ).not.toBe("timeout");
     fake.release();
 
     const answered = await within(reply, CEILING_MS);
@@ -377,7 +390,7 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     const { dataDir, env } = makeStore(withoutSessionStart);
     env.FACTHOUSE_PROVIDER = "heuristic";
     await seedPending(dataDir);
-    const server = rawServer(env, { sigint: true });
+    const server = rawServer(env, { seams: true });
     await server.start("shutdown-sigint-idle");
     // A round trip after `initialized`, so its handler has run.
     await server.request("tools/list", {});

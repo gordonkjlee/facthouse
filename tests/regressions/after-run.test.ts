@@ -499,6 +499,16 @@ describe("PR 2: single after-run owner", () => {
     });
   });
 
+  /** Resolve with the value, or "timeout" after `ms`: a hang fails, it does not stall. */
+  async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([p, new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), ms)))]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   describe.skipIf(!serverRunnable)("A2-1 server: session_start with the capped CLI on extract's route", () => {
     it("refuses integrate too (its entities/classify calls ride extract's route), says so, spawns nothing, and does not say lines are still waiting", async () => {
       const dir = path.join(scratch, "store-a21-server");
@@ -537,6 +547,9 @@ describe("PR 2: single after-run owner", () => {
       const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "pipe" });
       let stderr = "";
       transport.stderr?.on("data", (b: Buffer) => (stderr += b.toString()));
+      // The server's stderr ends when the process has gone: every line it
+      // printed has been read, and nothing more can change the store.
+      const stderrEnded = new Promise<void>((r) => transport.stderr?.once("end", () => r()));
       const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
       await client.connect(transport);
       const namesIntegrateRefusal = (text: string) =>
@@ -552,8 +565,12 @@ describe("PR 2: single after-run owner", () => {
             if (integrated > 0 || namesIntegrateRefusal(stderr)) break;
             await new Promise((r) => setTimeout(r, 200));
           }
-          // The run's result handler prints right after the run.
-          await new Promise((r) => setTimeout(r, 1500));
+          // The refusal is the run's own after-run line, printed once the run
+          // has ended. Close the connection (stdin ends: the server starts
+          // nothing and leaves) and wait for its stderr to end, so what follows
+          // reads everything it printed and its final store.
+          await client.close();
+          expect(await within(stderrEnded, 30_000), "the server did not leave").not.toBe("timeout");
           integrated = ((await store.prepare("SELECT COUNT(*) AS n FROM facts").get()) as { n: number }).n;
           // No billed CLI call after the gate refused the CLI.
           expect(spawns(counter), stderr).toBe(0);

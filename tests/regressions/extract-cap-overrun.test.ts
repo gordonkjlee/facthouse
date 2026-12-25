@@ -18,12 +18,14 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { BRIEFING_URI } from "../../src/tools/resources.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { insertEvent } = await import("../../src/db/sessions.js");
@@ -104,6 +106,37 @@ function consolidate(dataDir: string, env: Record<string, string>, ...flags: str
   return r;
 }
 
+/** Resolve with the value, or "timeout" after `ms`: a hang fails, it does not stall. */
+async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Hold the client's `notifications/initialized` until `release()`. The server
+ * starts its session-start run when that notification arrives, so a
+ * subscription sent while it is held is in place before the run can end.
+ */
+function holdInitialized(transport: StdioClientTransport): { held: Promise<void>; release: () => void } {
+  let markHeld!: () => void;
+  const held = new Promise<void>((r) => (markHeld = r));
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  const send = transport.send.bind(transport);
+  transport.send = async (message, options) => {
+    if ((message as { method?: string }).method === "notifications/initialized") {
+      markHeld();
+      await released;
+    }
+    return send(message, options);
+  };
+  return { held, release };
+}
+
 describe.skipIf(!runnable)("extract cap on lines with no conversation", () => {
   it("consolidate with no flags reads at most the cap", async () => {
     const { dataDir, env } = await makeStore(UNKEYED);
@@ -138,18 +171,25 @@ describe.skipIf(!runnable)("extract cap on lines with no conversation", () => {
     });
     const client = new Client({ name: "cap-overrun", version: "0" });
     clients.push(client);
-    await client.connect(transport);
+    // The server sends `resources/updated` to subscribers once per finished
+    // run, after its commit: the end of the run is the signal, not a settled
+    // count (extract can write its progress in more than one transaction).
+    let ended = 0;
+    let markEnded!: () => void;
+    const runEnded = new Promise<void>((r) => (markEnded = r));
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, () => {
+      ended += 1;
+      markEnded();
+    });
+    const { held, release } = holdInitialized(transport);
+    const connecting = client.connect(transport);
+    await held;
+    await client.subscribeResource({ uri: BRIEFING_URI });
+    release();
+    await connecting;
 
-    // Wait for the run to record itself, then for the waiting count to settle.
-    const started = Date.now();
-    let ran = false;
-    while (!ran && Date.now() - started < CEILING_MS) {
-      await new Promise((r) => setTimeout(r, 200));
-      ran = (await waiting(dataDir)) < UNKEYED;
-    }
-    expect(ran).toBe(true);
-    await new Promise((r) => setTimeout(r, 1_500));
-
+    expect(await within(runEnded, CEILING_MS), "the session-start run did not end").not.toBe("timeout");
+    expect(ended).toBe(1);
     expect(await waiting(dataDir)).toBe(UNKEYED - EXTRACT_CAP_EVENTS);
   });
 });

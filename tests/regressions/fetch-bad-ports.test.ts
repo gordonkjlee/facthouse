@@ -56,11 +56,61 @@ function unwrap(e: ts.Expression): ts.Expression {
   }
 }
 
+/** The called name: `f()`, `o.f()`, and `o["f"]()` (a literal key) all name `f`. */
 function calleeName(call: ts.CallExpression): string | null {
   const c = unwrap(call.expression);
   if (ts.isIdentifier(c)) return c.text;
   if (ts.isPropertyAccessExpression(c)) return c.name.text;
+  if (ts.isElementAccessExpression(c)) {
+    const key = unwrap(c.argumentExpression);
+    if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) return key.text;
+  }
   return null;
+}
+
+/** A method call on an object: `o.f()` or `o["f"]()`. */
+function isMemberCall(call: ts.CallExpression): boolean {
+  const c = unwrap(call.expression);
+  return ts.isPropertyAccessExpression(c) || ts.isElementAccessExpression(c);
+}
+
+/**
+ * Is this `join(...)` / `resolve(...)` node:path's? The module bound by a
+ * default or namespace import (`path.join`, `path.posix.join`), or a named
+ * import of `join` / `resolve` (under any local name). Any other `join` or
+ * `resolve` (a Promise's, a local function) could return a port.
+ */
+function isPathModuleCall(call: ts.CallExpression): boolean {
+  const sf = call.getSourceFile();
+  const modules = new Set<string>();
+  const named = new Set<string>();
+  for (const st of sf.statements) {
+    if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier)) continue;
+    if (!/^(node:)?path(\/(posix|win32))?$/.test(st.moduleSpecifier.text)) continue;
+    const clause = st.importClause;
+    if (!clause) continue;
+    if (clause.name) modules.add(clause.name.text);
+    const bindings = clause.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) modules.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        const imported = (el.propertyName ?? el.name).text;
+        if (imported === "join" || imported === "resolve") named.add(el.name.text);
+        if (imported === "posix" || imported === "win32") modules.add(el.name.text);
+      }
+    }
+  }
+  const c = unwrap(call.expression);
+  if (ts.isIdentifier(c)) return named.has(c.text);
+  if (ts.isPropertyAccessExpression(c)) {
+    if (c.name.text !== "join" && c.name.text !== "resolve") return false;
+    let owner = unwrap(c.expression);
+    if (ts.isPropertyAccessExpression(owner) && (owner.name.text === "posix" || owner.name.text === "win32")) {
+      owner = unwrap(owner.expression);
+    }
+    return ts.isIdentifier(owner) && modules.has(owner.text);
+  }
+  return false;
 }
 
 function isStringish(e: ts.Expression): boolean {
@@ -77,7 +127,10 @@ function initKind(init: ts.Expression | undefined): ArgKind {
   if (ts.isCallExpression(e)) {
     const name = calleeName(e);
     if (name === "bindLoopback") return "chosen-port";
-    if (name === "join" || name === "resolve" || (name !== null && /Path$/.test(name))) return "pipe";
+    if (isPathModuleCall(e)) return "pipe";
+    if (name === "join" || name === "resolve") return "bad";
+    // By name: a helper that builds a pipe path (`schedulerIpcPath`).
+    if (name !== null && /Path$/.test(name)) return "pipe";
     return "bad";
   }
   // `(server.address() as AddressInfo).port` — the port a bind already chose.
@@ -136,7 +189,7 @@ interface Finding {
 function listenCalls(sf: ts.SourceFile): { line: number; kind: ArgKind; text: string }[] {
   const out: { line: number; kind: ArgKind; text: string }[] = [];
   each(sf, (n) => {
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(unwrap(n.expression)) && calleeName(n) === "listen") {
+    if (ts.isCallExpression(n) && isMemberCall(n) && calleeName(n) === "listen") {
       out.push({
         line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1,
         kind: listenArgKind(n, sf),
@@ -255,27 +308,37 @@ describe("every loopback server goes through bindLoopback", () => {
 
   describe("the scans catch every way round them", () => {
     const http = `import { createServer } from "node:http";\nconst server = createServer(() => {});\n`;
+    // The server is also bound through bindLoopback, so the HTTP rule has
+    // nothing to say: only the listen rule can catch each case below.
+    const bound = `${http}await bindLoopback(server);\n`;
     const bypasses: [string, string][] = [
-      ["listen(0)", `${http}server.listen(0, "127.0.0.1");`],
-      ["host-less listen(0)", `${http}server.listen(0);`],
-      ["listen()", `${http}server.listen();`],
-      ["listen(undefined)", `${http}server.listen(undefined, "127.0.0.1");`],
-      ["listen({ port: 0 })", `${http}server.listen({ port: 0, host: "127.0.0.1" });`],
-      ["a variable holding 0", `${http}const p = 0;\nserver.listen(p, "127.0.0.1");`],
-      ["a socket-sounding name holding 0", `${http}const socketPath = 0;\nserver.listen(socketPath);`],
-      ["a parameter", `${http}export function up(port: number) { server.listen(port); }`],
-      ["a call hidden after a string holding /*", `${http}const a = "/*";\nserver.listen(0);\nconst b = "*/";`],
-      ["a port re-used from a bare listen", `${http}server.listen(0);\nconst port = (server.address() as { port: number }).port;\nserver.listen(port);`],
+      ["listen(0)", `${bound}server.listen(0, "127.0.0.1");`],
+      ["host-less listen(0)", `${bound}server.listen(0);`],
+      ["listen()", `${bound}server.listen();`],
+      ["listen(undefined)", `${bound}server.listen(undefined, "127.0.0.1");`],
+      ["listen({ port: 0 })", `${bound}server.listen({ port: 0, host: "127.0.0.1" });`],
+      ["a variable holding 0", `${bound}const p = 0;\nserver.listen(p, "127.0.0.1");`],
+      ["a socket-sounding name holding 0", `${bound}const socketPath = 0;\nserver.listen(socketPath);`],
+      ["a parameter", `${bound}export function up(port: number) { server.listen(port); }`],
+      ["a call hidden after a string holding /*", `${bound}const a = "/*";\nserver.listen(0);\nconst b = "*/";`],
+      ["a port re-used from a bare listen", `${bound}server.listen(0);\nconst port = (server.address() as { port: number }).port;\nserver.listen(port);`],
+      ["element access server[\"listen\"](0)", `${bound}server["listen"](0, "127.0.0.1");`],
+      ["element access with a template key", `${bound}server[\`listen\`](0);`],
+      ["a local join() returning a port", `${bound}const join = (n: number) => n;\nserver.listen(join(0));`],
+      ["a Promise's resolve()", `${bound}server.listen(Promise.resolve(0) as never);`],
+      ["a bare resolve() not from node:path", `${bound}new Promise((resolve) => server.listen(resolve(0) as never));`],
     ];
     for (const [label, text] of bypasses) {
       it(`tests scan refuses ${label}`, () => {
+        // Precondition: the HTTP rule is satisfied, so the finding is the listen rule's.
+        expect(httpUse(parse("x", text))).toEqual({ servesHttp: true, binds: true });
         expect(testFindings("tests/x.test.ts", text).length).toBeGreaterThan(0);
       });
     }
 
     it("a helper file is not exempt unless it is the port-lying wrapper", () => {
-      expect(testFindings("tests/helpers/other.ts", `${http}server.listen(0);`).length).toBeGreaterThan(0);
-      expect(testFindings("tests/helpers/lying-ports.ts", `${http}server.listen(0);`)).toEqual([]);
+      expect(testFindings("tests/helpers/other.ts", `${bound}server.listen(0);`).length).toBeGreaterThan(0);
+      expect(testFindings("tests/helpers/lying-ports.ts", `${bound}server.listen(0);`)).toEqual([]);
     });
 
     it("src scan refuses a listen outside the allowlist, whatever its argument", () => {
@@ -287,7 +350,9 @@ describe("every loopback server goes through bindLoopback", () => {
     it("allows a pipe path and a port bindLoopback chose", () => {
       const ok = [
         `import path from "node:path";\nconst sock = path.join(dir, "x.sock");\nserver.listen(sock);`,
-        `server.listen(path.join(dir, "x.sock"));`,
+        `import path from "node:path";\nserver.listen(path.join(dir, "x.sock"));`,
+        `import * as p from "path";\nserver.listen(p.posix.join(dir, "x.sock"));`,
+        `import { join as j } from "node:path";\nserver.listen(j(dir, "x.sock"));`,
         "server.listen(`\\\\\\\\.\\\\pipe\\\\facthouse-${id}`);",
         `const sock = schedulerIpcPath(dir);\nserver.listen(sock);`,
         `${http}const port = await bindLoopback(server);\nserver.close();\nserver.listen(port, "127.0.0.1");`,
