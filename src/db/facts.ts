@@ -276,10 +276,25 @@ export async function getFactsByDomain(
   subdomain?: string,
   opts?: FactReadOpts,
 ): Promise<Fact[]> {
+  return await getFactsByDomains(db, [domain], subdomain, opts);
+}
+
+/**
+ * Currently-true facts (or those believed at T) filed under any of these exact
+ * domain spellings, newest first across all of them. One statement, so the
+ * order spans every spelling before a caller cuts the list. Empty in, empty out.
+ */
+export async function getFactsByDomains(
+  db: Db,
+  domains: readonly string[],
+  subdomain?: string,
+  opts?: FactReadOpts,
+): Promise<Fact[]> {
+  if (domains.length === 0) return [];
   const currency = currencyClause("", opts?.asOfSystemTime);
   let sql = `SELECT * FROM facts
-             WHERE domain = ? AND ${currency.sql}`;
-  const params: SqlParam[] = [domain, ...currency.params];
+             WHERE domain IN (${domains.map(() => "?").join(", ")}) AND ${currency.sql}`;
+  const params: SqlParam[] = [...domains, ...currency.params];
 
   if (subdomain !== undefined) {
     sql += ` AND subdomain = ?`;
