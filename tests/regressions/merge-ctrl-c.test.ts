@@ -191,7 +191,9 @@ describe("import --from <store>: Ctrl+C", () => {
     expect(await count(data, `SELECT COUNT(*) AS n FROM facts`)).toBe(big);
     expect(await count(data, `SELECT COUNT(*) AS n FROM consolidation_lock`)).toBe(0);
     expect(workFolders()).toEqual([]);
-  });
+    // A 20,000-fact merge through the built CLI: several seconds on a CI
+    // runner (5.4 s on node 22.16), past the 5 s default off Windows.
+  }, 120_000);
 
   it("during a dry run: stops and leaves no work folder", async () => {
     const { from, data } = await stores();
