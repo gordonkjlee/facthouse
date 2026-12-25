@@ -399,17 +399,27 @@ async function runMergeCmd(from: string, values: Record<string, unknown>) {
   const config = loadShippedStoreConfig(dataDir);
   // Ctrl+C: before the merge writes it stops (exit 130, its work folder
   // removed); once it is writing it says it will finish first. A second press
-  // quits at once. One press can arrive as two events, so a press within
-  // ABORT_SECOND_KEYPRESS_MS of the first is the same press.
+  // quits at once. One press can arrive as two events, so the quit is armed
+  // only once the event loop has been free for ABORT_SECOND_KEYPRESS_MS after
+  // the first: a write chunk is synchronous (about a second), and a press
+  // that arrived during it is handled only when it ends, so the time a press
+  // is handled says nothing about when it was made. The timer fires in the
+  // timers phase of the first free turn after the window; a press queued
+  // meanwhile is handled in that turn's poll phase, before the check phase
+  // where the immediate arms the quit.
   const stop = new AbortController();
-  let stoppedAt = 0;
+  let quitArmed = false;
   const onSigint = () => {
     if (!stop.signal.aborted) {
-      stoppedAt = Date.now();
       stop.abort();
+      setTimeout(() => {
+        setImmediate(() => {
+          quitArmed = true;
+        }).unref();
+      }, ABORT_SECOND_KEYPRESS_MS).unref();
       return;
     }
-    if (Date.now() - stoppedAt > ABORT_SECOND_KEYPRESS_MS) process.exit(130);
+    if (quitArmed) process.exit(130);
   };
   process.on("SIGINT", onSigint);
   let code: number;

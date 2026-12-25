@@ -156,6 +156,8 @@ export interface RunMergeOpts {
   chunkMs?: number;
   now?: () => Date;
   afterChunk?: (n: number) => void | Promise<void>;
+  /** Tests: called when the pass on a copy has ended (a Ctrl+C handled at its last yield). */
+  afterPass?: () => void | Promise<void>;
   /**
    * Ctrl+C. Before the merge writes to this store it stops (exit 130, nothing
    * merged); once it is writing, it says it will finish first and finishes.
@@ -295,18 +297,25 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
     const mergeOpts = { sourcePath: o.from, domainMap, bitemporal, embedding, chunkMs: o.chunkMs, now: o.now };
 
     // The pass on a copy stops at its next write chunk when asked; it has
-    // written only its own snapshot in the work folder.
+    // written only its own snapshot in the work folder. A stop asked after
+    // its last chunk (handled at its final yield) is seen as it returns: null
+    // here stops the dry run before its report, a run with nothing new before
+    // its report, and the real run before it opens this store (which may
+    // upgrade it and take a backup). Nothing awaits between this and those.
     const stoppedBefore = () => {
       line(io.err, MERGE_PROMPTS.stoppedBefore);
       return STOPPED_EXIT;
     };
     const tryPlan = async (suggestMap: boolean): Promise<MergePlan | null> => {
+      let plan: MergePlan;
       try {
-        return await planMerge(targetFile, sourceCopy, work, { ...mergeOpts, suggestMap, signal: o.signal });
+        plan = await planMerge(targetFile, sourceCopy, work, { ...mergeOpts, suggestMap, signal: o.signal });
       } catch (err) {
         if (err instanceof MergeStoppedError) return null;
         throw err;
       }
+      await o.afterPass?.();
+      return o.signal?.aborted ? null : plan;
     };
 
     if (o.dryRun) {
