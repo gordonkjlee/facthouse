@@ -23,10 +23,12 @@ import {
   keywordSearch as fts5Search,
   keywordSearchAny,
   keywordQuery,
-  getFactsByDomain,
+  countFactsByDomain,
+  getFactsByDomains,
   getFactsByEntity,
   type FactReadOpts,
 } from "../db/facts.js";
+import { normaliseDomainName } from "../schemas/domains.js";
 import { resolveEntityFamily, getEntitiesForFacts } from "../db/entities.js";
 import { keywordSearchPending, getBackingKindsByContent } from "../db/session-facts.js";
 import {
@@ -42,6 +44,39 @@ import type { EmbeddingProvider } from "../embedding/types.js";
 
 /** The any-word keyword list's name in the rank merge. */
 const ANY_WORD_LIST = "fts5_any";
+
+// ---------------------------------------------------------------------------
+// A caller's domain
+// ---------------------------------------------------------------------------
+
+/**
+ * The stored spellings a caller's domain argument names: every spelling facts
+ * are filed under that the domain rule (`normaliseDomainName`) makes the same
+ * name — so "Preferences", " work life " or an accent typed as two characters
+ * name the domain its facts sit under, and a store that holds the name under
+ * more than one spelling is read under all of them — plus the argument exactly
+ * as sent, so every spelling it matched byte for byte is still read.
+ *
+ * A blank argument names no domain (the rule would map it to the fallback,
+ * which nobody asked for); only its exact spelling is read. An argument with a
+ * NUL is not sent to the store: Postgres refuses one in a parameter, and the
+ * rule never writes one. Empty when nothing is named.
+ */
+export async function storedDomainSpellings(
+  db: Db,
+  raw: string | undefined,
+): Promise<string[]> {
+  if (!raw) return [];
+  const spellings = new Set<string>();
+  if (raw.trim() !== "") {
+    const name = normaliseDomainName(raw);
+    for (const { domain } of await countFactsByDomain(db)) {
+      if (typeof domain === "string" && normaliseDomainName(domain) === name) spellings.add(domain);
+    }
+  }
+  if (!raw.includes("\u0000")) spellings.add(raw);
+  return [...spellings];
+}
 
 // ---------------------------------------------------------------------------
 // Structured search
@@ -82,11 +117,12 @@ export async function structuredSearch(
     return facts.slice(0, limit);
   }
 
-  // Domain-based path
+  // Domain-based path. A domain that names nothing stored returns nothing,
+  // never the unfiltered fallback below.
   if (filters.domain) {
-    const facts = await getFactsByDomain(
+    const facts = await getFactsByDomains(
       db,
-      filters.domain,
+      await storedDomainSpellings(db, filters.domain),
       filters.subdomain,
       readOpts,
     );
@@ -466,9 +502,11 @@ export async function hybridSearch(
   ];
   if (anyWordFacts.length > 0) searchLists.push({ name: ANY_WORD_LIST, facts: anyWordFacts });
 
-  if (domain) {
-    // getFactsByDomain already orders by created_at DESC
-    const domainFacts = (await getFactsByDomain(db, domain, undefined, readOpts)).slice(
+  const spellings = await storedDomainSpellings(db, domain);
+  if (spellings.length > 0) {
+    // One read across every spelling of the name, newest first, so the cut
+    // below keeps the newest facts whichever spelling they are filed under.
+    const domainFacts = (await getFactsByDomains(db, spellings, undefined, readOpts)).slice(
       0,
       candidatePool,
     );
