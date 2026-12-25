@@ -606,3 +606,72 @@ describe("record: a held line whose hook session id holds a NUL (sqlite)", () =>
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Design v3: every extract line read, and the fill-null label update
+// ---------------------------------------------------------------------------
+
+describe("older SQLite lines in every extract read (sqlite)", () => {
+  const CONFIG3 = { domains: PERSONAL_VOCABULARY, intelligence: { provider: "http", api_key: null }, extraction: { enabled: true, batch_size: 100 } };
+  const EXTRACT = { copy: false, extract: true, integrate: false };
+  const OLDER = "I work at" + NUL + " Acme as a data engineer";
+  const WHOLE = "I work at Acme as a data engineer";
+  async function olderLine(db: Db, sessionId: string, sequence: number, content: string): Promise<string> {
+    const id = randomUUID();
+    await db
+      .prepare(
+        `INSERT INTO session_events (id, mcp_session_id, sequence, event_type, role, content_type, content, created_at)
+         VALUES (?, ?, ?, 'message', 'user', 'text', ?, ?)`,
+      )
+      .run(id, sessionId, sequence, content, new Date().toISOString());
+    return id;
+  }
+
+  it("the evidence window of a later run holds the older line whole, without the NUL", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await olderLine(db, session.id, 1, OLDER);
+    const windows: Array<Array<string | null>> = [];
+    const provider = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents(_events: unknown[], workingMemory: Array<{ content: string | null }>) {
+        windows.push(workingMemory.map((e) => e.content));
+        return { facts: [], degraded: false };
+      },
+    };
+    await consolidate(db, provider as never, CONFIG3 as never, null, EXTRACT);
+    await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content: "Robin leads the design team" });
+    await consolidate(db, provider as never, CONFIG3 as never, null, EXTRACT);
+    expect(windows.length).toBe(2);
+    expect(windows[1]).toContain(WHOLE);
+    for (const w of windows) for (const c of w) expect(c ?? "").not.toContain(NUL);
+  });
+
+  it("a fact the model takes from an older line is linked to that line", async () => {
+    const db = await store("sqlite");
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const lineId = await olderLine(db, session.id, 1, OLDER);
+    const provider = {
+      ...createHeuristicProvider(PERSONAL_VOCABULARY),
+      async extractFactsFromEvents() {
+        return { facts: [{ content: WHOLE, domain_hint: "work", source_quality: "cli" as const }], degraded: false };
+      },
+    };
+    await consolidate(db, provider as never, CONFIG3 as never, null, EXTRACT);
+    const links = (await db
+      .prepare(`SELECT event_id, extraction_type FROM session_fact_sources`)
+      .all()) as Array<{ event_id: string; extraction_type: string }>;
+    expect(links).toContainEqual({ event_id: lineId, extraction_type: "primary" });
+  });
+});
+
+describe.each(ENGINES)("ensureSession fills a null project without the NUL (%s)", (engine) => {
+  it("an existing row with no project is filled with the label, without the NUL", async () => {
+    const db = await store(engine);
+    await ensureSession(db, { id: "conv-alex", source_tool: "cli", project: null });
+    const filled = await ensureSession(db, { id: "conv-alex", source_tool: "cli", project: "acme" + NUL });
+    expect(filled.project).toBe("acme");
+    const rows = (await db.prepare(`SELECT project FROM sessions`).all()) as Array<{ project: string | null }>;
+    expect(rows).toEqual([{ project: "acme" }]);
+  });
+});
