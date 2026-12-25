@@ -1,7 +1,8 @@
 /**
- * Ctrl+C during `facthouse import --from <store>` (the built CLI): the merge
- * stops at its next safe point, says what it left, and removes its work
- * folder (a copy of the other store and a snapshot of this one) from temp.
+ * Ctrl+C during `facthouse import --from <store>` (the built CLI). Before the
+ * merge writes, it stops: nothing merged, exit 130, and its work folder (a
+ * copy of the other store and a snapshot of this one) removed from temp. Once
+ * it is writing, it says it will finish first and finishes.
  *
  * Windows cannot send a signal to a child, so a test-only `--import` preload
  * delivers what a console Ctrl+C delivers: the process's SIGINT listeners when
@@ -149,20 +150,18 @@ describe("import --from <store>: Ctrl+C", () => {
     expect(r.stdout).not.toContain("Nothing new");
   });
 
-  it("while writing: keeps what was merged, releases the lease, leaves no work folder, and a re-run finishes", async () => {
+  it("while writing: says the merge will finish first, finishes it, and leaves no work folder", async () => {
     const { from, data } = await stores();
     const r = cli(["import", "--from", from, "--data", data], ctrlCPreload(WHILE_WRITING(path.join(data, BACKUPS_DIR))));
     expect(r.stderr).toContain("[test] ctrl-c");
-    expect(r.status).toBe(130);
-    const backup = readdirSync(path.join(data, BACKUPS_DIR)).filter((n) => n.endsWith(".db"));
-    expect(backup).toHaveLength(1);
-    expect(r.stderr).toContain(MERGE_PROMPTS.stoppedPart(path.join(data, BACKUPS_DIR, backup[0]!)));
-    expect(workFolders()).toEqual([]);
-    expect(await count(data, `SELECT COUNT(*) AS n FROM consolidation_lock`)).toBe(0);
-
-    const again = cli(["import", "--from", from, "--data", data]);
-    expect(again.status).toBe(0);
+    expect(r.status).toBe(0);
+    // Said once, after the press.
+    expect(r.stderr.split(MERGE_PROMPTS.finishing).length - 1).toBe(1);
+    expect(r.stderr.indexOf(MERGE_PROMPTS.finishing)).toBeGreaterThan(r.stderr.indexOf("[test] ctrl-c"));
+    expect(r.stdout).toContain("Merged ");
     expect(await count(data, `SELECT COUNT(*) AS n FROM facts`)).toBe(FACTS);
+    expect(readdirSync(path.join(data, BACKUPS_DIR)).filter((n) => n.endsWith(".db"))).toHaveLength(1);
+    expect(await count(data, `SELECT COUNT(*) AS n FROM consolidation_lock`)).toBe(0);
     expect(workFolders()).toEqual([]);
   });
 
@@ -232,18 +231,10 @@ describe("runMerge: where a stop is honoured", () => {
     expect(workFolders()).toEqual([]);
   });
 
-  it("a stop asked after the last chunk lets the finished merge report as finished", async () => {
+  it("a stop asked while writing lets the merge finish and report, and says so once", async () => {
     const { from, data } = await stores();
-    // Count the real run's chunks on a twin target first.
-    const twin = path.join(root, "twin");
-    mkdirSync(twin, { recursive: true });
-    await withStore(twin, (db) => applySchema(db));
-    const probe = io();
-    expect(await runMerge({ from, dataDir: twin, dryRun: false, json: true, io: probe.io, config: config(), openTarget, isListening: async () => false, tmpRoot: tmp, cwd: root, chunkMs: 0 })).toBe(0);
-    const total = (JSON.parse(probe.out.join("")) as { summary: { chunks: number } }).summary.chunks;
-    expect(total).toBeGreaterThan(1);
-
     const stop = new AbortController();
+    let chunks = 0;
     const run = io();
     const code = await runMerge({
       from,
@@ -259,13 +250,17 @@ describe("runMerge: where a stop is honoured", () => {
       chunkMs: 0,
       signal: stop.signal,
       afterChunk: (n) => {
-        if (n === total) stop.abort();
+        chunks = n;
+        if (n === 2) stop.abort();
       },
     });
     expect(stop.signal.aborted).toBe(true);
+    // Writing went on after the stop was asked.
+    expect(chunks).toBeGreaterThan(2);
     expect(code).toBe(0);
-    expect(run.err.join("")).toBe("");
+    expect(run.err.join("")).toBe(`${MERGE_PROMPTS.finishing}\n`);
     expect((JSON.parse(run.out.join("")) as { changes: boolean }).changes).toBe(true);
     expect(await count(data, `SELECT COUNT(*) AS n FROM facts`)).toBe(FACTS);
+    expect(workFolders()).toEqual([]);
   });
 });

@@ -26,6 +26,7 @@ import {
   detachSource,
   formatDomainMap,
   mergeStore,
+  MergeStoppedError,
   parseDomainMap,
   readOnlyUri,
   sharedHistory,
@@ -80,6 +81,8 @@ export const MERGE_PROMPTS = {
   next: (lines: number, data: string) =>
     `${count(lines, "line was", "lines were")} never turned into knowledge in the other store. ` +
     `To do that now (spends model calls): ${storeCommand("consolidate --all", data)}`,
+  stoppedBefore: "Stopped before merging anything.",
+  finishing: "The merge has started writing and will finish first. Press Ctrl+C again to quit now without finishing.",
   stalePairsListed: (pairs: number) =>
     `${count(pairs, "pair", "pairs")} where one store still holds what the other replaced could not be settled by date. ` +
     `More than ${STALE_PAIR_CAP}, so none were flagged; their fact ids are listed below.`,
@@ -153,7 +156,15 @@ export interface RunMergeOpts {
   chunkMs?: number;
   now?: () => Date;
   afterChunk?: (n: number) => void | Promise<void>;
+  /**
+   * Ctrl+C. Before the merge writes to this store it stops (exit 130, nothing
+   * merged); once it is writing, it says it will finish first and finishes.
+   */
+  signal?: AbortSignal;
 }
+
+/** Exit code for a merge stopped before it wrote (128 + SIGINT, as a shell reports Ctrl+C). */
+const STOPPED_EXIT = 130;
 
 function line(stream: { write(chunk: string): void }, text: string): void {
   stream.write(text.endsWith("\n") ? text : `${text}\n`);
@@ -283,9 +294,25 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
     const after = fileSize(targetFile) + fileSize(sourceCopy);
     const mergeOpts = { sourcePath: o.from, domainMap, bitemporal, embedding, chunkMs: o.chunkMs, now: o.now };
 
+    // The pass on a copy stops at its next write chunk when asked; it has
+    // written only its own snapshot in the work folder.
+    const stoppedBefore = () => {
+      line(io.err, MERGE_PROMPTS.stoppedBefore);
+      return STOPPED_EXIT;
+    };
+    const tryPlan = async (suggestMap: boolean): Promise<MergePlan | null> => {
+      try {
+        return await planMerge(targetFile, sourceCopy, work, { ...mergeOpts, suggestMap, signal: o.signal });
+      } catch (err) {
+        if (err instanceof MergeStoppedError) return null;
+        throw err;
+      }
+    };
+
     if (o.dryRun) {
       if (!o.json) line(io.out, MERGE_PROMPTS.checking);
-      const plan = await planMerge(targetFile, sourceCopy, work, { ...mergeOpts, suggestMap: mapFileToWrite !== null });
+      const plan = await tryPlan(mapFileToWrite !== null);
+      if (!plan) return stoppedBefore();
       const notes: string[] = [];
       if (listening) notes.push(MERGE_PROMPTS.listening(o.dataDir));
       if (plan.shared.conversations.length > 0 || plan.shared.paths.length > 0) {
@@ -341,7 +368,8 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
     // something opens the store for writing (upgrade, lease, backup): a re-run
     // with nothing new must not take a backup and rotate an older one out.
     if (!o.json) line(io.out, MERGE_PROMPTS.checking);
-    const plan = await planMerge(targetFile, sourceCopy, work, mergeOpts);
+    const plan = await tryPlan(false);
+    if (!plan) return stoppedBefore();
     if (plan.shared.conversations.length > 0 || plan.shared.paths.length > 0) {
       return refuse(MERGE_PROMPTS.shared(plan.shared.conversations.length, plan.shared.paths.length));
     }
@@ -360,6 +388,7 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
     const db = await o.openTarget(o.dataDir);
     const holder = `merge-${process.pid}-${randomUUID()}`;
     let locked = false;
+    const finishing = () => line(io.err, MERGE_PROMPTS.finishing);
     try {
       if (!checkedEarly) {
         await attachSource(db, sourceCopy);
@@ -374,8 +403,15 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
       // A server that started after the first check would now be blocked from
       // consolidating by the lease, but would still write lines: refuse.
       if (await o.isListening(o.dataDir)) return refuse(MERGE_PROMPTS.listening(o.dataDir));
+      // The last point where a stop leaves nothing merged: the backup is next
+      // (and prunes older ones), then the writes.
+      if (o.signal?.aborted) return stoppedBefore();
+      // From here the merge finishes: a stop part-way would leave facts scored
+      // on part of the other store's evidence. Say so when Ctrl+C comes.
+      o.signal?.addEventListener("abort", finishing, { once: true });
       const backup = await backupStore(db, path.join(o.dataDir, BACKUPS_DIR), await getSchemaVersion(db));
       await attachSource(db, sourceCopy);
+      // No signal: the real write never stops part-way.
       const summary = await mergeStore(db, { ...mergeOpts, lockHolder: holder, afterChunk: o.afterChunk });
       await detachSource(db);
       if (o.json) {
@@ -388,6 +424,7 @@ export async function runMerge(o: RunMergeOpts): Promise<number> {
       }
       return 0;
     } finally {
+      o.signal?.removeEventListener("abort", finishing);
       await detachSource(db);
       if (locked) await releaseLock(db, holder);
       await closeDatabase(db);

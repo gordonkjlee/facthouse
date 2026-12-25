@@ -397,21 +397,42 @@ async function runMergeCmd(from: string, values: Record<string, unknown>) {
     process.exit(1);
   }
   const config = loadShippedStoreConfig(dataDir);
-  const code = await runMerge({
-    from,
-    dataDir,
-    dryRun: Boolean(values["dry-run"]),
-    domainMapPath: values["domain-map"] as string | undefined,
-    json: Boolean(values.json),
-    io: { out: process.stdout, err: process.stderr },
-    config,
-    openTarget: async (dir) => {
-      const db = await openStore(dir, config);
-      await prepareForCli(db, dir, "write");
-      return db;
-    },
-    isListening: (dir) => isServerListening(dir),
-  });
+  // Ctrl+C: before the merge writes it stops (exit 130, its work folder
+  // removed); once it is writing it says it will finish first. A second press
+  // quits at once. One press can arrive as two events, so a press within
+  // ABORT_SECOND_KEYPRESS_MS of the first is the same press.
+  const stop = new AbortController();
+  let stoppedAt = 0;
+  const onSigint = () => {
+    if (!stop.signal.aborted) {
+      stoppedAt = Date.now();
+      stop.abort();
+      return;
+    }
+    if (Date.now() - stoppedAt > ABORT_SECOND_KEYPRESS_MS) process.exit(130);
+  };
+  process.on("SIGINT", onSigint);
+  let code: number;
+  try {
+    code = await runMerge({
+      from,
+      dataDir,
+      dryRun: Boolean(values["dry-run"]),
+      domainMapPath: values["domain-map"] as string | undefined,
+      json: Boolean(values.json),
+      io: { out: process.stdout, err: process.stderr },
+      config,
+      openTarget: async (dir) => {
+        const db = await openStore(dir, config);
+        await prepareForCli(db, dir, "write");
+        return db;
+      },
+      isListening: (dir) => isServerListening(dir),
+      signal: stop.signal,
+    });
+  } finally {
+    process.off("SIGINT", onSigint);
+  }
   process.exit(code);
 }
 
