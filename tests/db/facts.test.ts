@@ -9,6 +9,7 @@ const {
   getFact,
   countFactsByDomain,
   getFactsByDomain,
+  getFactsByDomains,
   getFactsByEntity,
   getFactsAsOfSystemTime,
   parseSystemTime,
@@ -660,5 +661,43 @@ describe("countFactsByDomain", () => {
       { domain: "work", count: 2 },
     ]);
     expect(typeof counts[0]!.count).toBe("number");
+  });
+});
+
+describe("getFactsByDomains", () => {
+  const at = async (id: string, iso: string) =>
+    await db.prepare(`UPDATE facts SET created_at = ? WHERE id = ?`).run(iso, id);
+
+  it("no spellings: no facts, whatever the store holds", async () => {
+    await insertFact(db, { content: "Alex prefers tea", domain: "preferences", source_type: "explicit" });
+    expect(await getFactsByDomains(db, [])).toEqual([]);
+  });
+
+  it("reads every named spelling, newest first across them, and nothing else", async () => {
+    const a = await insertFact(db, { content: "Alex visits the cafe", domain: "caf\u00e9", source_type: "explicit" });
+    const b = await insertFact(db, { content: "Alex tips the barista", domain: "cafe\u0301", source_type: "explicit" });
+    const c = await insertFact(db, { content: "Alex orders a flat white", domain: "caf\u00e9", source_type: "explicit" });
+    await insertFact(db, { content: "Alex prefers tea", domain: "preferences", source_type: "explicit" });
+    // Interleave the spellings in time: b (decomposed) sits between the two precomposed facts.
+    await at(a.id, "2026-01-01T00:00:00.000Z");
+    await at(b.id, "2026-01-02T00:00:00.000Z");
+    await at(c.id, "2026-01-03T00:00:00.000Z");
+    const ids = (await getFactsByDomains(db, ["caf\u00e9", "cafe\u0301"])).map((f: any) => f.id);
+    expect(ids).toEqual([c.id, b.id, a.id]);
+  });
+
+  it("applies the subdomain beside every spelling", async () => {
+    await insertFact(db, { content: "Alex visits the cafe", domain: "caf\u00e9", subdomain: "coffee", source_type: "explicit" });
+    const b = await insertFact(db, { content: "Alex tips the barista", domain: "cafe\u0301", subdomain: "tips", source_type: "explicit" });
+    const ids = (await getFactsByDomains(db, ["caf\u00e9", "cafe\u0301"], "tips")).map((f: any) => f.id);
+    expect(ids).toEqual([b.id]);
+  });
+
+  it("reads only current facts unless asked for an instant", async () => {
+    const old = await insertFact(db, { content: "Alex lives in Leeds", domain: "profile", source_type: "explicit" });
+    const now = await supersedeFact(db, old.id, { content: "Alex lives in York", domain: "Profile", source_type: "explicit" });
+    const ids = (await getFactsByDomains(db, ["profile", "Profile"])).map((f: any) => f.id);
+    expect(ids).toContain(now.id);
+    expect(ids).not.toContain(old.id);
   });
 });
