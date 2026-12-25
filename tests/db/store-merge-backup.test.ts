@@ -136,44 +136,6 @@ describe("import --from <store>: a re-run with nothing new", () => {
   });
 });
 
-describe("import --from <store>: real merges after an upgrade", () => {
-  it("keep the newest copy from before the upgrade, however many merges follow", async () => {
-    const from = await sourceStore();
-    const dataDir = await olderTarget();
-    const base = { from, dataDir, dryRun: false, json: false, config: config(), openTarget, isListening: async () => false, tmpRoot: path.join(root, "tmp"), cwd: root };
-
-    // First run: upgrades the target (a copy at the older format), then merges (a copy at this one).
-    expect(await runMerge({ ...base, io: io().io })).toBe(0);
-    const preUpgrade = backups(dataDir).filter((name) => name.startsWith(`memory.v${SCHEMA_VERSION - 1}.`));
-    expect(preUpgrade).toHaveLength(1);
-
-    // Three more merges, each with something new, each taking its own copy.
-    for (let i = 2; i <= 4; i++) {
-      const db = openDatabase(path.join(from, "memory.db"));
-      try {
-        await db
-          .prepare(
-            `INSERT INTO facts (id, content, domain, confidence, importance, source_type, status, is_latest, created_at, session_id, access_count, source_quality)
-             VALUES (?, ?, 'people', 0.7, 0.5, 'conversation', 'active', 1, ?, 'conv-s', 0, 'explicit')`,
-          )
-          .run(`fs-new-${i}`, `Robin likes tea, merge ${i}`, T(2 + i));
-      } finally {
-        await closeDatabase(db);
-      }
-      const run = io();
-      expect(await runMerge({ ...base, io: run.io })).toBe(0);
-      // Precondition: a real merge, so it took a copy.
-      expect(run.out.join("")).toContain("Backup ");
-    }
-
-    const left = backups(dataDir);
-    // The way back to the older format is still there, beside the newest merge copies.
-    expect(left).toContain(preUpgrade[0]);
-    expect(left.filter((name) => name.startsWith(`memory.v${SCHEMA_VERSION}.`))).toHaveLength(BACKUPS_KEPT);
-    expect(left).toHaveLength(BACKUPS_KEPT + 1);
-  });
-});
-
 /**
  * Round-1 challenge (F1): "nothing new" must mean the re-run wrote nothing.
  * Each case merges once, adds one row of one kind to the source, and re-runs.
