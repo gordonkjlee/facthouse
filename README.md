@@ -16,7 +16,7 @@ Needs Node 22.16 or 24+. Your AI client starts the server itself — init prints
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.61.4
+npm install -g @facthouse/mcp@0.61.5
 facthouse init
 ```
 <!-- x-release-please-end -->
@@ -218,17 +218,17 @@ These CLI commands work in bash, zsh, and PowerShell. Quote @facthouse/mcp in Po
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.61.4
+npm install -g @facthouse/mcp@0.61.5
 facthouse init --yes
 ```
 
 If npm install -g fails because a command named mcp already exists, remove that leftover command and retry.
 
 ```bash
-npx -y -p "@facthouse/mcp@0.61.4" -- facthouse init --yes
-npx -y -p "@facthouse/mcp@0.61.4" -- facthouse settings --json
-npx -y -p "@facthouse/mcp@0.61.4" -- facthouse stats
-npx -y -p "@facthouse/mcp@0.61.4" -- facthouse inspect
+npx -y -p "@facthouse/mcp@0.61.5" -- facthouse init --yes
+npx -y -p "@facthouse/mcp@0.61.5" -- facthouse settings --json
+npx -y -p "@facthouse/mcp@0.61.5" -- facthouse stats
+npx -y -p "@facthouse/mcp@0.61.5" -- facthouse inspect
 ```
 <!-- x-release-please-end -->
 
@@ -416,12 +416,12 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
   "mcpServers": {
     "facthouse-personal": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.61.4"],
+      "args": ["-y", "@facthouse/mcp@0.61.5"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-personal" }
     },
     "facthouse-work": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.61.4"],
+      "args": ["-y", "@facthouse/mcp@0.61.5"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work" }
     }
   }
@@ -497,7 +497,7 @@ Example — placeholders only; do not put a real password in a committed file:
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.61.4"],
+      "args": ["-y", "@facthouse/mcp@0.61.5"],
       "env": {
         "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work",
         "FACTHOUSE_STORAGE": "postgres",
@@ -545,7 +545,7 @@ To skip the wizard (record only — no transcript copy), paste this. The server 
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.61.4"]
+      "args": ["-y", "@facthouse/mcp@0.61.5"]
     }
   }
 }
@@ -582,7 +582,7 @@ Without a global install, the command is pinned:
 
 <!-- x-release-please-start-version -->
 ```json
-"command": "npx -y -p @facthouse/mcp@0.61.4 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
+"command": "npx -y -p @facthouse/mcp@0.61.5 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
 ```
 <!-- x-release-please-end -->
 
@@ -667,7 +667,7 @@ Throwaway store, not the capture path for a real Claude Code or Cursor home. The
 <!-- x-release-please-start-version -->
 ```bash
 export FACTHOUSE_DATA=/tmp/facthouse-demo
-om() { npx -y -p "@facthouse/mcp@0.61.4" -- facthouse "$@"; }
+om() { npx -y -p "@facthouse/mcp@0.61.5" -- facthouse "$@"; }
 
 om init --yes
 
@@ -682,7 +682,7 @@ om stats
 
 ```powershell
 $env:FACTHOUSE_DATA = Join-Path $env:TEMP "facthouse-demo"
-function om { npx -y -p "@facthouse/mcp@0.61.4" -- facthouse @args }
+function om { npx -y -p "@facthouse/mcp@0.61.5" -- facthouse @args }
 om init --yes
 om record --role user --content "I prefer dark mode in every editor, and I never want telemetry enabled."
 om record --role user --content "I am allergic to shellfish, so avoid seafood restaurants when booking anything."

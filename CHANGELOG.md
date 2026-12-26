@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.61.5](https://github.com/gordonkjlee/facthouse/compare/v0.61.4...v0.61.5) (2026-12-26)
+
+
+### Bug Fixes
+
+* **intelligence:** name the extract fact item ([#484](https://github.com/gordonkjlee/facthouse/issues/484)) ([5b4620b](https://github.com/gordonkjlee/facthouse/commit/5b4620be48afa48abb65afd0120dad8e201b4c09))
+* **merge:** stop cleanly on Ctrl+C before writing, and finish once writing ([#481](https://github.com/gordonkjlee/facthouse/issues/481)) ([e2ed2f2](https://github.com/gordonkjlee/facthouse/commit/e2ed2f2331da3a913cd879d9ee24090d7a9f4206))
+* **search:** a domain argument names every stored spelling of that domain ([#478](https://github.com/gordonkjlee/facthouse/issues/478)) ([fa2bd72](https://github.com/gordonkjlee/facthouse/commit/fa2bd726f8d281ee7932320379a3a865be40701f))
+* **store:** a NUL in an id, label or lookup names nothing and fails nothing ([#482](https://github.com/gordonkjlee/facthouse/issues/482)) ([bc98676](https://github.com/gordonkjlee/facthouse/commit/bc98676d008c7b34ae9f5a9335ade2728f91fe28))
+* **store:** name and keep an upgrade's copy across a busy retry ([#483](https://github.com/gordonkjlee/facthouse/issues/483)) ([a2397cf](https://github.com/gordonkjlee/facthouse/commit/a2397cfe870cc288d43ac37eb5af0ea399c005d8))
+
 ## [0.61.4](https://github.com/gordonkjlee/facthouse/compare/v0.61.3...v0.61.4) (2026-12-24)
 
 
