@@ -1374,8 +1374,6 @@ export function createHttpProvider(
     let retriedWindow = false;
     let retriedMaxTokens = false;
     let halfWindowTokens: number | null = null;
-    // Set once a whole entity-object answer has been sent back for repair.
-    let repaired = false;
 
     // One accept for a whole answer that has the extract shape. The repair
     // uses it too: stripping the context does not make that read a full one.
@@ -1821,10 +1819,9 @@ export function createHttpProvider(
       const facts = (json as { facts?: unknown }).facts;
       const usable = Array.isArray(facts) ? normaliseFactItems(facts) : null;
       if (!usable || (usable.items.length === 0 && usable.dropped > 0)) {
-        if (!repaired && entityObjectsOnly(facts)) {
-          repaired = true;
-          penalty = undefined;
-          afterAnswerLimit = false;
+        // The repair is its own send. It does not continue this loop, so the
+        // loop's penalty and answer-limit flags stay as they are.
+        if (entityObjectsOnly(facts)) {
           debugLog("the answer listed named things as facts; asking once more");
           return judgeRepair(buildExtractPrompt(parts) + "\n\n" + FACT_ITEM_REPAIR);
         }
