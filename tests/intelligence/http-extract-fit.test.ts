@@ -91,11 +91,37 @@ interface FakeHost {
 /** Tokens the fake counts: about four characters each, plus the template. */
 const tokensOf = (chars: number) => Math.ceil(chars / 4) + 30;
 
+/** End of the first JSON object in `slice`, so a repair sentence after INPUT is not part of it. */
+function endOfJsonObject(slice: string): number | null {
+  if (!slice.startsWith("{")) return null;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < slice.length; i++) {
+    const c = slice[i]!;
+    if (inString) {
+      if (escape) escape = false;
+      else if (c === "\\") escape = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === "{") depth += 1;
+    else if (c === "}") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return null;
+}
+
 function parseRequest(body: string | undefined): ChatRequest {
   const parsed = JSON.parse(body ?? "{}");
   const prompt: string = parsed.messages?.[0]?.content ?? "";
   const at = prompt.indexOf("INPUT:\n");
-  const input = at >= 0 ? JSON.parse(prompt.slice(at + 7)) : {};
+  const slice = at >= 0 ? prompt.slice(at + "INPUT:\n".length) : "";
+  const end = endOfJsonObject(slice);
+  const input = slice ? JSON.parse(end == null ? slice : slice.slice(0, end)) : {};
   return {
     prompt,
     candidates: (input.candidate_events ?? []).map((e: { content: string }) => e.content),
@@ -753,6 +779,56 @@ describe("consolidate with HTTP extract", () => {
     expect(await quarantineRows()).toBe(0);
   });
 
+  it("stops after two entity-object repairs fail, and parks nothing", async () => {
+    const entityFacts = JSON.stringify({
+      facts: [{ name: "Alex", type: "person", relationship: "subject_of", subject_of: "subject_of" }],
+    });
+    const host = fakeOllama({ window: 8192, reply: () => ({ content: entityFacts }) });
+    await line("sess-aaa", "The user prefers green tea.");
+    await line("sess-bbb", "The user prefers coffee.");
+    await line("sess-ccc", "The user prefers cocoa.");
+    const stopped = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(stopped.extractStop?.kind).toBe("model-shape");
+    // Two strikes, each one answer plus its repair. The third conversation is not read.
+    expect(host.chats).toHaveLength(4);
+    expect(await quarantineRows()).toBe(0);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("keeps the fact when the repair names content", async () => {
+    const entityFacts = JSON.stringify({
+      facts: [{ name: "Alex", type: "person", relationship: "subject_of", subject_of: "subject_of" }],
+    });
+    const host = fakeOllama({
+      window: 8192,
+      reply: (_req, n) =>
+        n === 1
+          ? { content: entityFacts }
+          : { content: JSON.stringify({ facts: [{ content: "The user prefers cocoa." }] }) },
+    });
+    await line("sess-aaa", "The user prefers cocoa.");
+    const kept = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(kept.extractStop).toBeUndefined();
+    expect(host.chats).toHaveLength(2);
+    expect(await sessionFactCount()).toBe(1);
+  });
+
+  it("reads the lines when the repair finds nothing", async () => {
+    const entityOnly = JSON.stringify({
+      facts: [{ name: "Alex", type: "person", relationship: "subject_of", subject_of: "subject_of" }],
+    });
+    const host = fakeOllama({
+      window: 8192,
+      reply: (_req, n) => (n === 1 ? { content: entityOnly } : { content: '{"facts":[]}' }),
+    });
+    const seq = await line("sess-aaa", "The user prefers cocoa.");
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(result.extractStop).toBeUndefined();
+    expect(host.chats).toHaveLength(2);
+    expect(await sessionFactCount()).toBe(0);
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(seq);
+  });
+
   it("counts a wrong-format chunk once the run read another chunk cleanly", async () => {
     const host = fakeOllama({
       window: 8192,
@@ -953,6 +1029,177 @@ describe("answer format (H1)", () => {
       [],
     );
     expect(out.degradedKind).toBe("model-shape");
+  });
+
+  const entityFacts = JSON.stringify({
+    facts: [{ name: "Alex", type: "person", relationship: "subject_of", subject_of: "subject_of" }],
+    session_now: "choosing tea",
+    referents: [],
+    topic_shifted: false,
+    confidence: 0.4,
+  });
+
+  it("asks once more when every fact item is an entity, and keeps the repaired fact", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (_req, n) =>
+        n === 1
+          ? { content: entityFacts }
+          : {
+              content: JSON.stringify({
+                facts: [
+                  {
+                    content: "The user prefers tea.",
+                    entities: [{ name: "Alex", type: "person", relationship: "subject_of" }],
+                  },
+                ],
+              }),
+            },
+    });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.")],
+      [],
+    );
+    expect(host.chats).toHaveLength(2);
+    expect(host.chats[1]!.prompt).toContain("The previous answer listed named things as facts.");
+    expect(host.chats[1]!.prompt).toContain('A fact is an object with a non-empty string "content"');
+    expect(out.degraded).toBe(false);
+    expect(out.facts.map((f) => f.content)).toEqual(["The user prefers tea."]);
+    expect(out.facts[0]!.entities).toEqual([
+      { name: "Alex", type: "person", relationship: "subject_of" },
+    ]);
+  });
+
+  it("counts one model-shape when the repair is entity objects again", async () => {
+    const host = fakeOllama({ window: 8192, reply: () => ({ content: entityFacts }) });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.")],
+      [],
+    );
+    expect(host.chats).toHaveLength(2);
+    expect(out.degradedKind).toBe("model-shape");
+    expect(out.providerStop).toBeUndefined();
+  });
+
+  it("does not repair a wrong shape that is not an entity object", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: () => ({ content: '{"name":"Alex","age":25}' }),
+    });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.")],
+      [],
+    );
+    expect(host.chats).toHaveLength(1);
+    expect(out.degradedKind).toBe("model-shape");
+  });
+
+  it("does not repair an answer that is not a facts array", async () => {
+    const host = fakeOllama({ window: 8192, reply: () => ({ content: "{}" }) });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.")],
+      [],
+    );
+    expect(host.chats).toHaveLength(1);
+    expect(out.degradedKind).toBe("model-shape");
+  });
+
+  it("stops the provider when the repair reports no token usage", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (_req, n) =>
+        n === 1
+          ? { content: entityFacts }
+          : {
+              content: '{"facts":[{"content":"The user prefers tea."}]}',
+              finish: "length",
+              completionTokens: HTTP_ANSWER_CAP_TOKENS,
+              promptTokens: null,
+            },
+    });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.")],
+      [],
+    );
+    expect(host.chats).toHaveLength(2);
+    expect(out.degradedKind).toBe("no-usage");
+    expect(out.providerStop).toBe(true);
+  });
+
+  it("returns answer-limit when the repair hits the cap, with no third call", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (_req, n) =>
+        n === 1
+          ? { content: entityFacts }
+          : {
+              content: '{"facts":[{"name":"Al',
+              finish: "length",
+              completionTokens: HTTP_ANSWER_CAP_TOKENS,
+            },
+    });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.")],
+      [],
+    );
+    expect(host.chats).toHaveLength(2);
+    expect(out.degradedKind).toBe("answer-limit");
+    expect(host.chats[1]!.frequencyPenalty).toBeUndefined();
+  });
+
+  it("does not repair a truncated answer", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: () => ({
+        content: '{"facts":[{"name":"Alex","type":"person"',
+        finish: "length",
+        completionTokens: HTTP_ANSWER_CAP_TOKENS,
+      }),
+    });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.", 1), event("The user keeps the Acme rota.", 2)],
+      [],
+    );
+    expect(host.chats).toHaveLength(1);
+    expect(out.degradedKind).toBe("answer-limit");
+  });
+
+  it("treats an empty repair as a clean extract", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (_req, n) => (n === 1 ? { content: entityFacts } : { content: '{"facts":[]}' }),
+    });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.")],
+      [],
+    );
+    expect(host.chats).toHaveLength(2);
+    expect(out.degraded).toBe(false);
+    expect(out.facts).toHaveLength(0);
+    expect(out.providerStop).toBeUndefined();
+  });
+
+  it("keeps the confidence a repair states when the line still had its context", async () => {
+    const host = fakeOllama({
+      window: 8192,
+      reply: (_req, n) =>
+        n === 1
+          ? { content: entityFacts }
+          : {
+              content: JSON.stringify({
+                facts: [{ content: "The user prefers tea.", confidence: 0.95 }],
+                confidence: 0.9,
+              }),
+            },
+    });
+    const out = await createHttpProvider({ model: MODEL, fetch: host.fetch, sleep: noSleep }).extractFactsFromEvents(
+      [event("The user prefers tea.")],
+      [],
+    );
+    expect(host.chats).toHaveLength(2);
+    expect(out.degraded).toBe(false);
+    expect(out.facts[0]!.confidence_signal).toBe(0.95);
+    expect(out.confidence).toBe(0.9);
   });
 });
 
@@ -1574,6 +1821,64 @@ describe("one line that does not fit", () => {
     expect(host.chats).toHaveLength(2);
     expect(out.degraded).toBe(false);
     expect(out.facts).toHaveLength(0);
+  });
+
+  it("keeps an emptied repair as modest as a context-free read", async () => {
+    const entity = JSON.stringify({
+      facts: [{ name: "Alex", type: "person", relationship: "subject_of", subject_of: "subject_of" }],
+    });
+    const repaired = JSON.stringify({
+      facts: [{ content: "Alex prefers green tea.", domain: "preferences", confidence: 0.95 }],
+      session_now: "Something else entirely.",
+      referents: [{ phrase: "it", binding: "the wrong thing" }],
+      topic_shifted: true,
+      confidence: 0.9,
+    });
+    const session = newExtractSession();
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) => {
+        if (req.prompt.length > 9000) return refuse;
+        return n === 2 ? { content: entity } : { content: repaired };
+      },
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("Alex prefers green tea.")], evidence, null, [], {
+      session,
+      now: "Planning the Acme rota.",
+      referents: [{ phrase: "the rota", binding: "the Acme rota" }],
+    });
+    expect(host.chats).toHaveLength(3);
+    expect(host.chats[2]!.prompt).toContain("The previous answer listed named things as facts.");
+    expect(out.degraded).toBe(false);
+    expect(out.facts).toHaveLength(1);
+    expect(out.facts[0]!.confidence_signal).toBeLessThanOrEqual(CONTEXT_FREE_CONFIDENCE);
+    expect(out.now).toBeUndefined();
+    expect(out.referents).toBeUndefined();
+    expect(out.topic_shifted).toBeUndefined();
+    expect(out.confidence).toBeUndefined();
+    expect(session.events?.contextFreeRereads).toBe(1);
+  });
+
+  it("writes nothing when an emptied repair still cannot tell", async () => {
+    const entity = JSON.stringify({
+      facts: [{ name: "Alex", type: "person", relationship: "subject_of", subject_of: "subject_of" }],
+    });
+    const host = fakeOllama({
+      window: 8192,
+      reply: (req, n) => {
+        if (req.prompt.length > 9000) return refuse;
+        return n === 2
+          ? { content: entity }
+          : { content: JSON.stringify({ facts: [{ content: "It is better.", domain: "preferences" }], confidence: 0.2 }) };
+      },
+    });
+    const out = await provider(host.fetch).extractFactsFromEvents([event("It is better.")], evidence, null, [], {
+      session: newExtractSession(),
+    });
+    expect(host.chats).toHaveLength(3);
+    expect(out.degraded).toBe(false);
+    expect(out.facts).toHaveLength(0);
+    expect(out.confidence).toBeUndefined();
   });
 
   it("does not resend a line with nothing around it, and an ambiguous count is that line's failure", async () => {

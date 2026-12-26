@@ -33,15 +33,23 @@ import {
   type Referent,
 } from "./types.js";
 import type { Fact, SessionEvent } from "../types/data.js";
-import { parseExtractedIso } from "./extract-prompt.js";
-import { ENTITY_SHAPE_INSTRUCTION, entityListsById, entityRowIds, usableEntities } from "./entity-shape.js";
+import { SUBJECT_OF } from "../db/entities.js";
+import {
+  ENTITY_REQUIRED_KEYS,
+  ENTITY_SHAPE_INSTRUCTION,
+  entityListsById,
+  entityRowIds,
+  usableEntities,
+} from "./entity-shape.js";
 import {
   EXTRACT_REREAD_CONFIDENCE,
   EXTRACT_START_CHARS_PER_TOKEN,
+  FACT_ITEM_REPAIR,
   SUBJECT_MARKING_CONTRACT,
   REFERENT_CAP,
   buildExtractPrompt,
   fitExtractPrompt,
+  parseExtractedIso,
   type ExtractPromptParts,
 } from "./extract-prompt.js";
 import { domainRoutingInstruction } from "../schemas/domains.js";
@@ -1042,6 +1050,23 @@ export function normaliseFactItems(facts: unknown[]): { items: FactItem[]; dropp
   return { items, dropped };
 }
 
+/** Entity keys a fact item may carry without being a fact. `content` is not one of them. */
+const ENTITY_OBJECT_KEYS = new Set<string>([...ENTITY_REQUIRED_KEYS, SUBJECT_OF, "existing_id"]);
+
+/**
+ * A non-empty `facts` array whose every element is only an entity object.
+ * The one collision the stage-1 repair answers. A missing array, an empty
+ * array, a string, or any other key (including `content`) is not this.
+ */
+function entityObjectsOnly(facts: unknown): boolean {
+  if (!Array.isArray(facts) || facts.length === 0) return false;
+  return facts.every((item) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return false;
+    const keys = Object.keys(item as object);
+    return keys.length > 0 && keys.every((key) => ENTITY_OBJECT_KEYS.has(key));
+  });
+}
+
 /**
  * The complete top-level items of `facts` in an answer that may have been cut
  * mid-list. Used only to tell a loop from an honest long answer; nothing it
@@ -1350,6 +1375,199 @@ export function createHttpProvider(
     let retriedMaxTokens = false;
     let halfWindowTokens: number | null = null;
 
+    // One accept for a whole answer that has the extract shape. The repair
+    // uses it too: stripping the context does not make that read a full one.
+    const acceptWhole = (
+      json: Record<string, unknown>,
+      items: FactItem[],
+      contextFree: boolean,
+    ): ExtractionOutcome => {
+      if (contextFree) {
+        // Read with no surrounding context: keep the facts, modestly.
+        counts.contextFreeRereads += 1;
+        debugLog("one line was read again without its surrounding context");
+        for (const item of items) {
+          item.confidence = Math.min(item.confidence ?? CONTEXT_FREE_CONFIDENCE, CONTEXT_FREE_CONFIDENCE);
+        }
+      }
+      const outcome = toOutcome(json, items);
+      if (contextFree && typeof outcome.confidence === "number" && outcome.confidence < EXTRACT_REREAD_CONFIDENCE) {
+        // Read without context and the model still could not tell what was
+        // meant: the lines are examined and nothing is written, as when a
+        // reread cannot tell.
+        outcome.facts = [];
+      }
+      if (contextFree) {
+        // Without context its view of the conversation is not to be trusted:
+        // no new activity, board or topic shift, and no confidence that could
+        // send it to a reread (which would discard these facts).
+        delete outcome.now;
+        delete outcome.referents;
+        delete outcome.topic_shifted;
+        delete outcome.confidence;
+        return outcome;
+      }
+      // The fit sent fewer referents than the board holds: the ones never
+      // sent go back after the answer's own, so a fit cannot shrink the board
+      // (a referent the model saw and dropped stays dropped).
+      // After a topic shift the old board is closed with its segment: nothing to restore.
+      if (outcome.referents && !outcome.topic_shifted && parts.referents.length < given.referents.length) {
+        const unsent = given.referents.filter((r) => !parts.referents.includes(r));
+        const phrases = new Set(outcome.referents.map((r) => r.phrase));
+        outcome.referents = [
+          ...outcome.referents,
+          ...unsent.filter((r) => !phrases.has(r.phrase)),
+        ].slice(0, REFERENT_CAP);
+      }
+      return outcome;
+    };
+
+    // One more send, judged on its own. Continuing the fit loop would resend
+    // under the length penalty or rebuild the prompt without the repair sentence.
+    const judgeRepair = async (repairPrompt: string): Promise<ExtractionOutcome> => {
+      let repairRetried = false;
+      for (;;) {
+        session.calls = (session.calls ?? 0) + 1;
+        const meter = currentRunMeter();
+        const out = await httpChatCall({
+          baseUrl,
+          model,
+          prompt: repairPrompt,
+          timeoutMs,
+          fetchImpl,
+          abort: userOpts.abort,
+          maxTokens,
+        });
+        meter?.record("stage-1-extract", {
+          provider: "http",
+          model,
+          elapsed_ms: out.elapsed_ms,
+          ...(out.kind === "ok"
+            ? { input_tokens: out.input_tokens, output_tokens: out.output_tokens }
+            : {}),
+        });
+        if (out.kind === "aborted") throw new ConsolidateAbortError();
+        if (out.kind === "network") {
+          if (!repairRetried) {
+            repairRetried = true;
+            if (await hostAnswersAgain(baseUrl, fetchImpl, sleep, userOpts.abort)) continue;
+          }
+          log(`unreachable — ${out.message}`);
+          meter?.stopHost(baseUrl, "unreachable");
+          return fail("unreachable", {
+            providerStop: true,
+            degradedDetail: httpExtractFailHint(baseUrl),
+          });
+        }
+        if (out.kind === "timeout") {
+          if (!repairRetried) {
+            repairRetried = true;
+            await pauseUnlessStopped(sleep, HTTP_RETRY_PAUSE_MS, userOpts.abort);
+            continue;
+          }
+          counts.timeouts += 1;
+          log(`no answer within ${Math.round(timeoutMs / 1000)}s, twice`);
+          meter?.stopHost(baseUrl, "timeout");
+          return fail("timeout", {
+            providerStop: true,
+            degradedDetail:
+              `${model} at ${displayUrl(baseUrl)} did not answer within ${Math.round(timeoutMs / 1000)}s, twice. ` +
+              "A slow host can be given longer with intelligence.http.timeout_ms.",
+          });
+        }
+        if (out.kind === "bad-envelope") {
+          counts.notJson += 1;
+          debugLog("the host's answer was not JSON");
+          return fail("other");
+        }
+        if (out.kind === "http-error") {
+          const cls = classifyHttpFailure(out.status, out.body);
+          if (cls === "overflow") {
+            const named = windowFromBody(out.body);
+            if (named != null) {
+              session.window = named;
+              session.windowConfirmed = true;
+              session.windowSource = "refusal";
+              if (named < HTTP_EXTRACT_MIN_WINDOW) return tooSmall(named);
+            }
+            return sizeFail(false);
+          }
+          if (cls === "unreachable") {
+            log(`${out.status} ${bodySnippet(out.body)}`);
+            return fail("unreachable", {
+              providerStop: true,
+              degradedDetail: `${displayUrl(baseUrl)} refused ${model} (HTTP ${out.status}). Check intelligence.http.model; the server log has the host's reply.`,
+            });
+          }
+          counts.hostErrors += 1;
+          debugLog(`${out.status} ${bodySnippet(out.body)}`);
+          return fail("other");
+        }
+        await probeWindow(session, "after");
+        if (session.window != null && session.window < HTTP_EXTRACT_MIN_WINDOW) {
+          return tooSmall(session.window);
+        }
+        const check = checkPromptWhole({
+          chars: repairPrompt.length,
+          promptTokens: out.input_tokens,
+          completionTokens: out.output_tokens,
+          window: session.window,
+          finishReason: out.finishReason,
+        });
+        if (check === "no-usage") {
+          log("the host reported no token usage");
+          return fail("no-usage", {
+            providerStop: true,
+            degradedDetail:
+              `${displayUrl(baseUrl)} does not report token usage, so Facthouse cannot tell whether ${model} ` +
+              "read the whole prompt. Use a host that reports usage (Ollama, llama.cpp, vLLM, LM Studio).",
+          });
+        }
+        if (check === "cut" || check === "half-window") {
+          countCut(
+            counts.cuts,
+            check === "half-window" ? "half" : cutRule(repairPrompt.length, out.input_tokens),
+          );
+          return sizeFail(true);
+        }
+        if (check === "length") {
+          if (out.output_tokens === maxTokens) return fail("answer-limit", {});
+          counts.cuts.shift += 1;
+          return sizeFail(true);
+        }
+        if (session.windowConfirmed && repairPrompt.length >= 2000 && (out.input_tokens ?? 0) > 0) {
+          const observed = repairPrompt.length / out.input_tokens!;
+          session.ratioMin = Math.min(session.ratioMin ?? observed, observed);
+        }
+        let json: unknown;
+        try {
+          json = typeof out.content === "string" ? JSON.parse(out.content) : null;
+        } catch {
+          json = null;
+        }
+        if (!json || typeof json !== "object" || Array.isArray(json)) {
+          counts.notJson += 1;
+          debugLog("the answer was not JSON");
+          return fail("other");
+        }
+        const answered = json as Record<string, unknown>;
+        const answeredFacts = answered.facts;
+        const kept = Array.isArray(answeredFacts) ? normaliseFactItems(answeredFacts) : null;
+        if (!kept || (kept.items.length === 0 && kept.dropped > 0)) {
+          counts.wrongFormat += 1;
+          debugLog("the answer did not have the extract format");
+          return fail("model-shape", {
+            degradedDetail: `${model} did not return the extract format.`,
+          });
+        }
+        if (kept.dropped > 0) {
+          counts.malformedDropped += kept.dropped;
+          debugLog(`${kept.dropped} malformed item(s) or entities were dropped`);
+        }
+        return acceptWhole(answered, kept.items, emptied);
+      }
+    };
+
     for (;;) {
       session.calls = (session.calls ?? 0) + 1;
       // Unbilled: recorded for the run that owns the call, if any (evals have none).
@@ -1601,6 +1819,12 @@ export function createHttpProvider(
       const facts = (json as { facts?: unknown }).facts;
       const usable = Array.isArray(facts) ? normaliseFactItems(facts) : null;
       if (!usable || (usable.items.length === 0 && usable.dropped > 0)) {
+        // The repair is its own send. It does not continue this loop, so the
+        // loop's penalty and answer-limit flags stay as they are.
+        if (entityObjectsOnly(facts)) {
+          debugLog("the answer listed named things as facts; asking once more");
+          return judgeRepair(buildExtractPrompt(parts) + "\n\n" + FACT_ITEM_REPAIR);
+        }
         counts.wrongFormat += 1;
         debugLog("the answer did not have the extract format");
         return fail("model-shape", {
@@ -1620,44 +1844,7 @@ export function createHttpProvider(
           item.confidence = Math.min(item.confidence ?? PENALISED_CONFIDENCE, PENALISED_CONFIDENCE);
         }
       }
-      if (emptied) {
-        // Read with no surrounding context: keep the facts, modestly.
-        counts.contextFreeRereads += 1;
-        debugLog("one line was read again without its surrounding context");
-        for (const item of usable.items) {
-          item.confidence = Math.min(item.confidence ?? CONTEXT_FREE_CONFIDENCE, CONTEXT_FREE_CONFIDENCE);
-        }
-      }
-      const outcome = toOutcome(json as Record<string, unknown>, usable.items);
-      if (emptied && typeof outcome.confidence === "number" && outcome.confidence < EXTRACT_REREAD_CONFIDENCE) {
-        // Read without context and the model still could not tell what was
-        // meant: the lines are examined and nothing is written, as when a
-        // reread cannot tell.
-        outcome.facts = [];
-      }
-      if (emptied) {
-        // Without context its view of the conversation is not to be trusted:
-        // no new activity, board or topic shift, and no confidence that could
-        // send it to a reread (which would discard these facts).
-        delete outcome.now;
-        delete outcome.referents;
-        delete outcome.topic_shifted;
-        delete outcome.confidence;
-        return outcome;
-      }
-      // The fit sent fewer referents than the board holds: the ones never
-      // sent go back after the answer's own, so a fit cannot shrink the board
-      // (a referent the model saw and dropped stays dropped).
-      // After a topic shift the old board is closed with its segment: nothing to restore.
-      if (outcome.referents && !outcome.topic_shifted && parts.referents.length < given.referents.length) {
-        const unsent = given.referents.filter((r) => !parts.referents.includes(r));
-        const phrases = new Set(outcome.referents.map((r) => r.phrase));
-        outcome.referents = [
-          ...outcome.referents,
-          ...unsent.filter((r) => !phrases.has(r.phrase)),
-        ].slice(0, REFERENT_CAP);
-      }
-      return outcome;
+      return acceptWhole(json as Record<string, unknown>, usable.items, emptied);
     }
   }
 
