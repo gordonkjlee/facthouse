@@ -306,9 +306,63 @@ export interface HttpProviderOpts {
  * the smallest ratio this run saw on whole calls under a confirmed window.
  * Sizing only; never used to decide whether a prompt was cut.
  */
+/** Pessimistic characters per token. The floor a dead host is judged against. */
+export const EXTRACT_CHARS_PER_TOKEN_FLOOR = 1.5;
+/** The most characters per token the sizer will assume after a whole read. */
+export const EXTRACT_CHARS_PER_TOKEN_CEILING = 6;
+
 export function charsPerTokenOf(session: ExtractSession): number {
   if (session.ratioMin == null) return EXTRACT_START_CHARS_PER_TOKEN;
-  return Math.min(6, Math.max(1.5, 0.9 * session.ratioMin));
+  return Math.min(
+    EXTRACT_CHARS_PER_TOKEN_CEILING,
+    Math.max(EXTRACT_CHARS_PER_TOKEN_FLOOR, 0.9 * session.ratioMin),
+  );
+}
+
+/**
+ * True when `chars` exceeds the fit budget at the pessimistic floor.
+ * The budget is the same one `fitExtractPrompt` is given: nine tenths of the
+ * window, minus the answer cap.
+ */
+export function overPessimisticBudget(chars: number, window: number, maxTokens: number): boolean {
+  return Math.ceil(chars / EXTRACT_CHARS_PER_TOKEN_FLOOR) > Math.floor(window * 0.9) - maxTokens;
+}
+
+/**
+ * True when this call's fitted prompt is over the pessimistic floor and some
+ * left prefix the walker will send, fitted again from these same parts, is
+ * under it. The prefixes are `ceil(n/2)`, then ceil of that, down to one line.
+ * A preflight overflow (the prompt does not fit even at the floors) is not
+ * recoverable this way: the caller already splits those before a call.
+ */
+export function promptRecoverableBySplit(
+  given: ExtractPromptParts,
+  window: number,
+  maxTokens: number,
+  charsPerToken: number,
+): boolean {
+  if (given.candidates.length <= 1) return false;
+  const budget = Math.floor(window * 0.9) - maxTokens;
+  const fitted = fitExtractPrompt(given, budget, charsPerToken);
+  if (!fitted.fits) return false;
+  if (!overPessimisticBudget(buildExtractPrompt(fitted.parts).length, window, maxTokens)) return false;
+  let width = given.candidates.length;
+  while (width > 1) {
+    width = Math.ceil(width / 2);
+    const prefix = fitExtractPrompt(
+      { ...given, candidates: given.candidates.slice(0, width) },
+      budget,
+      charsPerToken,
+    );
+    if (
+      prefix.fits &&
+      !overPessimisticBudget(buildExtractPrompt(prefix.parts).length, window, maxTokens)
+    ) {
+      return true;
+    }
+    if (width === 1) break;
+  }
+  return false;
 }
 
 /** Window probes per run before the run carries on without one. */
@@ -1293,6 +1347,10 @@ export function createHttpProvider(
     // (provisional: confirmed only after a call of ours).
     await probeWindow(session, "before");
     let maxTokens = answerCap();
+    // The budget this call is fitted against. Later retries may shrink the
+    // answer cap; the host-error check still uses the cap the prompt was fitted with.
+    const fitTokens = maxTokens;
+    const charsPerToken = extras?.charsPerToken ?? charsPerTokenOf(session);
 
     // Fit the context to the window. W unknown: send what was given.
     let parts = given;
@@ -1300,7 +1358,7 @@ export function createHttpProvider(
       const fitted = fitExtractPrompt(
         given,
         Math.floor(session.window * 0.9) - maxTokens,
-        charsPerTokenOf(session),
+        charsPerToken,
       );
       if (!fitted.fits && !single && !isReread) {
         // Too big even with its context at the floors: split, no call spent.
@@ -1696,7 +1754,15 @@ export function createHttpProvider(
         }
         counts.hostErrors += 1;
         debugLog(`${out.status} ${bodySnippet(out.body)}`);
-        return fail("other");
+        // Fewer lines can land under the floor. A reread, a repair send, an
+        // unconfirmed window, and a prompt no left prefix can land are not this.
+        const hostError =
+          !single &&
+          !isReread &&
+          session.windowConfirmed === true &&
+          session.window != null &&
+          promptRecoverableBySplit(given, session.window, fitTokens, charsPerToken);
+        return fail("other", hostError ? { hostError: true } : {});
       }
 
       // 200. The answer is read only if the host provably read the whole prompt,

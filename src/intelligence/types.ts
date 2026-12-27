@@ -80,6 +80,13 @@ export interface ExtractionOutcome {
    * treated like an unconfident reread, never split.
    */
   sizeFailure?: boolean;
+  /**
+   * A non-overflow host rejection of a prompt the walker can bring under the
+   * pessimistic floor by sending fewer lines. Not a new degraded kind: the
+   * outcome stays `other`. Set only on the main extract loop, and only when
+   * the window is already confirmed.
+   */
+  hostError?: boolean;
   /** One line for the person: what failed and what to do. No content. */
   degradedDetail?: string;
   /** The host cut a prompt and the answer was discarded (counted per run). */
@@ -144,6 +151,13 @@ export interface ExtractExtras {
    * decides once per run after a provider stop; the router only reads it.
    */
   route?: "primary" | "fallback";
+  /**
+   * Characters per token for this call's fit and for the host-error split
+   * check. A host-error sibling passes the parent call's ratio so a whole
+   * read in between cannot change the prompt the check measured. Absent: the
+   * session's current ratio.
+   */
+  charsPerToken?: number;
 }
 
 export type ExtractDegradedKind =
