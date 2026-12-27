@@ -21,6 +21,7 @@ import type {
   Entity,
   Fact,
   FactRelationKind,
+  Referent,
   SessionEvent,
   SessionFact,
   SourceQuality,
@@ -73,7 +74,7 @@ import {
 import { saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
 import { LOG_PREFIX } from "../identity.js";
-import { extractRunLines, totalCuts, wrapRunLines } from "./http.js";
+import { charsPerTokenOf, extractRunLines, totalCuts, wrapRunLines } from "./http.js";
 import { entitySkipLine, usableEntities } from "./entity-shape.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
@@ -136,14 +137,20 @@ import {
 import {
   clearPassedStreaks,
   deleteQuarantineRow,
+  hostSplitCovers,
   isFitRetried,
+  listOpenStreaks,
   listQuarantined,
   markFitRetried,
   markQuarantined,
   QUARANTINE_AFTER_RUNS,
   quarantineCounts,
+  readExtractHostSplit,
   recordExtractFailure,
+  retainOpenHostSplit,
   streaksDue,
+  writeExtractHostSplit,
+  type HostSplitMark,
   type QuarantineRef,
   type QuarantineRow,
 } from "../db/extract-quarantine.js";
@@ -3085,8 +3092,38 @@ function needsReread(outcome: ExtractionOutcome): boolean {
 function splitsOnFailure(outcome: ExtractionOutcome): boolean {
   return (
     outcome.degraded &&
-    (outcome.degradedKind === "overflow" || outcome.degradedKind === "answer-limit")
+    (outcome.degradedKind === "overflow" ||
+      outcome.degradedKind === "answer-limit" ||
+      outcome.hostError === true)
   );
+}
+
+/**
+ * What a host-error sibling is fitted from. The kept piece still updates the
+ * live evidence, situation, related facts, vocabulary and ratio for the next
+ * chunk; a sibling queued by this split does not see those updates.
+ */
+interface HostSplitHold {
+  evidence: SessionEvent[];
+  now: string | null;
+  referents: Referent[];
+  segments: TopicSegment[];
+  related: Fact[];
+  vocabulary: DomainDef[];
+  charsPerToken: number;
+}
+
+interface WorkPiece {
+  events: CutLine[];
+  hold: HostSplitHold | null;
+}
+
+function halved(events: CutLine[], hold: HostSplitHold | null): WorkPiece[] {
+  const mid = Math.ceil(events.length / 2);
+  return [
+    { events: events.slice(0, mid), hold },
+    { events: events.slice(mid), hold },
+  ];
 }
 
 /**
@@ -3669,12 +3706,16 @@ async function extractFactsFromEvents(
         read.repeats += prepared.repeats;
         read.leftOut += prepared.leftOut;
         read.shortened += prepared.shortened;
-        const work = packEventsForExtract(prepared.send, batchSize, maxContentLength);
+        const work: WorkPiece[] = packEventsForExtract(
+          prepared.send,
+          batchSize,
+          maxContentLength,
+        ).map((events) => ({ events, hold: null }));
         // The same working memory the walk would give these lines: the
         // conversation's latest situation, summary and the lines before them.
         const situation = await latestConversationSituation(db, ref.id);
         const summary = await latestSessionSummary(db, ref.id);
-        const evidence = shapeWindow(
+        const windowEvidence = shapeWindow(
           asRawLines(await loadSessionWindow(db, row.start_sequence - 1, ref, evidenceLimit)),
           retryPairing,
         );
@@ -3695,17 +3736,33 @@ async function extractFactsFromEvents(
           const chunkState = await slotNow();
           if (chunkState === "lost") return partial();
           if (chunkState === "yield") break retryRows;
-          const chunk = work.shift()!;
-          const relatedFacts = await relatedFactsForExtract(db, chunk);
+          const piece = work.shift()!;
+          const chunk = piece.events;
+          const held = piece.hold;
+          const evidence = held ? held.evidence : windowEvidence;
+          const relatedFacts = held ? held.related : await relatedFactsForExtract(db, chunk);
+          const vocabularyForCall = held ? held.vocabulary : retryVocabulary;
           const extras = {
-            now: situation?.now ?? null,
-            referents: situation?.referents ?? [],
-            segments: promptSegments(situation?.segments),
+            now: held ? held.now : (situation?.now ?? null),
+            referents: held ? held.referents : (situation?.referents ?? []),
+            segments: held ? held.segments : promptSegments(situation?.segments),
             relatedFacts,
-            vocabulary: retryVocabulary,
+            vocabulary: vocabularyForCall,
             entityTypes: retryTypes,
             abort,
+            ...(held ? { charsPerToken: held.charsPerToken } : {}),
             ...extractExtras(),
+          };
+          // Taken before the call: a whole read updates the session ratio
+          // before this function returns.
+          const parentHold: HostSplitHold = held ?? {
+            evidence: [...evidence],
+            now: extras.now ?? null,
+            referents: [...extras.referents],
+            segments: [...extras.segments],
+            related: [...relatedFacts],
+            vocabulary: [...vocabularyForCall],
+            charsPerToken: charsPerTokenOf(session),
           };
           let outcome = await intelligence.extractFactsFromEvents(
             chunk,
@@ -3725,8 +3782,8 @@ async function extractFactsFromEvents(
           }
           if (splitsOnFailure(outcome) && chunk.length > 1) {
             if (outcome.sizeFailure && !outcome.preflight) fit.splits += 1;
-            const mid = Math.ceil(chunk.length / 2);
-            work.unshift(chunk.slice(0, mid), chunk.slice(mid));
+            const nextHold = outcome.hostError === true ? parentHold : null;
+            work.unshift(...halved(chunk, nextHold));
             continue;
           }
           if (!outcome.degraded && needsReread(outcome)) {
@@ -3814,26 +3871,60 @@ async function extractFactsFromEvents(
   // past is held, from the first after the old mark. A streak the
   // conversation has already passed is stale and dropped.
   let newlyQuarantined = 0;
-  for (const row of yielding ? [] : await streaksDue(db)) {
-    const rowState = await slotNow();
-    if (rowState === "lost") return partial();
-    if (rowState === "yield") break;
-    const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
-    try {
-      // Each move is one fenced write: the mark and the set-aside row together.
-      newlyQuarantined += await write(async () => {
-        const markNow = await conversationExtractThrough(db, ref);
-        if (markNow < row.start_sequence) {
-          await markQuarantined(db, row, markNow + 1);
-          await setConversationExtractThrough(db, ref, row.end_sequence);
-          return 1;
-        }
-        await deleteQuarantineRow(db, row);
-        return 0;
-      });
-    } catch (err) {
-      if (err instanceof SlotLostError) return partial();
-      throw err;
+  // The parking section is skipped when the step was already given up. The
+  // one-shot list is written here, before any row is set aside, and only
+  // when this binary has not written it yet.
+  if (!yielding) {
+    const due = await streaksDue(db);
+    let grace = await readExtractHostSplit(db);
+    if (grace === null) {
+      const snap: HostSplitMark[] = due
+        .filter((row) => row.last_kind === "other" && row.end_sequence > row.start_sequence)
+        .map((row) => ({
+          kind: row.kind,
+          id: row.conversation_id,
+          start: row.start_sequence,
+          runs: row.consecutive_runs,
+        }));
+      try {
+        await write(() => writeExtractHostSplit(db, snap));
+      } catch (err) {
+        if (err instanceof SlotLostError) return partial();
+        throw err;
+      }
+      grace = snap;
+    }
+    for (const row of due) {
+      const rowState = await slotNow();
+      if (rowState === "lost") return partial();
+      if (rowState === "yield") break;
+      if (hostSplitCovers(grace, row)) continue;
+      const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
+      try {
+        // Each move is one fenced write: the mark and the set-aside row together.
+        newlyQuarantined += await write(async () => {
+          const markNow = await conversationExtractThrough(db, ref);
+          if (markNow < row.start_sequence) {
+            await markQuarantined(db, row, markNow + 1);
+            await setConversationExtractThrough(db, ref, row.end_sequence);
+            return 1;
+          }
+          await deleteQuarantineRow(db, row);
+          return 0;
+        });
+      } catch (err) {
+        if (err instanceof SlotLostError) return partial();
+        throw err;
+      }
+    }
+    const kept = retainOpenHostSplit(grace, await listOpenStreaks(db));
+    if (JSON.stringify(kept) !== JSON.stringify(grace)) {
+      try {
+        await write(() => writeExtractHostSplit(db, kept));
+      } catch (err) {
+        if (err instanceof SlotLostError) return partial();
+        throw err;
+      }
     }
   }
   // Gave the step way before any conversation was planned: what the re-reads
@@ -4063,7 +4154,7 @@ async function extractFactsFromEvents(
     const dbEvidenceRaw = asRawLines(await loadSessionWindow(db, through, ref, evidenceLimit));
     const dbEvidence = shapeWindow(dbEvidenceRaw, plan.pairing);
     const earlierThisRun: RawLine[] = [];
-    const work = [...chunks];
+    const work: WorkPiece[] = chunks.map((events) => ({ events, hold: null }));
     // One definition of the lines a mark passes without sending: loaded (a
     // skipped line is never loaded), at or below the mark, and not sent. A
     // clean finish passes them all; a walk that stops early passes those
@@ -4117,7 +4208,7 @@ async function extractFactsFromEvents(
       count = true,
       cleanOnly = false,
     ): ConversationWalk => {
-      const remaining = [...chunk, ...work.flat()];
+      const remaining = [...chunk, ...work.flatMap((queued) => queued.events)];
       const examined = thisPending.flatMap((p) => p.group.events);
       const honest = prefixIsHonest(examined, remaining);
       const failure = noteFailure(chunk, kind, count, cleanOnly);
@@ -4182,21 +4273,36 @@ async function extractFactsFromEvents(
       if (state === "lost") return lost;
       if (state === "yield") return yieldWalk();
       refreshSeen();
-      const chunk = work.shift()!;
-      const evidence =
-        earlierThisRun.length > 0
+      const piece = work.shift()!;
+      const chunk = piece.events;
+      const held = piece.hold;
+      const evidence = held
+        ? held.evidence
+        : earlierThisRun.length > 0
           ? shapeWindow([...dbEvidenceRaw, ...earlierThisRun].slice(-evidenceLimit), plan.pairing)
           : dbEvidence;
-      const relatedFacts = await relatedFactsForExtract(db, chunk);
+      const relatedFacts = held ? held.related : await relatedFactsForExtract(db, chunk);
+      const vocabularyForCall = held ? held.vocabulary : walkVocabulary;
       const extras = {
-        now: prior?.now ?? null,
-        referents: prior?.referents ?? [],
-        segments: promptSegments(prior?.segments),
+        now: held ? held.now : (prior?.now ?? null),
+        referents: held ? held.referents : (prior?.referents ?? []),
+        segments: held ? held.segments : promptSegments(prior?.segments),
         relatedFacts,
-        vocabulary: walkVocabulary,
+        vocabulary: vocabularyForCall,
         entityTypes,
         abort: walkAbort,
+        ...(held ? { charsPerToken: held.charsPerToken } : {}),
         ...extractExtras(),
+      };
+      // Taken before the call: a whole read updates the session ratio before this returns.
+      const parentHold: HostSplitHold = held ?? {
+        evidence: [...evidence],
+        now: extras.now ?? null,
+        referents: [...extras.referents],
+        segments: [...extras.segments],
+        related: [...relatedFacts],
+        vocabulary: [...vocabularyForCall],
+        charsPerToken: charsPerTokenOf(session),
       };
 
       const started = Date.now();
@@ -4224,7 +4330,7 @@ async function extractFactsFromEvents(
         // Switched to the fallback: this chunk wrote nothing, so reading it
         // again there keeps the conversation's prefix honest. Otherwise held.
         if (route === "fallback" && extras.route === "primary") {
-          work.unshift(chunk);
+          work.unshift(piece);
           continue;
         }
         return degradedWalk(chunk, outcome.degradedKind, false);
@@ -4234,8 +4340,8 @@ async function extractFactsFromEvents(
         chunk.length > 1
       ) {
         if (outcome.sizeFailure && !outcome.preflight) fit.splits += 1;
-        const mid = Math.ceil(chunk.length / 2);
-        work.unshift(chunk.slice(0, mid), chunk.slice(mid));
+        const nextHold = outcome.hostError === true ? parentHold : null;
+        work.unshift(...halved(chunk, nextHold));
         continue;
       }
       if (outcome.degradedKind === "model-shape") {
@@ -4247,7 +4353,7 @@ async function extractFactsFromEvents(
             degradedDetail: `${outcome.degradedDetail ?? "The model did not return the extract format."} Choose another chat model.`,
           });
           if (route === "fallback" && extras.route === "primary") {
-            work.unshift(chunk);
+            work.unshift(piece);
             continue;
           }
           return degradedWalk(chunk, "model-shape", false);
@@ -4292,7 +4398,7 @@ async function extractFactsFromEvents(
         if (outcome.providerStop) {
           noteProviderStop(outcome);
           if (route === "fallback" && extras.route === "primary") {
-            work.unshift(chunk);
+            work.unshift(piece);
             continue;
           }
           return degradedWalk(chunk, outcome.degradedKind, false);
@@ -4301,8 +4407,8 @@ async function extractFactsFromEvents(
           splitsOnFailure(outcome) &&
           chunk.length > 1
         ) {
-          const mid = Math.ceil(chunk.length / 2);
-          work.unshift(chunk.slice(0, mid), chunk.slice(mid));
+          // A reread is not a host-error split. Overflow here keeps today's growth.
+          work.unshift(...halved(chunk, null));
           continue;
         }
         if (outcome.degraded) {

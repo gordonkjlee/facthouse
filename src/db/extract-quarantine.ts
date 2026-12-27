@@ -238,6 +238,95 @@ export function SET_ASIDE_CHUNKS_COUNT_SQL(): string {
  * Quarantined chunks and the lines they hold (lines still in D), counting
  * only lines not skipped by choice.
  */
+/** `store_meta` key: multi-line `other` streaks already due when this binary first parked. */
+export const EXTRACT_HOST_SPLIT_KEY = "extract_host_split";
+
+/** One due streak spared for a single read. `runs` is the `consecutive_runs` it had when snapshotted. */
+export interface HostSplitMark {
+  kind: QuarantineRef["kind"];
+  id: string;
+  start: number;
+  runs: number;
+}
+
+/** Open streaks (not yet set aside), oldest start first. */
+export async function listOpenStreaks(db: Db): Promise<QuarantineRow[]> {
+  const rows = (await db
+    .prepare(
+      `SELECT * FROM extract_quarantine
+        WHERE quarantined_at IS NULL
+        ORDER BY start_sequence`,
+    )
+    .all()) as Array<Record<string, unknown>>;
+  return rows.map(toRow);
+}
+
+/**
+ * The one-shot list, or null when the key is absent or its value cannot be
+ * read. The caller rewrites null. An empty array is a real snapshot.
+ */
+export async function readExtractHostSplit(db: Db): Promise<HostSplitMark[] | null> {
+  const row = (await db
+    .prepare(`SELECT value FROM store_meta WHERE key = ?`)
+    .get(EXTRACT_HOST_SPLIT_KEY)) as { value: string } | undefined;
+  if (!row) return null;
+  return parseHostSplit(row.value);
+}
+
+export async function writeExtractHostSplit(db: Db, marks: HostSplitMark[]): Promise<void> {
+  await db
+    .prepare(`INSERT OR IGNORE INTO store_meta (key, value) VALUES (?, '')`)
+    .run(EXTRACT_HOST_SPLIT_KEY);
+  await db
+    .prepare(`UPDATE store_meta SET value = ? WHERE key = ?`)
+    .run(JSON.stringify(marks), EXTRACT_HOST_SPLIT_KEY);
+}
+
+/** True when this due row is still the snapshotted streak (same start, same runs). */
+export function hostSplitCovers(marks: HostSplitMark[], row: QuarantineRow): boolean {
+  return marks.some(
+    (mark) =>
+      mark.kind === row.kind &&
+      mark.id === row.conversation_id &&
+      mark.start === row.start_sequence &&
+      mark.runs === row.consecutive_runs,
+  );
+}
+
+/** Drop a mark whose open row is gone or whose runs no longer match. */
+export function retainOpenHostSplit(marks: HostSplitMark[], open: QuarantineRow[]): HostSplitMark[] {
+  return marks.filter((mark) =>
+    open.some(
+      (row) =>
+        row.kind === mark.kind &&
+        row.conversation_id === mark.id &&
+        row.start_sequence === mark.start &&
+        row.consecutive_runs === mark.runs,
+    ),
+  );
+}
+
+function parseHostSplit(value: string): HostSplitMark[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const marks: HostSplitMark[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") return null;
+    const rec = item as Record<string, unknown>;
+    if (rec.kind !== "client" && rec.kind !== "mcp") return null;
+    if (typeof rec.id !== "string" || rec.id.length === 0) return null;
+    if (typeof rec.start !== "number" || !Number.isInteger(rec.start)) return null;
+    if (typeof rec.runs !== "number" || !Number.isInteger(rec.runs)) return null;
+    marks.push({ kind: rec.kind, id: rec.id, start: rec.start, runs: rec.runs });
+  }
+  return marks;
+}
+
 export async function quarantineCounts(
   db: Db,
 ): Promise<{ chunks: number; lines: number }> {
