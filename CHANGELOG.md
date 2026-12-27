@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.61.6](https://github.com/gordonkjlee/facthouse/compare/v0.61.5...v0.61.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **intelligence:** split a multi-line host error a shorter prefix can land ([#485](https://github.com/gordonkjlee/facthouse/issues/485)) ([d99a13f](https://github.com/gordonkjlee/facthouse/commit/d99a13fbb4d957deb0ce28e9493106d8c880c30e))
+
 ## [0.61.5](https://github.com/gordonkjlee/facthouse/compare/v0.61.4...v0.61.5) (2026-12-26)
 
 
