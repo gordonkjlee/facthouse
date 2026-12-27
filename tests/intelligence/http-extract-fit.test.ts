@@ -17,7 +17,9 @@ const { openDatabase, closeDatabase } = await import("../../src/db/connection.js
 const { applySchema } = await import("../../src/db/schema.js");
 const { insertEvent } = await import("../../src/db/sessions.js");
 const { consolidate, PROVIDER_CHECK_LINE } = await import("../../src/intelligence/consolidate.js");
-const { conversationExtractThrough } = await import("../../src/db/extract-watermarks.js");
+const { conversationExtractThrough, setConversationExtractThrough } = await import(
+  "../../src/db/extract-watermarks.js"
+);
 const { createStageRouter } = await import("../../src/intelligence/stage-router.js");
 const { mergeUsage } = await import("../../src/intelligence/usage.js");
 import { runRecorder } from "../helpers/run-meter.js";
@@ -25,6 +27,7 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const {
   answerLooped,
   CONTEXT_FREE_CONFIDENCE,
+  EXTRACT_CHARS_PER_TOKEN_FLOOR,
   checkPromptWhole,
   classifyHttpFailure,
   completeFactItems,
@@ -32,9 +35,13 @@ const {
   createHttpProvider,
   hostAnswersAgain,
   hostRoot,
+  overPessimisticBudget,
   probeOllamaWindow,
+  promptRecoverableBySplit,
   windowFromBody,
 } = await import("../../src/intelligence/http.js");
+const { EXTRACT_HOST_SPLIT_KEY } = await import("../../src/db/extract-quarantine.js");
+const { insertFact } = await import("../../src/db/facts.js");
 const { newExtractSession } = await import("../../src/intelligence/types.js");
 const { HTTP_ANSWER_CAP_TOKENS, HTTP_DEFAULT_TIMEOUT_MS, HTTP_EXTRACT_MIN_WINDOW, httpAnswerReserve } =
   await import("../../src/types/config.js");
@@ -210,11 +217,15 @@ function event(content: string, sequence = 1): SessionEvent {
   };
 }
 
-async function line(session: string, content: string): Promise<number> {
+async function line(
+  session: string,
+  content: string,
+  role: "user" | "assistant" = "user",
+): Promise<number> {
   const e = await insertEvent(db, {
     client_session_id: session,
     event_type: "message",
-    role: "user",
+    role,
     content,
   });
   return e.sequence;
@@ -266,6 +277,122 @@ async function sessionFactCount(): Promise<number> {
 async function quarantineRows(): Promise<number> {
   const r = (await db.prepare(`SELECT COUNT(*) AS n FROM extract_quarantine`).get()) as { n: number };
   return Number(r.n);
+}
+
+/** The answer cap the fitter subtracts. Same call the provider uses. */
+function answerCapOf(window: number): number {
+  return Math.min(httpAnswerReserve(window), HTTP_ANSWER_CAP_TOKENS);
+}
+
+/** A prompt the pessimistic floor would refuse, whatever the learned ratio sent. */
+function overFloor(prompt: string, window: number): boolean {
+  return overPessimisticBudget(prompt.length, window, answerCapOf(window));
+}
+
+const CONFIRM_LINE = "CONFIRM the window before the chunk.";
+
+function isConfirm(req: ChatRequest): boolean {
+  return req.candidates.some((c) => c.startsWith("CONFIRM"));
+}
+
+function isCheck(req: ChatRequest): boolean {
+  return req.candidates.includes(PROVIDER_CHECK_LINE);
+}
+
+/** A whole read that teaches `prompt.length / perToken` characters per token. */
+function taught(req: ChatRequest, perToken: number, content = '{"facts":[]}'): Reply {
+  return { content, promptTokens: req.prompt.length / perToken };
+}
+
+/**
+ * Window already loaded. A short whole read confirms it and teaches the ratio.
+ * Anything over the pessimistic floor is an HTTP 500, retried once by the provider.
+ */
+function floorHost(window: number, perToken = 4) {
+  return fakeOllama({
+    window,
+    preloaded: true,
+    reply: (req) => {
+      if (isConfirm(req) || isCheck(req)) return taught(req, perToken);
+      if (overFloor(req.prompt, window)) return { status: 500, body: "busy" };
+      return taught(req, perToken, factsFor(req.candidates));
+    },
+  });
+}
+
+async function plantConfirm(): Promise<void> {
+  await line("sess-confirm", CONFIRM_LINE);
+}
+
+async function hostSplitMarks(): Promise<Array<{ kind: string; id: string; start: number; runs: number }> | null> {
+  const row = (await db.prepare(`SELECT value FROM store_meta WHERE key = ?`).get(EXTRACT_HOST_SPLIT_KEY)) as
+    | { value: string }
+    | undefined;
+  if (!row) return null;
+  return JSON.parse(row.value) as Array<{ kind: string; id: string; start: number; runs: number }>;
+}
+
+interface StreakRow {
+  conversation_id: string;
+  start_sequence: number;
+  end_sequence: number;
+  consecutive_runs: number;
+  last_kind: string;
+  quarantined_at: string | null;
+}
+
+async function streakRows(): Promise<StreakRow[]> {
+  return (await db
+    .prepare(
+      `SELECT conversation_id, start_sequence, end_sequence, consecutive_runs, last_kind, quarantined_at
+         FROM extract_quarantine ORDER BY start_sequence`,
+    )
+    .all()) as StreakRow[];
+}
+
+async function insertStreak(
+  id: string,
+  start: number,
+  end: number,
+  lastKind: string,
+  runs = 2,
+  quarantinedAt: string | null = null,
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO extract_quarantine
+         (kind, conversation_id, start_sequence, end_sequence, consecutive_runs,
+          last_kind, first_failed_at, last_failed_at, quarantined_at)
+       VALUES ('client', ?, ?, ?, ?, ?, '2026-12-01', '2026-12-02', ?)`,
+    )
+    .run(id, start, end, runs, lastKind, quarantinedAt);
+}
+
+/** Evidence below the watermark, then the lines the walk will send. */
+async function evidenceThen(
+  session: string,
+  evidence: string[],
+  candidates: string[],
+): Promise<number[]> {
+  let lastEv = 0;
+  for (const content of evidence) lastEv = await line(session, content, "assistant");
+  if (lastEv > 0) {
+    await setConversationExtractThrough(db, { kind: "client", id: session }, lastEv);
+  }
+  const seqs: number[] = [];
+  for (const content of candidates) seqs.push(await line(session, content));
+  return seqs;
+}
+
+const EVIDENCE_MARK = "EVIDENCEMARK stays with the parent chunk.";
+const RELATED_MARK = "RELATEDMARK Acme rota stays on the parent list.";
+
+async function plantRelated(): Promise<void> {
+  await insertFact(db, {
+    content: RELATED_MARK,
+    domain: "work",
+    source_type: "explicit",
+  });
 }
 
 // ── pure parts ─────────────────────────────────────────────────────────────
@@ -923,6 +1050,560 @@ describe("consolidate with HTTP extract", () => {
     const before = host.chats.length;
     await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
     expect(host.chats.length).toBe(before);
+  });
+
+  // Ten lines of about 2,000 characters. The fitter sends them (they fit at
+  // 3.0 and at 3.6 characters per token) and the same prompt is over the
+  // budget at 1.5. The host rejects that fitted prompt, not "6 or more lines":
+  // a right half of five is under the floor and must be accepted.
+  async function tenLongLines(): Promise<number[]> {
+    await plantConfirm();
+    await plantRelated();
+    return evidenceThen(
+      "sess-aaa",
+      [EVIDENCE_MARK],
+      Array.from({ length: 10 }, (_, i) => longLine(2000, i)),
+    );
+  }
+
+  function siblingPrompts(host: FakeHost): string[] {
+    return host.chats.filter((c) => c.candidates[0]?.startsWith("Alex note 5:")).map((c) => c.prompt);
+  }
+
+  function expectParentSnapshot(prompts: string[]): void {
+    expect(prompts.length).toBeGreaterThan(0);
+    for (const prompt of prompts) {
+      expect(prompt).toContain(EVIDENCE_MARK);
+      expect(prompt).toContain(RELATED_MARK);
+      // The kept half's lines and the domain it just named stay off this prompt.
+      expect(prompt).not.toContain("Alex note 0:");
+      expect(prompt).not.toContain("preferences");
+    }
+  }
+
+  it("reads a multi-line chunk the host rejected with HTTP 500, by splitting", async () => {
+    await tenLongLines();
+    const host = floorHost(16384);
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(host.chats.filter((c) => c.candidates.length === 10)).toHaveLength(2);
+    expectParentSnapshot(siblingPrompts(host));
+    expect(await sessionFactCount()).toBe(10);
+    expect(result.extractPaused).toBeUndefined();
+    expect(await quarantineRows()).toBe(0);
+  });
+
+  it("reads a multi-line chunk the host rejected with a non-overflow HTTP 400, by splitting", async () => {
+    await tenLongLines();
+    const host = fakeOllama({
+      window: 16384,
+      preloaded: true,
+      reply: (req) => {
+        if (isConfirm(req) || isCheck(req)) return taught(req, 4);
+        if (overFloor(req.prompt, 16384)) return { status: 400, body: "bad request" };
+        return taught(req, 4, factsFor(req.candidates));
+      },
+    });
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    // A 400 is not retried. The full chunk is sent once, then both halves.
+    expect(host.chats.filter((c) => c.candidates.length === 10)).toHaveLength(1);
+    expectParentSnapshot(siblingPrompts(host));
+    expect(await sessionFactCount()).toBe(10);
+    expect(result.extractPaused).toBeUndefined();
+    expect(await quarantineRows()).toBe(0);
+  });
+
+  it("reads a multi-line other streak already at the threshold instead of parking it", async () => {
+    const seqs = await tenLongLines();
+    await insertStreak("sess-aaa", seqs[0]!, seqs[9]!, "other");
+    const host = floorHost(16384);
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(await sessionFactCount()).toBe(10);
+    expect(result.extractPaused).toBeUndefined();
+    expect(await quarantineRows()).toBe(0);
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(seqs[9]);
+    // Written while the row was still due, and not rewritten after the clean read cleared it.
+    expect(await hostSplitMarks()).toEqual([
+      { kind: "client", id: "sess-aaa", start: seqs[0], runs: 2 },
+    ]);
+  });
+
+  it("leaves a due multi-line streak open when an earlier conversation stops the provider", async () => {
+    await line("sess-early", CONFIRM_LINE);
+    const seqs: number[] = [];
+    for (let i = 0; i < 10; i += 1) seqs.push(await line("sess-aaa", longLine(2000, i)));
+    await insertStreak("sess-aaa", seqs[0]!, seqs[9]!, "other");
+    const stopped = fakeOllama({
+      window: 16384,
+      preloaded: true,
+      reply: () => ({ content: '{"facts":[]}', promptTokens: null }),
+    });
+    await consolidate(db, router(stopped) as never, httpConfig(), null, extractOnly);
+    const open = await streakRows();
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({
+      conversation_id: "sess-aaa",
+      start_sequence: seqs[0],
+      consecutive_runs: 2,
+      quarantined_at: null,
+    });
+    expect(await hostSplitMarks()).toEqual([
+      { kind: "client", id: "sess-aaa", start: seqs[0], runs: 2 },
+    ]);
+
+    const later = floorHost(16384);
+    const second = await consolidate(db, router(later) as never, httpConfig(), null, extractOnly);
+    expect(await sessionFactCount()).toBe(10);
+    expect(second.extractPaused).toBeUndefined();
+    expect(await quarantineRows()).toBe(0);
+  });
+
+  it("does not park a due streak when the provider check also fails", async () => {
+    const seqs: number[] = [];
+    for (let i = 0; i < 10; i += 1) seqs.push(await line("sess-aaa", longLine(2000, i)));
+    await insertStreak("sess-aaa", seqs[0]!, seqs[9]!, "other");
+    const host = fakeOllama({
+      window: 16384,
+      preloaded: true,
+      reply: () => ({ status: 500, body: "busy" }),
+    });
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const open = await streakRows();
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({ consecutive_runs: 2, quarantined_at: null, start_sequence: seqs[0] });
+    expect(result.extractPaused?.parking).toBe(0);
+    expect(result.extractPaused?.conversations).toBe(1);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("parks a due streak on the next run after every piece, including the first half, fails", async () => {
+    await plantConfirm();
+    const seqs: number[] = [];
+    for (let i = 0; i < 10; i += 1) seqs.push(await line("sess-aaa", longLine(2000, i)));
+    await insertStreak("sess-aaa", seqs[0]!, seqs[9]!, "other");
+    const host = fakeOllama({
+      window: 16384,
+      preloaded: true,
+      reply: (req) => {
+        if (isConfirm(req) || isCheck(req)) return taught(req, 4);
+        return { status: 500, body: "busy" };
+      },
+    });
+    const first = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(host.chats.some((c) => c.candidates.length === 5)).toBe(true);
+    const open = await streakRows();
+    expect(open).toHaveLength(1);
+    // Same start updates the open row's end to the piece that failed. The
+    // left half is that piece, so the row no longer covers the later lines.
+    expect(open[0]).toMatchObject({
+      start_sequence: seqs[0],
+      end_sequence: seqs[4],
+      consecutive_runs: 3,
+      quarantined_at: null,
+    });
+    expect(first.extractPaused?.parking).toBe(1);
+    expect(await sessionFactCount()).toBe(0);
+
+    await consolidate(db, router(floorHost(16384)) as never, httpConfig(), null, extractOnly);
+    const rows = await streakRows();
+    const parked = rows.filter((row) => row.quarantined_at != null);
+    const remainder = rows.filter((row) => row.quarantined_at == null);
+    expect(parked).toHaveLength(1);
+    expect(parked[0]).toMatchObject({
+      end_sequence: seqs[4],
+      consecutive_runs: 3,
+    });
+    expect(parked[0]?.start_sequence).toBeLessThanOrEqual(seqs[0]!);
+    expect(remainder).toHaveLength(1);
+    expect(remainder[0]).toMatchObject({
+      start_sequence: seqs[5],
+      end_sequence: seqs[9],
+      consecutive_runs: 1,
+      quarantined_at: null,
+    });
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(seqs[4]);
+    expect(await hostSplitMarks()).toEqual([]);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("records a later failed piece as a new one-run streak and does not park it", async () => {
+    await plantConfirm();
+    const seqs: number[] = [];
+    for (let i = 0; i < 10; i += 1) seqs.push(await line("sess-aaa", longLine(2000, i)));
+    await insertStreak("sess-aaa", seqs[0]!, seqs[9]!, "other");
+    const host = fakeOllama({
+      window: 16384,
+      preloaded: true,
+      reply: (req) => {
+        if (isConfirm(req) || isCheck(req)) return taught(req, 4);
+        const later = req.candidates[0]?.startsWith("Alex note 5:");
+        if (later || overFloor(req.prompt, 16384)) return { status: 500, body: "busy" };
+        return taught(req, 4, factsFor(req.candidates));
+      },
+    });
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const rows = await streakRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      start_sequence: seqs[5],
+      consecutive_runs: 1,
+      quarantined_at: null,
+    });
+    expect(result.extractPaused?.atRisk).toBe(1);
+    expect(result.extractPaused?.parking).toBe(0);
+    expect(await sessionFactCount()).toBe(5);
+  });
+
+  it("does not split a short chunk the host rejects", async () => {
+    await line("sess-aaa", "Alex prefers green tea.");
+    await line("sess-aaa", "Robin prefers coffee.");
+    const host = fakeOllama({
+      window: 16384,
+      reply: () => ({ status: 500, body: "busy" }),
+    });
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    // The chunk is one rejection plus its transient retry. The provider check
+    // is a separate call and is not a split of these lines.
+    const real = host.chats.filter((c) => !c.candidates.includes(PROVIDER_CHECK_LINE));
+    expect(real).toHaveLength(2);
+    expect(real.every((c) => c.candidates.length === 2)).toBe(true);
+    expect(await sessionFactCount()).toBe(0);
+    expect(result.extractPaused?.conversations).toBe(1);
+  });
+
+  it("does not split a multi-line chunk whose answer is not JSON", async () => {
+    for (let i = 0; i < 10; i += 1) await line("sess-aaa", longLine(2000, i));
+    const host = fakeOllama({
+      window: 16384,
+      reply: (req) =>
+        req.candidates.includes(PROVIDER_CHECK_LINE)
+          ? undefined
+          : { content: "not json at all" },
+    });
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const real = host.chats.filter((c) => !c.candidates.includes(PROVIDER_CHECK_LINE));
+    expect(real).toHaveLength(1);
+    expect(real[0]?.candidates).toHaveLength(10);
+    expect(await sessionFactCount()).toBe(0);
+    expect(result.extractPaused?.conversations).toBe(1);
+  });
+
+  it("does not split three short lines whose evidence still puts one line over the floor", async () => {
+    await plantConfirm();
+    await evidenceThen(
+      "sess-aaa",
+      Array.from({ length: 8 }, () => "e".repeat(2000)),
+      ["Alex prefers green tea.", "Robin prefers coffee.", "Sam prefers cocoa."],
+    );
+    const host = floorHost(16384);
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const real = host.chats.filter((c) => !isConfirm(c) && !isCheck(c));
+    expect(real).toHaveLength(2);
+    expect(real.every((c) => c.candidates.length === 3)).toBe(true);
+    expect(await sessionFactCount()).toBe(0);
+    expect(result.extractPaused?.conversations).toBe(1);
+  });
+
+  it("does not split a reread the host then rejects", async () => {
+    await plantConfirm();
+    for (let i = 0; i < 10; i += 1) await line("sess-aaa", longLine(2000, i));
+    let firstTen = true;
+    const host = fakeOllama({
+      window: 16384,
+      preloaded: true,
+      reply: (req) => {
+        if (isConfirm(req) || isCheck(req)) return taught(req, 4);
+        if (req.candidates.length !== 10) return { status: 500, body: "busy" };
+        if (firstTen) {
+          firstTen = false;
+          return taught(req, 4, '{"facts":[],"confidence":0.1}');
+        }
+        return { status: 500, body: "busy" };
+      },
+    });
+    await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const tens = host.chats.filter((c) => c.candidates.length === 10);
+    // The unconfident read, then the reread and its transient retry. No half.
+    expect(tens).toHaveLength(3);
+    expect(host.chats.some((c) => c.candidates.length > 1 && c.candidates.length < 10)).toBe(false);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("does not split when the repair send is rejected", async () => {
+    await plantConfirm();
+    for (let i = 0; i < 10; i += 1) await line("sess-aaa", longLine(2000, i));
+    let repair = false;
+    const host = fakeOllama({
+      window: 16384,
+      preloaded: true,
+      reply: (req) => {
+        if (isConfirm(req) || isCheck(req)) return taught(req, 4);
+        if (req.candidates.length !== 10) return { status: 500, body: "busy" };
+        if (!repair) {
+          repair = true;
+          return taught(
+            req,
+            4,
+            JSON.stringify({ facts: [{ name: "Alex", type: "person", relationship: "knows" }] }),
+          );
+        }
+        return { status: 500, body: "busy" };
+      },
+    });
+    await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const tens = host.chats.filter((c) => c.candidates.length === 10);
+    expect(tens).toHaveLength(2);
+    expect(host.chats.some((c) => c.candidates.length > 1 && c.candidates.length < 10)).toBe(false);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("parks a one-line answer-limit streak and records no multi-line grace", async () => {
+    const seq = await line("sess-aaa", "Alex prefers green tea.");
+    await insertStreak("sess-aaa", seq, seq, "answer-limit");
+    const host = floorHost(16384);
+    await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const rows = await streakRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.quarantined_at).not.toBeNull();
+    expect(await hostSplitMarks()).toEqual([]);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("writes an empty grace list, then parks a later multi-line streak", async () => {
+    await line("sess-aaa", "Alex prefers green tea.");
+    const host = floorHost(16384);
+    await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    expect(await hostSplitMarks()).toEqual([]);
+    expect(await sessionFactCount()).toBe(1);
+
+    const a = await line("sess-later", "Alex notes the later rota.");
+    const b = await line("sess-later", "Robin notes the later rota.");
+    await insertStreak("sess-later", a, b, "other");
+    await consolidate(db, router(floorHost(16384)) as never, httpConfig(), null, extractOnly);
+    const rows = await streakRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ conversation_id: "sess-later", quarantined_at: expect.any(String) });
+    expect(rows[0]?.quarantined_at).not.toBeNull();
+    expect(await sessionFactCount()).toBe(1);
+    expect(await hostSplitMarks()).toEqual([]);
+  });
+
+  it("sends a chunk no left prefix can land, and does not halve it", async () => {
+    // Long enough that the overflow names the window without stopping the provider,
+    // and short of a whole read, so the ratio stays at the cold 3.
+    await line("sess-overflow", "O".repeat(16_000));
+    await evidenceThen(
+      "sess-aaa",
+      Array.from({ length: 8 }, () => "e".repeat(2000)),
+      Array.from({ length: 22 }, (_, i) => `Alex line ${i}: ${"c".repeat(1000)}`),
+    );
+    const host = fakeOllama({
+      window: 16384,
+      preloaded: true,
+      reply: (req) => {
+        if (req.candidates[0]?.startsWith("OOOO")) {
+          return { status: 400, body: "maximum context length is 16384 tokens" };
+        }
+        if (isCheck(req)) return taught(req, 4);
+        if (overFloor(req.prompt, 16384)) return { status: 500, body: "busy" };
+        return taught(req, 4, factsFor(req.candidates));
+      },
+    });
+    await consolidate(db, router(host) as never, roomyConfig(), null, extractOnly);
+    const big = host.chats.filter((c) => c.candidates.length === 22);
+    expect(big).toHaveLength(2);
+    expect(host.chats.some((c) => c.candidates.length > 1 && c.candidates.length < 22)).toBe(false);
+    expect(await sessionFactCount()).toBe(0);
+  });
+
+  it("sends the sibling the parent's vocabulary, so four new names stay off a one-line it can read", async () => {
+    const names = [0, 1, 2, 3].map((i) => `${i}${"m".repeat(63)}`);
+    await plantConfirm();
+    const seqs = await evidenceThen(
+      "sess-aaa",
+      Array.from({ length: 8 }, (_, i) => `e${i}${"v".repeat(198)}`),
+      Array.from({ length: 5 }, (_, i) => `Alex line ${i}: ${"c".repeat(786)}`),
+    );
+    let named = false;
+    const host = fakeOllama({
+      window: 8192,
+      preloaded: true,
+      reply: (req) => {
+        if (isConfirm(req) || isCheck(req)) return taught(req, 2);
+        if (overFloor(req.prompt, 8192)) return { status: 500, body: "busy" };
+        if (!named && req.candidates.length === 1) {
+          named = true;
+          return taught(
+            req,
+            2,
+            JSON.stringify({
+              facts: names.map((domain) => ({ content: `${req.candidates[0]} ${domain}`, domain })),
+            }),
+          );
+        }
+        return taught(req, 2, factsFor(req.candidates));
+      },
+    });
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const oneLines = host.chats.filter(
+      (c) => c.candidates.length === 1 && !isConfirm(c) && !isCheck(c),
+    );
+    expect(oneLines.length).toBeGreaterThanOrEqual(5);
+    for (const chat of oneLines) {
+      for (const name of names) expect(chat.prompt).not.toContain(name);
+      expect(overFloor(chat.prompt, 8192)).toBe(false);
+    }
+    const sample = oneLines[0]!.prompt;
+    const emptyVocab = "This store has no domains yet; you are choosing its vocabulary. ";
+    const withNames =
+      `Domains already in use — reuse the exact spelling where one fits: ${names.join(", ")}. `;
+    expect(sample).toContain(emptyVocab);
+    expect(overFloor(sample.replace(emptyVocab, withNames), 8192)).toBe(true);
+    expect(await sessionFactCount()).toBeGreaterThanOrEqual(5);
+    expect(result.extractPaused).toBeUndefined();
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).toBe(seqs[4]);
+  });
+
+  it("sends a parked chunk's sibling the parent's related facts and vocabulary", async () => {
+    await plantRelated();
+    const short = await line("sess-short", CONFIRM_LINE);
+    const seqs: number[] = [];
+    for (let i = 0; i < 10; i += 1) seqs.push(await line("sess-big", longLine(2000, i)));
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-short" }, short);
+    await setConversationExtractThrough(db, { kind: "client", id: "sess-big" }, seqs[9]!);
+    await insertStreak("sess-short", short, short, "other", 2, "2026-12-03");
+    await insertStreak("sess-big", seqs[0]!, seqs[9]!, "other", 2, "2026-12-03");
+    const host = floorHost(16384);
+    const result = await consolidate(db, router(host) as never, httpConfig(), null, extractOnly);
+    const siblings = siblingPrompts(host);
+    expect(siblings.length).toBeGreaterThan(0);
+    for (const prompt of siblings) {
+      expect(prompt).toContain(RELATED_MARK);
+      expect(prompt).not.toContain("Alex note 0:");
+      expect(prompt).not.toContain("preferences");
+    }
+    expect(result.quarantine?.cleared).toBe(2);
+    expect(await sessionFactCount()).toBe(10);
+  });
+
+  it("fits the sibling at the parent's ratio, so a restored related fact stays dropped", async () => {
+    await line("sess-overflow", "O".repeat(4500));
+    // Related facts are ordered by each fact's best token score. Each of these
+    // three is the only match for a different word, so those scores tie and
+    // the older long fact stays last. The fitter keeps the first two. Evidence
+    // is long enough that the fitted two-line prompt is over the floor and the
+    // one-line prefix is under it.
+    const longFact = `quartz LONGFACT ${"L".repeat(9855)}`;
+    expect(longFact).toHaveLength(9871);
+    await insertFact(db, { content: longFact, domain: "work", source_type: "explicit" });
+    await insertFact(db, {
+      content: "alpha bravo marker one about Acme.",
+      domain: "work",
+      source_type: "explicit",
+    });
+    await insertFact(db, {
+      content: "orchid marker two about Acme.",
+      domain: "work",
+      source_type: "explicit",
+    });
+    const pad = "rota ".repeat(140);
+    const first = `alpha bravo orchid quartz lineone ${pad}`;
+    const second = `alpha bravo orchid quartz linetwo ${pad}`;
+    await evidenceThen("sess-aaa", ["e".repeat(1400)], [first, second]);
+    const host = fakeOllama({
+      window: 8192,
+      preloaded: true,
+      reply: (req) => {
+        if (req.candidates[0]?.startsWith("OOOO")) {
+          return { status: 400, body: "maximum context length is 8192 tokens" };
+        }
+        if (isCheck(req)) return taught(req, 4);
+        if (overFloor(req.prompt, 8192)) return { status: 500, body: "busy" };
+        return taught(req, 4, factsFor(req.candidates));
+      },
+    });
+    await consolidate(db, router(host) as never, roomyConfig(), null, extractOnly);
+    expect(host.chats.filter((c) => c.candidates.length === 2)).toHaveLength(2);
+    const sibling = host.chats.filter((c) => c.candidates.length === 1 && c.candidates[0] === second);
+    expect(sibling.length).toBeGreaterThan(0);
+    for (const chat of sibling) {
+      expect(chat.prompt).not.toContain("LONGFACT");
+      expect(chat.prompt).not.toContain("preferences");
+    }
+    const kept = host.chats.filter((c) => c.candidates.length === 1 && c.candidates[0] === first);
+    expect(kept.length).toBeGreaterThan(0);
+    for (const chat of kept) expect(chat.prompt).not.toContain("LONGFACT");
+    expect(await sessionFactCount()).toBe(2);
+    expect(await conversationExtractThrough(db, { kind: "client", id: "sess-aaa" })).not.toBeNull();
+  });
+});
+
+describe("promptRecoverableBySplit", () => {
+  function parts(
+    candidates: string[],
+    evidence: string[] = [],
+    related: Array<{ id: string; content: string; domain: string }> = [],
+  ) {
+    return {
+      candidates: candidates.map((content) => ({ role: "user", content, occurred_at: null })),
+      evidence: evidence.map((content) => ({ role: "assistant", content, occurred_at: null })),
+      related,
+      summary: null,
+      now: null,
+      referents: [],
+      segments: [],
+      vocabulary: [],
+      entityTypes: [],
+      reminder: [],
+    };
+  }
+
+  function recovers(given: ReturnType<typeof parts>, window: number, ratio: number): boolean {
+    return promptRecoverableBySplit(given, window, answerCapOf(window), ratio);
+  }
+
+  it("is true for ten lines of 2,000 and false for one line", () => {
+    const ten = parts(Array.from({ length: 10 }, () => "a".repeat(2000)));
+    expect(recovers(ten, 16384, 3)).toBe(true);
+    expect(recovers(parts(["a".repeat(2000)]), 16384, 3)).toBe(false);
+  });
+
+  it("is true for the four-line shape whose half is under and whose one line is over", () => {
+    const given = parts(
+      Array.from({ length: 4 }, () => "a".repeat(120)),
+      Array.from({ length: 8 }, () => "e".repeat(2000)),
+      [
+        { id: "f0", content: "r".repeat(180), domain: "work" },
+        { id: "f1", content: "r".repeat(180), domain: "work" },
+      ],
+    );
+    expect(recovers(given, 8192, 1.8)).toBe(true);
+    const one = fitExtractPrompt(
+      { ...given, candidates: given.candidates.slice(0, 1) },
+      Math.floor(8192 * 0.9) - answerCapOf(8192),
+      1.8,
+    );
+    expect(overPessimisticBudget(buildExtractPrompt(one.parts).length, 8192, answerCapOf(8192))).toBe(true);
+  });
+
+  it("is false when every left prefix stays over, and when the full prompt is under", () => {
+    const evidence = Array.from({ length: 8 }, () => "e".repeat(2000));
+    expect(recovers(parts(Array.from({ length: 22 }, () => "a".repeat(1000)), evidence), 16384, 3)).toBe(false);
+    expect(
+      recovers(
+        parts(["Alex prefers green tea.", "Robin prefers coffee.", "Sam prefers cocoa."], evidence),
+        16384,
+        3,
+      ),
+    ).toBe(false);
+    expect(recovers(parts(Array.from({ length: 6 }, () => "a".repeat(2000))), 16384, 3)).toBe(false);
+  });
+
+  it("is true for five lines of 800 whose only under prefix is one line", () => {
+    const given = parts(
+      Array.from({ length: 5 }, () => "a".repeat(800)),
+      Array.from({ length: 8 }, () => "e".repeat(200)),
+    );
+    expect(recovers(given, 8192, 1.8)).toBe(true);
   });
 });
 
