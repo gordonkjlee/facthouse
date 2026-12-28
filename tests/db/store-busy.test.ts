@@ -100,6 +100,14 @@ describe("the store is busy", () => {
     );
   });
 
+  it("says the refusal lasts until the app restarts, never to try again", () => {
+    // The server shows this only once it has stopped waiting for the store,
+    // and nothing re-opens it: trying again cannot succeed before a restart.
+    expect(STORE_BUSY_MESSAGE).not.toMatch(/try again/i);
+    expect(STORE_BUSY_MESSAGE).toContain("until this app restarts");
+    expect(STORE_BUSY_MESSAGE).toContain("once the other app has finished");
+  });
+
   it.each(notBusy)("%s is not busy", (_name, make) => {
     const err = make();
     expect(mcpStoreMessage(err)).not.toBe(STORE_BUSY_MESSAGE);
