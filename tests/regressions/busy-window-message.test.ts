@@ -60,8 +60,11 @@ function storeFormat(file: string): number {
   }
 }
 
-/** A synthetic store at format 35 (an older release wrote it) and its home, in one temp folder. */
-async function makeOlderStore(): Promise<{ file: string; env: Record<string, string> }> {
+/**
+ * A synthetic store and its home, in one temp folder: at format 35 (an older
+ * release wrote it), or with no store file yet (another app is about to make it).
+ */
+async function makeStore(kind: "older" | "none"): Promise<{ file: string; env: Record<string, string> }> {
   root = mkdtempSync(path.join(tmpdir(), "fh-busy-window-"));
   const home = path.join(root, "home");
   const dataDir = path.join(root, "store");
@@ -82,6 +85,9 @@ async function makeOlderStore(): Promise<{ file: string; env: Record<string, str
   writeFileSync(configPath, JSON.stringify(config, null, 2));
   const file = path.join(dataDir, "memory.db");
   for (const suffix of ["", "-wal", "-shm"]) rmSync(file + suffix, { force: true });
+  env.FACTHOUSE_DATA = dataDir;
+  env.FACTHOUSE_PROVIDER = "heuristic";
+  if (kind === "none") return { file, env };
   const db = openDatabase(file);
   for (const step of MIGRATIONS) {
     if (step.to > 35) break;
@@ -92,8 +98,6 @@ async function makeOlderStore(): Promise<{ file: string; env: Record<string, str
   }
   await closeDatabase(db);
   expect(storeFormat(file)).toBe(35);
-  env.FACTHOUSE_DATA = dataDir;
-  env.FACTHOUSE_PROVIDER = "heuristic";
   return { file, env };
 }
 
@@ -112,8 +116,9 @@ function clockJumpPreload(trigger: string): string {
 
 type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
 
-function rawServer(env: Record<string, string>, preload: string) {
-  const child = spawn(process.execPath, ["--import", preload, SERVER], { env, stdio: ["pipe", "pipe", "pipe"] });
+function rawServer(env: Record<string, string>, preload?: string) {
+  const args = preload ? ["--import", preload, SERVER] : [SERVER];
+  const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"] });
   children.push(child);
   let buffer = "";
   let stderr = "";
@@ -144,7 +149,7 @@ function rawServer(env: Record<string, string>, preload: string) {
 
 describe.skipIf(!runnable)("a busy store after the server stopped waiting for it", () => {
   it("tells the assistant to have the app restarted, not to try again, and that stays true", async () => {
-    const { file, env } = await makeOlderStore();
+    const { file, env } = await makeStore("older");
     const trigger = path.join(root!, "window-over");
     // Another app holds the store's write lock for the whole window.
     const holder = new DatabaseSync(file);
@@ -173,7 +178,7 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
       expect(first.result?.isError, server.stderr()).toBe(true);
       const firstText = JSON.parse(first.result?.content?.[0]?.text ?? "{}") as { error?: string };
       expect(firstText).toEqual({ error: STORE_BUSY_MESSAGE });
-      expect(firstText.error).not.toMatch(/try again/i);
+      expect(firstText.error).not.toMatch(/try again|upgrad/i);
 
       // The other app finishes. The server does not try again, so the sentence
       // it gave must not have promised that it would.
@@ -191,5 +196,44 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
     }
     for (const c of children.splice(0)) c.kill("SIGKILL");
     expect(storeFormat(file)).toBe(35);
+  }, 90_000);
+
+  it("a new store another app holds while the server starts: the same sentence, and it stays true", async () => {
+    const { file, env } = await makeStore("none");
+    // Another app is making the store and holds its write lock.
+    const holder = new DatabaseSync(file);
+    holder.exec("PRAGMA journal_mode = WAL");
+    holder.exec("BEGIN IMMEDIATE");
+    holder.exec("CREATE TABLE other_app (x)");
+    let released = false;
+    try {
+      const server = rawServer(env);
+      const init = await server.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "busy-at-start", version: "1.0.0" },
+      });
+      expect(init.result, server.stderr()).toBeDefined();
+      server.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      const stats = () => server.request("tools/call", { name: "get_stats", arguments: {} });
+
+      const first = await stats();
+      expect(first.result?.isError, server.stderr()).toBe(true);
+      const firstText = JSON.parse(first.result?.content?.[0]?.text ?? "{}") as { error?: string };
+      expect(firstText).toEqual({ error: STORE_BUSY_MESSAGE });
+      expect(firstText.error).not.toMatch(/try again|upgrad/i);
+
+      holder.exec("ROLLBACK");
+      holder.close();
+      released = true;
+      const second = await stats();
+      expect(second.result?.isError).toBe(true);
+      expect(JSON.parse(second.result?.content?.[0]?.text ?? "{}")).toEqual({ error: STORE_BUSY_MESSAGE });
+    } finally {
+      if (!released) {
+        holder.exec("ROLLBACK");
+        holder.close();
+      }
+    }
   }, 90_000);
 });
