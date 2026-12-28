@@ -1,12 +1,26 @@
 /**
  * fix/compaction-after-threshold — on the surface a hook uses.
  *
- * The built server on a synthetic store; `facthouse notify threshold` arrives
- * inside the throttle window that the server's session_start run opened, then
- * `facthouse notify compaction`. The compaction must integrate the pending
- * facts. Before the fix the throttled threshold left the scheduler holding a
- * settled promise, every later moment was handed its `null`, and the facts
- * stayed pending until someone called the `consolidate` tool.
+ * The built server on a synthetic store. A first `facthouse notify threshold`
+ * runs extract and opens the two-minute throttle window; a second one arrives
+ * inside that window and is refused; then `facthouse notify compaction`. The
+ * compaction must integrate the pending facts. Before the fix the throttled
+ * threshold left the scheduler holding a settled promise, every later moment
+ * was handed its `null`, and the facts stayed pending until someone called the
+ * `consolidate` tool.
+ *
+ * Every wait for a run is on a signal the server gives when the run has
+ * ended, never on a margin: the client subscribes to a resource, and the
+ * server sends `resources/updated` once per finished run, after the run's
+ * commit and before the scheduler takes its next moment. (One margin is the
+ * product's own: `notify` reports `delivered: false` when the server has not
+ * answered within its 500 ms connect window. And "delivered" means the server
+ * took the moment, not that it reached the scheduler: if the refused threshold
+ * reached it only after the compaction had run, this test would pass on the
+ * bug — a pass-direction margin of one CLI start.) (A store poll is not that signal:
+ * integrate claims the facts in one transaction and writes its consolidations
+ * row in a later one, so "nothing pending" is true while the run is still
+ * working; a Windows CI runner read the row count in that gap.)
  *
  * Requires a build (CI runs `build` before `test`); skips when dist is absent.
  */
@@ -14,13 +28,15 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { BRIEFING_URI } from "../../src/tools/resources.js";
 
 const SERVER = path.resolve(fileURLToPath(new URL("../../dist/index.js", import.meta.url)));
 const CLI = path.resolve(fileURLToPath(new URL("../../dist/cli/index.js", import.meta.url)));
@@ -49,15 +65,18 @@ function cli(...args: string[]) {
   return r.stdout;
 }
 
-/** Wait on what the store records, never on a fixed sleep. */
-async function until(check: () => boolean, ms: number): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    if (check()) return true;
-    await new Promise((r) => setTimeout(r, 100));
+/** Resolve with the value, or "timeout" after `ms`: a hang fails, it does not stall. */
+async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), ms)))]);
+  } finally {
+    clearTimeout(timer);
   }
-  return check();
 }
+
+/** Ceiling on any wait: a hang fails, it does not stall. */
+const CEILING_MS = 20_000;
 
 beforeEach(() => {
   if (!runnable) return;
@@ -86,9 +105,18 @@ afterEach(async () => {
 describe.skipIf(!runnable)("notify compaction after notify threshold (built server)", () => {
   it("integrates the pending facts", async () => {
     cli("init", store, "--yes");
-    // Lines recorded before the server starts (no server to notify), so the
-    // session_start run has work and leaves a consolidations row when it ends.
-    for (let i = 0; i < 3; i++) {
+    // No session_start run: the first threshold opens the throttle window, so
+    // every run this test sees is one it asked for.
+    const configPath = path.join(store, "config.json");
+    const config = JSON.parse(readFileSync(configPath, "utf-8"));
+    config.consolidation.triggers = config.consolidation.triggers.filter((t: string) => t !== "session_start");
+    // A small gate, so the setup records few lines (one CLI process each).
+    const threshold = 3;
+    config.consolidation.threshold = threshold;
+    writeFileSync(configPath, JSON.stringify(config, null, 2));
+    // Enough lines for the threshold's gate, recorded before the server starts
+    // (no server to notify).
+    for (let i = 0; i < threshold; i++) {
       cli("record", "--content", `The user lives in Exampletown ${i}.`, "--data", store);
     }
 
@@ -99,15 +127,33 @@ describe.skipIf(!runnable)("notify compaction after notify threshold (built serv
       stderr: "ignore",
     });
     client = new Client({ name: "repro", version: "1.0.0" }, { capabilities: {} });
+    // One resources/updated per finished run; each wait takes the next one.
+    let ended = 0;
+    const waiters: Array<{ n: number; resolve: () => void }> = [];
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, () => {
+      ended += 1;
+      for (const w of waiters.splice(0)) {
+        if (ended >= w.n) w.resolve();
+        else waiters.push(w);
+      }
+    });
+    const runEnded = (n: number) =>
+      ended >= n ? Promise.resolve() : new Promise<void>((resolve) => waiters.push({ n, resolve }));
     await client.connect(transport);
-    // The row is written inside session_start's run, a moment before the run
-    // ends and starts the throttle window. The notify below is a fresh Node
-    // process (hundreds of ms) against that gap (microseconds), so the
-    // threshold lands inside the window. If the margin were ever lost, this
-    // test would pass on the buggy build, never fail on a good one; the unit
-    // tests in tests/scheduler.test.ts hold the behaviour deterministically.
-    expect(await until(() => runs() >= 1, 20_000), "session_start ran").toBe(true);
-    const runsAfterStart = runs();
+    await client.subscribeResource({ uri: BRIEFING_URI });
+
+    // The notify listener starts after the handshake: the first delivered
+    // threshold is the one that runs (the gate sees `threshold` lines waiting).
+    const deadline = Date.now() + CEILING_MS;
+    let first: { delivered: boolean };
+    do {
+      first = JSON.parse(cli("notify", "threshold", "--data", store));
+    } while (!first.delivered && Date.now() < deadline);
+    expect(first, "the notify listener never came up").toEqual({ delivered: true, moment: "threshold" });
+    expect(await within(runEnded(1), CEILING_MS), "the first threshold ran").not.toBe("timeout");
+    const runsAfterFirst = runs();
+    expect(runsAfterFirst, "the threshold run recorded itself").toBeGreaterThanOrEqual(1);
+    const extracted = pending();
 
     for (let i = 0; i < 8; i++) {
       const r: any = await client.callTool({
@@ -116,9 +162,15 @@ describe.skipIf(!runnable)("notify compaction after notify threshold (built serv
       });
       expect(r.isError, JSON.stringify(r.content)).toBeFalsy();
     }
-    expect(pending()).toBe(8);
+    expect(pending()).toBe(extracted + 8);
+    // Lines waiting again, so the next threshold is due: only the throttle
+    // refuses it (as a hook's threshold after `record` is, in real use). Each
+    // `record` also sends its own threshold, refused the same way.
+    for (let i = 0; i < threshold; i++) {
+      cli("record", "--content", `The user visited Sampleville ${i}.`, "--data", store);
+    }
 
-    // Inside the two-minute window session_start opened: refused, no run.
+    // Inside the two-minute window the first threshold's run opened: refused, no run.
     expect(JSON.parse(cli("notify", "threshold", "--data", store))).toEqual({
       delivered: true,
       moment: "threshold",
@@ -128,7 +180,9 @@ describe.skipIf(!runnable)("notify compaction after notify threshold (built serv
       moment: "compaction",
     });
 
-    expect(await until(() => pending() === 0, 20_000), "compaction integrated").toBe(true);
-    expect(runs()).toBeGreaterThan(runsAfterStart);
-  }, 60_000);
+    expect(await within(runEnded(2), CEILING_MS), "compaction integrated").not.toBe("timeout");
+    expect(ended, "the refused threshold started no run").toBe(2);
+    expect(pending()).toBe(0);
+    expect(runs()).toBeGreaterThan(runsAfterFirst);
+  }, 90_000);
 });

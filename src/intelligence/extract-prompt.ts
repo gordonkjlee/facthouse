@@ -230,15 +230,31 @@ export interface ExtractPromptParts {
   reminder: Array<{ role: string; content: string | null; occurred_at?: string | null }>;
 }
 
+/**
+ * What one element of `facts` is. The entity sentence below is the only other
+ * object described field by field; without this, a model fills `facts` with
+ * entity objects and every item is dropped.
+ */
+export const FACT_ITEM_SHAPE =
+  'A fact is an object with a non-empty string "content" (the fact in one sentence). ' +
+  "domain, subdomain, confidence (0-1) and importance (0-1) are optional. " +
+  'Named things go in that fact\'s "entities", each as described below, and never as an item of facts.';
+
+/** The envelope a stage-1 answer must use. Dates stay optional; the context contract already requires them. */
+export const EXTRACT_RETURN_LINE =
+  "Return strictly {facts: [{content, domain?, subdomain?, confidence?, importance?, entities?, valid_from?, valid_until?}], session_now?, referents?, topic_shifted?, confidence?}.";
+
+/** Appended once, when a whole answer's `facts` array was entirely entity objects. */
+export const FACT_ITEM_REPAIR = "The previous answer listed named things as facts. " + FACT_ITEM_SHAPE;
+
 /** The HTTP stage-1 extract prompt. One definition: the provider sends it, the fit measures it. */
 export function buildExtractPrompt(parts: ExtractPromptParts): string {
   return (
     EXTRACT_DURABLE_JOB +
     " " +
     `${domainRoutingInstruction(parts.vocabulary)} ` +
-    "optional subdomain, confidence 0-1, importance 0-1, and any named " +
-    "things mentioned (people, organisations, places, projects, products, " +
-    "systems, concepts — whatever the fact concerns), each with a short lowercase type. " +
+    FACT_ITEM_SHAPE +
+    " " +
     `${entityTypeInstruction(parts.entityTypes)} ` +
     ENTITY_SHAPE_INSTRUCTION +
     " " +
@@ -249,7 +265,7 @@ export function buildExtractPrompt(parts: ExtractPromptParts): string {
     "If an entity matches one of the entities referenced in long_term_memory (by name or " +
     "clear reference), set existing_id to the matching id; otherwise omit existing_id " +
     "(= new entity). " +
-    "Return strictly {facts: [...], session_now?, referents?, topic_shifted?, confidence?}." +
+    EXTRACT_RETURN_LINE +
     `\n\nINPUT:\n${JSON.stringify({
       session_now: parts.now,
       referents: parts.referents,

@@ -142,7 +142,6 @@ describe("config loader", () => {
       "session_start",
       "threshold",
       "compaction",
-      "shutdown",
       "manual",
     ]);
     expect(cfg.consolidation.threshold).toBe(10);
@@ -161,7 +160,8 @@ describe("config loader", () => {
       }),
     );
     const cfg = loadConfig(dir);
-    // Override wins
+    // Override wins. "shutdown" is a retired moment: a config that still
+    // names it loads unchanged, and nothing reads the string.
     expect(cfg.consolidation.triggers).toEqual(["session_start", "shutdown"]);
     expect(cfg.consolidation.threshold).toBe(5);
     // Untouched fields keep defaults
@@ -176,7 +176,6 @@ describe("config loader", () => {
       "session_start",
       "threshold",
       "compaction",
-      "shutdown",
       "manual",
     ]);
   });

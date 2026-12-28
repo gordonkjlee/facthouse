@@ -48,30 +48,26 @@ const STUB_RESULT = {
 };
 
 /**
- * A stand-in store for the scheduler's two gate reads (data_version, the
- * unexamined count), so a test can hold a read the way a Postgres round trip
- * would hold it. Nothing else is read through it.
+ * A stand-in store for the scheduler's gate read (the unexamined count), so a
+ * test can hold a read the way a Postgres round trip would hold it. It still
+ * answers `PRAGMA data_version` as SQLite does, and counts those reads, so a
+ * test can show the scheduler no longer sends one (fix/postgres-threshold-gate).
  */
 function fakeGateDb() {
   const state = {
     dataVersion: 1,
     unexamined: 20,
-    heldReads: 0,
+    versionReads: 0,
     countReads: 0,
-    holdNext: null as null | Promise<void>,
     holdNextCount: null as null | Promise<void>,
   };
   const db = {
+    dialect: "sqlite",
     prepare(sql: string) {
       return {
         async get() {
           if (sql.includes("data_version")) {
-            if (state.holdNext) {
-              const wait = state.holdNext;
-              state.holdNext = null;
-              state.heldReads += 1;
-              await wait;
-            }
+            state.versionReads += 1;
             return { data_version: state.dataVersion };
           }
           state.countReads += 1;
@@ -93,8 +89,8 @@ function fakeGateDb() {
     set dataVersion(v: number) {
       state.dataVersion = v;
     },
-    get heldReads() {
-      return state.heldReads;
+    get versionReads() {
+      return state.versionReads;
     },
     get countReads() {
       return state.countReads;
@@ -103,12 +99,6 @@ function fakeGateDb() {
     holdNextCountRead(): () => void {
       let release!: () => void;
       state.holdNextCount = new Promise<void>((r) => (release = r));
-      return release;
-    },
-    /** Hold the next data_version read until the returned function is called. */
-    holdNextDataVersionRead(): () => void {
-      let release!: () => void;
-      state.holdNext = new Promise<void>((r) => (release = r));
       return release;
     },
   };
@@ -170,9 +160,9 @@ describe("scheduler", () => {
     scheduler.stop();
   });
 
-  it("skips SQL work when data_version is unchanged between threshold moments", async () => {
-    // data_version only bumps when ANOTHER connection writes, so this test
-    // opens a second connection to represent the CLI's record writer.
+  it("a threshold runs once lines another connection wrote reach the threshold", async () => {
+    // A second connection stands in for the CLI's record writer, another
+    // process in production.
     const os = await import("node:os");
     const pathMod = await import("node:path");
     const fs = await import("node:fs");
@@ -206,8 +196,8 @@ describe("scheduler", () => {
     const scheduler = startScheduler({ db: readerDb, runConsolidate, threshold: 10 });
 
     await scheduler.run("threshold");
-    await scheduler.run("threshold"); // same version → fast path
-    expect(runConsolidate).not.toHaveBeenCalled();
+    await scheduler.run("threshold");
+    expect(runConsolidate).not.toHaveBeenCalled(); // 3 waiting < 10
 
     await writeEvents(10);
     await scheduler.run("threshold");
@@ -228,6 +218,28 @@ describe("scheduler", () => {
     // in memory. It takes ~114ms locally and exceeded the 5s default once on a
     // loaded CI runner, which failed the test step that gates npm publication.
   }, 30_000);
+
+  // fix/postgres-threshold-gate (challenge 1, CA-1): "a threshold is due" is
+  // one definition on both engines: enough lines waiting, outside the
+  // throttle. data_version moves only for another connection's commits, so it
+  // skipped the count exactly when the server's own connection had added the
+  // lines (held lines), and Postgres refuses the PRAGMA. No data_version read,
+  // before or after a run; every gated moment outside the window counts.
+  it("every threshold outside the window counts, with no data_version read", async () => {
+    const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+    const fake = fakeGateDb();
+    const scheduler = startScheduler({ db: fake.db, runConsolidate, threshold: 25, minIntervalMs: 0 });
+
+    expect(await scheduler.run("threshold")).toBeNull(); // 20 waiting < 25
+    expect(await scheduler.run("threshold")).toBeNull(); // nothing new committed elsewhere
+    expect(fake.countReads).toBe(2);
+
+    expect(await scheduler.run("compaction")).toBe(STUB_RESULT); // a run, and its end
+    expect(await scheduler.run("threshold")).toBeNull();
+    expect(fake.countReads).toBe(3);
+    expect(fake.versionReads).toBe(0);
+    scheduler.stop();
+  });
 
   it("respects minIntervalMs between threshold-driven runs", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
@@ -253,9 +265,9 @@ describe("scheduler", () => {
   // fix/compaction-after-threshold: a threshold moment the throttle refused
   // returned before the run's first await, so the in-flight slot was cleared
   // before it was assigned and kept a settled promise for ever. Every later
-  // moment — compaction, shutdown, threshold — was handed that `null`.
+  // moment — compaction, threshold — was handed that `null`.
   describe("a moment the throttle refuses leaves the scheduler free", () => {
-    const later = ["compaction", "shutdown", "session_start", "manual"] as const;
+    const later = ["compaction", "session_start", "manual"] as const;
     for (const moment of later) {
       it(`${moment} still runs after a throttled threshold`, async () => {
         const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
@@ -313,8 +325,6 @@ describe("scheduler", () => {
       scheduler.stop();
     });
 
-    // Uses fakeGateDb, which answers PRAGMA data_version as SQLite does. On
-    // Postgres that PRAGMA throws and the gate never passes: a separate bug.
     it("a threshold after the window still extracts", async () => {
       const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
       const fake = fakeGateDb();
@@ -331,7 +341,6 @@ describe("scheduler", () => {
         expect(await scheduler.run("threshold")).toBeNull(); // inside the window
 
         now += 2_000;
-        fake.dataVersion += 1; // another connection committed lines
         expect(await scheduler.run("threshold")).toBe(STUB_RESULT);
         expect(runConsolidate).toHaveBeenLastCalledWith(
           { ...MOMENT_POLICY.threshold.steps },
@@ -351,12 +360,12 @@ describe("scheduler", () => {
   it("a forced moment arriving during a threshold's gate read runs at once", async () => {
     const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
     const fake = fakeGateDb();
-    const release = fake.holdNextDataVersionRead();
+    const release = fake.holdNextCountRead();
     const scheduler = startScheduler({ db: fake.db, runConsolidate, threshold: 5 });
 
     const threshold = scheduler.run("threshold");
     await new Promise((r) => setImmediate(r)); // the gate read is now pending
-    expect(fake.heldReads).toBe(1);
+    expect(fake.countReads).toBe(1);
 
     const compaction = scheduler.run("compaction");
     await new Promise((r) => setImmediate(r));
@@ -389,6 +398,9 @@ describe("scheduler", () => {
     release();
     expect(await threshold).toBeNull();
     expect(runConsolidate.mock.calls.map((c) => c[1])).toEqual(["compaction"]);
+    // The refusal holds no slot: a later moment still runs.
+    expect(await scheduler.run("compaction")).toBe(STUB_RESULT);
+    expect(runConsolidate.mock.calls.map((c) => c[1])).toEqual(["compaction", "compaction"]);
     scheduler.stop();
   });
 
@@ -446,15 +458,104 @@ describe("scheduler", () => {
     scheduler.stop();
   });
 
-  it("shutdown integrates only: no model pass over D when the process is ending", async () => {
-    const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
-    const scheduler = startScheduler({ db, runConsolidate, threshold: 100 });
-    await scheduler.run("shutdown");
-    expect(runConsolidate).toHaveBeenCalledWith(
-      { copy: false, extract: false, integrate: true },
-      "shutdown",
-    );
-    scheduler.stop();
+  // fix/shutdown-on-client-close: a stopping server waits for work already
+  // begun and starts none of its own.
+  describe("idle()", () => {
+    it("with nothing running resolves at once and starts no run", async () => {
+      const runConsolidate = vi.fn().mockResolvedValue(STUB_RESULT);
+      const scheduler = startScheduler({ db, runConsolidate, threshold: 100 });
+      await scheduler.idle();
+      expect(runConsolidate).not.toHaveBeenCalled();
+      scheduler.stop();
+    });
+
+    it("waits for the run in flight, then resolves without starting another", async () => {
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const runConsolidate = vi.fn(async () => {
+        await held;
+        return STUB_RESULT;
+      });
+      const scheduler = startScheduler({ db, runConsolidate, threshold: 100 });
+      const run = scheduler.run("session_start");
+      let idled = false;
+      const idle = scheduler.idle().then(() => {
+        idled = true;
+      });
+      await new Promise((r) => setImmediate(r));
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      expect(idled).toBe(false);
+      release();
+      await idle;
+      await run;
+      expect(idled).toBe(true);
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      scheduler.stop();
+    });
+
+    it("looks again when a gated read refuses after a forced run started meanwhile", async () => {
+      const gate = fakeGateDb();
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const runConsolidate = vi.fn(async () => {
+        await held;
+        return STUB_RESULT;
+      });
+      // 20 lines waiting, threshold 100: the gated read will refuse.
+      const scheduler = startScheduler({ db: gate.db, runConsolidate, threshold: 100 });
+      const releaseRead = gate.holdNextCountRead();
+      const refused = scheduler.run("threshold");
+      let idled = false;
+      // idle() starts while only the gated read is pending, so it waits on that.
+      const idle = scheduler.idle().then(() => {
+        idled = true;
+      });
+      await new Promise((r) => setImmediate(r));
+      // A forced run starts while idle() waits on the read.
+      const forced = scheduler.run("compaction");
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      releaseRead();
+      expect(await refused).toBeNull();
+      for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
+      // The read refused, but the forced run is still in flight: idle() waits.
+      expect(idled).toBe(false);
+      release();
+      await idle;
+      await forced;
+      expect(idled).toBe(true);
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      scheduler.stop();
+    });
+
+    it("waits for a gated moment whose read is pending, and the run it starts", async () => {
+      const gate = fakeGateDb();
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const runConsolidate = vi.fn(async () => {
+        await held;
+        return STUB_RESULT;
+      });
+      const scheduler = startScheduler({ db: gate.db, runConsolidate, threshold: 5 });
+      const releaseRead = gate.holdNextCountRead();
+      const moment = scheduler.run("threshold");
+      let idled = false;
+      const idle = scheduler.idle().then(() => {
+        idled = true;
+      });
+      await new Promise((r) => setImmediate(r));
+      expect(idled).toBe(false);
+      releaseRead();
+      // The read settles and starts the run; idle keeps waiting for it.
+      for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      expect(idled).toBe(false);
+      release();
+      await idle;
+      await moment;
+      expect(idled).toBe(true);
+      expect(runConsolidate).toHaveBeenCalledTimes(1);
+      scheduler.stop();
+    });
   });
 
   it("session_start runs every step, forced", async () => {

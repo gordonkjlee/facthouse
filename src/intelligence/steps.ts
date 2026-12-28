@@ -83,14 +83,12 @@ export type Moment =
   | "session_start"
   | "threshold"
   | "compaction"
-  | "shutdown"
   | "manual";
 
 export const MOMENTS: readonly Moment[] = Object.freeze([
   "session_start",
   "threshold",
   "compaction",
-  "shutdown",
   "manual",
 ]);
 
@@ -115,8 +113,12 @@ export interface MomentPolicy {
  * compaction    — the client is about to compact. Copy new JSONL, extract,
  *                 integrate, asynchronously. Not a photocopy of the live window.
  * session_start — leftovers from a previous process. Everything.
- * shutdown      — no time for a model pass over D. Integrate what is pending.
  * manual        — the MCP tool. Everything.
+ *
+ * There is no moment at exit. A client that closes the connection may stop
+ * the server within seconds (or at once, on Windows, when it quits), so a run
+ * started then would be cut mid-way; what waits is integrated by the next
+ * session_start. A config that still lists "shutdown" loads; nothing reads it.
  */
 export const MOMENT_POLICY: Readonly<Record<Moment, MomentPolicy>> = Object.freeze({
   session_start: { steps: { ...ALL_STEPS }, force: true },
@@ -125,10 +127,6 @@ export const MOMENT_POLICY: Readonly<Record<Moment, MomentPolicy>> = Object.free
     force: false,
   },
   compaction: { steps: { ...ALL_STEPS }, force: true },
-  shutdown: {
-    steps: { copy: false, extract: false, integrate: true },
-    force: true,
-  },
   manual: { steps: { ...ALL_STEPS }, force: true },
 });
 
@@ -192,7 +190,6 @@ export function pipelineWhenMarkdown(): string {
         "no",
         "no",
       ],
-      ["Facthouse MCP process exits", ...cells("shutdown")],
     ],
   );
   const calls = grid(

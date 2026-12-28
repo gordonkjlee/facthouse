@@ -19,7 +19,7 @@ import {
 import path from "node:path";
 import { withTransaction } from "../db/connection.js";
 import type { Db } from "../db/connection.js";
-import { ensureSession, insertEvent } from "../db/sessions.js";
+import { clientSessionId, ensureSession, insertEvent } from "../db/sessions.js";
 import {
   conversationKeyOf,
   lineAdmission,
@@ -182,6 +182,9 @@ export async function copyJsonlFile(
 
     await withTransaction(db, async () => {
       const seen = new Set<string>();
+      // A line's own conversation id as this store keeps it (`clientSessionId`),
+      // else the file's conversation: once per distinct id per pass.
+      const conversationOf = new Map<string, string>();
       // A history-window choice on a conversation covers its lines copied later.
       const windows = new Map<string, SkipWindow | null>();
       for (const line of lines) {
@@ -205,8 +208,14 @@ export async function copyJsonlFile(
           duplicates += 1;
           continue;
         }
-        for (const event of mapped) {
-          const conversation = event.client_session_id || sessionId;
+        for (const given of mapped) {
+          const raw = given.client_session_id || sessionId;
+          let conversation = conversationOf.get(raw);
+          if (conversation === undefined) {
+            conversation = (await clientSessionId(db, raw)) ?? sessionId;
+            conversationOf.set(raw, conversation);
+          }
+          const event = given.client_session_id ? { ...given, client_session_id: conversation } : given;
           if (!seen.has(conversation)) {
             seen.add(conversation);
             await ensureSession(db, {

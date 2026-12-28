@@ -320,6 +320,18 @@ describe("the shape every model-facing prompt states", () => {
       reminder: [],
     } as never);
     expect(prompt).toContain(ENTITY_SHAPE_INSTRUCTION);
+    // The fact item is named before the entity sentence, so a facts element
+    // cannot be read as an entity. Red until FACT_ITEM_SHAPE is in the prompt.
+    const factAt = prompt.indexOf('A fact is an object with a non-empty string "content"');
+    expect(factAt).toBeGreaterThan(-1);
+    expect(factAt).toBeLessThan(prompt.indexOf(ENTITY_SHAPE_INSTRUCTION));
+    const returnAt = prompt.indexOf(
+      "Return strictly {facts: [{content, domain?, subdomain?, confidence?, importance?, entities?, valid_from?, valid_until?}], session_now?, referents?, topic_shifted?, confidence?}.",
+    );
+    const existingAt = prompt.indexOf("set existing_id to the matching id");
+    expect(returnAt).toBeGreaterThan(-1);
+    expect(existingAt).toBeGreaterThan(-1);
+    expect(existingAt).toBeLessThan(returnAt);
   });
 
   it("sampling entity stage: the system prompt carries the shape", async () => {

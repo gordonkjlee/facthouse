@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "./connection.js";
 import { getProjectsForSessions } from "./sessions.js";
 import { projectKey } from "../sources/resolve.js";
+import { storableText } from "./stored-text.js";
 import type {
   ContextVerdict,
   FactRelationKind,
@@ -72,6 +73,9 @@ export async function insertFactRelation(
   }
   const id = randomUUID();
   const createdAt = new Date().toISOString();
+  // A reason can quote a stored fact an older engine wrote with a NUL (read
+  // whole on some node:sqlite releases): stored as a store can hold it.
+  const reason = storableText(row.reason);
   await db.prepare(
     `INSERT INTO fact_relations
        (id, consolidation_id, fact_id, related_fact_id, session_fact_id,
@@ -89,7 +93,7 @@ export async function insertFactRelation(
     row.factProject,
     row.candidateProject,
     row.basis,
-    row.reason,
+    reason,
     row.decidedBy,
     createdAt,
   );
@@ -104,7 +108,7 @@ export async function insertFactRelation(
     fact_project: row.factProject,
     candidate_project: row.candidateProject,
     basis: row.basis,
-    reason: row.reason,
+    reason,
     decided_by: row.decidedBy,
     created_at: createdAt,
   };

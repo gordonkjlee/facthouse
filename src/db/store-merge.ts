@@ -53,6 +53,21 @@ export interface MergeOptions {
   now?: () => Date;
   /** Tests: called after every committed chunk (throw to simulate a crash). */
   afterChunk?: (n: number) => void | Promise<void>;
+  /**
+   * A stop asked (Ctrl+C): checked before every write chunk, which then
+   * throws {@link MergeStoppedError}. Only for a pass on a copy (the dry run
+   * and the check before the real run); the real write is never given one,
+   * so it never stops part-way.
+   */
+  signal?: AbortSignal;
+}
+
+/** A stop was asked before the next write chunk; nothing after it was written. */
+export class MergeStoppedError extends Error {
+  constructor() {
+    super("The merge was stopped.");
+    this.name = "MergeStoppedError";
+  }
 }
 
 export interface StalePair {
@@ -329,10 +344,16 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
     chunks: 0,
   };
 
+  /** Before every write chunk: a stop asked between chunks ends the pass here. */
+  function stopIfAsked(): void {
+    if (opts.signal?.aborted) throw new MergeStoppedError();
+  }
+
   /** Run `each` over `items` in chunks of about `chunkMs`, committing between. */
   async function inChunks<T>(items: readonly T[], each: (item: T) => Promise<void>): Promise<void> {
     let i = 0;
     while (i < items.length) {
+      stopIfAsked();
       await db.transaction(async () => {
         const started = Date.now();
         do {
@@ -565,6 +586,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
   {
     let i = 0;
     while (i < missingLines.length) {
+      stopIfAsked();
       await db.transaction(async () => {
         const started = Date.now();
         const touched = new Set<string>();
@@ -689,6 +711,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
   });
 
   // ---- Copy state ----------------------------------------------------------
+  stopIfAsked();
   await db.transaction(async () => {
     await db.exec(
       `INSERT OR IGNORE INTO main.source_watermarks (path, byte_offset, line_number, fingerprint, updated_at, source_kind, conversation_key)
@@ -722,6 +745,7 @@ export async function mergeStore(db: Db, opts: MergeOptions): Promise<MergeSumma
       .run(...values);
     summary.candidates += res.changes;
   });
+  stopIfAsked();
   await db.transaction(async () => {
     await db.exec(
       `INSERT OR IGNORE INTO main.session_fact_sources (session_fact_id, event_id, relevance, extraction_type)

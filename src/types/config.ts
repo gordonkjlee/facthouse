@@ -598,7 +598,7 @@ export const DEFAULT_CONFIG: Omit<ServerConfig, "storage" | "temporal"> = {
     },
   },
   consolidation: {
-    triggers: ["session_start", "threshold", "compaction", "shutdown", "manual"],
+    triggers: ["session_start", "threshold", "compaction", "manual"],
     threshold: 10,
     auto_link_events: 5,
   },

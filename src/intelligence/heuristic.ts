@@ -256,13 +256,9 @@ export function createHeuristicProvider(
       return dupe ? { kind: "noop" } : { kind: "add" };
     },
 
-    async summarise(facts, integratedFacts, priorSummary, _closedTopics) {
+    async summarise(facts, integratedFacts, priorSummary, closedTopics) {
       if (integratedFacts.length === 0) {
-        // Empty run: keep the prior rolling summary verbatim if it exists.
-        return {
-          summary: priorSummary ?? "No facts integrated.",
-          openThreads: [],
-        };
+        return { summary: carriedSummary(priorSummary, closedTopics), openThreads: [] };
       }
 
       // Count by actual classified domain (from integrated facts, not hints)
@@ -287,9 +283,32 @@ export function createHeuristicProvider(
         ? `${priorSummary} ${newPart}`
         : newPart;
       return {
-        summary,
+        summary: withClosedTopics(summary, closedTopics),
         openThreads: [],
       };
     },
   };
+}
+
+/**
+ * A summary carrying closed topics: a topic given to a summary is marked
+ * `given` and never offered again, so a summary the rules write must hold
+ * its gist.
+ */
+function withClosedTopics(summary: string, closedTopics: readonly string[] = []): string {
+  const gists = closedTopics.map((g) => g.trim()).filter((g) => g !== "");
+  return gists.length === 0 ? summary : `${summary} Closed topics: ${gists.join("; ")}.`;
+}
+
+/**
+ * The summary of a conversation that integrated nothing: the prior rolling
+ * summary kept (or "No facts integrated." when there is none), with the
+ * topics closed since folded in. The one definition, for the rules and for
+ * consolidate.
+ */
+export function carriedSummary(
+  priorSummary: string | null | undefined,
+  closedTopics: readonly string[] = [],
+): string {
+  return withClosedTopics(priorSummary ?? "No facts integrated.", closedTopics);
 }

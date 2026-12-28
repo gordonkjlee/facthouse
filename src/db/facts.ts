@@ -10,6 +10,7 @@ import type { Fact, EntityFact, SpeakerRole, SourceQuality } from "../types/data
 // second copy of a magic string is a second definition with its own future.
 import { SUBJECT_OF } from "./entities.js";
 import { speakerNameOf } from "./session-facts.js";
+import { lookupId } from "./stored-text.js";
 import { ftsQueryText, pgAnyWord, type KeywordQuery } from "./keyword-query.js";
 import { saidNoLaterThan } from "../intelligence/line-time.js";
 
@@ -215,7 +216,10 @@ export async function insertFact(db: Db, fact: NewFact): Promise<Fact> {
 
 /** Retrieve a fact by ID. */
 export async function getFact(db: Db, id: string): Promise<Fact | null> {
-  const row = (await db.prepare(`SELECT * FROM facts WHERE id = ?`).get(id)) as
+  // A client's id (check_fact, inference evidence): one this store cannot hold names nothing.
+  const key = lookupId(db, id);
+  if (key === null) return null;
+  const row = (await db.prepare(`SELECT * FROM facts WHERE id = ?`).get(key)) as
     | FactRow
     | undefined;
   if (!row) return null;
@@ -252,6 +256,19 @@ export async function getFactsByIds(
   return rows.map(mapFact);
 }
 
+/**
+ * How many facts were ever filed under each stored domain spelling, whatever
+ * their status or validity (facts are never deleted, so a count only grows).
+ */
+export async function countFactsByDomain(
+  db: Db,
+): Promise<Array<{ domain: string; count: number }>> {
+  const rows = (await db
+    .prepare(`SELECT domain, COUNT(*) AS count FROM facts GROUP BY domain`)
+    .all()) as Array<{ domain: string; count: number | string | bigint }>;
+  return rows.map((r) => ({ domain: r.domain, count: Number(r.count) }));
+}
+
 /** Get all currently-true facts for a domain — or those believed at T. */
 export async function getFactsByDomain(
   db: Db,
@@ -259,10 +276,25 @@ export async function getFactsByDomain(
   subdomain?: string,
   opts?: FactReadOpts,
 ): Promise<Fact[]> {
+  return await getFactsByDomains(db, [domain], subdomain, opts);
+}
+
+/**
+ * Currently-true facts (or those believed at T) filed under any of these exact
+ * domain spellings, newest first across all of them. One statement, so the
+ * order spans every spelling before a caller cuts the list. Empty in, empty out.
+ */
+export async function getFactsByDomains(
+  db: Db,
+  domains: readonly string[],
+  subdomain?: string,
+  opts?: FactReadOpts,
+): Promise<Fact[]> {
+  if (domains.length === 0) return [];
   const currency = currencyClause("", opts?.asOfSystemTime);
   let sql = `SELECT * FROM facts
-             WHERE domain = ? AND ${currency.sql}`;
-  const params: SqlParam[] = [domain, ...currency.params];
+             WHERE domain IN (${domains.map(() => "?").join(", ")}) AND ${currency.sql}`;
+  const params: SqlParam[] = [...domains, ...currency.params];
 
   if (subdomain !== undefined) {
     sql += ` AND subdomain = ?`;

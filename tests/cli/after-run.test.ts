@@ -252,7 +252,7 @@ describe("createMomentLog", () => {
     log(refusal("Extract did not run."));
     log(refusal("Extract did not run."));
     expect(written).toHaveLength(2);
-    // A shutdown refusal is a different message.
+    // A refusal for another step is a different message.
     log(refusal("Integrate did not run."));
     expect(written).toHaveLength(3);
     log([]);

@@ -21,6 +21,7 @@ import type {
   Entity,
   Fact,
   FactRelationKind,
+  Referent,
   SessionEvent,
   SessionFact,
   SourceQuality,
@@ -50,9 +51,17 @@ import {
 import {
   NEGATION_WORDS,
   SUPERSESSION_JACCARD_MIN,
+  carriedSummary,
   jaccardSimilarity,
 } from "./heuristic.js";
-import { getProjectsForSessions } from "../db/sessions.js";
+import {
+  domainSpellings,
+  knownDomainNames,
+  usableDomain,
+  usableHintPair,
+  usableSubdomain,
+} from "./stage-shapes.js";
+import { getProjectsForSessions, wholeLines } from "../db/sessions.js";
 import { insertFactRelation } from "../db/fact-relations.js";
 import { projectKey, projectRelation } from "../sources/resolve.js";
 import {
@@ -65,7 +74,7 @@ import {
 import { saidAtFor } from "./line-time.js";
 import { ConsolidateAbortError, isConsolidateAbort, throwIfAborted } from "./abort.js";
 import { LOG_PREFIX } from "../identity.js";
-import { extractRunLines, totalCuts, wrapRunLines } from "./http.js";
+import { charsPerTokenOf, extractRunLines, totalCuts, wrapRunLines } from "./http.js";
 import { entitySkipLine, usableEntities } from "./entity-shape.js";
 import { relatedFactsForExtract } from "./related-k.js";
 import {
@@ -91,6 +100,7 @@ import {
 } from "../db/consolidations.js";
 import { normaliseForDedup } from "./heuristic.js";
 import { attachBackingSources } from "./backing.js";
+import { hasText, storableText, storableTextOrNull } from "../db/stored-text.js";
 import {
   claimForConsolidation,
   countClaimedFacts,
@@ -127,19 +137,26 @@ import {
 import {
   clearPassedStreaks,
   deleteQuarantineRow,
+  hostSplitCovers,
   isFitRetried,
+  listOpenStreaks,
   listQuarantined,
   markFitRetried,
   markQuarantined,
   QUARANTINE_AFTER_RUNS,
   quarantineCounts,
+  readExtractHostSplit,
   recordExtractFailure,
+  retainOpenHostSplit,
   streaksDue,
+  writeExtractHostSplit,
+  type HostSplitMark,
   type QuarantineRef,
   type QuarantineRow,
 } from "../db/extract-quarantine.js";
 import {
   insertFact,
+  countFactsByDomain,
   getFactsByDomain,
   isFactActive,
   supersedeFact,
@@ -1499,6 +1516,11 @@ async function consolidateRun(
 
     // Build lookup map for O(1) access in Phase C and D
     const sessionFactMap = new Map(sessionFacts.map((f) => [f.id, f]));
+    // The claimed facts with text. A row an older engine stored as nothing
+    // but NULs reads blank once repaired (getClaimedFacts): it stays in the
+    // claim (the fence and the run's row see it, so it is settled) and counts
+    // as rejected, but no model stage, summary or record session sees it.
+    const withText = sessionFacts.filter((f) => hasText(f.content));
     const projectBySession = await getProjectsForSessions(
       db,
       [...new Set(sessionFacts.map((f) => f.session_id))],
@@ -1508,15 +1530,33 @@ async function consolidateRun(
     // from extraction (set by CLI/sampling providers via subdomain_hint etc.),
     // trust that directly and don't re-call the classifier. Falls through to
     // the heuristic (or configured provider) for explicit-capture facts.
-    const needsClassification = sessionFacts.filter((f) => !f.domain_hint);
-    const autoClassified: ClassifiedFact[] = sessionFacts
-      .filter((f) => f.domain_hint)
-      .map((f) => ({
+    //
+    // A stored hint is a model's or a client's reply, so it passes the same
+    // domain rule as a classify answer (stage-shapes.ts). A hint that fails it
+    // is cleared and the fact classified like an unhinted one: the hint is
+    // never re-sent to a model, nor honoured verbatim by the rules. The write
+    // already applies the rule; this read is for rows written before it, or
+    // copied in by `import --from`.
+    const knownDomains = knownDomainNames(storeVocabulary);
+    const needsClassification: SessionFact[] = [];
+    const autoClassified: ClassifiedFact[] = [];
+    for (const f of withText) {
+      if (!f.domain_hint) {
+        needsClassification.push(f);
+        continue;
+      }
+      const hints = usableHintPair(f.domain_hint, f.subdomain_hint, knownDomains);
+      if (hints.domain === null) {
+        needsClassification.push({ ...f, domain_hint: null, subdomain_hint: null });
+        continue;
+      }
+      autoClassified.push({
         id: f.id,
         content: f.content,
-        domain: f.domain_hint!,
-        subdomain: f.subdomain_hint ?? null,
-      }));
+        domain: hints.domain,
+        subdomain: hints.subdomain,
+      });
+    }
     throwIfAborted(caller.abort);
     const explicitClassified = needsClassification.length
       ? await intelligence.classifyFacts(needsClassification)
@@ -1530,10 +1570,22 @@ async function consolidateRun(
     // most distinctive thing about a fact that fits nothing else — discarding it
     // is the lossy step. Retrieval must therefore never depend on the label
     // matching exactly; see docs/design/data-model.md § Domains.
-    const classified = [...autoClassified, ...explicitClassified].map((cf) => ({
-      ...cf,
-      domain: normaliseDomainName(cf.domain),
-    }));
+    //
+    // A store an older engine wrote may file a name under a spelling that is
+    // not in Unicode NFC; new facts join the spelling its facts already use
+    // (`domainSpellings`), mapped here, before reconcile and supersession read
+    // the domain's facts. A subdomain is checked again beside that spelling,
+    // since the pair's byte bound counts what is written.
+    const spellings = domainSpellings(await countFactsByDomain(db));
+    const classified = [...autoClassified, ...explicitClassified].map((cf) => {
+      const name = normaliseDomainName(cf.domain);
+      const domain = spellings.get(name) ?? name;
+      return {
+        ...cf,
+        domain,
+        subdomain: domain === name ? cf.subdomain : usableSubdomain(cf.subdomain, domain),
+      };
+    });
 
     // Step 2: Build entity map. Prefer pre-extracted entities stored on the
     // session_fact (populated by stage 1's holistic extraction) — saves an LLM
@@ -1544,7 +1596,7 @@ async function consolidateRun(
     // not counted: the stage's answer replaces it.
     const entityMap = new Map<string, { entities: ExtractedEntity[]; skipped: number }>();
     const needsEntityExtraction: SessionFact[] = [];
-    for (const sf of sessionFacts) {
+    for (const sf of withText) {
       if (sf.entities_json) {
         let stored: unknown;
         try {
@@ -1603,7 +1655,7 @@ async function consolidateRun(
       confidence: number;
       importance: number;
     }> = [];
-    let rejected = 0;
+    let rejected = sessionFacts.length - withText.length;
     /** Existing facts a candidate paraphrased ("enrich"). Not integrated as
      *  new facts; their scores are recomputed from the corroboration rows. */
     const enrichments: Array<{ existingFactId: string }> = [];
@@ -1750,7 +1802,8 @@ async function consolidateRun(
       const resolvedImportance =
         sessionFact.importance ??
         sessionFact.importance_signal ??
-        defaultsByDomain[cf.domain] ??
+        // Keyed by the normalised name: the written spelling may be an older store's.
+        defaultsByDomain[normaliseDomainName(cf.domain)] ??
         DEFAULT_IMPORTANCE;
       toIntegrate.push({
         sessionFactId: cf.id,
@@ -1766,7 +1819,7 @@ async function consolidateRun(
     // conversation. Mixed batches leave it null — per-session rolling
     // summaries are written as satellite consolidations rows below, not
     // dropped.
-    const uniqueSessionIds = new Set(sessionFacts.map((f) => f.session_id));
+    const uniqueSessionIds = new Set(withText.map((f) => f.session_id));
     const recordSessionId =
       uniqueSessionIds.size === 1 ? [...uniqueSessionIds][0] : null;
 
@@ -2383,7 +2436,7 @@ async function consolidateRun(
         const factId = factIdBySessionFact.get(rel.sessionFactId);
         if (!factId) continue;
         const relatedFactId = storedId(rel.relatedFactId);
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId,
           relatedFactId,
@@ -2401,7 +2454,8 @@ async function consolidateRun(
           fact_id: factId,
           related_fact_id: relatedFactId,
           context_verdict: rel.verdict,
-          reason: rel.reason,
+          // The reason as stored: the payload and the row are one value.
+          reason: written.reason,
         });
       }
 
@@ -2412,8 +2466,7 @@ async function consolidateRun(
         const factId = factIdBySessionFact.get(clash.sessionFactId);
         const holder = await currentHeadOf(db, storedId(clash.targetId));
         if (!factId || !holder || holder === factId) continue;
-        const reason = `${REPLACEMENT_CLASH}would have replaced "${clash.targetedContent}", but ${clash.why}`;
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId,
           relatedFactId: holder,
@@ -2423,7 +2476,7 @@ async function consolidateRun(
           factProject: clash.factProject,
           candidateProject: null,
           basis: "uncertain",
-          reason,
+          reason: `${REPLACEMENT_CLASH}would have replaced "${clash.targetedContent}", but ${clash.why}`,
           decidedBy: null,
         });
         relations.push({
@@ -2431,7 +2484,7 @@ async function consolidateRun(
           fact_id: factId,
           related_fact_id: holder,
           context_verdict: "not_comparable",
-          reason,
+          reason: written.reason,
         });
       }
 
@@ -2443,7 +2496,7 @@ async function consolidateRun(
         candidateProject: string | null;
         reason: string;
       }) => {
-        await insertFactRelation(db, {
+        const written = await insertFactRelation(db, {
           consolidationId,
           factId: row.factId,
           relatedFactId: null,
@@ -2461,7 +2514,7 @@ async function consolidateRun(
           fact_id: row.factId,
           related_fact_id: null,
           context_verdict: row.verdict,
-          reason: row.reason,
+          reason: written.reason,
         });
       };
       for (const twin of batchTwins) {
@@ -2561,22 +2614,32 @@ async function consolidateRun(
       facts: SessionFact[],
       integrated: Fact[],
     ): Promise<{ summary: string; openThreads: string[]; given: TopicSegment[] }> => {
-      const prior = await latestSessionSummary(db, sessionId, consolidationId);
+      const prior = await latestSessionSummaryRow(db, sessionId, consolidationId);
       const given = await closedGistsSince(db, sessionId);
-      const result = await intelligence.summarise(
-        facts,
-        integrated,
-        prior,
-        given.map((s) => s.gist),
-      );
-      return { ...result, given };
+      const gists = given.map((s) => s.gist);
+      // The summary is built from stored pieces: a closed topic's gist from
+      // segments an older engine stored can hold a NUL (JSON keeps it escaped).
+      // Made storable once, here, so the stored rows and the run's result
+      // carry one value.
+      const storable = (summary: string, openThreads: string[]) => ({
+        summary: storableText(summary),
+        openThreads: openThreads.map((t) => storableText(t)),
+        given,
+      });
+      // The one owner of a conversation that integrated nothing: no provider is
+      // asked; the prior summary, its open threads and the closed topics carry over.
+      if (integrated.length === 0) {
+        return storable(carriedSummary(prior?.summary ?? null, gists), prior?.openThreads ?? []);
+      }
+      const result = await intelligence.summarise(facts, integrated, prior?.summary ?? null, gists);
+      return storable(result.summary, result.openThreads);
     };
     let summaryText: string | null = null;
     let threads: string[] = [];
     if (recordSessionId) {
       try {
         caller.onIntegrateProgress?.(0, 1, "summarise");
-        const summaryResult = await summaryOf(recordSessionId, sessionFacts, integratedFacts);
+        const summaryResult = await summaryOf(recordSessionId, withText, integratedFacts);
         caller.onIntegrateProgress?.(1, 1, "summarise");
         await fencedWrite(db, integrateFence, async () => {
           await lockExtractCommit(db);
@@ -2607,7 +2670,7 @@ async function consolidateRun(
       for (const sessionId of uniqueSessionIds) {
         caller.onIntegrateProgress?.(summarised, uniqueSessionIds.size, "summarise");
         summarised += 1;
-        const factsFor = sessionFacts.filter((f) => f.session_id === sessionId);
+        const factsFor = withText.filter((f) => f.session_id === sessionId);
         const integratedFor = integratedFacts.filter(
           (f) => f.session_id === sessionId,
         );
@@ -2804,27 +2867,55 @@ async function latestSessionSummary(
   sessionId: string,
   excludeId?: string,
 ): Promise<string | null> {
+  return (await latestSessionSummaryRow(db, sessionId, excludeId))?.summary ?? null;
+}
+
+/** The conversation's newest summary and that same row's open threads (strings only). */
+async function latestSessionSummaryRow(
+  db: Db,
+  sessionId: string,
+  excludeId?: string,
+): Promise<{ summary: string; openThreads: string[] } | null> {
+  type Row = { summary: string; open_threads: string | null };
   const row = excludeId
     ? ((await db
         .prepare(
-          `SELECT summary FROM consolidations
+          `SELECT summary, open_threads FROM consolidations
            WHERE session_id = ? AND id != ? AND summary IS NOT NULL
            ORDER BY ${NEWEST_CONSOLIDATION}
            LIMIT 1`,
         )
-        .get(sessionId, excludeId)) as { summary: string } | undefined)
+        .get(sessionId, excludeId)) as Row | undefined)
     : ((await db
         .prepare(
-          `SELECT summary FROM consolidations
+          `SELECT summary, open_threads FROM consolidations
            WHERE session_id = ? AND summary IS NOT NULL
            ORDER BY ${NEWEST_CONSOLIDATION}
            LIMIT 1`,
         )
-        .get(sessionId)) as { summary: string } | undefined);
-  return row?.summary ?? null;
+        .get(sessionId)) as Row | undefined);
+  if (!row) return null;
+  let openThreads: string[] = [];
+  try {
+    const parsed: unknown = row.open_threads ? JSON.parse(row.open_threads) : [];
+    if (Array.isArray(parsed)) openThreads = parsed.filter((t): t is string => typeof t === "string");
+  } catch {
+    // Malformed threads carry nothing forward.
+  }
+  return { summary: row.summary, openThreads };
 }
 
 type EventGroup = { ref: ConversationRef; events: SessionEvent[] };
+
+/**
+ * The one read of lines for extract: every loader below ends here, so each
+ * line reaches the model, provenance and backing as the line write stores it
+ * now (`wholeLines`: an older SQLite line holding a NUL read whole, without it).
+ */
+async function readLines(db: Db, sql: string, params: Array<string | number>): Promise<SessionEvent[]> {
+  const rows = (await db.prepare(sql).all(...params)) as SessionEventRow[];
+  return wholeLines(db, rows.map(parseEventRow));
+}
 
 /** A `session_events` row (unaliased) skipped by the person's choice. */
 const NOT_SKIPPED_ROW = SKIPPED_SQL("session_events");
@@ -2858,8 +2949,7 @@ async function loadSessionWindow(
     fromSequence != null
       ? [watermark, ref.id, fromSequence, limit]
       : [watermark, ref.id, limit];
-  const rows = (await db.prepare(sql).all(...params)) as SessionEventRow[];
-  return rows.map(parseEventRow).reverse();
+  return (await readLines(db, sql, params)).reverse();
 }
 
 /**
@@ -2877,8 +2967,7 @@ async function loadConversationEvents(
       : `SELECT * FROM session_events
          WHERE client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`;
-  const rows = (await db.prepare(sql).all(ref.id)) as SessionEventRow[];
-  return rows.map(parseEventRow);
+  return readLines(db, sql, [ref.id]);
 }
 
 async function loadConversationEventsAfter(
@@ -2900,10 +2989,11 @@ async function loadConversationEventsAfter(
       : `SELECT * FROM session_events
          WHERE sequence > ? AND client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`) + (bounded ? ` LIMIT ?` : ``);
-  const rows = (bounded
-    ? await db.prepare(sql).all(afterSequence, ref.id, Math.max(0, Math.floor(limit)))
-    : await db.prepare(sql).all(afterSequence, ref.id)) as SessionEventRow[];
-  return rows.map(parseEventRow);
+  return readLines(
+    db,
+    sql,
+    bounded ? [afterSequence, ref.id, Math.max(0, Math.floor(limit))] : [afterSequence, ref.id],
+  );
 }
 
 /** One conversation's lines in `[from, to]` not skipped by choice, for a quarantine retry. */
@@ -2921,8 +3011,7 @@ async function loadConversationEventsBetween(
       : `SELECT * FROM session_events
          WHERE sequence BETWEEN ? AND ? AND client_session_id IS NULL AND mcp_session_id = ? AND NOT ${NOT_SKIPPED_ROW}
          ORDER BY sequence ASC`;
-  const rows = (await db.prepare(sql).all(from, to, ref.id)) as SessionEventRow[];
-  return rows.map(parseEventRow);
+  return readLines(db, sql, [from, to, ref.id]);
 }
 
 async function linkExtractedFactToEvents(
@@ -3003,8 +3092,38 @@ function needsReread(outcome: ExtractionOutcome): boolean {
 function splitsOnFailure(outcome: ExtractionOutcome): boolean {
   return (
     outcome.degraded &&
-    (outcome.degradedKind === "overflow" || outcome.degradedKind === "answer-limit")
+    (outcome.degradedKind === "overflow" ||
+      outcome.degradedKind === "answer-limit" ||
+      outcome.hostError === true)
   );
+}
+
+/**
+ * What a host-error sibling is fitted from. The kept piece still updates the
+ * live evidence, situation, related facts, vocabulary and ratio for the next
+ * chunk; a sibling queued by this split does not see those updates.
+ */
+interface HostSplitHold {
+  evidence: SessionEvent[];
+  now: string | null;
+  referents: Referent[];
+  segments: TopicSegment[];
+  related: Fact[];
+  vocabulary: DomainDef[];
+  charsPerToken: number;
+}
+
+interface WorkPiece {
+  events: CutLine[];
+  hold: HostSplitHold | null;
+}
+
+function halved(events: CutLine[], hold: HostSplitHold | null): WorkPiece[] {
+  const mid = Math.ceil(events.length / 2);
+  return [
+    { events: events.slice(0, mid), hold },
+    { events: events.slice(mid), hold },
+  ];
 }
 
 /**
@@ -3039,7 +3158,9 @@ function buildSituation(
   const prevNow = prev?.now ?? null;
   const prevStart = prev?.now_start_sequence ?? null;
   const referents = hasReferents ? capReferents(outcome.referents) : prevReferents;
-  const now = hasNow ? (outcome.now ?? null) : prevNow;
+  // A model's words enter the run once, as a store can hold them: the row,
+  // later prompts, a closed topic's gist and the summary all carry this text.
+  const now = hasNow ? storableTextOrNull(outcome.now) : prevNow;
 
   if (shifted && (prevNow != null || prevReferents.length > 0)) {
     const closed: TopicSegment = {
@@ -3243,17 +3364,21 @@ const chunkLinesOf = new WeakMap<ExtractedFact, SessionEvent[]>();
  * conversations already committed before it, and its own; not those of
  * conversations still being read beside it, so on a first import those can
  * still coin a synonym. Integrate normalises spelling only, not synonyms.
+ *
+ * A hint is a model's reply: only a name the domain rule allows
+ * (`usableDomain`) joins the list, so a NUL, an over-long name, a name with no
+ * word in it or a value that is not a string never reaches a later prompt.
  */
 function noteRunDomains(
   vocabulary: DomainDef[],
   facts: ExtractedFact[],
   seen: Set<string>,
 ): void {
+  const known = knownDomainNames(vocabulary);
   for (const fact of facts) {
-    if (!fact.domain_hint) continue;
-    seen.add(normaliseDomainName(fact.domain_hint));
+    const name = usableDomain(fact.domain_hint, known);
+    if (name !== null) seen.add(name);
   }
-  const known = new Set(vocabulary.map((d) => normaliseDomainName(d.name)));
   for (const name of seen) {
     if (name === DEFAULT_DOMAIN || known.has(name)) continue;
     vocabulary.push({ name, subdomains: [] });
@@ -3278,8 +3403,16 @@ function mergeChunk(pending: ExtractPending[], chunk: ExtractPending): void {
   if (chunk.situation) last.situation = chunk.situation;
 }
 
-/** Writes the facts of `pending` as unclaimed session facts; returns the ids it inserted. */
-async function persistPending(db: Db, pending: ExtractPending[]): Promise<string[]> {
+/**
+ * Writes the facts of `pending` as unclaimed session facts; returns the ids it
+ * inserted. `known` is the store's domain names, read before the commit, for
+ * the hint check in `insertSessionFact`.
+ */
+async function persistPending(
+  db: Db,
+  pending: ExtractPending[],
+  known: ReadonlySet<string>,
+): Promise<string[]> {
   const inserted: string[] = [];
   // Clear first: a walk planned before a choice can send a line the choice
   // then recorded. A sent line never keeps a skip, and the backing loader
@@ -3305,13 +3438,16 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<string
   };
   for (const { group, facts } of pending) {
     for (const item of facts) {
-      const primary = primaryEventForFact(group.events, item.content);
+      // The text as it will be stored (NUL removed), so the fact is matched
+      // to its line by what it says, not by a character no line keeps.
+      const content = storableText(item.content);
+      const primary = primaryEventForFact(group.events, content);
       // Said time is read from the lines this fact was extracted from: the
       // same sentence in another chunk of the conversation is another time.
       const readFrom = chunkLinesOf.get(item) ?? group.events;
       const fact = await insertSessionFact(db, {
         session_id: group.ref.id,
-        content: item.content,
+        content,
         source_origin: "inferred",
         domain_hint: item.domain_hint,
         subdomain_hint: item.subdomain_hint ?? null,
@@ -3324,10 +3460,10 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<string
         source_quality: item.source_quality ?? "heuristic",
         speaker_role: speakerRoleOf(primary?.role),
         speaker: speakerNameOf(primary?.speaker),
-        said_at: saidAtFor(primaryEventForFact(readFrom, item.content), readFrom),
-        // Unclaimed: a later integrate-only run (shutdown) picks these up.
+        said_at: saidAtFor(primaryEventForFact(readFrom, content), readFrom),
+        // Unclaimed: a later run's integrate (this run's, or the next) picks these up.
         consolidation_id: null,
-      });
+      }, known);
 
       if (fact) {
         inserted.push(fact.id);
@@ -3336,7 +3472,7 @@ async function persistPending(db: Db, pending: ExtractPending[]): Promise<string
         // Only lines the store holds now: a line deleted while the run was
         // reading it is never named as a source (the fact is kept without it).
         const window = await conversationOf(group.ref);
-        await linkExtractedFactToEvents(db, fact.id, item.content, window);
+        await linkExtractedFactToEvents(db, fact.id, content, window);
       }
     }
   }
@@ -3540,6 +3676,8 @@ async function extractFactsFromEvents(
     );
     if (rows.length > 0) {
       const retryVocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
+      // The store's names as loaded, for the hint check at commit (read once, never inside the commit).
+      const retryKnown = knownDomainNames(retryVocabulary);
       const retryTypes = await listEntityTypes(db);
       retryRows: for (const row of rows) {
         throwIfAborted(abort);
@@ -3568,12 +3706,16 @@ async function extractFactsFromEvents(
         read.repeats += prepared.repeats;
         read.leftOut += prepared.leftOut;
         read.shortened += prepared.shortened;
-        const work = packEventsForExtract(prepared.send, batchSize, maxContentLength);
+        const work: WorkPiece[] = packEventsForExtract(
+          prepared.send,
+          batchSize,
+          maxContentLength,
+        ).map((events) => ({ events, hold: null }));
         // The same working memory the walk would give these lines: the
         // conversation's latest situation, summary and the lines before them.
         const situation = await latestConversationSituation(db, ref.id);
         const summary = await latestSessionSummary(db, ref.id);
-        const evidence = shapeWindow(
+        const windowEvidence = shapeWindow(
           asRawLines(await loadSessionWindow(db, row.start_sequence - 1, ref, evidenceLimit)),
           retryPairing,
         );
@@ -3594,17 +3736,33 @@ async function extractFactsFromEvents(
           const chunkState = await slotNow();
           if (chunkState === "lost") return partial();
           if (chunkState === "yield") break retryRows;
-          const chunk = work.shift()!;
-          const relatedFacts = await relatedFactsForExtract(db, chunk);
+          const piece = work.shift()!;
+          const chunk = piece.events;
+          const held = piece.hold;
+          const evidence = held ? held.evidence : windowEvidence;
+          const relatedFacts = held ? held.related : await relatedFactsForExtract(db, chunk);
+          const vocabularyForCall = held ? held.vocabulary : retryVocabulary;
           const extras = {
-            now: situation?.now ?? null,
-            referents: situation?.referents ?? [],
-            segments: promptSegments(situation?.segments),
+            now: held ? held.now : (situation?.now ?? null),
+            referents: held ? held.referents : (situation?.referents ?? []),
+            segments: held ? held.segments : promptSegments(situation?.segments),
             relatedFacts,
-            vocabulary: retryVocabulary,
+            vocabulary: vocabularyForCall,
             entityTypes: retryTypes,
             abort,
+            ...(held ? { charsPerToken: held.charsPerToken } : {}),
             ...extractExtras(),
+          };
+          // Taken before the call: a whole read updates the session ratio
+          // before this function returns.
+          const parentHold: HostSplitHold = held ?? {
+            evidence: [...evidence],
+            now: extras.now ?? null,
+            referents: [...extras.referents],
+            segments: [...extras.segments],
+            related: [...relatedFacts],
+            vocabulary: [...vocabularyForCall],
+            charsPerToken: charsPerTokenOf(session),
           };
           let outcome = await intelligence.extractFactsFromEvents(
             chunk,
@@ -3624,8 +3782,8 @@ async function extractFactsFromEvents(
           }
           if (splitsOnFailure(outcome) && chunk.length > 1) {
             if (outcome.sizeFailure && !outcome.preflight) fit.splits += 1;
-            const mid = Math.ceil(chunk.length / 2);
-            work.unshift(chunk.slice(0, mid), chunk.slice(mid));
+            const nextHold = outcome.hostError === true ? parentHold : null;
+            work.unshift(...halved(chunk, nextHold));
             continue;
           }
           if (!outcome.degraded && needsReread(outcome)) {
@@ -3681,7 +3839,7 @@ async function extractFactsFromEvents(
             // linked and the row gone together.
             const ids = await write(async () => {
               await lockExtractCommit(db);
-              const written = await persistPending(db, got);
+              const written = await persistPending(db, got, retryKnown);
               await deleteQuarantineRow(db, row);
               return written;
             });
@@ -3713,26 +3871,60 @@ async function extractFactsFromEvents(
   // past is held, from the first after the old mark. A streak the
   // conversation has already passed is stale and dropped.
   let newlyQuarantined = 0;
-  for (const row of yielding ? [] : await streaksDue(db)) {
-    const rowState = await slotNow();
-    if (rowState === "lost") return partial();
-    if (rowState === "yield") break;
-    const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
-    try {
-      // Each move is one fenced write: the mark and the set-aside row together.
-      newlyQuarantined += await write(async () => {
-        const markNow = await conversationExtractThrough(db, ref);
-        if (markNow < row.start_sequence) {
-          await markQuarantined(db, row, markNow + 1);
-          await setConversationExtractThrough(db, ref, row.end_sequence);
-          return 1;
-        }
-        await deleteQuarantineRow(db, row);
-        return 0;
-      });
-    } catch (err) {
-      if (err instanceof SlotLostError) return partial();
-      throw err;
+  // The parking section is skipped when the step was already given up. The
+  // one-shot list is written here, before any row is set aside, and only
+  // when this binary has not written it yet.
+  if (!yielding) {
+    const due = await streaksDue(db);
+    let grace = await readExtractHostSplit(db);
+    if (grace === null) {
+      const snap: HostSplitMark[] = due
+        .filter((row) => row.last_kind === "other" && row.end_sequence > row.start_sequence)
+        .map((row) => ({
+          kind: row.kind,
+          id: row.conversation_id,
+          start: row.start_sequence,
+          runs: row.consecutive_runs,
+        }));
+      try {
+        await write(() => writeExtractHostSplit(db, snap));
+      } catch (err) {
+        if (err instanceof SlotLostError) return partial();
+        throw err;
+      }
+      grace = snap;
+    }
+    for (const row of due) {
+      const rowState = await slotNow();
+      if (rowState === "lost") return partial();
+      if (rowState === "yield") break;
+      if (hostSplitCovers(grace, row)) continue;
+      const ref: ConversationRef = { kind: row.kind, id: row.conversation_id };
+      try {
+        // Each move is one fenced write: the mark and the set-aside row together.
+        newlyQuarantined += await write(async () => {
+          const markNow = await conversationExtractThrough(db, ref);
+          if (markNow < row.start_sequence) {
+            await markQuarantined(db, row, markNow + 1);
+            await setConversationExtractThrough(db, ref, row.end_sequence);
+            return 1;
+          }
+          await deleteQuarantineRow(db, row);
+          return 0;
+        });
+      } catch (err) {
+        if (err instanceof SlotLostError) return partial();
+        throw err;
+      }
+    }
+    const kept = retainOpenHostSplit(grace, await listOpenStreaks(db));
+    if (JSON.stringify(kept) !== JSON.stringify(grace)) {
+      try {
+        await write(() => writeExtractHostSplit(db, kept));
+      } catch (err) {
+        if (err instanceof SlotLostError) return partial();
+        throw err;
+      }
     }
   }
   // Gave the step way before any conversation was planned: what the re-reads
@@ -3819,6 +4011,9 @@ async function extractFactsFromEvents(
   onProgress?.(0, total);
 
   const vocabulary = await loadStoreVocabulary(db, config?.domains ?? []);
+  // The store's names as loaded (before this run adds any), for the hint
+  // check at commit: read once here, never inside the commit.
+  const storeKnown = knownDomainNames(vocabulary);
   noteRunDomains(vocabulary, [], runDomains);
   const entityTypes = await listEntityTypes(db);
 
@@ -3959,7 +4154,7 @@ async function extractFactsFromEvents(
     const dbEvidenceRaw = asRawLines(await loadSessionWindow(db, through, ref, evidenceLimit));
     const dbEvidence = shapeWindow(dbEvidenceRaw, plan.pairing);
     const earlierThisRun: RawLine[] = [];
-    const work = [...chunks];
+    const work: WorkPiece[] = chunks.map((events) => ({ events, hold: null }));
     // One definition of the lines a mark passes without sending: loaded (a
     // skipped line is never loaded), at or below the mark, and not sent. A
     // clean finish passes them all; a walk that stops early passes those
@@ -4013,7 +4208,7 @@ async function extractFactsFromEvents(
       count = true,
       cleanOnly = false,
     ): ConversationWalk => {
-      const remaining = [...chunk, ...work.flat()];
+      const remaining = [...chunk, ...work.flatMap((queued) => queued.events)];
       const examined = thisPending.flatMap((p) => p.group.events);
       const honest = prefixIsHonest(examined, remaining);
       const failure = noteFailure(chunk, kind, count, cleanOnly);
@@ -4078,21 +4273,36 @@ async function extractFactsFromEvents(
       if (state === "lost") return lost;
       if (state === "yield") return yieldWalk();
       refreshSeen();
-      const chunk = work.shift()!;
-      const evidence =
-        earlierThisRun.length > 0
+      const piece = work.shift()!;
+      const chunk = piece.events;
+      const held = piece.hold;
+      const evidence = held
+        ? held.evidence
+        : earlierThisRun.length > 0
           ? shapeWindow([...dbEvidenceRaw, ...earlierThisRun].slice(-evidenceLimit), plan.pairing)
           : dbEvidence;
-      const relatedFacts = await relatedFactsForExtract(db, chunk);
+      const relatedFacts = held ? held.related : await relatedFactsForExtract(db, chunk);
+      const vocabularyForCall = held ? held.vocabulary : walkVocabulary;
       const extras = {
-        now: prior?.now ?? null,
-        referents: prior?.referents ?? [],
-        segments: promptSegments(prior?.segments),
+        now: held ? held.now : (prior?.now ?? null),
+        referents: held ? held.referents : (prior?.referents ?? []),
+        segments: held ? held.segments : promptSegments(prior?.segments),
         relatedFacts,
-        vocabulary: walkVocabulary,
+        vocabulary: vocabularyForCall,
         entityTypes,
         abort: walkAbort,
+        ...(held ? { charsPerToken: held.charsPerToken } : {}),
         ...extractExtras(),
+      };
+      // Taken before the call: a whole read updates the session ratio before this returns.
+      const parentHold: HostSplitHold = held ?? {
+        evidence: [...evidence],
+        now: extras.now ?? null,
+        referents: [...extras.referents],
+        segments: [...extras.segments],
+        related: [...relatedFacts],
+        vocabulary: [...vocabularyForCall],
+        charsPerToken: charsPerTokenOf(session),
       };
 
       const started = Date.now();
@@ -4120,7 +4330,7 @@ async function extractFactsFromEvents(
         // Switched to the fallback: this chunk wrote nothing, so reading it
         // again there keeps the conversation's prefix honest. Otherwise held.
         if (route === "fallback" && extras.route === "primary") {
-          work.unshift(chunk);
+          work.unshift(piece);
           continue;
         }
         return degradedWalk(chunk, outcome.degradedKind, false);
@@ -4130,8 +4340,8 @@ async function extractFactsFromEvents(
         chunk.length > 1
       ) {
         if (outcome.sizeFailure && !outcome.preflight) fit.splits += 1;
-        const mid = Math.ceil(chunk.length / 2);
-        work.unshift(chunk.slice(0, mid), chunk.slice(mid));
+        const nextHold = outcome.hostError === true ? parentHold : null;
+        work.unshift(...halved(chunk, nextHold));
         continue;
       }
       if (outcome.degradedKind === "model-shape") {
@@ -4143,7 +4353,7 @@ async function extractFactsFromEvents(
             degradedDetail: `${outcome.degradedDetail ?? "The model did not return the extract format."} Choose another chat model.`,
           });
           if (route === "fallback" && extras.route === "primary") {
-            work.unshift(chunk);
+            work.unshift(piece);
             continue;
           }
           return degradedWalk(chunk, "model-shape", false);
@@ -4188,7 +4398,7 @@ async function extractFactsFromEvents(
         if (outcome.providerStop) {
           noteProviderStop(outcome);
           if (route === "fallback" && extras.route === "primary") {
-            work.unshift(chunk);
+            work.unshift(piece);
             continue;
           }
           return degradedWalk(chunk, outcome.degradedKind, false);
@@ -4197,8 +4407,8 @@ async function extractFactsFromEvents(
           splitsOnFailure(outcome) &&
           chunk.length > 1
         ) {
-          const mid = Math.ceil(chunk.length / 2);
-          work.unshift(chunk.slice(0, mid), chunk.slice(mid));
+          // A reread is not a host-error split. Overflow here keeps today's growth.
+          work.unshift(...halved(chunk, null));
           continue;
         }
         if (outcome.degraded) {
@@ -4236,10 +4446,11 @@ async function extractFactsFromEvents(
           : null;
       if (built.situation) prior = built.situation;
       noteRunDomains(walkVocabulary, outcome.facts, walkSeen);
+      // Lent to later conversations' prompts: only names the domain rule allows.
+      const walkKnown = knownDomainNames(walkVocabulary);
       for (const fact of outcome.facts) {
-        if (!fact.domain_hint) continue;
-        const name = normaliseDomainName(fact.domain_hint);
-        if (!ownDomains.includes(name)) ownDomains.push(name);
+        const name = usableDomain(fact.domain_hint, walkKnown);
+        if (name !== null && !ownDomains.includes(name)) ownDomains.push(name);
       }
       mergeChunk(thisPending, {
         group: { ref, events: [...chunk] },
@@ -4317,7 +4528,13 @@ async function extractFactsFromEvents(
       if (budget <= 0) return null;
       const index = nextPlan++;
       const conv = conversations[index]!;
-      if (conv.kind === "unkeyed") return { index, plan: { kind: "unkeyed", conv } };
+      if (conv.kind === "unkeyed") {
+        // A line with no conversation is declined without a model call, but it
+        // is a waiting line: it takes its one place under the line budget here,
+        // when it is planned, since planning runs ahead of commits.
+        budget -= 1;
+        return { index, plan: { kind: "unkeyed", conv } };
+      }
       const ref: ConversationRef = { kind: conv.kind, id: conv.id };
       const through = await conversationExtractThrough(db, ref);
       const loaded = await loadConversationEventsAfter(db, ref, through, budget);
@@ -4408,7 +4625,7 @@ async function extractFactsFromEvents(
       // embedding call, no await on anything but the store.
       const ids = await write(async () => {
         await lockExtractCommit(db);
-        const written = await persistPending(db, walk.thisPending);
+        const written = await persistPending(db, walk.thisPending, storeKnown);
         if (walk.mark != null) {
           await setConversationExtractThrough(db, plan.ref, walk.mark);
           if (walk.clean) await clearPassedStreaks(db, plan.ref, walk.mark);

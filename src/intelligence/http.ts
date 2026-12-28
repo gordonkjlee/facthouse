@@ -33,18 +33,34 @@ import {
   type Referent,
 } from "./types.js";
 import type { Fact, SessionEvent } from "../types/data.js";
-import { parseExtractedIso } from "./extract-prompt.js";
-import { ENTITY_SHAPE_INSTRUCTION, entityListsById, entityRowIds, usableEntities } from "./entity-shape.js";
+import { SUBJECT_OF } from "../db/entities.js";
+import {
+  ENTITY_REQUIRED_KEYS,
+  ENTITY_SHAPE_INSTRUCTION,
+  entityListsById,
+  entityRowIds,
+  usableEntities,
+} from "./entity-shape.js";
 import {
   EXTRACT_REREAD_CONFIDENCE,
   EXTRACT_START_CHARS_PER_TOKEN,
+  FACT_ITEM_REPAIR,
   SUBJECT_MARKING_CONTRACT,
   REFERENT_CAP,
   buildExtractPrompt,
   fitExtractPrompt,
+  parseExtractedIso,
   type ExtractPromptParts,
 } from "./extract-prompt.js";
-import { domainRoutingInstruction, normaliseDomainName } from "../schemas/domains.js";
+import { domainRoutingInstruction } from "../schemas/domains.js";
+import {
+  REPLY_SENTENCE,
+  classificationsById,
+  knownDomainNames,
+  reconcileDecisionOf,
+  supersessionVerdict,
+  usableSummary,
+} from "./stage-shapes.js";
 import { addOptional, currentRunMeter, noteRulesFallback } from "./usage.js";
 import { createHeuristicProvider } from "./heuristic.js";
 import {
@@ -135,18 +151,22 @@ export async function probeHttpModels(
   baseUrl: string,
   fetchImpl: HttpFetcher = fetch,
   timeoutMs = HTTP_PROBE_TIMEOUT_MS,
+  /** A stop: a probe it cuts throws ConsolidateAbortError, never "host down". */
+  abort?: AbortSignal,
 ): Promise<{ ok: boolean; baseUrl: string; ids: string[] }> {
   const url = `${baseUrl.replace(/\/+$/, "")}/models`;
+  const timeout = AbortSignal.timeout(timeoutMs);
   try {
     const res = await fetchImpl(url, {
       method: "GET",
       headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: abort ? AbortSignal.any([timeout, abort]) : timeout,
     });
     if (!res.ok) return { ok: false, baseUrl, ids: [] };
     const ids = parseModelsList(await res.text());
     return { ok: true, baseUrl, ids };
   } catch {
+    if (abort?.aborted) throw new ConsolidateAbortError();
     return { ok: false, baseUrl, ids: [] };
   }
 }
@@ -286,9 +306,63 @@ export interface HttpProviderOpts {
  * the smallest ratio this run saw on whole calls under a confirmed window.
  * Sizing only; never used to decide whether a prompt was cut.
  */
+/** Pessimistic characters per token. The floor a dead host is judged against. */
+export const EXTRACT_CHARS_PER_TOKEN_FLOOR = 1.5;
+/** The most characters per token the sizer will assume after a whole read. */
+export const EXTRACT_CHARS_PER_TOKEN_CEILING = 6;
+
 export function charsPerTokenOf(session: ExtractSession): number {
   if (session.ratioMin == null) return EXTRACT_START_CHARS_PER_TOKEN;
-  return Math.min(6, Math.max(1.5, 0.9 * session.ratioMin));
+  return Math.min(
+    EXTRACT_CHARS_PER_TOKEN_CEILING,
+    Math.max(EXTRACT_CHARS_PER_TOKEN_FLOOR, 0.9 * session.ratioMin),
+  );
+}
+
+/**
+ * True when `chars` exceeds the fit budget at the pessimistic floor.
+ * The budget is the same one `fitExtractPrompt` is given: nine tenths of the
+ * window, minus the answer cap.
+ */
+export function overPessimisticBudget(chars: number, window: number, maxTokens: number): boolean {
+  return Math.ceil(chars / EXTRACT_CHARS_PER_TOKEN_FLOOR) > Math.floor(window * 0.9) - maxTokens;
+}
+
+/**
+ * True when this call's fitted prompt is over the pessimistic floor and some
+ * left prefix the walker will send, fitted again from these same parts, is
+ * under it. The prefixes are `ceil(n/2)`, then ceil of that, down to one line.
+ * A preflight overflow (the prompt does not fit even at the floors) is not
+ * recoverable this way: the caller already splits those before a call.
+ */
+export function promptRecoverableBySplit(
+  given: ExtractPromptParts,
+  window: number,
+  maxTokens: number,
+  charsPerToken: number,
+): boolean {
+  if (given.candidates.length <= 1) return false;
+  const budget = Math.floor(window * 0.9) - maxTokens;
+  const fitted = fitExtractPrompt(given, budget, charsPerToken);
+  if (!fitted.fits) return false;
+  if (!overPessimisticBudget(buildExtractPrompt(fitted.parts).length, window, maxTokens)) return false;
+  let width = given.candidates.length;
+  while (width > 1) {
+    width = Math.ceil(width / 2);
+    const prefix = fitExtractPrompt(
+      { ...given, candidates: given.candidates.slice(0, width) },
+      budget,
+      charsPerToken,
+    );
+    if (
+      prefix.fits &&
+      !overPessimisticBudget(buildExtractPrompt(prefix.parts).length, window, maxTokens)
+    ) {
+      return true;
+    }
+    if (width === 1) break;
+  }
+  return false;
 }
 
 /** Window probes per run before the run carries on without one. */
@@ -314,8 +388,46 @@ export const HTTP_FACT_STAGE_BATCH = 10;
  */
 export const HTTP_FACT_STAGE_STRIKES = 2;
 
-const realSleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+/** A real pause; a stop clears its timer, so a stopped pause never holds the process open. */
+export const realSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    const onAbort = (): void => clearTimeout(timer);
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+
+/**
+ * Wait `ms` with `sleep`, or stop at once when `abort` fires: a server that is
+ * stopping must not sit out a retry pause (an MCP client kills a server it has
+ * asked to stop within about two seconds). The one definition of a pause a
+ * stop cuts short; every retry pause here goes through it.
+ */
+export function pauseUnlessStopped(
+  /** Given the stop too, so a real timer is cleared (an injected one may ignore it). */
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+  ms: number,
+  abort?: AbortSignal,
+): Promise<void> {
+  if (!abort) return sleep(ms);
+  if (abort.aborted) return Promise.reject(new ConsolidateAbortError());
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => reject(new ConsolidateAbortError());
+    abort.addEventListener("abort", onAbort, { once: true });
+    sleep(ms, abort).then(
+      () => {
+        abort.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (err: unknown) => {
+        abort.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 function asFiniteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -382,9 +494,11 @@ export async function hostAnswersAgain(
   baseUrl: string,
   fetchImpl: HttpFetcher,
   sleep: (ms: number) => Promise<void>,
+  /** A stop cuts the pause and the probe short (ConsolidateAbortError). */
+  abort?: AbortSignal,
 ): Promise<boolean> {
-  await sleep(HTTP_RETRY_PAUSE_MS);
-  return (await probeHttpModels(baseUrl, fetchImpl)).ok;
+  await pauseUnlessStopped(sleep, HTTP_RETRY_PAUSE_MS, abort);
+  return (await probeHttpModels(baseUrl, fetchImpl, HTTP_PROBE_TIMEOUT_MS, abort)).ok;
 }
 
 export async function httpChatCall(opts: {
@@ -990,6 +1104,23 @@ export function normaliseFactItems(facts: unknown[]): { items: FactItem[]; dropp
   return { items, dropped };
 }
 
+/** Entity keys a fact item may carry without being a fact. `content` is not one of them. */
+const ENTITY_OBJECT_KEYS = new Set<string>([...ENTITY_REQUIRED_KEYS, SUBJECT_OF, "existing_id"]);
+
+/**
+ * A non-empty `facts` array whose every element is only an entity object.
+ * The one collision the stage-1 repair answers. A missing array, an empty
+ * array, a string, or any other key (including `content`) is not this.
+ */
+function entityObjectsOnly(facts: unknown): boolean {
+  if (!Array.isArray(facts) || facts.length === 0) return false;
+  return facts.every((item) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return false;
+    const keys = Object.keys(item as object);
+    return keys.length > 0 && keys.every((key) => ENTITY_OBJECT_KEYS.has(key));
+  });
+}
+
 /**
  * The complete top-level items of `facts` in an answer that may have been cut
  * mid-list. Used only to tell a loop from an honest long answer; nothing it
@@ -1084,6 +1215,8 @@ export function createHttpProvider(
   const timeoutMs = userOpts.timeoutMs ?? HTTP_DEFAULT_TIMEOUT_MS;
   const fetchImpl = userOpts.fetch ?? fetch;
   const sleep = userOpts.sleep ?? realSleep;
+  // The names this store already routes to (stage-shapes.ts `usableDomain`).
+  const known = knownDomainNames(vocabulary);
 
   /**
    * Learn the window the host serves this model.
@@ -1214,6 +1347,10 @@ export function createHttpProvider(
     // (provisional: confirmed only after a call of ours).
     await probeWindow(session, "before");
     let maxTokens = answerCap();
+    // The budget this call is fitted against. Later retries may shrink the
+    // answer cap; the host-error check still uses the cap the prompt was fitted with.
+    const fitTokens = maxTokens;
+    const charsPerToken = extras?.charsPerToken ?? charsPerTokenOf(session);
 
     // Fit the context to the window. W unknown: send what was given.
     let parts = given;
@@ -1221,7 +1358,7 @@ export function createHttpProvider(
       const fitted = fitExtractPrompt(
         given,
         Math.floor(session.window * 0.9) - maxTokens,
-        charsPerTokenOf(session),
+        charsPerToken,
       );
       if (!fitted.fits && !single && !isReread) {
         // Too big even with its context at the floors: split, no call spent.
@@ -1296,6 +1433,199 @@ export function createHttpProvider(
     let retriedMaxTokens = false;
     let halfWindowTokens: number | null = null;
 
+    // One accept for a whole answer that has the extract shape. The repair
+    // uses it too: stripping the context does not make that read a full one.
+    const acceptWhole = (
+      json: Record<string, unknown>,
+      items: FactItem[],
+      contextFree: boolean,
+    ): ExtractionOutcome => {
+      if (contextFree) {
+        // Read with no surrounding context: keep the facts, modestly.
+        counts.contextFreeRereads += 1;
+        debugLog("one line was read again without its surrounding context");
+        for (const item of items) {
+          item.confidence = Math.min(item.confidence ?? CONTEXT_FREE_CONFIDENCE, CONTEXT_FREE_CONFIDENCE);
+        }
+      }
+      const outcome = toOutcome(json, items);
+      if (contextFree && typeof outcome.confidence === "number" && outcome.confidence < EXTRACT_REREAD_CONFIDENCE) {
+        // Read without context and the model still could not tell what was
+        // meant: the lines are examined and nothing is written, as when a
+        // reread cannot tell.
+        outcome.facts = [];
+      }
+      if (contextFree) {
+        // Without context its view of the conversation is not to be trusted:
+        // no new activity, board or topic shift, and no confidence that could
+        // send it to a reread (which would discard these facts).
+        delete outcome.now;
+        delete outcome.referents;
+        delete outcome.topic_shifted;
+        delete outcome.confidence;
+        return outcome;
+      }
+      // The fit sent fewer referents than the board holds: the ones never
+      // sent go back after the answer's own, so a fit cannot shrink the board
+      // (a referent the model saw and dropped stays dropped).
+      // After a topic shift the old board is closed with its segment: nothing to restore.
+      if (outcome.referents && !outcome.topic_shifted && parts.referents.length < given.referents.length) {
+        const unsent = given.referents.filter((r) => !parts.referents.includes(r));
+        const phrases = new Set(outcome.referents.map((r) => r.phrase));
+        outcome.referents = [
+          ...outcome.referents,
+          ...unsent.filter((r) => !phrases.has(r.phrase)),
+        ].slice(0, REFERENT_CAP);
+      }
+      return outcome;
+    };
+
+    // One more send, judged on its own. Continuing the fit loop would resend
+    // under the length penalty or rebuild the prompt without the repair sentence.
+    const judgeRepair = async (repairPrompt: string): Promise<ExtractionOutcome> => {
+      let repairRetried = false;
+      for (;;) {
+        session.calls = (session.calls ?? 0) + 1;
+        const meter = currentRunMeter();
+        const out = await httpChatCall({
+          baseUrl,
+          model,
+          prompt: repairPrompt,
+          timeoutMs,
+          fetchImpl,
+          abort: userOpts.abort,
+          maxTokens,
+        });
+        meter?.record("stage-1-extract", {
+          provider: "http",
+          model,
+          elapsed_ms: out.elapsed_ms,
+          ...(out.kind === "ok"
+            ? { input_tokens: out.input_tokens, output_tokens: out.output_tokens }
+            : {}),
+        });
+        if (out.kind === "aborted") throw new ConsolidateAbortError();
+        if (out.kind === "network") {
+          if (!repairRetried) {
+            repairRetried = true;
+            if (await hostAnswersAgain(baseUrl, fetchImpl, sleep, userOpts.abort)) continue;
+          }
+          log(`unreachable — ${out.message}`);
+          meter?.stopHost(baseUrl, "unreachable");
+          return fail("unreachable", {
+            providerStop: true,
+            degradedDetail: httpExtractFailHint(baseUrl),
+          });
+        }
+        if (out.kind === "timeout") {
+          if (!repairRetried) {
+            repairRetried = true;
+            await pauseUnlessStopped(sleep, HTTP_RETRY_PAUSE_MS, userOpts.abort);
+            continue;
+          }
+          counts.timeouts += 1;
+          log(`no answer within ${Math.round(timeoutMs / 1000)}s, twice`);
+          meter?.stopHost(baseUrl, "timeout");
+          return fail("timeout", {
+            providerStop: true,
+            degradedDetail:
+              `${model} at ${displayUrl(baseUrl)} did not answer within ${Math.round(timeoutMs / 1000)}s, twice. ` +
+              "A slow host can be given longer with intelligence.http.timeout_ms.",
+          });
+        }
+        if (out.kind === "bad-envelope") {
+          counts.notJson += 1;
+          debugLog("the host's answer was not JSON");
+          return fail("other");
+        }
+        if (out.kind === "http-error") {
+          const cls = classifyHttpFailure(out.status, out.body);
+          if (cls === "overflow") {
+            const named = windowFromBody(out.body);
+            if (named != null) {
+              session.window = named;
+              session.windowConfirmed = true;
+              session.windowSource = "refusal";
+              if (named < HTTP_EXTRACT_MIN_WINDOW) return tooSmall(named);
+            }
+            return sizeFail(false);
+          }
+          if (cls === "unreachable") {
+            log(`${out.status} ${bodySnippet(out.body)}`);
+            return fail("unreachable", {
+              providerStop: true,
+              degradedDetail: `${displayUrl(baseUrl)} refused ${model} (HTTP ${out.status}). Check intelligence.http.model; the server log has the host's reply.`,
+            });
+          }
+          counts.hostErrors += 1;
+          debugLog(`${out.status} ${bodySnippet(out.body)}`);
+          return fail("other");
+        }
+        await probeWindow(session, "after");
+        if (session.window != null && session.window < HTTP_EXTRACT_MIN_WINDOW) {
+          return tooSmall(session.window);
+        }
+        const check = checkPromptWhole({
+          chars: repairPrompt.length,
+          promptTokens: out.input_tokens,
+          completionTokens: out.output_tokens,
+          window: session.window,
+          finishReason: out.finishReason,
+        });
+        if (check === "no-usage") {
+          log("the host reported no token usage");
+          return fail("no-usage", {
+            providerStop: true,
+            degradedDetail:
+              `${displayUrl(baseUrl)} does not report token usage, so Facthouse cannot tell whether ${model} ` +
+              "read the whole prompt. Use a host that reports usage (Ollama, llama.cpp, vLLM, LM Studio).",
+          });
+        }
+        if (check === "cut" || check === "half-window") {
+          countCut(
+            counts.cuts,
+            check === "half-window" ? "half" : cutRule(repairPrompt.length, out.input_tokens),
+          );
+          return sizeFail(true);
+        }
+        if (check === "length") {
+          if (out.output_tokens === maxTokens) return fail("answer-limit", {});
+          counts.cuts.shift += 1;
+          return sizeFail(true);
+        }
+        if (session.windowConfirmed && repairPrompt.length >= 2000 && (out.input_tokens ?? 0) > 0) {
+          const observed = repairPrompt.length / out.input_tokens!;
+          session.ratioMin = Math.min(session.ratioMin ?? observed, observed);
+        }
+        let json: unknown;
+        try {
+          json = typeof out.content === "string" ? JSON.parse(out.content) : null;
+        } catch {
+          json = null;
+        }
+        if (!json || typeof json !== "object" || Array.isArray(json)) {
+          counts.notJson += 1;
+          debugLog("the answer was not JSON");
+          return fail("other");
+        }
+        const answered = json as Record<string, unknown>;
+        const answeredFacts = answered.facts;
+        const kept = Array.isArray(answeredFacts) ? normaliseFactItems(answeredFacts) : null;
+        if (!kept || (kept.items.length === 0 && kept.dropped > 0)) {
+          counts.wrongFormat += 1;
+          debugLog("the answer did not have the extract format");
+          return fail("model-shape", {
+            degradedDetail: `${model} did not return the extract format.`,
+          });
+        }
+        if (kept.dropped > 0) {
+          counts.malformedDropped += kept.dropped;
+          debugLog(`${kept.dropped} malformed item(s) or entities were dropped`);
+        }
+        return acceptWhole(answered, kept.items, emptied);
+      }
+    };
+
     for (;;) {
       session.calls = (session.calls ?? 0) + 1;
       // Unbilled: recorded for the run that owns the call, if any (evals have none).
@@ -1323,7 +1653,7 @@ export function createHttpProvider(
       if (out.kind === "network") {
         if (!retriedTransient) {
           retriedTransient = true;
-          if (await hostAnswersAgain(baseUrl, fetchImpl, sleep)) continue;
+          if (await hostAnswersAgain(baseUrl, fetchImpl, sleep, userOpts.abort)) continue;
         }
         log(`unreachable — ${out.message}`);
         // The run's other stages on this host read the stop (classify and
@@ -1342,7 +1672,7 @@ export function createHttpProvider(
         }
         if (!retriedTransient) {
           retriedTransient = true;
-          await sleep(HTTP_RETRY_PAUSE_MS);
+          await pauseUnlessStopped(sleep, HTTP_RETRY_PAUSE_MS, userOpts.abort);
           continue;
         }
         counts.timeouts += 1;
@@ -1419,12 +1749,20 @@ export function createHttpProvider(
         }
         if (cls === "transient" && !retriedTransient) {
           retriedTransient = true;
-          await sleep(HTTP_RETRY_PAUSE_MS);
+          await pauseUnlessStopped(sleep, HTTP_RETRY_PAUSE_MS, userOpts.abort);
           continue;
         }
         counts.hostErrors += 1;
         debugLog(`${out.status} ${bodySnippet(out.body)}`);
-        return fail("other");
+        // Fewer lines can land under the floor. A reread, a repair send, an
+        // unconfirmed window, and a prompt no left prefix can land are not this.
+        const hostError =
+          !single &&
+          !isReread &&
+          session.windowConfirmed === true &&
+          session.window != null &&
+          promptRecoverableBySplit(given, session.window, fitTokens, charsPerToken);
+        return fail("other", hostError ? { hostError: true } : {});
       }
 
       // 200. The answer is read only if the host provably read the whole prompt,
@@ -1547,6 +1885,12 @@ export function createHttpProvider(
       const facts = (json as { facts?: unknown }).facts;
       const usable = Array.isArray(facts) ? normaliseFactItems(facts) : null;
       if (!usable || (usable.items.length === 0 && usable.dropped > 0)) {
+        // The repair is its own send. It does not continue this loop, so the
+        // loop's penalty and answer-limit flags stay as they are.
+        if (entityObjectsOnly(facts)) {
+          debugLog("the answer listed named things as facts; asking once more");
+          return judgeRepair(buildExtractPrompt(parts) + "\n\n" + FACT_ITEM_REPAIR);
+        }
         counts.wrongFormat += 1;
         debugLog("the answer did not have the extract format");
         return fail("model-shape", {
@@ -1566,44 +1910,7 @@ export function createHttpProvider(
           item.confidence = Math.min(item.confidence ?? PENALISED_CONFIDENCE, PENALISED_CONFIDENCE);
         }
       }
-      if (emptied) {
-        // Read with no surrounding context: keep the facts, modestly.
-        counts.contextFreeRereads += 1;
-        debugLog("one line was read again without its surrounding context");
-        for (const item of usable.items) {
-          item.confidence = Math.min(item.confidence ?? CONTEXT_FREE_CONFIDENCE, CONTEXT_FREE_CONFIDENCE);
-        }
-      }
-      const outcome = toOutcome(json as Record<string, unknown>, usable.items);
-      if (emptied && typeof outcome.confidence === "number" && outcome.confidence < EXTRACT_REREAD_CONFIDENCE) {
-        // Read without context and the model still could not tell what was
-        // meant: the lines are examined and nothing is written, as when a
-        // reread cannot tell.
-        outcome.facts = [];
-      }
-      if (emptied) {
-        // Without context its view of the conversation is not to be trusted:
-        // no new activity, board or topic shift, and no confidence that could
-        // send it to a reread (which would discard these facts).
-        delete outcome.now;
-        delete outcome.referents;
-        delete outcome.topic_shifted;
-        delete outcome.confidence;
-        return outcome;
-      }
-      // The fit sent fewer referents than the board holds: the ones never
-      // sent go back after the answer's own, so a fit cannot shrink the board
-      // (a referent the model saw and dropped stays dropped).
-      // After a topic shift the old board is closed with its segment: nothing to restore.
-      if (outcome.referents && !outcome.topic_shifted && parts.referents.length < given.referents.length) {
-        const unsent = given.referents.filter((r) => !parts.referents.includes(r));
-        const phrases = new Set(outcome.referents.map((r) => r.phrase));
-        outcome.referents = [
-          ...outcome.referents,
-          ...unsent.filter((r) => !phrases.has(r.phrase)),
-        ].slice(0, REFERENT_CAP);
-      }
-      return outcome;
+      return acceptWhole(json as Record<string, unknown>, usable.items, emptied);
     }
   }
 
@@ -1697,7 +2004,8 @@ export function createHttpProvider(
     };
     const stop = currentRunMeter()?.hostStopped(baseUrl);
     let skipRest =
-      stop === "timeout" || (stop === "unreachable" && !(await probeHttpModels(baseUrl, fetchImpl)).ok);
+      stop === "timeout" ||
+      (stop === "unreachable" && !(await probeHttpModels(baseUrl, fetchImpl, HTTP_PROBE_TIMEOUT_MS, userOpts.abort)).ok);
     let strikes = 0;
     const out: R[] = [];
     for (let i = 0; i < facts.length; i += HTTP_FACT_STAGE_BATCH) {
@@ -1710,7 +2018,7 @@ export function createHttpProvider(
       }
       let call = await send(chunk);
       // The one resend: a network error on it is a strike at once.
-      if (!call.ok && call.kind === "network" && (await hostAnswersAgain(baseUrl, fetchImpl, sleep))) {
+      if (!call.ok && call.kind === "network" && (await hostAnswersAgain(baseUrl, fetchImpl, sleep, userOpts.abort))) {
         call = await send(chunk);
       }
       if (call.ok) {
@@ -1792,7 +2100,7 @@ export function createHttpProvider(
               "Also give an optional short lowercase subdomain where one is " +
               "genuinely useful, or null. " +
               "Return a classification for EVERY fact you are given, keyed by its " +
-              "id. Return strictly {classifications: [{id, domain, subdomain}]}." +
+              `id. ${REPLY_SENTENCE.classify}` +
               `\n\nINPUT:\n${JSON.stringify({
                 session_context: sessionContext ?? null,
                 facts: chunk.map((f) => ({
@@ -1803,15 +2111,14 @@ export function createHttpProvider(
               })}`,
           ),
         async (chunk, json) => {
-          const classifications = (json as { classifications?: unknown } | null)
-            ?.classifications;
-          if (!json || !Array.isArray(classifications)) return null;
-          const byId = new Map(
-            (classifications as Array<{ id: string; domain: string; subdomain?: string | null }>).map(
-              (c) => [c.id, c],
-            ),
-          );
-          // An id the answer skipped still comes back classified, by the rules.
+          const classifications =
+            json !== null && typeof json === "object"
+              ? (json as { classifications?: unknown }).classifications
+              : undefined;
+          if (!Array.isArray(classifications)) return null;
+          // Only usable rows count (stage-shapes.ts); a fact without one was not answered.
+          const byId = classificationsById(classifications, known);
+          // An id the answer skipped, or answered unusably, still comes back classified, by the rules.
           const missing = chunk.filter((f) => !byId.has(f.id));
           noteRulesFallback("classify", missing.length, false);
           const heuristicForMissing = missing.length
@@ -1821,12 +2128,7 @@ export function createHttpProvider(
           return chunk.map((f) => {
             const c = byId.get(f.id);
             if (!c) return heuristicById.get(f.id)!;
-            return {
-              id: f.id,
-              content: f.content,
-              domain: normaliseDomainName(c.domain),
-              subdomain: c.subdomain ?? null,
-            };
+            return { id: f.id, content: f.content, domain: c.domain, subdomain: c.subdomain };
           });
         },
         (chunk) => fallback.classifyFacts(chunk, sessionContext),
@@ -1889,40 +2191,31 @@ export function createHttpProvider(
           "set existingFactId to that fact's id. " +
           "'add' = the candidate adds something new or stands alone. " +
           "Supersession (contradictions) is handled separately — treat contradictions as 'add'. " +
-          "Return strictly {decisions: [{id, decision, existingFactId?}]}." +
+          REPLY_SENTENCE.reconcile +
           `\n\nINPUT:\n${JSON.stringify({
             candidates: [{ id: candidate.id, content: candidate.content }],
             existing: existingFacts.map((f) => ({ id: f.id, content: f.content })),
           })}`,
       );
-      const decisions = (json as { decisions?: unknown } | null)?.decisions;
-      if (!json || !Array.isArray(decisions) || decisions.length === 0) {
-        return fallback.reconcile(candidate, existingFacts);
-      }
-      const decision = decisions[0] as {
-        decision?: string;
-        existingFactId?: string | null;
-      };
-      if (decision.decision === "noop") return { kind: "noop" };
-      if (decision.decision === "enrich" && typeof decision.existingFactId === "string") {
-        const exists = existingFacts.some((f) => f.id === decision.existingFactId);
-        return exists
-          ? { kind: "enrich", existingFactId: decision.existingFactId }
-          : { kind: "add" };
-      }
-      return { kind: "add" };
+      const decisions =
+        json !== null && typeof json === "object" ? (json as { decisions?: unknown }).decisions : undefined;
+      // No usable decision is no answer: the rules decide, as when the call fails.
+      return (
+        reconcileDecisionOf(decisions, new Set(existingFacts.map((f) => f.id))) ??
+        fallback.reconcile(candidate, existingFacts)
+      );
     },
 
     async detectSupersession(newFact, existingFacts, context) {
       const candidates = supersessionCandidates(newFact, existingFacts);
       if (candidates.length === 0) return null;
       const payload = supersessionPayload(newFact, candidates, context);
-      const json = await runStage(
+      const out = await callStage(
         "stage-3-supersede",
         "You detect whether a new fact supersedes (invalidates and replaces) an existing one. " +
           "Supersession applies for negations, updates, or replacements. " +
           "Paraphrase or additional detail is NOT supersession. " +
-          "Return strictly {supersessions: [{new_id, existing_id, reason, basis}]} — " +
+          `${REPLY_SENTENCE.supersede} — ` +
           "omit entries where no supersession applies. " +
           SUPERSESSION_CONTEXT_INSTRUCTION +
           `\n\nINPUT:\n${JSON.stringify({
@@ -1930,37 +2223,28 @@ export function createHttpProvider(
             existing: payload.existing,
           })}`,
       );
-      const supersessions = (json as { supersessions?: unknown } | null)?.supersessions;
-      // A missing basis on an otherwise valid hit is not a failure. Only a
-      // missing or non-array list falls through to the heuristic.
-      if (!json || !Array.isArray(supersessions)) {
+      // Only a failed call, or text that is not JSON, goes to the rules.
+      if (!out.ok) {
+        console.error(`${LOG_PREFIX} http stage-3-supersede:`, out.message);
         return fallback.detectSupersession(newFact, existingFacts, context);
       }
+      // Any parsed reply is the model's answer: a usable replacement, or "none".
       noteSupersessionAnswer(context, "http");
-      const hit = (
-        supersessions as Array<{
-          new_id?: unknown;
-          existing_id?: unknown;
-          reason?: unknown;
-          basis?: unknown;
-        }>
-      ).find((s) => s.new_id === newFact.id);
-      if (!hit || typeof hit.existing_id !== "string") return null;
-      const exists = candidates.some((f) => f.id === hit.existing_id);
-      if (!exists) return null;
-      return buildSupersessionCandidate(hit.existing_id, hit.reason, hit.basis, "http");
+      const hit = supersessionVerdict(out.json, newFact.id, (id) => candidates.some((f) => f.id === id));
+      return hit ? buildSupersessionCandidate(hit.existingId, hit.reason, hit.basis, "http") : null;
     },
 
     async summarise(sessionFacts, integratedFacts, priorSummary, closedTopics) {
+      // Nothing integrated: the rules carry the prior summary and the closed topics.
       if (integratedFacts.length === 0) {
-        return { summary: "No facts integrated.", openThreads: [] };
+        return fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics);
       }
       const json = await runStage(
         "stage-4-summarise",
         "You summarise a consolidation run. " +
           "Produce a CUMULATIVE summary that folds what was just learned " +
           "into prior_summary — one natural paragraph — and list up to 5 open threads. " +
-          "Return strictly {summary, openThreads}." +
+          REPLY_SENTENCE.summarise +
           `\n\nINPUT:\n${JSON.stringify({
             prior_summary: priorSummary ?? null,
             closed_topics: closedTopics ?? [],
@@ -1971,18 +2255,10 @@ export function createHttpProvider(
             })),
           })}`,
       );
-      const result = json as { summary?: unknown; openThreads?: unknown } | null;
-      if (
-        !result ||
-        typeof result.summary !== "string" ||
-        !Array.isArray(result.openThreads)
-      ) {
-        return fallback.summarise(sessionFacts, integratedFacts, priorSummary);
-      }
-      return {
-        summary: result.summary,
-        openThreads: result.openThreads as string[],
-      };
+      return (
+        usableSummary(json) ??
+        fallback.summarise(sessionFacts, integratedFacts, priorSummary, closedTopics)
+      );
     },
 
   };

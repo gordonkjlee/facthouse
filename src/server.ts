@@ -13,21 +13,23 @@ import { mkdirSync } from "node:fs";
 import {
   DEFAULT_MCP_SERVER_NAME,
   envValue,
+  LOG_PREFIX,
 } from "./identity.js";
 import { dataDirFromEnvOrDefault, resolveUserPath } from "./paths.js";
 import { clientProjectKey, sessionProject } from "./sources/resolve.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { closeDatabase, type Db } from "./db/connection.js";
+import { closeDatabase, isStoreBusyError, type Db } from "./db/connection.js";
 import { openStore } from "./db/store.js";
 import {
   afterRunRoom,
-  humanPath,
   inspectStore,
-  isBusyError,
   mcpStoreMessage,
+  newUpgradeRecord,
   prepareStore,
   setReadOnly,
+  upgradeOutcome,
+  upgradeStartLine,
 } from "./db/store-open.js";
 import { isStoreGuardError, readStoreMeta, storeTooNewMessage } from "./db/store-guard.js";
 import { ingestHeldEvents } from "./db/held-events.js";
@@ -37,14 +39,25 @@ const UPGRADE_FALLBACK_START_MS = 3_000;
 
 /** How long a busy store is retried before the server says it is busy. */
 const UPGRADE_BUSY_RETRY_MS = 120_000;
+
+/** What a tool waiting on a deferred upgrade is told when the server stops first. */
+const UPGRADE_STOPPED =
+  "Facthouse is stopping, so it stopped waiting to upgrade this store. The next start upgrades it.";
 import { ensureSelfEntity } from "./db/entities.js";
-import { createStoreGate, gateServer, type StoreGate } from "./tools/store-gate.js";
+import {
+  createStoreGate,
+  gateServer,
+  READ_ONLY_FALLBACK,
+  type StoreGate,
+} from "./tools/store-gate.js";
 import { loadStoreVocabulary } from "./db/domains.js";
 import { createEmbeddingProvider, semanticIntentOf } from "./embedding/provider.js";
 import { createSessionManager, registerSessionReadTools } from "./tools/session-manager.js";
-import { createFactManager } from "./tools/fact-manager.js";
+import { createFactManager, ServerStoppingError, type FactManager } from "./tools/fact-manager.js";
+import { ConsolidateAbortError, isConsolidateAbort } from "./intelligence/abort.js";
 import { createHeuristicProvider } from "./intelligence/heuristic.js";
 import { createIntelligenceProvider } from "./intelligence/provider.js";
+import { pauseUnlessStopped, realSleep } from "./intelligence/http.js";
 import { registerReadTools } from "./tools/read-tools.js";
 import { registerInferenceTools } from "./tools/inferences.js";
 import { briefingOptionsFor, registerResources, sessionInstructions } from "./tools/resources.js";
@@ -91,21 +104,88 @@ try {
 
 let db: Db | undefined;
 let scheduler: Scheduler | undefined;
-let triggers = new Set<string>();
+/** The fact manager: every consolidate run goes through it, so the stop waits on it. */
+let runs: FactManager | undefined;
+let stdio: StdioServerTransport | undefined;
 let ipcListener: NotifyListener | null = null;
+/** The start-of-session work begun when the client said `initialized`; the stop waits for it. */
+let initializing: Promise<void> | undefined;
 
-// Idempotent shutdown path — may be invoked by MCP transport close, SIGINT,
-// or SIGTERM. Guards against double-run so concurrent signals don't race.
+/**
+ * The server's stop. Aborted only by shutdown(): every run in flight stops (at
+ * its next check, or inside its model call, through the provider) and no new
+ * run starts. Created before the provider, which is built with it.
+ */
+const runStop = new AbortController();
+/** Resolves when the stop begins: a wait raced against it ends at the stop. */
+const stopBegun = new Promise<void>((resolve) =>
+  runStop.signal.addEventListener("abort", () => resolve(), { once: true }),
+);
+/** The deferred upgrade of an older store, once started; the stop waits for an attempt under way. */
+let upgrading: Promise<void> | undefined;
+
+// Stop path for the transport closing itself, SIGINT and SIGTERM. It starts
+// no run, and it stops a run under way: a client that stops a server kills it
+// within seconds, so waiting would leave the run cut mid-way with its claims
+// held and its spend unrecorded. A stopped run hands its claims back and
+// settles its spend; what waits is there for the next run. The store closes
+// only once every run has settled.
 let shuttingDown = false;
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  runStop.abort();
+  // Start-of-session work under way returns at its next check (a listener it
+  // bound after the stop is closed there); its session write finishes first.
+  if (initializing) await initializing;
+  // An upgrade attempt under way runs to its end (backup, every remaining
+  // step, the self entity; none of it is cancellable, so nothing is cut
+  // mid-transaction); a busy-retry pause ends at the stop and no further
+  // attempt starts.
+  if (upgrading) await upgrading;
   if (ipcListener) await ipcListener.close();
-  if (scheduler && triggers.has("shutdown")) {
-    await scheduler.run("shutdown").catch(() => undefined);
-  }
+  // Tool-started and scheduler runs alike (both run through the fact manager).
+  if (runs) await runs.settled();
+  // A gated moment between its count and its (refused) run.
+  if (scheduler) await scheduler.idle();
   if (db) await closeDatabase(db);
 }
+
+/** How long the stop lets the event loop end by itself before forcing the exit. */
+const EXIT_FALLBACK_MS = 2_000;
+
+let leaving = false;
+/**
+ * The one way the server leaves on purpose. It stops (shutdown: every run in
+ * flight stopped and settled, the store closed), stops reading stdin, then
+ * lets the event loop end by itself: a forced exit straight after HTTP traffic
+ * can crash Node 24 on Windows (V8 is still finishing background work that a
+ * normal end of the loop waits for). Something this server does not own may
+ * still hold the loop: after EXIT_FALLBACK_MS it exits anyway, on a timer that
+ * never holds the loop itself.
+ */
+function leave(code: number): void {
+  if (leaving) return;
+  leaving = true;
+  void shutdown()
+    // shutdown() has waited for runs.settled(), so a stopped consolidate's
+    // answer has been written before the transport closes.
+    .then(() => stdio?.close())
+    .catch((err: unknown) => {
+      console.error(`${LOG_PREFIX} ${err instanceof Error ? err.message : String(err)}`);
+    })
+    .finally(() => {
+      process.exitCode = code;
+      setTimeout(() => process.exit(code), EXIT_FALLBACK_MS).unref();
+    });
+}
+
+// Stdout is the protocol channel: when it breaks, the client has stopped
+// listening and nothing more can be answered, so the server leaves. Stderr is
+// diagnostics: a client may never read it, so a failed write there is dropped
+// and the session goes on. Neither is ever an uncaught exception.
+process.stdout.on("error", () => leave(0));
+process.stderr.on("error", () => undefined);
 
 async function main() {
   // ---------------------------------------------------------------------------
@@ -134,7 +214,14 @@ async function main() {
     gate = createStoreGate("upgrading");
   } else {
     try {
-      const state = await prepareStore(database, dataDir, { purpose: "write" });
+      // A store read empty here can still turn out to be one another
+      // release upgraded (it made the store meanwhile): then this open says
+      // the upgrade starts, copies it first, and says how it ended.
+      const state = await prepareStore(database, dataDir, {
+        purpose: "write",
+        onUpgradeStart: (info) => console.error(`[facthouse] ${upgradeStartLine(info)}`),
+      });
+      for (const line of upgradeOutcome(state, "server").lines) console.error(line);
       gate = createStoreGate(state.mode, state.message);
     } catch (err) {
       // The terminal form (with its command) for stderr; the tool form names none.
@@ -199,7 +286,14 @@ async function main() {
 
   const clientSessionId = envValue("CLIENT_SESSION") ?? null;
 
-  const sessionManager = createSessionManager(database, clientSessionId);
+  // While the store may not be changed, no session start is attempted and the
+  // gate's own sentence is the answer.
+  const sessionManager = createSessionManager(database, clientSessionId, {
+    mayStart: () =>
+      gate.mode === "write"
+        ? null
+        : (gate.message ?? READ_ONLY_FALLBACK),
+  });
   sessionManager.registerTools(server);
 
   // A store that has just switched to bi-temporal mode gets `bitemporal_since`
@@ -209,7 +303,6 @@ async function main() {
       ? ensureBitemporalSince(dataDir, loadedConfig)
       : loadedConfig;
   const triggerSet = new Set(config.consolidation.triggers);
-  triggers = triggerSet;
 
   // Provider selector — heuristic is always the terminal fallback. Defaults to
   // the CLI provider: subprocess `claude -p` for real LLM consolidation
@@ -225,6 +318,8 @@ async function main() {
     vocabulary: storeVocabulary,
     server: server.server,
     heuristic,
+    // The stop cuts a model call in flight (HTTP, claude -p, sampling).
+    abort: runStop.signal,
   });
 
   // Semantic search, if this store has opted in. Null is the shipped default and
@@ -293,7 +388,9 @@ async function main() {
     // Consolidation is the only thing that changes integrated knowledge, so it's
     // the only thing that can change what these resources render.
     onConsolidated: () => resources.notifyUpdated(),
+    stop: runStop.signal,
   });
+  runs = factManager;
   registerSessionReadTools(server, sessionManager, database, beforeRead);
   factManager.registerTools(server);
   if (config.inferences.enabled) {
@@ -344,6 +441,19 @@ async function main() {
         );
         return result;
       } catch (err) {
+        // Refused because the server is stopping: no run, nothing to say.
+        if (err instanceof ServerStoppingError) throw err;
+        // Stopped mid-way: the person is told from the run's own counts.
+        if (isConsolidateAbort(err) && (err as ConsolidateAbortError).partial) {
+          momentLog(
+            afterRunLines(
+              (err as ConsolidateAbortError).partial!,
+              { steps: MOMENT_POLICY[moment].steps, extractLimit: undefined, choice: "run" },
+              dataDir,
+            ),
+          );
+          throw err;
+        }
         onWriteError(err);
         throw err;
       }
@@ -353,13 +463,25 @@ async function main() {
   scheduler = sched;
 
   const transport = new StdioServerTransport();
+  stdio = transport;
 
   let upgradeStarted = false;
   startUpgradeOnce = () => {
-    if (!deferUpgrade || upgradeStarted) return;
+    // Once stopping, no upgrade starts: the store keeps its format until the
+    // next server opens it.
+    if (!deferUpgrade || upgradeStarted || runStop.signal.aborted) return;
     upgradeStarted = true;
-    setImmediate(() => void runDeferredUpgrade());
+    upgrading = new Promise<void>((resolve) => setImmediate(resolve)).then(runDeferredUpgrade);
   };
+  /** A pause that ends early at the stop (or at once if already stopping); true when it ran its full length. */
+  const pauseUnlessStopping = (ms: number): Promise<boolean> =>
+    pauseUnlessStopped(realSleep, ms, runStop.signal).then(
+      () => true,
+      (err: unknown) => {
+        if (isConsolidateAbort(err)) return false;
+        throw err;
+      },
+    );
   /**
    * Back up and upgrade an older store, then open the gate. Another app may
    * hold the store's write lock for a while: retry with a growing pause for up
@@ -368,25 +490,40 @@ async function main() {
    * it is busy.
    */
   const runDeferredUpgrade = async (): Promise<void> => {
+    // The stop can come between startUpgradeOnce and this turn: then no
+    // attempt starts, and tools still waiting are told why.
+    if (runStop.signal.aborted) {
+      gate.settle("refused", UPGRADE_STOPPED);
+      return;
+    }
     console.error("[facthouse] Upgrading this store; tools wait until it is done.");
     const started = Date.now();
     let pause = 250;
+    // Said once, as soon as an open returns, so a retry for a later busy
+    // write (the self entity) neither repeats nor contradicts it.
+    let reported = false;
+    // One record for every attempt: a copy taken before a busy store is named
+    // (or reused) by the attempt that finishes, and an attempt that finds the
+    // store current knows whether an earlier one of its own did the work.
+    const record = newUpgradeRecord();
     for (;;) {
       try {
-        const state = await prepareStore(database, dataDir, { purpose: "write" });
+        const state = await prepareStore(database, dataDir, { purpose: "write", record });
+        if (!reported) {
+          reported = true;
+          for (const line of upgradeOutcome(state, "server-deferred").lines) console.error(line);
+        }
         if (state.mode === "write") await ensureSelfEntity(database);
         gate.settle(state.mode, state.message);
-        if (state.upgraded?.backup) {
-          console.error(
-            `[facthouse] Store upgraded; a copy from before is at ${humanPath(state.upgraded.backup)}.`,
-          );
-        } else if (state.upgraded) {
-          console.error("[facthouse] Store upgraded.");
-        }
         return;
       } catch (err) {
-        if (isBusyError(err) && Date.now() - started < UPGRADE_BUSY_RETRY_MS) {
-          await new Promise((r) => setTimeout(r, pause));
+        if (isStoreBusyError(err) && Date.now() - started < UPGRADE_BUSY_RETRY_MS) {
+          // The stop ends the wait and starts no further attempt; the store
+          // keeps its format, and tools still waiting are told why.
+          if (runStop.signal.aborted || !(await pauseUnlessStopping(pause))) {
+            gate.settle("refused", UPGRADE_STOPPED);
+            return;
+          }
           pause = Math.min(pause * 2, 5_000);
           continue;
         }
@@ -397,8 +534,12 @@ async function main() {
     }
   };
 
-  // Start session when the MCP handshake completes.
-  server.server.oninitialized = async () => {
+  // Start session when the MCP handshake completes: session row, notify
+  // listener, session-start run.
+  // A stop can arrive at any await here; from then on nothing more is started,
+  // and the stop waits for this to finish before it closes the store.
+  const stopping = (): boolean => runStop.signal.aborted;
+  const startOfSession = async (): Promise<void> => {
     // An older store is upgraded only now, after the client has its
     // `initialize` answer: node:sqlite is synchronous, so a backup or a rescore
     // started any earlier would hold that answer back until it finished. The
@@ -408,12 +549,16 @@ async function main() {
     // wait for the store's mode, and do none of them on a store this engine
     // may not change (a read-only server must not take the notify pipe from
     // one that can act on it).
-    await gate.ready;
-    if (gate.mode !== "write") return;
+    // Raced against the stop: an upgrade can keep the gate shut for minutes
+    // on a busy store, and the stop must not wait for that.
+    await Promise.race([gate.ready, stopBegun]);
+    if (stopping() || gate.mode !== "write") return;
     const clientInfo = server.server.getClientVersion();
     const clientName = clientInfo?.name ?? null;
     // A failed session write must not take the server down after the handshake.
-    sessionManager
+    // Not awaited before the rest starts; awaited before this ends, so the stop
+    // never closes the store under it.
+    const sessionStarted = sessionManager
       .startSession(
         clientName,
         sessionProject(process.env, clientName),
@@ -421,11 +566,18 @@ async function main() {
       )
       .catch((err: unknown) => {
         console.error(
-          `[facthouse] Could not start the session: ${err instanceof Error ? err.message : String(err)}`,
+          `${LOG_PREFIX} Could not start the session: ${err instanceof Error ? err.message : String(err)}`,
         );
         onWriteError(err);
       });
+    try {
+      await startListenerAndRun();
+    } finally {
+      await sessionStarted;
+    }
+  };
 
+  const startListenerAndRun = async (): Promise<void> => {
     // Listener for moments another process reports (threshold, compaction).
     // The moment → steps policy is MOMENT_POLICY; the listener only relays.
     if (triggerSet.has("threshold") || triggerSet.has("compaction")) {
@@ -433,7 +585,7 @@ async function main() {
         // A delivered moment is an explicit request from another process
         // (a hook, `facthouse notify`); `triggers` decides whether this server
         // listens at all, not whether it honours what it was told.
-        ipcListener = await startNotifyListener(dataDir, (moment) => {
+        const listener = await startNotifyListener(dataDir, (moment) => {
           // Lines a hook held while the store could not be changed go in
           // first, so they keep their order ahead of what the moment extracts.
           void (async () => {
@@ -444,6 +596,13 @@ async function main() {
             await sched.run(moment);
           })();
         });
+        // The stop came while the pipe was being bound: it closed nothing,
+        // so this listener is closed here and the moment is not listened for.
+        if (stopping()) {
+          await listener.close();
+          return;
+        }
+        ipcListener = listener;
         if (!ipcListener.bound) {
           console.error(
             "[facthouse] Another MCP server is handling notifications for this data dir.",
@@ -462,6 +621,7 @@ async function main() {
     // cannot race a second walk of the same file. A large first backfill is
     // not extracted on the lot: the cap bounds the run and the remainder is
     // reported once.
+    if (stopping()) return;
     if (triggerSet.has("session_start")) {
       // The run logs its own after-run lines (runConsolidate above).
       void sched.run("session_start");
@@ -471,13 +631,16 @@ async function main() {
     }
   };
 
-  // The MCP SDK calls onclose synchronously and doesn't await our handler.
-  // Run the shutdown sequence explicitly and exit only after it completes —
-  // otherwise Node may exit before the shutdown-trigger integrate finishes
-  // its LLM calls and DB writes.
-  server.server.onclose = () => {
-    void shutdown().then(() => process.exit(0));
+  server.server.oninitialized = () => {
+    // The stop waits for this (never for a failure: that was already said).
+    initializing = startOfSession().catch(() => undefined);
   };
+
+  // Over stdio this fires only when the transport closes itself: a message
+  // larger than its read buffer (10 MiB). A client ending stdin does not fire
+  // it; the process then leaves when nothing else is running. The stop's own
+  // `transport.close()` lands here too; `leave` runs once.
+  server.server.onclose = () => leave(0);
 
   await server.connect(transport);
   // A client that never sends `initialized` (and calls no tool) still gets
@@ -485,19 +648,25 @@ async function main() {
   // Only once a client has said who it is (`initialize` answered): a
   // connection that never initialises is not a client to upgrade for.
   if (deferUpgrade) {
-    setTimeout(() => {
+    const fallback = setTimeout(() => {
       if (server.server.getClientVersion() !== undefined) startUpgradeOnce();
     }, UPGRADE_FALLBACK_START_MS);
+    // The stop cancels it: no upgrade starts once stopping, and the timer must
+    // not hold the process open.
+    runStop.signal.addEventListener("abort", () => clearTimeout(fallback), { once: true });
   }
 }
 
-// Graceful shutdown — same path for SIGINT and SIGTERM.
-process.on("SIGINT", () => {
-  void shutdown().then(() => process.exit(0));
-});
-process.on("SIGTERM", () => {
-  void shutdown().then(() => process.exit(0));
-});
+// SIGINT and SIGTERM: the stop, then leave by draining. A second one quits at
+// once (a second Ctrl+C still quits).
+let signals = 0;
+function onSignal(): void {
+  signals += 1;
+  if (signals > 1) process.exit(0);
+  else leave(0);
+}
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
 
 main().catch(async (error) => {
   console.error("Fatal error:", error);

@@ -5,7 +5,7 @@
 
 import { mkdirSync } from "node:fs";
 import { closeDatabase, isStoreBusyError, type Db } from "../db/connection.js";
-import { getLatestSession } from "../db/sessions.js";
+import { clientSessionId, getLatestSession } from "../db/sessions.js";
 import { packageVersion } from "../package-version.js";
 import { openStore } from "../db/store.js";
 import { humanPath, prepareStore } from "../db/store-open.js";
@@ -159,8 +159,9 @@ export async function recordEvent(args: RecordEventArgs): Promise<RecordOutcome>
  * so it is not attached to whichever session is latest when it is added.
  */
 async function rememberSession(db: Db, ev: RecordedEvent): Promise<void> {
-  if (ev.session_id) return;
   try {
+    // A conversation id this store would not keep is no id (`clientSessionId`).
+    if (await clientSessionId(db, ev.session_id)) return;
     ev.fallback_session_id = (await getLatestSession(db))?.id ?? null;
   } catch {
     // A store this version cannot read: the line joins the latest session later.

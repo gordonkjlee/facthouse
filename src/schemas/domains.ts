@@ -36,7 +36,7 @@ import type { DomainDef } from "../types/config.js";
 export const DEFAULT_DOMAIN = "general";
 
 /**
- * Canonicalise a domain's spelling — case and whitespace only.
+ * Canonicalise a domain's spelling — case, whitespace and Unicode form.
  *
  * Deliberately does not coerce an unrecognised domain into the fallback: with no
  * shipped vocabulary, "unrecognised" is the normal case and every domain is
@@ -44,11 +44,16 @@ export const DEFAULT_DOMAIN = "general";
  * fact that fits nothing else; discarding it is the lossy step.
  *
  * What it does prevent is one domain existing twice under different spellings —
- * `Preferences` and `preferences` are one domain, not two.
+ * `Preferences` and `preferences` are one domain, not two, and so are `café`
+ * typed as one precomposed letter and `café` typed as `e` plus a combining
+ * accent: they look identical, so the name is put in Unicode NFC. NFC is the
+ * last step, so the result is NFC whatever form arrived (lowercasing can
+ * change the form). Not NFKC, which also folds compatibility characters
+ * (ligatures, superscripts, full-width letters) that may mean something.
  */
 export function normaliseDomainName(name: string | null | undefined): string {
   if (!name) return DEFAULT_DOMAIN;
-  const cleaned = name.trim().toLowerCase().replace(/\s+/g, "_");
+  const cleaned = name.trim().toLowerCase().replace(/\s+/g, "_").normalize("NFC");
   return cleaned === "" ? DEFAULT_DOMAIN : cleaned;
 }
 

@@ -31,6 +31,11 @@ import {
   speakerRoleOf,
 } from "../db/session-facts.js";
 import { getEventById } from "../db/sessions.js";
+import { hasText, storableId } from "../db/stored-text.js";
+import { toolError } from "./tool-error.js";
+import { ConsolidateAbortError, isConsolidateAbort } from "../intelligence/abort.js";
+import { loadStoreVocabulary } from "../db/domains.js";
+import { knownDomainNames, needsKnownDomains } from "../intelligence/stage-shapes.js";
 import { diskBudgetRefusedMessage, requireFactsAllowed } from "../db/disk-budget.js";
 import {
   consolidate,
@@ -70,6 +75,13 @@ export interface FactManager {
     steps?: ConsolidateSteps,
     caller?: ConsolidateCaller,
   ): Promise<ConsolidationResult>;
+
+  /**
+   * Resolves when no run is in flight and no consolidate tool call is still
+   * building or sending its answer. Starts nothing. The server's stop waits
+   * here before it closes the store and the connection.
+   */
+  settled(): Promise<void>;
 
   /** Register capture_fact, get_session_context, and consolidate MCP tools. */
   registerTools(server: McpServer): void;
@@ -120,7 +132,34 @@ export interface FactManagerOpts {
    * result's `diskBudget`.
    */
   afterRun?: (result: ConsolidationResult) => Promise<void>;
+  /**
+   * Aborted when the server stops: every run in flight stops at its next
+   * check, and no new run starts. A model call already in flight is cut only
+   * when the provider was built with the same signal (the server builds it so).
+   */
+  stop?: AbortSignal;
 }
+
+/** A run asked for after the server began to stop. Thrown before anything is copied, claimed or spent. */
+export class ServerStoppingError extends Error {
+  constructor() {
+    super(CONSOLIDATE_STOPPING_REFUSED);
+    this.name = "ServerStoppingError";
+  }
+}
+
+/** The consolidate tool's answer when the server is stopping and starts nothing. */
+export const CONSOLIDATE_STOPPING_REFUSED =
+  "Facthouse is stopping, so it started nothing: nothing was copied, extracted or integrated, and what waits still waits.";
+
+/** The consolidate tool's answer when a stop cut its run; the run's counts follow it. */
+export const CONSOLIDATE_STOPPED =
+  "Facthouse is stopping, so this consolidate stopped where it was. " +
+  "The counts below are what it finished; facts it had not integrated still wait.";
+
+/** The same, when the stopped run's counts could not be read: no counts are promised. */
+export const CONSOLIDATE_STOPPED_NO_COUNTS =
+  "Consolidate stopped where it was. Facts it had not integrated still wait.";
 
 /**
  * When to call check_fact. The answer is a label the store keeps; a denial
@@ -216,6 +255,52 @@ export function createFactManager(
   const intelligence = opts?.intelligence;
   const embedding = opts?.embedding ?? null;
   const serverConfig = opts?.serverConfig;
+  const stop = opts?.stop;
+
+  /**
+   * Every consolidate run in flight, and every consolidate tool call still
+   * building its answer. Both entry points (the scheduler and the tool) run
+   * through this manager, so it is the one owner the server's stop waits on.
+   */
+  const inFlight = new Set<Promise<unknown>>();
+  function track<T>(work: Promise<T>): Promise<T> {
+    inFlight.add(work);
+    const done = (): void => void inFlight.delete(work);
+    work.then(done, done);
+    return work;
+  }
+
+  /** One run: the caller's stop and the server's stop both reach consolidate's own checks. */
+  async function runOne(
+    provider: IntelligenceProvider,
+    steps: ConsolidateSteps,
+    caller: ConsolidateCaller,
+  ): Promise<ConsolidationResult> {
+    const session = sessionManager.getActiveSession();
+    const abort = caller.abort && stop ? AbortSignal.any([caller.abort, stop]) : (caller.abort ?? stop);
+    const result = await consolidate(db, provider, serverConfig, embedding, steps, {
+      // The copy step is the same heartbeat every tool read uses, so a
+      // consolidate never reads stale D and never walks the disk twice.
+      copy: caller.copy ?? opts?.copy,
+      extractLimit: caller.extractLimit,
+      trigger: caller.trigger ?? "mcp",
+      sourceTool: caller.sourceTool ?? session?.source_tool ?? null,
+      project: caller.project ?? envValue("PROJECT") ?? session?.project ?? null,
+      abort,
+    });
+    await opts?.afterRun?.(result);
+
+    // Skipped runs (lock contention, nothing pending) changed no knowledge,
+    // so there is nothing for subscribers to re-read.
+    if (!result.skipped && opts?.onConsolidated) {
+      try {
+        opts.onConsolidated(result);
+      } catch {
+        // A notification failure must never fail a committed consolidation.
+      }
+    }
+    return result;
+  }
 
   /**
    * Importance at capture is whatever the caller stated, or nothing.
@@ -257,14 +342,15 @@ export function createFactManager(
 
   const manager: FactManager = {
     async captureFact(input) {
-      const session = await sessionManager.activeSession();
-      if (!session) {
-        throw new Error("No active session. Call startSession() first.");
-      }
+      // Starts the session if an earlier start failed; else says why not.
+      const session = await sessionManager.requireSession("capture_fact");
 
-      if (!input.content.trim()) {
+      // Blank once NULs are removed is empty: the store keeps no NUL (stored-text.ts).
+      if (!hasText(input.content)) {
         throw new Error("Fact content must not be empty.");
       }
+      // A line id holding a NUL names no line the store holds.
+      const sourceEventId = storableId(input.source_event_id);
 
       const importance = resolveImportance(input.importance);
 
@@ -272,15 +358,23 @@ export function createFactManager(
       // knowledge is written (checked before anything is).
       await requireFactsAllowed(db);
 
-      const sourceEvent = input.source_event_id
-        ? await getEventById(db, input.source_event_id)
+      const sourceEvent = sourceEventId
+        ? await getEventById(db, sourceEventId)
         : null;
+
+      // The store's domain names, read only when they could change what the
+      // domain rule makes of this hint (a name too long for a new one, or with
+      // no word in it, that the store may already route to). The same names
+      // integrate under this config would accept, read outside the insert.
+      const known = needsKnownDomains(input.domain_hint)
+        ? knownDomainNames(await loadStoreVocabulary(db, serverConfig?.domains ?? []))
+        : new Set<string>();
 
       const fact = await insertSessionFact(db, {
         session_id: session.id,
         content: input.content,
         source_origin: "explicit",
-        source_event_id: input.source_event_id ?? null,
+        source_event_id: sourceEventId,
         speaker_role: speakerRoleOf(sourceEvent?.role),
         speaker: sourceEvent?.speaker ?? null,
         // The named line's time when it has one; otherwise now. This tool
@@ -307,15 +401,15 @@ export function createFactManager(
         // 'explicit' regardless of which intelligence provider is active —
         // they didn't come from regex extraction or LLM inference.
         source_quality: "explicit",
-      });
+      }, known);
 
       if (!fact) return null; // duplicate
 
       // Link explicit source first (primary takes priority over contextual)
-      if (input.source_event_id) {
+      if (sourceEventId) {
         await linkFactSource(db, {
           session_fact_id: fact.id,
-          event_id: input.source_event_id,
+          event_id: sourceEventId,
           relevance: 1.0,
           extraction_type: "primary",
         });
@@ -337,42 +431,24 @@ export function createFactManager(
       steps: ConsolidateSteps = ALL_STEPS,
       caller: ConsolidateCaller = { trigger: "mcp" },
     ) {
+      // First, before the copy step (a store write) or any claim: a server
+      // that is stopping starts nothing.
+      if (stop?.aborted) throw new ServerStoppingError();
       if (!intelligence) {
         throw new Error("No intelligence provider configured for consolidation.");
       }
-      const session = sessionManager.getActiveSession();
-      const result = await consolidate(
-        db,
-        intelligence,
-        serverConfig,
-        embedding,
-        steps,
-        {
-          // The copy step is the same heartbeat every tool read uses, so a
-          // consolidate never reads stale D and never walks the disk twice.
-          copy: caller.copy ?? opts?.copy,
-          extractLimit: caller.extractLimit,
-          trigger: caller.trigger ?? "mcp",
-          sourceTool: caller.sourceTool ?? session?.source_tool ?? null,
-          project:
-            caller.project ??
-            envValue("PROJECT") ??
-            session?.project ??
-            null,
-        },
-      );
-      await opts?.afterRun?.(result);
+      return track(runOne(intelligence, steps, caller));
+    },
 
-      // Skipped runs (lock contention, nothing pending) changed no knowledge,
-      // so there is nothing for subscribers to re-read.
-      if (!result.skipped && opts?.onConsolidated) {
-        try {
-          opts.onConsolidated(result);
-        } catch {
-          // A notification failure must never fail a committed consolidation.
-        }
+    settled: async () => {
+      for (;;) {
+        while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+        // One macrotask: every microtask has then run, so the SDK has written
+        // the answer of a consolidate that just settled before anyone closes
+        // the connection.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (inFlight.size === 0) return;
       }
-      return result;
     },
 
     registerTools(server) {
@@ -423,12 +499,11 @@ export function createFactManager(
         async (args) => {
           try {
             await opts?.beforeRead?.();
-            // Normalise domain_hint to prevent silent domain proliferation from
-            // case/whitespace typos ("medicaL " → three silent sibling domains).
-            const normalisedHint = args.domain_hint?.toLowerCase().trim() || undefined;
+            // The hint is stored as the domain rule makes it (normalised, so
+            // "medicaL " cannot become a sibling domain; unusable → none).
             const fact = await manager.captureFact({
               content: args.content,
-              domain_hint: normalisedHint,
+              domain_hint: args.domain_hint,
               confidence: args.confidence,
               importance: args.importance,
               capture_context: args.capture_context,
@@ -460,13 +535,7 @@ export function createFactManager(
               ],
             };
           } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            return {
-              content: [
-                { type: "text" as const, text: JSON.stringify({ error: message }) },
-              ],
-              isError: true,
-            };
+            return toolError(err instanceof Error ? err.message : String(err));
           }
         },
       );
@@ -516,13 +585,7 @@ export function createFactManager(
               ],
             };
           } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            return {
-              content: [
-                { type: "text" as const, text: JSON.stringify({ error: message }) },
-              ],
-              isError: true,
-            };
+            return toolError(err instanceof Error ? err.message : String(err));
           }
         },
       );
@@ -543,17 +606,17 @@ export function createFactManager(
         },
         async (args) => {
           await opts?.beforeRead?.();
-          const facts = await manager.getSessionContext(args.session_id);
+          // One read of the session: the facts and session_id answer the same one.
+          const sessionId =
+            args.session_id ?? (await sessionManager.activeSession())?.id ?? null;
+          const facts = sessionId ? await manager.getSessionContext(sessionId) : [];
 
           return {
             content: [
               {
                 type: "text" as const,
                 text: JSON.stringify({
-                  session_id:
-                    args.session_id ??
-                    (await sessionManager.activeSession())?.id ??
-                    null,
+                  session_id: sessionId,
                   briefing: await buildBriefing(
                     db,
                     opts?.briefingTokens,
@@ -663,34 +726,40 @@ export function createFactManager(
               .optional()
               .describe("Extract at most this many of the oldest waiting lines"),
           },
-          async ({ all, limit }) => {
-            try {
-              // No beforeRead here: the copy step inside consolidate walks the
-              // sources itself, past the heartbeat debounce, so the result can
-              // report events_copied honestly.
-              const result = await manager.runConsolidate(ALL_STEPS, {
-                trigger: "mcp",
-                extractLimit: all ? null : limit,
-              });
+          // The whole answer is tracked, not only the run: the server's stop
+          // waits until the assistant's answer exists before it closes.
+          ({ all, limit }) =>
+            track(
+              (async () => {
+                try {
+                  // No beforeRead here: the copy step inside consolidate walks the
+                  // sources itself, past the heartbeat debounce, so the result can
+                  // report events_copied honestly.
+                  const result = await manager.runConsolidate(ALL_STEPS, {
+                    trigger: "mcp",
+                    extractLimit: all ? null : limit,
+                  });
 
-              return {
-                content: [
-                  {
-                    type: "text" as const,
-                    text: JSON.stringify(mcpConsolidatePayload(result)),
-                  },
-                ],
-              };
-            } catch (err: unknown) {
-              const message = err instanceof Error ? err.message : String(err);
-              return {
-                content: [
-                  { type: "text" as const, text: JSON.stringify({ error: message }) },
-                ],
-                isError: true,
-              };
-            }
-          },
+                  return {
+                    content: [
+                      {
+                        type: "text" as const,
+                        text: JSON.stringify(mcpConsolidatePayload(result)),
+                      },
+                    ],
+                  };
+                } catch (err: unknown) {
+                  if (err instanceof ServerStoppingError) return toolError(CONSOLIDATE_STOPPING_REFUSED);
+                  if (isConsolidateAbort(err) && stop?.aborted) {
+                    const partial = (err as ConsolidateAbortError).partial;
+                    return partial
+                      ? toolError(CONSOLIDATE_STOPPED, mcpConsolidatePayload(partial))
+                      : toolError(CONSOLIDATE_STOPPED_NO_COUNTS);
+                  }
+                  return toolError(err instanceof Error ? err.message : String(err));
+                }
+              })(),
+            ),
         );
       }
     },

@@ -20,7 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { closeDatabase, type Dialect } from "../db/connection.js";
 import { getSchemaVersion } from "../db/schema.js";
-import { prepareStore, upgradeStartLine } from "../db/store-open.js";
+import { prepareStore, upgradeOutcome, upgradeStartLine } from "../db/store-open.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
 import { ensureDomain } from "../db/domains.js";
 import { ensureSelfEntity } from "../db/entities.js";
@@ -614,6 +614,8 @@ export async function initDataDir(args: InitArgs): Promise<InitResult> {
       audience: "cli",
       onUpgradeStart: (info) => process.stderr.write(`${upgradeStartLine(info)}\n`),
     });
+    // Another process may have finished the upgrade this open started.
+    for (const line of upgradeOutcome(state, "inline").lines) process.stderr.write(`${line}\n`);
     if (state.mode !== "write") {
       throw new Error(state.message ?? "This Facthouse cannot change this store.");
     }

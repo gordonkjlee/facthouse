@@ -16,7 +16,7 @@ Needs Node 22.16 or 24+. Your AI client starts the server itself — init prints
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.61.0
+npm install -g @facthouse/mcp@0.61.6
 facthouse init
 ```
 <!-- x-release-please-end -->
@@ -136,7 +136,6 @@ A hook cannot call MCP tools — those exist only on the assistant’s connectio
 |------|------|---------------|-----------------|
 | Facthouse MCP server starts | yes | yes (cap 50) | yes |
 | A Facthouse tool or resource is called | yes, if sources named and JSONL grew | no | no |
-| Facthouse MCP process exits | no | no | yes |
 
 **Callable**
 
@@ -146,7 +145,7 @@ A hook cannot call MCP tools — those exist only on the assistant’s connectio
 | `facthouse notify compaction` | Other process (recommended PreCompact; we do not install). Does not wait. | yes | yes (cap 50) | yes |
 | `facthouse notify threshold` | Other process. Does not wait. Not a copy-store hook. | no | yes, if due (cap 50) | no |
 
-On a default copy store with no extra hooks, only the automatic table runs: Facthouse starts (all three), copy on each Facthouse tool or resource call if named sources grew, and integrate on a clean process exit. Closing a chat window may skip the exit row; the next start still consolidates. Due on threshold means at least 10 unexamined lines and two minutes since the last gated run. `consolidate --all` lifts the extract cap. Compaction is recommended PreCompact (`notify compaction`): same three steps as `consolidate`, on the running server, without waiting. We do not install the hook. Not a Stop hook. `record` wakes threshold extract on a record store — do not install record hooks on a copy store.
+On a default copy store with no extra hooks, only the automatic table runs: Facthouse starts (all three), and copy on each Facthouse tool or resource call if named sources grew. Nothing new starts when the assistant's tool closes the connection. Facthouse does not cut a run already under way, but the tool may stop the server within seconds of closing; anything still waiting, or cut short, is integrated the next time Facthouse starts, or by `consolidate`. Due on threshold means at least 10 unexamined lines and two minutes since the last gated run. `consolidate --all` lifts the extract cap. Compaction is recommended PreCompact (`notify compaction`): same three steps as `consolidate`, on the running server, without waiting. We do not install the hook. Not a Stop hook. `record` wakes threshold extract on a record store — do not install record hooks on a copy store.
 
 Storage needs Node. Intelligence needs a language model. By default that is the [Claude Code CLI](https://github.com/anthropics/claude-code) on your existing subscription. Without it, consolidation falls back to a built-in heuristic that **does not extract facts from transcripts**. `capture_fact` still stores facts, with no entities and no domain routing.
 
@@ -219,17 +218,17 @@ These CLI commands work in bash, zsh, and PowerShell. Quote @facthouse/mcp in Po
 
 <!-- x-release-please-start-version -->
 ```bash
-npm install -g @facthouse/mcp@0.61.0
+npm install -g @facthouse/mcp@0.61.6
 facthouse init --yes
 ```
 
 If npm install -g fails because a command named mcp already exists, remove that leftover command and retry.
 
 ```bash
-npx -y -p "@facthouse/mcp@0.61.0" -- facthouse init --yes
-npx -y -p "@facthouse/mcp@0.61.0" -- facthouse settings --json
-npx -y -p "@facthouse/mcp@0.61.0" -- facthouse stats
-npx -y -p "@facthouse/mcp@0.61.0" -- facthouse inspect
+npx -y -p "@facthouse/mcp@0.61.6" -- facthouse init --yes
+npx -y -p "@facthouse/mcp@0.61.6" -- facthouse settings --json
+npx -y -p "@facthouse/mcp@0.61.6" -- facthouse stats
+npx -y -p "@facthouse/mcp@0.61.6" -- facthouse inspect
 ```
 <!-- x-release-please-end -->
 
@@ -417,12 +416,12 @@ A non-default data directory prints a distinct MCP server name, so two stores ca
   "mcpServers": {
     "facthouse-personal": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.61.0"],
+      "args": ["-y", "@facthouse/mcp@0.61.6"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-personal" }
     },
     "facthouse-work": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.61.0"],
+      "args": ["-y", "@facthouse/mcp@0.61.6"],
       "env": { "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work" }
     }
   }
@@ -498,7 +497,7 @@ Example — placeholders only; do not put a real password in a committed file:
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.61.0"],
+      "args": ["-y", "@facthouse/mcp@0.61.6"],
       "env": {
         "FACTHOUSE_DATA": "C:\\Users\\alex\\.facthouse-work",
         "FACTHOUSE_STORAGE": "postgres",
@@ -546,7 +545,7 @@ To skip the wizard (record only — no transcript copy), paste this. The server 
   "mcpServers": {
     "facthouse": {
       "command": "npx",
-      "args": ["-y", "@facthouse/mcp@0.61.0"]
+      "args": ["-y", "@facthouse/mcp@0.61.6"]
     }
   }
 }
@@ -583,7 +582,7 @@ Without a global install, the command is pinned:
 
 <!-- x-release-please-start-version -->
 ```json
-"command": "npx -y -p @facthouse/mcp@0.61.0 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
+"command": "npx -y -p @facthouse/mcp@0.61.6 -- facthouse notify compaction --data /absolute/path/to/the-same-store"
 ```
 <!-- x-release-please-end -->
 
@@ -668,7 +667,7 @@ Throwaway store, not the capture path for a real Claude Code or Cursor home. The
 <!-- x-release-please-start-version -->
 ```bash
 export FACTHOUSE_DATA=/tmp/facthouse-demo
-om() { npx -y -p "@facthouse/mcp@0.61.0" -- facthouse "$@"; }
+om() { npx -y -p "@facthouse/mcp@0.61.6" -- facthouse "$@"; }
 
 om init --yes
 
@@ -683,7 +682,7 @@ om stats
 
 ```powershell
 $env:FACTHOUSE_DATA = Join-Path $env:TEMP "facthouse-demo"
-function om { npx -y -p "@facthouse/mcp@0.61.0" -- facthouse @args }
+function om { npx -y -p "@facthouse/mcp@0.61.6" -- facthouse @args }
 om init --yes
 om record --role user --content "I prefer dark mode in every editor, and I never want telemetry enabled."
 om record --role user --content "I am allergic to shellfish, so avoid seafood restaurants when booking anything."

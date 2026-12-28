@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.61.6](https://github.com/gordonkjlee/facthouse/compare/v0.61.5...v0.61.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **intelligence:** split a multi-line host error a shorter prefix can land ([#485](https://github.com/gordonkjlee/facthouse/issues/485)) ([d99a13f](https://github.com/gordonkjlee/facthouse/commit/d99a13fbb4d957deb0ce28e9493106d8c880c30e))
+
+## [0.61.5](https://github.com/gordonkjlee/facthouse/compare/v0.61.4...v0.61.5) (2026-12-26)
+
+
+### Bug Fixes
+
+* **intelligence:** name the extract fact item ([#484](https://github.com/gordonkjlee/facthouse/issues/484)) ([5b4620b](https://github.com/gordonkjlee/facthouse/commit/5b4620be48afa48abb65afd0120dad8e201b4c09))
+* **merge:** stop cleanly on Ctrl+C before writing, and finish once writing ([#481](https://github.com/gordonkjlee/facthouse/issues/481)) ([e2ed2f2](https://github.com/gordonkjlee/facthouse/commit/e2ed2f2331da3a913cd879d9ee24090d7a9f4206))
+* **search:** a domain argument names every stored spelling of that domain ([#478](https://github.com/gordonkjlee/facthouse/issues/478)) ([fa2bd72](https://github.com/gordonkjlee/facthouse/commit/fa2bd726f8d281ee7932320379a3a865be40701f))
+* **store:** a NUL in an id, label or lookup names nothing and fails nothing ([#482](https://github.com/gordonkjlee/facthouse/issues/482)) ([bc98676](https://github.com/gordonkjlee/facthouse/commit/bc98676d008c7b34ae9f5a9335ade2728f91fe28))
+* **store:** name and keep an upgrade's copy across a busy retry ([#483](https://github.com/gordonkjlee/facthouse/issues/483)) ([a2397cf](https://github.com/gordonkjlee/facthouse/commit/a2397cfe870cc288d43ac37eb5af0ea399c005d8))
+
+## [0.61.4](https://github.com/gordonkjlee/facthouse/compare/v0.61.3...v0.61.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* **db:** one definition of a busy store ([b9ed390](https://github.com/gordonkjlee/facthouse/commit/b9ed390514835dcad78806181efd310917a28cf9))
+* **intelligence:** one domain whatever the Unicode spelling of its name ([#475](https://github.com/gordonkjlee/facthouse/issues/475)) ([a5a6b2d](https://github.com/gordonkjlee/facthouse/commit/a5a6b2dd2eaeecb445cfdd212feec719601d8e45))
+* **store:** keep text with a NUL whole without it, on both engines ([#477](https://github.com/gordonkjlee/facthouse/issues/477)) ([f56c436](https://github.com/gordonkjlee/facthouse/commit/f56c436cbcc19cef53021644bacb2d78cbedd94e))
+
+## [0.61.3](https://github.com/gordonkjlee/facthouse/compare/v0.61.2...v0.61.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cli:** never print a form URL on a port browsers refuse ([#467](https://github.com/gordonkjlee/facthouse/issues/467)) ([0cfb540](https://github.com/gordonkjlee/facthouse/commit/0cfb5402f4a3ddf8a0b067d4da51a87b7e9db754))
+* **intelligence:** a line with no conversation takes its place under the extract cap ([#468](https://github.com/gordonkjlee/facthouse/issues/468)) ([235b248](https://github.com/gordonkjlee/facthouse/commit/235b2486b09e5c53d51ca98a8a3cd2fb4b7287f0))
+* **intelligence:** store a domain hint only as the domain rule allows ([#470](https://github.com/gordonkjlee/facthouse/issues/470)) ([d59028b](https://github.com/gordonkjlee/facthouse/commit/d59028b1f2078dc209c3ca04f9fe64f0b46e7d4b))
+* **server:** a failed session start is retried by the next save, and every tool says why there is no session ([#471](https://github.com/gordonkjlee/facthouse/issues/471)) ([a7602c5](https://github.com/gordonkjlee/facthouse/commit/a7602c5cd8bb6e9ff92a6a83286c02d78cb89aad))
+* **server:** leave cleanly on Ctrl+C or a broken pipe, and stop every run in flight ([#472](https://github.com/gordonkjlee/facthouse/issues/472)) ([b37ac6a](https://github.com/gordonkjlee/facthouse/commit/b37ac6a8373ca55641e9783b569f226e90c179e0))
+
+## [0.61.2](https://github.com/gordonkjlee/facthouse/compare/v0.61.1...v0.61.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **intelligence:** an unknown supersede basis keeps the fact, and a stated keep is recorded ([#465](https://github.com/gordonkjlee/facthouse/issues/465)) ([48bb74c](https://github.com/gordonkjlee/facthouse/commit/48bb74ca6d11985dec5c4d7327f29b8845a6dcc9))
+* **scheduler:** run a threshold when enough lines wait, on every store engine ([#462](https://github.com/gordonkjlee/facthouse/issues/462)) ([0b9923e](https://github.com/gordonkjlee/facthouse/commit/0b9923e3ae431e8093fde66505d74b570e45c515))
+* **server:** start nothing when the client closes; retire the exit moment ([#464](https://github.com/gordonkjlee/facthouse/issues/464)) ([4f88839](https://github.com/gordonkjlee/facthouse/commit/4f88839af20496dfb140caac651f5d39a2b2a253))
+
+## [0.61.1](https://github.com/gordonkjlee/facthouse/compare/v0.61.0...v0.61.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **intelligence:** check local model stage replies before they reach the store ([#460](https://github.com/gordonkjlee/facthouse/issues/460)) ([a88dceb](https://github.com/gordonkjlee/facthouse/commit/a88dcebd16a9497b8aed32d7682de38be4446685))
+* **scheduler:** keep refused and gated moments out of the run slot ([#458](https://github.com/gordonkjlee/facthouse/issues/458)) ([ddba0d5](https://github.com/gordonkjlee/facthouse/commit/ddba0d58ac60fe6c4fd3586800631988d0a70206))
+* **store:** decide the upgrade notice, start line and copy inside the step lock ([#461](https://github.com/gordonkjlee/facthouse/issues/461)) ([614f3c7](https://github.com/gordonkjlee/facthouse/commit/614f3c7318a1c5533afe5045de9ac49b79880693))
+
 ## [0.61.0](https://github.com/gordonkjlee/facthouse/compare/v0.60.3...v0.61.0) (2026-12-22)
 
 

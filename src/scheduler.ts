@@ -8,15 +8,19 @@
  * Which steps a moment runs, and whether it bypasses the gate, is the
  * MOMENT_POLICY table in src/intelligence/steps.ts — one definition.
  *
+ * A gated moment is due when at least `threshold` lines are waiting for
+ * extract, outside the throttle. The same rule on every store engine, and
+ * however the lines arrived (another process, or this server's own
+ * connection adding held lines): no change token, no engine-specific read.
+ *
  * Wake-up mechanisms live outside:
  *   - IPC moment from another process (src/ipc/scheduler-ipc.ts)
- *   - Lifecycle hooks in src/index.ts (session_start, shutdown)
+ *   - The server's session start (src/server.ts)
  *   - Manual calls via the `consolidate` MCP tool
  *
  * This module intentionally knows nothing about sockets, pipes, or fs events.
  */
 
-import { pragmaRead } from "./db/connection.js";
 import { LOG_PREFIX } from "./identity.js";
 import { RunMeterMissingError } from "./intelligence/usage.js";
 import type { Db } from "./db/connection.js";
@@ -48,22 +52,17 @@ export const THRESHOLD_MIN_INTERVAL_MS = 120_000;
 export interface Scheduler {
   /** Run the steps MOMENT_POLICY assigns to this moment. */
   run(moment: Moment): Promise<ConsolidationResult | null>;
+  /**
+   * Resolves once no run is in flight and no gated moment is pending. Starts
+   * nothing: a server that is stopping waits here for work already begun.
+   */
+  idle(): Promise<void>;
   /** Release any internal resources. Idempotent. */
   stop(): void;
 }
 
-async function readDataVersion(db: Db): Promise<number> {
-  const v = await pragmaRead(db, "data_version");
-  return typeof v === "number" ? v : 0;
-}
-
 export function startScheduler(opts: SchedulerOpts): Scheduler {
   const minIntervalMs = opts.minIntervalMs ?? THRESHOLD_MIN_INTERVAL_MS;
-
-  // Last data_version we observed. When unchanged, the DB hasn't been
-  // committed to by another connection since the last run — skip the SQL
-  // count. Initialised to NaN so the first run always does a full check.
-  let lastDataVersion = Number.NaN;
 
   // Timestamp of last completed consolidation. Used by the minIntervalMs
   // throttle to prevent threshold-driven runs from firing too often.
@@ -74,8 +73,8 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
   //   inFlight — a run, and nothing else. Assigned before startRun returns,
   //              so moments in one turn share one run. The DB lock is the
   //              authoritative guard; this just avoids the wasted call.
-  //   gating   — a non-forced moment whose gate reads are pending (and the
-  //              run it may start), so a burst of them makes one set of reads.
+  //   gating   — a non-forced moment whose gate read is pending (and the
+  //              run it may start), so a burst of them makes one count read.
   // A forced moment never reads `gating`. Each slot is cleared by identity in
   // a reaction attached after the assignment, so a body that settles at once
   // cannot leave a slot set. A run started from inside runConsolidate's
@@ -99,11 +98,6 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
         return null;
       } finally {
         lastRunAt = Date.now();
-        try {
-          lastDataVersion = await readDataVersion(opts.db);
-        } catch {
-          /* ignore */
-        }
       }
     })();
     inFlight = current;
@@ -116,17 +110,13 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
 
   async function gateThenRun(moment: Moment): Promise<ConsolidationResult | null> {
     try {
-      const current = await readDataVersion(opts.db);
-      if (current === lastDataVersion) return null;
-      lastDataVersion = current;
-
-      const delta = await unexaminedEventCount(opts.db);
-      if (delta < opts.threshold) return null;
+      // Due when enough lines wait, however they arrived.
+      if ((await unexaminedEventCount(opts.db)) < opts.threshold) return null;
     } catch {
       // Schema not yet applied, DB closed, etc. Skip silently.
       return null;
     }
-    // A run may have ended while the reads were pending.
+    // A run may have ended while the count was pending.
     if (Date.now() - lastRunAt < minIntervalMs) return null;
     return startRun(moment);
   }
@@ -146,8 +136,20 @@ export function startScheduler(opts: SchedulerOpts): Scheduler {
     return current;
   }
 
+  async function idle(): Promise<void> {
+    // Look again after each wait until both slots are empty: while this waits
+    // on a gated read, a forced moment can start a run, and the read can then
+    // refuse, so the slot it waited on clears while a run is still in flight.
+    for (;;) {
+      const pending = inFlight ?? gating;
+      if (!pending) return;
+      await pending.catch(() => undefined);
+    }
+  }
+
   return {
     run,
+    idle,
     stop: () => {
       // Nothing to release now that the scheduler holds no timers or watchers.
     },

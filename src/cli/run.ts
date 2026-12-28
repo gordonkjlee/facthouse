@@ -89,13 +89,13 @@ import { closeDatabase, pragmaRead, type Db } from "../db/connection.js";
 import { openStore, sqliteMemoryPath } from "../db/store.js";
 import {
   afterRunRoom,
-  humanPath,
   prepareStore,
+  upgradeOutcome,
   upgradeStartLine,
   type StoreState,
 } from "../db/store-open.js";
 import { heldEventCounts, ingestHeldEvents } from "../db/held-events.js";
-import { ensureGuards, transitionLine, unguardedTables } from "../db/store-guard.js";
+import { ensureGuards, unguardedTables } from "../db/store-guard.js";
 import {
   consolidate,
   type ConsolidationResult,
@@ -397,21 +397,52 @@ async function runMergeCmd(from: string, values: Record<string, unknown>) {
     process.exit(1);
   }
   const config = loadShippedStoreConfig(dataDir);
-  const code = await runMerge({
-    from,
-    dataDir,
-    dryRun: Boolean(values["dry-run"]),
-    domainMapPath: values["domain-map"] as string | undefined,
-    json: Boolean(values.json),
-    io: { out: process.stdout, err: process.stderr },
-    config,
-    openTarget: async (dir) => {
-      const db = await openStore(dir, config);
-      await prepareForCli(db, dir, "write");
-      return db;
-    },
-    isListening: (dir) => isServerListening(dir),
-  });
+  // Ctrl+C: before the merge writes it stops (exit 130, its work folder
+  // removed); once it is writing it says it will finish first. A second press
+  // quits at once. One press can arrive as two events, so the quit is armed
+  // only once the event loop has been free for ABORT_SECOND_KEYPRESS_MS after
+  // the first: a write chunk is synchronous (about a second), and a press
+  // that arrived during it is handled only when it ends, so the time a press
+  // is handled says nothing about when it was made. The timer fires in the
+  // timers phase of the first free turn after the window; a press queued
+  // meanwhile is handled in that turn's poll phase, before the check phase
+  // where the immediate arms the quit.
+  const stop = new AbortController();
+  let quitArmed = false;
+  const onSigint = () => {
+    if (!stop.signal.aborted) {
+      stop.abort();
+      setTimeout(() => {
+        setImmediate(() => {
+          quitArmed = true;
+        }).unref();
+      }, ABORT_SECOND_KEYPRESS_MS).unref();
+      return;
+    }
+    if (quitArmed) process.exit(130);
+  };
+  process.on("SIGINT", onSigint);
+  let code: number;
+  try {
+    code = await runMerge({
+      from,
+      dataDir,
+      dryRun: Boolean(values["dry-run"]),
+      domainMapPath: values["domain-map"] as string | undefined,
+      json: Boolean(values.json),
+      io: { out: process.stdout, err: process.stderr },
+      config,
+      openTarget: async (dir) => {
+        const db = await openStore(dir, config);
+        await prepareForCli(db, dir, "write");
+        return db;
+      },
+      isListening: (dir) => isServerListening(dir),
+      signal: stop.signal,
+    });
+  } finally {
+    process.off("SIGINT", onSigint);
+  }
   process.exit(code);
 }
 
@@ -860,9 +891,9 @@ export async function prepareForCli(
     console.error(errorMessage(err));
     process.exit(1);
   }
-  if (state.upgraded && state.meta.transition && process.stderr.isTTY) {
-    console.error(transitionLine(state.meta.transition.engine));
-  }
+  const said = upgradeOutcome(state, "inline");
+  for (const line of said.lines) console.error(line);
+  if (said.transition && process.stderr.isTTY) console.error(said.transition);
   if (state.mode === "refused" || (state.mode === "read" && purpose === "write")) {
     console.error(state.message ?? "This Facthouse cannot use this store.");
     process.exit(1);
@@ -1097,15 +1128,9 @@ async function runUpgradeCmd() {
     }
     const repaired = await unguardedTables(db);
     if (repaired.length > 0) await ensureGuards(db);
-    if (state.upgraded) {
-      console.log(`Upgraded this store to format ${state.upgraded.to}.`);
-      if (state.upgraded.backup) {
-        console.log(`The copy from before is at ${humanPath(state.upgraded.backup)}.`);
-      }
-      if (state.meta.transition) console.log(transitionLine(state.meta.transition.engine));
-    } else {
-      console.log(`This store is already at format ${state.storeSchema}; nothing to upgrade.`);
-    }
+    const said = upgradeOutcome(state, "upgrade");
+    for (const line of said.lines) console.log(line);
+    if (said.transition) console.log(said.transition);
     if (repaired.length > 0) {
       console.log(
         `Put back the write guard on ${repaired.length === 1 ? "1 table" : `${repaired.length} tables`}.`,
