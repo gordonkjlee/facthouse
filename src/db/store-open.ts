@@ -336,7 +336,7 @@ export function mcpStoreMessage(err: unknown): string {
       ? ""
       : err.copyFormat === null
         ? ` and the copy taken before the upgrade at ${humanPath(err.backup)}`
-        : ` and the copy of it at format ${err.copyFormat} at ${humanPath(err.backup)}`;
+        : ` and the format ${err.copyFormat} copy of it at ${humanPath(err.backup)}`;
     return (
       `Facthouse could not finish upgrading this store, so memory is unavailable here. The ` +
       `store's data${where} are safe. Reason: ${err.reason}. Tell the person.`
@@ -347,10 +347,19 @@ export function mcpStoreMessage(err: unknown): string {
   return `Facthouse cannot use this store right now (${reason}). Tell the person.`;
 }
 
-/** What a tool says when another app held the store too long to upgrade it. */
+/**
+ * What a tool says when another app held the store for longer than the
+ * server waits. The server shows it only once it has settled its gate
+ * refused, which lasts until the app restarts: when an upgrade stayed busy
+ * past its retry window, when the upgrade finished and a later write stayed
+ * busy, and when a new store was busy at start. So it promises no retry and
+ * claims nothing about an upgrade; while a retry is still running, tools get
+ * the store gate's upgrading message instead.
+ */
 export const STORE_BUSY_MESSAGE =
-  "Another app was changing this store, so Facthouse could not upgrade it yet and memory " +
-  "is unavailable here for now. Tell the person to try again in a moment, or restart this app.";
+  "Another app was changing this store for longer than Facthouse waits, so memory is unavailable " +
+  "here until this app restarts. Tell the person to restart this app once the other app has " +
+  "finished with the store.";
 
 /**
  * Decide how this opener may use the store, upgrading it first when that is
