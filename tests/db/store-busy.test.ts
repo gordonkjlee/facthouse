@@ -100,6 +100,25 @@ describe("the store is busy", () => {
     );
   });
 
+  it("says the refusal lasts until the app restarts, never to try again, and claims no upgrade outcome", () => {
+    // The server shows this only once it has stopped waiting for the store,
+    // and nothing re-opens it: trying again cannot succeed before a restart.
+    expect(STORE_BUSY_MESSAGE).not.toMatch(/try again/i);
+    // Shown when an upgrade stayed busy, when it finished and a later write
+    // stayed busy, and when a new store was busy at start: no upgrade claim
+    // is true in all three.
+    expect(STORE_BUSY_MESSAGE).not.toMatch(/upgrad/i);
+    // The whole sentence, so a reworded promise of a retry or an outcome is a
+    // deliberate edit here, not something a phrase check lets through.
+    expect(STORE_BUSY_MESSAGE).toBe(
+      "Another app was changing this store for longer than Facthouse waits, so memory is unavailable " +
+        "here until this app restarts. Tell the person to restart this app once the other app has " +
+        "finished with the store.",
+    );
+    expect(STORE_BUSY_MESSAGE).toContain("until this app restarts");
+    expect(STORE_BUSY_MESSAGE).toContain("once the other app has finished");
+  });
+
   it.each(notBusy)("%s is not busy", (_name, make) => {
     const err = make();
     expect(mcpStoreMessage(err)).not.toBe(STORE_BUSY_MESSAGE);

@@ -936,7 +936,10 @@ describe("one record across a caller's attempts (busy retry)", () => {
     const e = new StoreUpgradeError("step 37 failed", later, { copyFormat: 36 });
     expect(e.message).toContain("A copy of the store at format 36 is at");
     expect(e.message).not.toContain("from before");
-    expect(mcpStoreMessage(e)).toContain("the copy of it at format 36 at");
+    expect(mcpStoreMessage(e)).toContain(
+      `the format 36 copy of it at ${later.replace(/\\/g, "/")} are safe`,
+    );
+    expect(mcpStoreMessage(e)).not.toMatch(/at format \d+ at /);
     expect(new StoreUpgradeError("step 37 failed", later).message).toContain("A copy from before the upgrade is at");
   });
 
