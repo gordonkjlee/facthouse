@@ -45,8 +45,16 @@ const JUMP_MS = 121_000;
 let root: string | undefined;
 const children: ChildProcess[] = [];
 
-afterEach(() => {
-  for (const c of children.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
+/** Kill a server and wait until it has gone: on Windows its open store blocks removing the folder until then. */
+async function stop(c: ChildProcess): Promise<void> {
+  if (c.exitCode !== null || c.signalCode !== null) return;
+  const gone = new Promise<void>((resolve) => c.once("exit", () => resolve()));
+  c.kill("SIGKILL");
+  await gone;
+}
+
+afterEach(async () => {
+  for (const c of children.splice(0)) await stop(c);
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -194,7 +202,7 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
         holder.close();
       }
     }
-    for (const c of children.splice(0)) c.kill("SIGKILL");
+    for (const c of children.splice(0)) await stop(c);
     expect(storeFormat(file)).toBe(35);
   }, 90_000);
 

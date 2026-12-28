@@ -108,6 +108,13 @@ describe("the store is busy", () => {
     // stayed busy, and when a new store was busy at start: no upgrade claim
     // is true in all three.
     expect(STORE_BUSY_MESSAGE).not.toMatch(/upgrad/i);
+    // The whole sentence, so a reworded promise of a retry or an outcome is a
+    // deliberate edit here, not something a phrase check lets through.
+    expect(STORE_BUSY_MESSAGE).toBe(
+      "Another app was changing this store for longer than Facthouse waits, so memory is unavailable " +
+        "here until this app restarts. Tell the person to restart this app once the other app has " +
+        "finished with the store.",
+    );
     expect(STORE_BUSY_MESSAGE).toContain("until this app restarts");
     expect(STORE_BUSY_MESSAGE).toContain("once the other app has finished");
   });
