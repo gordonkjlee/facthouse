@@ -14,7 +14,7 @@ const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const PLUGIN = path.join(ROOT, "plugins", "facthouse");
 
 const PITCH =
-  "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.";
+  "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.";
 
 const RIVAL = /mem0|mcp\.[a-z0-9-]+\.ai|hosted openmemory/i;
 

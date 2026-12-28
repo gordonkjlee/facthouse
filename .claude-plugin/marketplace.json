@@ -4,13 +4,13 @@
     "name": "Gordon Lee"
   },
   "metadata": {
-    "description": "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own."
+    "description": "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents."
   },
   "plugins": [
     {
       "name": "facthouse",
       "source": "./plugins/facthouse",
-      "description": "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own."
+      "description": "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents."
     }
   ]
 }
