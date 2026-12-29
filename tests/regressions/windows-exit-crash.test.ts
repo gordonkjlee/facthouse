@@ -37,6 +37,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { stopChild } from "../helpers/stdio-servers.js";
 import { bindLoopback } from "../../src/loopback.js";
 
 const { openDatabase, closeDatabase, pragmaWrite } = await import("../../src/db/connection.js");
@@ -70,7 +71,7 @@ let host: Server | null = null;
 const children: ChildProcess[] = [];
 
 afterEach(async () => {
-  for (const c of children.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
+  for (const c of children.splice(0)) await stopChild(c);
   if (host) {
     host.closeAllConnections();
     await new Promise<void>((r) => host!.close(() => r()));

@@ -28,6 +28,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { stopChild } from "../helpers/stdio-servers.js";
 import { STORE_BUSY_MESSAGE } from "../../src/db/store-open.js";
 
 const { openDatabase, closeDatabase, pragmaWrite } = await import("../../src/db/connection.js");
@@ -45,16 +46,8 @@ const JUMP_MS = 121_000;
 let root: string | undefined;
 const children: ChildProcess[] = [];
 
-/** Kill a server and wait until it has gone: on Windows its open store blocks removing the folder until then. */
-async function stop(c: ChildProcess): Promise<void> {
-  if (c.exitCode !== null || c.signalCode !== null) return;
-  const gone = new Promise<void>((resolve) => c.once("exit", () => resolve()));
-  c.kill("SIGKILL");
-  await gone;
-}
-
 afterEach(async () => {
-  for (const c of children.splice(0)) await stop(c);
+  for (const c of children.splice(0)) await stopChild(c);
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -202,7 +195,7 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
         holder.close();
       }
     }
-    for (const c of children.splice(0)) await stop(c);
+    for (const c of children.splice(0)) await stopChild(c);
     expect(storeFormat(file)).toBe(35);
   }, 90_000);
 

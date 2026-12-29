@@ -18,6 +18,7 @@ import type { Db } from "../../src/db/connection.js";
 import type { IntelligenceUsage } from "../../src/intelligence/usage.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
@@ -37,6 +38,7 @@ const { measureHistoricSelection } = await import("../../src/intelligence/histor
 
 let db: Db;
 let scratch: string;
+const servers = new StdioServers();
 const prevProvider = process.env.FACTHOUSE_PROVIDER;
 
 // ---------------------------------------------------------------------------
@@ -324,6 +326,7 @@ describe("PR 2: single after-run owner", () => {
     vi.restoreAllMocks();
     if (prevProvider === undefined) delete process.env.FACTHOUSE_PROVIDER;
     else process.env.FACTHOUSE_PROVIDER = prevProvider;
+    await servers.closeAll();
     rmSync(scratch, { recursive: true, force: true });
   });
 
@@ -551,7 +554,7 @@ describe("PR 2: single after-run owner", () => {
       // printed has been read, and nothing more can change the store.
       const stderrEnded = new Promise<void>((r) => transport.stderr?.once("end", () => r()));
       const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-      await client.connect(transport);
+      await servers.connect(client, transport);
       // The server process itself: the SDK's close() ends stdin but kills a
       // server still up 2 s later, which would hide one that lingers.
       const child = (transport as unknown as { _process?: import("node:child_process").ChildProcess })._process;

@@ -28,6 +28,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -73,7 +74,7 @@ describe.runIf(required)("the semantic eval is required in this run", () => {
 });
 
 let root: string;
-let clients: Client[] = [];
+const servers = new StdioServers();
 
 async function connect(dataDir: string): Promise<Client> {
   const env: Record<string, string> = {};
@@ -91,8 +92,7 @@ async function connect(dataDir: string): Promise<Client> {
     stderr: "ignore",
   });
   const client = new Client({ name: "semantic-eval", version: "1.0.0" }, { capabilities: {} });
-  await client.connect(transport);
-  clients.push(client);
+  await servers.connect(client, transport);
   return client;
 }
 
@@ -145,8 +145,7 @@ const contents = (response: any): string[] =>
   (response.results ?? []).map((r: any) => r.fact.content);
 
 afterEach(async () => {
-  await Promise.all(clients.map((c) => c.close().catch(() => {})));
-  clients = [];
+  await servers.closeAll();
   if (root) rmSync(root, { recursive: true, force: true });
 });
 
@@ -242,8 +241,7 @@ describe.skipIf(unavailable)(
       const flooded = await json(client, "search_knowledge", { query: "quantum physics" });
       expect(contents(flooded).length).toBeGreaterThan(0);
 
-      await client.close();
-      clients = [];
+      await servers.closeAll();
 
       // Same store, same model, floor restored to the provider's measured
       // value. This is what ships.
