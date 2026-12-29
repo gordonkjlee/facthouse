@@ -330,6 +330,39 @@ describe("piped liveness", () => {
     expect(INIT_PROMPTS.progressStep.batches).toBe("Integrating facts, 50 at a time");
   });
 
+  it("piped: a run of several batches says its count in every still-working line", () => {
+    const o = fakeOut(false);
+    const c = clock();
+    const p = createTtyProgress({ out: o.out, now: c.now, tickMs: 0, quietMs: 150_000 });
+    p.start({ models: { integrate: "cli/sonnet" }, dataDir: STORE });
+    p.onIntegrateProgress(0, 69_704, "batches");
+    c.advance(1_200_000);
+    p.onIntegrateProgress(50, 69_704, "batches");
+    c.advance(160_000);
+    p.tick();
+    expect(o.text()).toContain("Integrating facts, 50 at a time: 50 of 69704, still working (0:22:40)");
+    p.stop();
+  });
+
+  it("terminal: time left for batches comes from finished batches and holds still between them", () => {
+    const o = fakeOut(true, 120);
+    const c = clock();
+    const p = createTtyProgress({ out: o.out, now: c.now, tickMs: 0 });
+    p.start({ models: { integrate: "cli/sonnet" }, dataDir: STORE });
+    p.onIntegrateProgress(0, 200, "batches");
+    c.advance(1_200_000);
+    p.onIntegrateProgress(50, 200, "batches");
+    p.tick();
+    const first = screen(o.text()).find((r) => r.startsWith("Integrating facts"));
+    expect(first).toBeDefined();
+    expect(first).toContain("~1h left in this step");
+    c.advance(600_000);
+    p.tick();
+    const later = screen(o.text()).find((r) => r.startsWith("Integrating facts"));
+    expect(later).toContain("~1h left in this step");
+    p.stop();
+  });
+
   it("says it is still waiting when the wait is the first step (integrate only)", () => {
     const o = fakeOut(false);
     const e = fakeOut(false);

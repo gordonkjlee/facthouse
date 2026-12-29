@@ -24,6 +24,7 @@ const { takeStep, slotState, releaseRun } = await import("../../src/db/consolida
 const stepsModule = await import("../../src/intelligence/steps.js");
 const { stepsBusyLines } = await import("../../src/intelligence/steps-busy.js");
 const { afterRunLines } = await import("../../src/cli/after-run.js");
+const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
 
 const INTEGRATE_ONLY = { copy: false, extract: false, integrate: true } as const;
 /** The one definition of the batch size; undefined before the fix. */
@@ -50,6 +51,10 @@ const IN_FLIGHT = `SELECT COUNT(*) AS n FROM session_facts sf
     AND NOT EXISTS (SELECT 1 FROM consolidations c WHERE c.id = sf.consolidation_id)`;
 const PENDING = `SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`;
 const FACTS = `SELECT COUNT(*) AS n FROM facts`;
+
+async function setCreated(db: Db, content: string, at: string): Promise<void> {
+  await db.prepare(`UPDATE session_facts SET created_at = ? WHERE content = ?`).run(at, content);
+}
 
 /** `n` distinct facts, 20 per conversation, said one minute apart in creation order. */
 async function seed(db: Db, n: number): Promise<void> {
@@ -333,46 +338,104 @@ describe("integrate in bounded, committed batches", () => {
     expect(added).toBe(WAITING + 1);
   });
 
-  it("never cuts inside a said-time tie, so tied facts are ordered as one claim would order them", async () => {
+  it("orders facts said at the same time by when they were created, in one claim or across a cut", async () => {
+    const supersedingProvider = (): Provider => {
+      const base = heuristic();
+      return {
+        ...base,
+        classifyFacts: async (facts) =>
+          facts.map((f) => ({ id: f.id, content: f.content, domain: "general", subdomain: null })),
+        detectSupersessionBatch: undefined,
+        supersessionBatchLimit: undefined,
+        detectSupersession: async (newFact, existing) => {
+          if (!newFact.content.includes("sold the Fiat")) return null;
+          const target = existing.find((f) => f.content.includes("drives a Fiat"));
+          return target
+            ? { existingFactId: target.id, reason: "sold it", basis: "change", source_quality: "heuristic" }
+            : null;
+        },
+      };
+    };
+    const tie = "2026-03-01T09:00:00.000Z";
+    const fiatIsCurrent = async (): Promise<number> => {
+      const row = (await db
+        .prepare(`SELECT is_latest FROM facts WHERE content = 'The user drives a Fiat'`)
+        .get()) as { is_latest: number } | undefined;
+      expect(row).toBeDefined();
+      return Number(row!.is_latest);
+    };
+
+    // One claim: "drives" created first, "sold" second and hinted (a hint used
+    // to put it first among facts said at the same time).
+    const one = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, { session_id: one.id, content: "The user drives a Fiat", said_at: tie });
+    await insertSessionFact(db, { session_id: one.id, content: "The user sold the Fiat", domain_hint: "general", said_at: tie });
+    // Distinct creation times, whatever the clock's resolution.
+    await setCreated(db, "The user drives a Fiat", "2026-03-01T09:00:00.001Z");
+    await setCreated(db, "The user sold the Fiat", "2026-03-01T09:00:00.002Z");
+    await consolidate(db, supersedingProvider(), undefined, null, INTEGRATE_ONLY);
+    expect(await fiatIsCurrent()).toBe(0);
+  });
+
+  it("splits a said-time tie larger than a batch (a copied file's lines share one time)", async () => {
     const session = await createSession(db, { source_tool: "test", project: null });
-    for (let i = 0; i < CAP - 1; i++) {
+    // As Cursor lines carry no speech time: every fact has the file's time.
+    for (let i = 0; i < WAITING; i++) {
       await insertSessionFact(db, {
         session_id: session.id,
         content: `Alex visited Acme site ${i} with colleague Robin${i}`,
-        said_at: new Date(Date.parse("2026-02-01T09:00:00.000Z") + i * 60_000).toISOString(),
+        said_at: "2026-03-01T09:00:00.000Z",
       });
     }
-    const tie = "2026-03-01T09:00:00.000Z";
-    // Created first, no hint: classified after the hinted fact below.
-    await insertSessionFact(db, { session_id: session.id, content: "The user sold the Fiat", said_at: tie });
-    // Created second, hinted: integrate orders it first within the tie.
-    await insertSessionFact(db, {
-      session_id: session.id,
-      content: "The user drives a Fiat",
-      domain_hint: "general",
-      said_at: tie,
+    let mostInFlight = 0;
+    const provider = watched(async () => {
+      mostInFlight = Math.max(mostInFlight, await count(db, IN_FLIGHT));
     });
-    const base = heuristic();
-    const provider: Provider = {
-      ...base,
-      classifyFacts: async (facts) =>
-        facts.map((f) => ({ id: f.id, content: f.content, domain: "general", subdomain: null })),
-      detectSupersessionBatch: undefined,
-      supersessionBatchLimit: undefined,
-      detectSupersession: async (newFact, existing) => {
-        if (!newFact.content.includes("sold the Fiat")) return null;
-        const target = existing.find((f) => f.content.includes("drives a Fiat"));
-        return target
-          ? { existingFactId: target.id, reason: "sold it", basis: "change", source_quality: "heuristic" }
-          : null;
-      },
-    };
-    await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
-    const fiat = (await db
-      .prepare(`SELECT is_latest FROM facts WHERE content = 'The user drives a Fiat'`)
-      .get()) as { is_latest: number } | undefined;
-    expect(fiat).toBeDefined();
-    expect(Number(fiat!.is_latest)).toBe(0);
+    const result = await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+    expect(mostInFlight).toBeGreaterThan(0);
+    expect(mostInFlight).toBeLessThanOrEqual(CAP);
+    expect(result.factsIntegrated).toBe(WAITING);
+  });
+
+  it("a capture that matches a fact a previous batch stored is recorded as corroborating it", async () => {
+    const live = await createSession(db, { source_tool: "test", project: null });
+    // The live capture: created first, said in December.
+    await insertSessionFact(db, {
+      session_id: live.id,
+      content: "Alex is allergic to shellfish",
+      source_origin: "explicit",
+      importance: 0.95,
+      said_at: "2026-12-20T09:00:00.000Z",
+    });
+    // A history import said in 2025, holding the same sentence and enough
+    // other facts that the capture falls into a later batch.
+    const imported = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: imported.id,
+      content: "Alex is allergic to shellfish",
+      source_origin: "inferred",
+      said_at: "2025-06-01T09:00:00.000Z",
+    });
+    for (let i = 0; i < CAP; i++) {
+      await insertSessionFact(db, {
+        session_id: imported.id,
+        content: `Alex visited Acme site ${i} with colleague Robin${i}`,
+        source_origin: "inferred",
+        said_at: new Date(Date.parse("2025-07-01T09:00:00.000Z") + i * 60_000).toISOString(),
+      });
+    }
+    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    const facts = (await db
+      .prepare(`SELECT id FROM facts WHERE content = 'Alex is allergic to shellfish'`)
+      .all()) as Array<{ id: string }>;
+    expect(facts).toHaveLength(1);
+    expect(
+      await count(
+        db,
+        `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ? AND kind = 'corroborated_by'`,
+        facts[0]!.id,
+      ),
+    ).toBe(1);
   });
 
   it("chains a conversation's summary from one batch to the next", async () => {
@@ -397,7 +460,7 @@ describe("integrate in bounded, committed batches", () => {
     expect(priors).toEqual([null, "Summary 1", "Summary 2"]);
   });
 
-  it("a lost step after a committed batch keeps it and says so", async () => {
+  it("a lost step after a committed batch keeps it and says so on every surface", async () => {
     await seed(db, WAITING);
     const base = heuristic();
     let stolen = false;
@@ -417,17 +480,53 @@ describe("integrate in bounded, committed batches", () => {
       expect(stolen).toBe(true);
       expect(await count(db, FACTS)).toBe(CAP);
       expect(await count(db, IN_FLIGHT)).toBe(0);
+      expect(result.skipped).toBe(false);
       expect(result.factsIntegrated).toBe(CAP);
+      expect(result.stepsBusy).toEqual([expect.objectContaining({ step: "integrate", reason: "lost" })]);
       const lines = afterRunLines(
         result,
         { steps: { ...INTEGRATE_ONLY }, extractLimit: undefined, choice: "run" },
         "/home/alex/.facthouse",
       ).map((l) => l.text);
-      expect(lines).toContain("Lost the consolidation lock and stopped.");
-      expect(lines).toContain(`${WAITING - CAP} fact(s) still pending integration.`);
+      expect(lines).toContain("Integrate lost its step to another run and stopped; the batches it committed are kept.");
+      expect(lines).toContain(`${WAITING - CAP} facts still pending integration.`);
+      // An all-steps run with lines left offers no command that integrates.
+      const all = afterRunLines(
+        { ...result, eventsRemaining: 120 },
+        { steps: { copy: true, extract: true, integrate: true }, extractLimit: undefined, choice: "run" },
+        "/home/alex/.facthouse",
+      ).map((l) => l.text);
+      expect(all.some((t) => t.includes("consolidate --copy --extract --all"))).toBe(true);
+      expect(all.some((t) => /consolidate --all|--integrate/.test(t))).toBe(false);
+      // The assistant reads the same news.
+      const payload = mcpConsolidatePayload(result);
+      expect(payload.steps_busy).toEqual([expect.objectContaining({ step: "integrate", reason: "lost" })]);
+      expect(payload.facts_integrated).toBe(CAP);
     } finally {
       await db.prepare(`DELETE FROM consolidation_lock`).run();
     }
+  });
+
+  it("an error in a later batch keeps the committed batches and says how many facts they hold", async () => {
+    await seed(db, WAITING);
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args.map(String).join(" "));
+    };
+    try {
+      const provider = watched((call) => {
+        if (call === STOP_AT) throw new Error("synthetic store failure");
+      });
+      await expect(consolidate(db, provider, undefined, null, INTEGRATE_ONLY)).rejects.toThrow(
+        "synthetic store failure",
+      );
+    } finally {
+      console.error = original;
+    }
+    expect(await count(db, FACTS)).toBe(CAP);
+    expect(await count(db, IN_FLIGHT)).toBe(0);
+    expect(errors.some((e) => e.includes(`integrate kept ${CAP} facts from the batches it committed before this error`))).toBe(true);
   });
 
   it("reports a run of several batches as one run-level count", async () => {
@@ -445,6 +544,8 @@ describe("integrate in bounded, committed batches", () => {
     expect(progress.length).toBeGreaterThan(0);
     expect(new Set(progress.map((p) => p[2]))).toEqual(new Set(["batches"]));
     expect(progress[0]).toEqual([0, WAITING, "batches"]);
+    expect(progress).toContainEqual([CAP, WAITING, "batches"]);
+    expect(progress).toContainEqual([2 * CAP, WAITING, "batches"]);
     expect(progress[progress.length - 1]).toEqual([WAITING, WAITING, "batches"]);
     expect(started).toBe(0);
   });

@@ -211,15 +211,18 @@ describe("session facts", () => {
     expect((await getUnconsolidatedFacts(db)).map((f: any) => f.content)).toEqual(["No said time"]);
   });
 
-  it("claimForConsolidation with a limit takes the whole said-time tie at its cut", async () => {
+  it("claimForConsolidation with a limit cuts a said-time tie by creation order", async () => {
     const tie = "2026-03-01T09:00:00.000Z";
-    await insertSessionFact(db, { session_id: sessionId, content: "Before the tie", said_at: "2026-02-01T09:00:00.000Z" });
     await insertSessionFact(db, { session_id: sessionId, content: "Tied one", said_at: tie });
     await insertSessionFact(db, { session_id: sessionId, content: "Tied two", said_at: "2026-03-01T10:00:00+01:00" });
-    await insertSessionFact(db, { session_id: sessionId, content: "After the tie", said_at: "2026-03-02T09:00:00.000Z" });
+    await insertSessionFact(db, { session_id: sessionId, content: "Tied three", said_at: tie });
+    // Distinct creation times, whatever the clock's resolution.
+    for (const [content, at] of [["Tied one", "001"], ["Tied two", "002"], ["Tied three", "003"]]) {
+      await db.prepare(`UPDATE session_facts SET created_at = ? WHERE content = ?`).run(`2026-03-01T09:00:00.${at}Z`, content);
+    }
 
-    expect(await claimForConsolidation(db, "batch-1", 2)).toBe(3);
-    expect((await getUnconsolidatedFacts(db)).map((f: any) => f.content)).toEqual(["After the tie"]);
+    expect(await claimForConsolidation(db, "batch-1", 2)).toBe(2);
+    expect((await getUnconsolidatedFacts(db)).map((f: any) => f.content)).toEqual(["Tied three"]);
   });
 
   it("getClaimedFacts returns only facts with matching consolidation_id", async () => {
