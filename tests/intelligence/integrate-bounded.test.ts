@@ -252,6 +252,8 @@ describe("integrate in bounded, committed batches", () => {
     const arrivals = await createSession(db, { source_tool: "test", project: null });
     let added = 0;
     const provider = watched(async () => {
+      // Bounded, so a run that never stops claiming fails here instead of hanging.
+      if (added >= 3 * WAITING) return;
       added += 1;
       // As capture_fact, or another server's extract, would while this run integrates.
       await insertSessionFact(db, {
@@ -325,6 +327,8 @@ describe("integrate in bounded, committed batches", () => {
     const arrivals = await createSession(db, { source_tool: "test", project: null });
     let added = 0;
     const provider = watched(async () => {
+      // Bounded, so a run that never stops claiming fails here instead of hanging.
+      if (added >= 3 * WAITING) return;
       added += 1;
       await insertSessionFact(db, {
         session_id: arrivals.id,

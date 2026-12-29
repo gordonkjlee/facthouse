@@ -2798,12 +2798,11 @@ async function consolidateRun(
     lastSummary = { text: summaryText, threads };
     if (severalBatches) caller.onIntegrateProgress?.(claimedCommitted, scope, "batches");
 
-    // Between batches. The scope is done; or a stop the summary catch may
-    // have swallowed is honoured before another claim; or the step went to
-    // another run; or an automatic run gives it to the person's run that
-    // wants it (or stands down for one), as extract does after a chunk.
+    // Between batches. The scope is done; or the step went to another run;
+    // or an automatic run gives it to the person's run that wants it (or
+    // stands down for one), as extract does after a chunk. A stop the
+    // summary catch swallowed is honoured at the next claim's abort check.
     if (scopeLeft <= 0) break;
-    throwIfAborted(caller.abort);
     const state = await slotState(db, consolidationId, "integrate", by);
     if (state === "lost") {
       holdsIntegrate = false;
