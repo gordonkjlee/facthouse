@@ -6,8 +6,10 @@
  * handshake, so a client's start-up timeout never covers a backup or a
  * rescore. Every handler therefore goes through this gate:
  *
- * - `upgrading`: wait for the upgrade (up to {@link UPGRADE_WAIT_MS}); most
- *   finish well inside that, and "try again" makes an assistant drop a capture.
+ * - `upgrading`: the store is not settled yet (the upgrade, or a busy retry
+ *   before or after it); wait up to {@link UPGRADE_WAIT_MS}, then answer that
+ *   it is not ready. Most upgrades finish well inside that, and "try again"
+ *   makes an assistant drop a capture.
  * - `refused`: every tool and resource answers with the reason.
  * - `read`: tools that change the store answer with the reason; reads work.
  * - `write`: everything runs. A write the store's guard refuses (another
@@ -18,7 +20,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { isStoreGuardError, type StoreMode } from "../db/store-guard.js";
 import { toolError } from "./tool-error.js";
 
-/** How long a tool waits for an upgrade before answering that it is running. */
+/** How long a tool waits for the pending gate before answering that the store is not ready yet. */
 export const UPGRADE_WAIT_MS = 20_000;
 
 /** Tools that change the store. Every other tool only reads it. */
@@ -34,8 +36,23 @@ export const WRITE_TOOLS: ReadonlySet<string> = new Set([
 /** What a tool is told when the store is read-only and the gate holds no reason of its own. */
 export const READ_ONLY_FALLBACK = "This Facthouse can read this store but not change it.";
 
+/**
+ * What a tool or resource is told when its wait ends with the gate still
+ * pending. The gate is pending only while the deferred server's upgrade loop
+ * runs: the upgrade itself, a retry while another app holds the store before
+ * it, or a retry of a busy write after it (the upgrade already done). So it
+ * names no cause; "try again" holds because the loop settles the gate on every
+ * exit.
+ */
 export const UPGRADING_MESSAGE =
-  "Facthouse is upgrading this store; try again in a moment.";
+  "Facthouse is not ready to use this store yet; try again in a moment.";
+
+/**
+ * What a tool still waiting on the pending gate is told when the server stops
+ * first. The stop can land before the upgrade began, during a retry before it,
+ * or after it finished, so it claims nothing about the upgrade.
+ */
+export const STOPPING_MESSAGE = "Facthouse is stopping, so memory is unavailable here.";
 
 export interface StoreGate {
   readonly mode: StoreMode;

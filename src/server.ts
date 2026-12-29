@@ -23,6 +23,7 @@ import { closeDatabase, isStoreBusyError, type Db } from "./db/connection.js";
 import { openStore } from "./db/store.js";
 import {
   afterRunRoom,
+  DEFERRED_UPGRADE_START_LINE,
   inspectStore,
   mcpStoreMessage,
   newUpgradeRecord,
@@ -40,14 +41,12 @@ const UPGRADE_FALLBACK_START_MS = 3_000;
 /** How long a busy store is retried before the server says it is busy. */
 const UPGRADE_BUSY_RETRY_MS = 120_000;
 
-/** What a tool waiting on a deferred upgrade is told when the server stops first. */
-const UPGRADE_STOPPED =
-  "Facthouse is stopping, so it stopped waiting to upgrade this store. The next start upgrades it.";
 import { ensureSelfEntity } from "./db/entities.js";
 import {
   createStoreGate,
   gateServer,
   READ_ONLY_FALLBACK,
+  STOPPING_MESSAGE,
   type StoreGate,
 } from "./tools/store-gate.js";
 import { loadStoreVocabulary } from "./db/domains.js";
@@ -490,13 +489,15 @@ async function main() {
    * it is busy.
    */
   const runDeferredUpgrade = async (): Promise<void> => {
+    /** Tools still waiting are told the server is stopping (one answer for both stop exits). */
+    const stopWaiting = (): void => gate.settle("refused", STOPPING_MESSAGE);
     // The stop can come between startUpgradeOnce and this turn: then no
-    // attempt starts, and tools still waiting are told why.
+    // attempt starts.
     if (runStop.signal.aborted) {
-      gate.settle("refused", UPGRADE_STOPPED);
+      stopWaiting();
       return;
     }
-    console.error("[facthouse] Upgrading this store; tools wait until it is done.");
+    console.error(`[facthouse] ${DEFERRED_UPGRADE_START_LINE}`);
     const started = Date.now();
     let pause = 250;
     // Said once, as soon as an open returns, so a retry for a later busy
@@ -518,10 +519,10 @@ async function main() {
         return;
       } catch (err) {
         if (isStoreBusyError(err) && Date.now() - started < UPGRADE_BUSY_RETRY_MS) {
-          // The stop ends the wait and starts no further attempt; the store
-          // keeps its format, and tools still waiting are told why.
+          // The stop ends the wait and starts no further attempt (the upgrade
+          // may or may not have run; a busy write after it is retried here too).
           if (runStop.signal.aborted || !(await pauseUnlessStopping(pause))) {
-            gate.settle("refused", UPGRADE_STOPPED);
+            stopWaiting();
             return;
           }
           pause = Math.min(pause * 2, 5_000);

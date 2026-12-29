@@ -24,6 +24,15 @@ import { withoutStoreEnv } from "../helpers/cli-env.js";
 const { openDatabase, closeDatabase, pragmaWrite } = await import("../../src/db/connection.js");
 const { MIGRATIONS, getSchemaVersion } = await import("../../src/db/schema.js");
 const { readStoreMeta, unguardedTables } = await import("../../src/db/store-guard.js");
+const { DEFERRED_UPGRADE_START_LINE } = await import("../../src/db/store-open.js");
+
+/** The deferred server's start line is a whole stderr line, and no line promises how tools wait. */
+function expectDeferredStartLine(err: string): void {
+  const lines = err.split(/\r?\n/);
+  expect(DEFERRED_UPGRADE_START_LINE).toBeTypeOf("string");
+  expect(lines).toContain(`[facthouse] ${DEFERRED_UPGRADE_START_LINE}`);
+  expect(lines.filter((l) => /wait/i.test(l))).toEqual([]);
+}
 
 const DIST = fileURLToPath(new URL("../../dist/db/store-open.js", import.meta.url));
 const haveDist = existsSync(DIST);
@@ -1021,7 +1030,7 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
     expect(raced.history).toEqual([{ engine: "a", from: 35, to: 37 }]);
     expect(existsSync(path.join(dir!, "s-busy"))).toBe(true);
     const err = raced.outs[0]!.err;
-    expect(err).toContain("Upgrading this store; tools wait until it is done.");
+    expectDeferredStartLine(err);
     expect(raced.copies.map((c) => c.header)).toEqual([35]);
     expect(err).toContain("Another Facthouse finished upgrading this store to format 37 meanwhile");
     for (const copy of raced.backups) expect(err).toContain(copy);
@@ -1128,7 +1137,7 @@ describe.skipIf(!haveDist)("an upgrade that copied the store and then met a busy
     const raced = await inLockRace(35, [a, server]);
     expect(raced.history).toEqual([{ engine: "a", from: 35, to: 37 }]);
     const err = raced.outs[1]!.err;
-    expect(err).toContain("Upgrading this store; tools wait until it is done.");
+    expectDeferredStartLine(err);
     expect(err).toContain("Another Facthouse finished upgrading this store to format 37 meanwhile.");
     expect(err).not.toContain("Store upgraded");
     expect(raced.backups).toEqual([]);

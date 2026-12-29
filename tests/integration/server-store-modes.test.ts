@@ -1,6 +1,6 @@
 /**
  * The built MCP server against stores it must treat differently: an older
- * store it upgrades after the handshake (tools wait, then work), and a store
+ * store it upgrades after the handshake (a tool waits a while for it, then works), and a store
  * a newer Facthouse upgraded (reads work, saves are refused with the reason).
  *
  * Requires a build (CI runs `build` before `test`); skips when dist is absent.

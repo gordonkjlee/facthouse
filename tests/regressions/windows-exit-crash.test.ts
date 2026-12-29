@@ -255,9 +255,8 @@ async function makeOlderStore(dataDir: string): Promise<void> {
 
 type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
 
-/** What a tool waiting on an older store's upgrade is told when the server stops first (server.ts). */
-const UPGRADE_STOPPED =
-  "Facthouse is stopping, so it stopped waiting to upgrade this store. The next start upgrades it.";
+/** What a tool waiting on an older store's upgrade is told when the server stops first. */
+const { STOPPING_MESSAGE } = await import("../../src/tools/store-gate.js");
 
 /** What the preload prints, with the time, when it delivers the file-triggered Ctrl+C. */
 const SIGINT_MARK = "[test] sigint at ";
@@ -813,7 +812,8 @@ describe.skipIf(!runnable)("the server leaving while an HTTP model run is in fli
       const answered = await within(waiting, CEILING_MS);
       expect(answered, "the waiting tool call was not answered before the server left").not.toBe("timeout");
       expect((answered as RpcReply).result?.isError).toBe(true);
-      expect(JSON.parse((answered as RpcReply).result?.content?.[0]?.text ?? "{}")).toEqual({ error: UPGRADE_STOPPED });
+      expect(STOPPING_MESSAGE).toBeTypeOf("string");
+      expect(JSON.parse((answered as RpcReply).result?.content?.[0]?.text ?? "{}")).toEqual({ error: STOPPING_MESSAGE });
       const exit = await within(server.exited, CEILING_MS);
       expect(exit, "the stop waited for the busy upgrade").not.toBe("timeout");
       const { code, at } = exit as { code: number | null; at: number };
