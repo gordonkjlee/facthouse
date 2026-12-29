@@ -248,7 +248,7 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
     );
     // Integrate commits in batches: a loss part-way is news, with what was kept.
     expect(consolidate).toContain(
-      "lost means another run took integrate after this call had committed some batches (facts_integrated counts them)",
+      "lost means another run took integrate after this call had committed some batches (facts_integrated counts them); by and since name that run, or other when it cannot be read",
     );
     expect(consolidate).not.toMatch(/so this call did not do that step/);
     expect(consolidate).not.toMatch(/this call ran no model step/);

@@ -25,6 +25,7 @@ const stepsModule = await import("../../src/intelligence/steps.js");
 const { stepsBusyLines } = await import("../../src/intelligence/steps-busy.js");
 const { afterRunLines } = await import("../../src/cli/after-run.js");
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
+const { lastHeardByFactId } = await import("../../src/db/fact-relations.js");
 
 const INTEGRATE_ONLY = { copy: false, extract: false, integrate: true } as const;
 /** The one definition of the batch size; undefined before the fix. */
@@ -401,18 +402,8 @@ describe("integrate in bounded, committed batches", () => {
     expect(result.factsIntegrated).toBe(WAITING);
   });
 
-  it("a capture that matches a fact a previous batch stored is recorded as corroborating it", async () => {
-    const live = await createSession(db, { source_tool: "test", project: null });
-    // The live capture: created first, said in December.
-    await insertSessionFact(db, {
-      session_id: live.id,
-      content: "Alex is allergic to shellfish",
-      source_origin: "explicit",
-      importance: 0.95,
-      said_at: "2026-12-20T09:00:00.000Z",
-    });
-    // A history import said in 2025, holding the same sentence and enough
-    // other facts that the capture falls into a later batch.
+  it("a capture that restates a fact a previous run stored is recorded as a restatement, never as corroboration", async () => {
+    // A history import said in 2025, integrated first.
     const imported = await createSession(db, { source_tool: "test", project: null });
     await insertSessionFact(db, {
       session_id: imported.id,
@@ -420,25 +411,88 @@ describe("integrate in bounded, committed batches", () => {
       source_origin: "inferred",
       said_at: "2025-06-01T09:00:00.000Z",
     });
-    for (let i = 0; i < CAP; i++) {
+    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    const fact = (await db
+      .prepare(`SELECT id, confidence FROM facts WHERE content = 'Alex is allergic to shellfish'`)
+      .get()) as { id: string; confidence: number };
+    // The live capture of the same sentence, said in December.
+    const live = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: live.id,
+      content: "Alex is allergic to shellfish",
+      source_origin: "explicit",
+      importance: 0.95,
+      said_at: "2026-12-20T09:00:00.000Z",
+    });
+    const result = await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM facts WHERE content = 'Alex is allergic to shellfish'`)).toBe(1);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ? AND kind = 'restated'`, fact.id)).toBe(1);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ? AND kind = 'corroborated_by'`, fact.id)).toBe(0);
+    expect(result.corroborations).toBe(0);
+    // Not evidence: the score is what it was.
+    const after = (await db.prepare(`SELECT confidence FROM facts WHERE id = ?`).get(fact.id)) as { confidence: number };
+    expect(Number(after.confidence)).toBeCloseTo(Number(fact.confidence));
+    // Heard again: when it was last heard is the capture's said time.
+    const heard = await lastHeardByFactId(db, [fact.id]);
+    expect(heard.get(fact.id)).toBe("2026-12-20T09:00:00.000Z");
+  });
+
+  it("the same restatement rule holds inside one batch and across a cut", async () => {
+    // Inside one claim: the extracted fact was written first and wins; the
+    // capture of the same sentence is its restatement.
+    const one = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: one.id,
+      content: "Robin works at Acme",
+      source_origin: "inferred",
+      said_at: "2026-03-01T09:00:00.000Z",
+    });
+    const two = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: two.id,
+      content: "Robin works at Acme",
+      source_origin: "explicit",
+      said_at: "2026-03-01T10:00:00.000Z",
+    });
+    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    const fact = (await db.prepare(`SELECT id FROM facts WHERE content = 'Robin works at Acme'`).get()) as {
+      id: string;
+    };
+    expect(await count(db, `SELECT COUNT(*) AS n FROM facts WHERE content = 'Robin works at Acme'`)).toBe(1);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ? AND kind = 'restated'`, fact.id)).toBe(1);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM fact_relations WHERE kind = 'corroborated_by'`)).toBe(0);
+  });
+
+  it("an exact-wording duplicate split by a cut stays one current fact", async () => {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    // The second copy in a conversation of its own (one conversation holds a wording once).
+    const later = await createSession(db, { source_tool: "test", project: null });
+    for (let i = 0; i < WAITING; i++) {
       await insertSessionFact(db, {
-        session_id: imported.id,
-        content: `Alex visited Acme site ${i} with colleague Robin${i}`,
+        session_id: i === 70 ? later.id : session.id,
+        content: i === 0 || i === 70 ? "Alex prefers green tea in the morning" : `Alex visited Acme site ${i} with colleague Robin${i}`,
         source_origin: "inferred",
-        said_at: new Date(Date.parse("2025-07-01T09:00:00.000Z") + i * 60_000).toISOString(),
+        said_at: new Date(Date.parse("2026-03-01T09:00:00.000Z") + i * 60_000).toISOString(),
       });
     }
-    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
-    const facts = (await db
-      .prepare(`SELECT id FROM facts WHERE content = 'Alex is allergic to shellfish'`)
-      .all()) as Array<{ id: string }>;
-    expect(facts).toHaveLength(1);
+    // A model that classifies the second copy elsewhere and answers add:
+    // only a wording check across every domain catches it.
+    const base = heuristic();
+    let seen = 0;
+    const provider: Provider = {
+      ...base,
+      classifyFacts: async (facts) =>
+        facts.map((f) => {
+          const tea = f.content.includes("green tea");
+          if (tea) seen += 1;
+          return { id: f.id, content: f.content, domain: tea && seen > 1 ? "health" : "preferences", subdomain: null };
+        }),
+      reconcile: async () => ({ kind: "add" }),
+    };
+    await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+    expect(seen).toBe(2);
     expect(
-      await count(
-        db,
-        `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ? AND kind = 'corroborated_by'`,
-        facts[0]!.id,
-      ),
+      await count(db, `SELECT COUNT(*) AS n FROM facts WHERE content = 'Alex prefers green tea in the morning' AND is_latest = 1`),
     ).toBe(1);
   });
 
@@ -506,6 +560,37 @@ describe("integrate in bounded, committed batches", () => {
       const payload = mcpConsolidatePayload(result);
       expect(payload.steps_busy).toEqual([expect.objectContaining({ step: "integrate", reason: "lost" })]);
       expect(payload.facts_integrated).toBe(CAP);
+    } finally {
+      await db.prepare(`DELETE FROM consolidation_lock`).run();
+    }
+  });
+
+  it("a lost step names the run that took it", async () => {
+    await seed(db, WAITING);
+    const base = heuristic();
+    let stolen = false;
+    const provider: Provider = {
+      ...base,
+      summarise: async (...args: Parameters<Provider["summarise"]>) => {
+        if (!stolen) {
+          stolen = true;
+          // A consolidate run the person started takes integrate's slot.
+          const row = (await db.prepare(`SELECT holder FROM consolidation_lock WHERE id = 1`).get()) as { holder: string };
+          const doc = JSON.parse(row.holder) as { steps: Record<string, Record<string, unknown>> };
+          const now = new Date().toISOString();
+          doc.steps.integrate = { ...doc.steps.integrate, id: "person-run", by: "cli", since: now, at: now };
+          await db.prepare(`UPDATE consolidation_lock SET holder = ? WHERE id = 1`).run(JSON.stringify(doc));
+        }
+        return base.summarise(...args);
+      },
+    };
+    try {
+      const result = await consolidate(db, provider, undefined, null, INTEGRATE_ONLY, { trigger: "scheduler" });
+      expect(stolen).toBe(true);
+      expect(result.stepsBusy).toEqual([expect.objectContaining({ step: "integrate", reason: "lost", by: "cli" })]);
+      expect(mcpConsolidatePayload(result).steps_busy).toEqual([
+        expect.objectContaining({ step: "integrate", reason: "lost", by: "cli" }),
+      ]);
     } finally {
       await db.prepare(`DELETE FROM consolidation_lock`).run();
     }
