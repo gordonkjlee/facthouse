@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.62.0](https://github.com/gordonkjlee/facthouse/compare/v0.61.6...v0.62.0) (2026-12-29)
+
+
+### Features
+
+* **copy:** make the owner's line the lockup ([#493](https://github.com/gordonkjlee/facthouse/issues/493)) ([161ed4a](https://github.com/gordonkjlee/facthouse/commit/161ed4a95fb537011678585cb2ae3eea6f3f131b))
+
+
+### Bug Fixes
+
+* **deps:** take hono 4.13.28 for the Lambda adapter Host header advisory ([#489](https://github.com/gordonkjlee/facthouse/issues/489)) ([9934030](https://github.com/gordonkjlee/facthouse/commit/99340300ebc9f6d2d901d1de1c51cda9a34fa49f))
+* **server:** say a busy store stays unavailable until the app restarts ([#491](https://github.com/gordonkjlee/facthouse/issues/491)) ([8af08b1](https://github.com/gordonkjlee/facthouse/commit/8af08b1bd1d4dd81c0203917f3f17bceb5414f8b))
+
 ## [0.61.6](https://github.com/gordonkjlee/facthouse/compare/v0.61.5...v0.61.6) (2026-12-27)
 
 
