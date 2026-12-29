@@ -17,6 +17,7 @@ const {
   keywordSearch,
   sanitiseFtsQuery,
   incrementFactAccess,
+  listCurrentFactWordings,
 } = await import("../../src/db/facts.js");
 
 /** Spin until the ISO clock is strictly after `iso` so as-of tests can split instants. */
@@ -699,5 +700,15 @@ describe("getFactsByDomains", () => {
     const ids = (await getFactsByDomains(db, ["profile", "Profile"])).map((f: any) => f.id);
     expect(ids).toContain(now.id);
     expect(ids).not.toContain(old.id);
+  });
+});
+
+describe("listCurrentFactWordings", () => {
+  it("lists every current fact in every domain, and leaves out a replaced one", async () => {
+    const old = await insertFact(db, { content: "Alex lives in Leeds", domain: "profile", source_type: "explicit" });
+    await insertFact(db, { content: "Alex prefers green tea", domain: "preferences", source_type: "explicit" });
+    await supersedeFact(db, old.id, { content: "Alex lives in York", domain: "profile", source_type: "explicit" });
+    const wordings = (await listCurrentFactWordings(db)).map((f) => f.content).sort();
+    expect(wordings).toEqual(["Alex lives in York", "Alex prefers green tea"]);
   });
 });

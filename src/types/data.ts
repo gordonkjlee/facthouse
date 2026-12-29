@@ -102,12 +102,19 @@ export function isReplacementBasis(basis: SupersessionBasis | null | undefined):
 /**
  * A recorded supersession decision. The row is evidence of what was decided;
  * it is not a filter on search or on the domain candidate pool.
+ *
+ * `restated`: a capture repeated a fact the store already holds. It says the
+ * fact was heard again (it moves when the fact was last heard, a search
+ * ranking input) and is never corroboration: confidence and the corroboration
+ * count ignore it. A plain TEXT kind: older engines read only the kinds they
+ * name, so they skip it.
  */
 export const FACT_RELATION_KINDS = [
   "supersedes",
   "kept_alongside",
   "corroborated_by",
   "overlap_noted",
+  "restated",
 ] as const;
 export type FactRelationKind = (typeof FACT_RELATION_KINDS)[number];
 

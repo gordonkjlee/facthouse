@@ -406,7 +406,8 @@ export type HolderBy = RunBy | "other";
  * `stood-down` a run the person started is active, so this automatic run does
  * no model step; `handed-over` this run gave its step to that run; `lost`
  * another run took integrate from this run after it had committed a batch
- * (the committed batches stay; `by` is `other`, `since` when it was found).
+ * (the committed batches stay; `by` and `since` name that run as the slot
+ * does, or `other` and the moment of finding when it cannot be read).
  */
 export interface StepBusy {
   step: Step;
@@ -1063,6 +1064,17 @@ export async function slotState(db: Db, runId: string, step: Step, by: RunBy): P
   if (want && want.id !== runId) return "yield";
   if (by !== "cli" && otherPerson(view.doc, runId)) return "yield";
   return "own";
+}
+
+/**
+ * Read only: who holds `step` now, and since when; a plain holder (an older
+ * engine or import) is `other`. Null when no live run holds it.
+ */
+export async function stepHolder(db: Db, step: Step): Promise<{ by: HolderBy; since: string } | null> {
+  const view = await readView(db);
+  if (view.plain) return { by: "other", since: view.plain.since };
+  const slot = view.doc.steps[step];
+  return slot ? { by: slot.by, since: slot.since } : null;
 }
 
 /**

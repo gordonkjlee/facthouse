@@ -160,6 +160,7 @@ import {
   countFactsByDomain,
   getFactsByDomain,
   isFactActive,
+  listCurrentFactWordings,
   supersedeFact,
 } from "../db/facts.js";
 import { createSource } from "../db/sources.js";
@@ -195,6 +196,7 @@ import {
   releaseStep,
   slotState,
   standingDownFor,
+  stepHolder,
   takeStep,
   waitForStep,
   LOCK_LOST_REASON,
@@ -1145,13 +1147,20 @@ async function consolidateRun(
     });
   };
 
-  /** Integrate went to another run after this run committed a batch. */
-  const lostIntegrate = (): StepBusy => ({
-    step: "integrate",
-    by: "other",
-    since: new Date().toISOString(),
-    reason: "lost",
-  });
+  /**
+   * Integrate went to another run after this run committed a batch: that
+   * run, as the slot names it, else `other` (unreadable, or no live holder)
+   * with the moment the loss was found.
+   */
+  const lostIntegrate = async (): Promise<StepBusy> => {
+    const holder = await stepHolder(db, "integrate").catch(() => null);
+    return {
+      step: "integrate",
+      by: holder?.by ?? "other",
+      since: holder?.since ?? new Date().toISOString(),
+      reason: "lost",
+    };
+  };
   /**
    * Take `step` for this run. A person's run that meets an automatic holder
    * waits for the hand-over (saying so once); anything else that is busy is
@@ -1460,7 +1469,8 @@ async function consolidateRun(
     // waiting facts in said order, is committed with its own row, and has its
     // conversations' summaries written, before the next is claimed. A stop
     // loses only the batch in hand. The run's scope is fixed at its first
-    // claim: as many facts as wait then.
+    // claim: as many facts as wait then, unless it hands integrate over,
+    // loses it, or is stopped.
     for (let batchNo = 0; ; batchNo++) {
     if (integrateNow) {
       throwIfAborted(caller.abort);
@@ -1485,7 +1495,7 @@ async function consolidateRun(
         // The step went to another run; the committed batches stay.
         if (batchesCommitted > 0) {
           holdsIntegrate = false;
-          stepsBusy.push(lostIntegrate());
+          stepsBusy.push(await lostIntegrate());
           break;
         }
         return await finish(await skipLost());
@@ -1749,6 +1759,49 @@ async function consolidateRun(
       if (current.created_at < incumbent.created_at) return current;
       return incumbent;
     };
+    // Every current fact's wording, in every domain: one wording is one
+    // current fact, across batches and runs, whatever domain each copy is
+    // classified into (inside a batch, `seenBatchContent` does the same).
+    const storedWording = new Map<string, { id: string; session_id: string | null }>();
+    for (const fact of await listCurrentFactWordings(db)) {
+      const key = normaliseForDedup(fact.content);
+      if (!storedWording.has(key)) storedWording.set(key, { id: fact.id, session_id: fact.session_id });
+    }
+    // Captures that repeated a fact the store holds, or one this batch keeps:
+    // written as `restated` (heard again, never corroboration).
+    const restatements: Array<{
+      factId: string | null;
+      winnerSessionFactId: string | null;
+      sessionFactId: string;
+      verdict: ContextVerdict;
+      factProject: string | null;
+      candidateProject: string | null;
+    }> = [];
+    /**
+     * A candidate a stored fact already says: nothing new to integrate. From
+     * another project it corroborates that fact; an explicit capture from the
+     * same (or no) project is a restatement of it; anything else leaves no row.
+     */
+    const recordStoredTwin = async (
+      twin: { id: string; session_id: string | null },
+      sessionFact: SessionFact,
+    ): Promise<void> => {
+      if (twin.session_id && !projectBySession.has(twin.session_id)) {
+        for (const [id, project] of await getProjectsForSessions(db, [twin.session_id])) {
+          projectBySession.set(id, project);
+        }
+      }
+      const verdict = projectRelation(projectOf(sessionFact.session_id), projectOf(twin.session_id));
+      const row = {
+        factId: twin.id,
+        sessionFactId: sessionFact.id,
+        verdict,
+        factProject: projectOf(twin.session_id),
+        candidateProject: projectOf(sessionFact.session_id),
+      };
+      if (verdict === "different") absorbedTwins.push({ ...row, reason: "restatement" });
+      else if (sessionFact.source_origin === "explicit") restatements.push({ ...row, winnerSessionFactId: null });
+    };
 
     let integrateDone = 0;
     for (const cf of classified) {
@@ -1759,6 +1812,12 @@ async function consolidateRun(
       // Shared normalisation with cross-batch reconcile (heuristic.ts) so
       // "I prefer coffee" vs "I prefer coffee." is consistently handled.
       const normalised = normaliseForDedup(cf.content);
+      const storedTwin = storedWording.get(normalised);
+      if (storedTwin) {
+        await recordStoredTwin(storedTwin, sessionFact);
+        rejected++;
+        continue;
+      }
       const incumbentId = seenBatchContent.get(normalised);
       let displacedId: string | null = null;
       if (incumbentId) {
@@ -1778,6 +1837,17 @@ async function consolidateRun(
               winnerSessionFactId: incumbentId,
               loserSessionFactId: sessionFact.id,
             });
+          } else if (sessionFact.source_origin === "explicit") {
+            // The same rule as a capture of a stored fact: a restatement of
+            // the fact this batch keeps.
+            restatements.push({
+              factId: null,
+              winnerSessionFactId: incumbentId,
+              sessionFactId: sessionFact.id,
+              verdict: relation,
+              factProject: projectOf(incumbent?.session_id),
+              candidateProject: projectOf(sessionFact.session_id),
+            });
           }
           rejected++;
           continue;
@@ -1791,27 +1861,8 @@ async function consolidateRun(
 
       if (decision.kind === "noop") {
         if (displacedId) seenBatchContent.set(normalised, displacedId);
-        const twin = domainFacts.find((fact) => normaliseForDedup(fact.content) === normalised);
-        if (twin) {
-          const relation = projectRelation(
-            projectOf(sessionFact.session_id),
-            projectOf(twin.session_id),
-          );
-          // A restatement from another project corroborates the stored fact;
-          // so does an explicit capture of it from anywhere: the capture is
-          // evidence, and its own weight cannot move to an immutable fact (an
-          // earlier batch may have stored its extracted twin first).
-          if (relation === "different" || sessionFact.source_origin === "explicit") {
-            absorbedTwins.push({
-              factId: twin.id,
-              sessionFactId: sessionFact.id,
-              verdict: relation,
-              factProject: projectOf(twin.session_id),
-              candidateProject: projectOf(sessionFact.session_id),
-              reason: "restatement",
-            });
-          }
-        }
+        // A stored fact with this exact wording was caught by the wording
+        // check above, so a noop here is a judgement, not a twin: no row.
         rejected++;
         continue;
       }
@@ -2601,6 +2652,32 @@ async function consolidateRun(
         });
       }
       for (const twin of absorbedTwins) await writeCorroboration(twin);
+      // A capture that repeated a fact: heard again, never corroboration (no
+      // confidence, no corroboration count; it moves when the fact was last heard).
+      for (const r of restatements) {
+        const factId = r.factId ?? (r.winnerSessionFactId ? factIdBySessionFact.get(r.winnerSessionFactId) : undefined);
+        if (!factId) continue;
+        const written = await insertFactRelation(db, {
+          consolidationId: batchId,
+          factId,
+          relatedFactId: null,
+          sessionFactId: r.sessionFactId,
+          kind: "restated",
+          contextVerdict: r.verdict,
+          factProject: r.factProject,
+          candidateProject: r.candidateProject,
+          basis: null,
+          reason: "restatement",
+          decidedBy: null,
+        });
+        relations.push({
+          kind: "restated",
+          fact_id: factId,
+          related_fact_id: null,
+          context_verdict: r.verdict,
+          reason: written.reason,
+        });
+      }
 
       // Confidence is derived from the evidence rows, never accumulated: a
       // paraphrase (enrich) adds a corroboration row, and the score is
@@ -2649,7 +2726,7 @@ async function consolidateRun(
         `UPDATE session_facts SET consolidation_id = NULL WHERE consolidation_id = ?`,
       ).run(batchId);
       holdsIntegrate = false;
-      stepsBusy.push(lostIntegrate());
+      stepsBusy.push(await lostIntegrate());
       break;
     }
     batchCommitted = true;
@@ -2806,7 +2883,7 @@ async function consolidateRun(
     const state = await slotState(db, consolidationId, "integrate", by);
     if (state === "lost") {
       holdsIntegrate = false;
-      stepsBusy.push(lostIntegrate());
+      stepsBusy.push(await lostIntegrate());
       break;
     }
     if (state === "yield") {

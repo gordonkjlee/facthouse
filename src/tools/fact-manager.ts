@@ -695,7 +695,8 @@ export function createFactManager(
             `started is active, so this call stopped that step (after the chunk or batch in hand; facts_in ` +
             `counts what it did) or never started it, and runs no further model step while it is active; ` +
             `handed-over means this call gave its step to that run; lost means another run took ` +
-            `integrate after this call had committed some batches (facts_integrated counts them). ` +
+            `integrate after this call had committed some batches (facts_integrated counts them); by ` +
+            `and since name that run, or other when it cannot be read. ` +
             `by is cli for a run the user ` +
             `started; server for runs an MCP server on this store started itself, this one or another; ` +
             `assistant for a consolidate call from an assistant, possibly another client's; ` +
