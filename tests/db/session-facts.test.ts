@@ -182,7 +182,7 @@ describe("session facts", () => {
     await insertSessionFact(db, { session_id: sessionId, content: "Fact 2" });
     await insertSessionFact(db, { session_id: sessionId, content: "Fact 3" });
 
-    const claimed = await claimForConsolidation(db, "consolidation-abc");
+    const claimed = await claimForConsolidation(db, "consolidation-abc", null);
     expect(claimed).toBe(3);
 
     // All facts now have the consolidation_id
@@ -228,10 +228,10 @@ describe("session facts", () => {
   it("getClaimedFacts returns only facts with matching consolidation_id", async () => {
     await insertSessionFact(db, { session_id: sessionId, content: "Batch A" });
     await insertSessionFact(db, { session_id: sessionId, content: "Batch B" });
-    await claimForConsolidation(db, "run-1");
+    await claimForConsolidation(db, "run-1", null);
 
     await insertSessionFact(db, { session_id: sessionId, content: "Batch C" });
-    await claimForConsolidation(db, "run-2");
+    await claimForConsolidation(db, "run-2", null);
 
     const run1Facts = await getClaimedFacts(db, "run-1");
     expect(run1Facts).toHaveLength(2);

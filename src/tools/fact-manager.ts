@@ -692,9 +692,11 @@ export function createFactManager(
             `steps_busy lists steps this call did not run, or stopped early, with the same news as ` +
             `skip_reason when the whole call was skipped: held means another run ` +
             `is doing that step now; stood-down means a consolidate run the user ` +
-            `started is active, so this call stopped that step (after the chunk in hand; facts_in ` +
+            `started is active, so this call stopped that step (after the chunk or batch in hand; facts_in ` +
             `counts what it did) or never started it, and runs no further model step while it is active; ` +
-            `handed-over means this call gave its step to that run. by is cli for a run the user ` +
+            `handed-over means this call gave its step to that run; lost means another run took ` +
+            `integrate after this call had committed some batches (facts_integrated counts them). ` +
+            `by is cli for a run the user ` +
             `started; server for runs an MCP server on this store started itself, this one or another; ` +
             `assistant for a consolidate call from an assistant, possibly another client's; ` +
             `other for an older version or an import. Do not call ` +
@@ -828,7 +830,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     step: "extract" | "integrate";
     by: "cli" | "server" | "assistant" | "other";
     since: string;
-    reason: "held" | "stood-down" | "handed-over";
+    reason: "held" | "stood-down" | "handed-over" | "lost";
     /** No Postgres connection was free for this run's lock: not another run. */
     no_connection?: true;
   }>;

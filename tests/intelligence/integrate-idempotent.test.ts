@@ -55,7 +55,7 @@ function suite(name: string, open: () => Promise<Db>) {
     it("releases claims from a run that never committed, and integrates them once", async () => {
       await capture(db, "The user is allergic to shellfish");
       // A run claimed and then died: no consolidations row was ever written.
-      expect(await claimForConsolidation(db, "dead-run")).toBe(1);
+      expect(await claimForConsolidation(db, "dead-run", null)).toBe(1);
       expect(await getUnconsolidatedFacts(db)).toHaveLength(0);
 
       const result = await consolidate(db, heuristic(), undefined, null, steps);
@@ -110,7 +110,7 @@ function suite(name: string, open: () => Promise<Db>) {
     it("writes nothing when the lock is lost before commit, then integrates once", async () => {
       await capture(db, "The user prefers tea");
       // A crashed run's claim: recovered by this run, then pending again.
-      expect(await claimForConsolidation(db, "dead-run")).toBe(1);
+      expect(await claimForConsolidation(db, "dead-run", null)).toBe(1);
       const base = heuristic();
       const provider = {
         ...base,

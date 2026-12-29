@@ -244,7 +244,11 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
     expect(consolidate).toContain("steps_busy lists steps this call did not run, or stopped early");
     // True when the call gave way mid-run, after extract calls (re-review N1, S1).
     expect(consolidate).toContain(
-      "stood-down means a consolidate run the user started is active, so this call stopped that step (after the chunk in hand; facts_in counts what it did) or never started it, and runs no further model step while it is active",
+      "stood-down means a consolidate run the user started is active, so this call stopped that step (after the chunk or batch in hand; facts_in counts what it did) or never started it, and runs no further model step while it is active",
+    );
+    // Integrate commits in batches: a loss part-way is news, with what was kept.
+    expect(consolidate).toContain(
+      "lost means another run took integrate after this call had committed some batches (facts_integrated counts them)",
     );
     expect(consolidate).not.toMatch(/so this call did not do that step/);
     expect(consolidate).not.toMatch(/this call ran no model step/);

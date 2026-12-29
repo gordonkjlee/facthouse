@@ -103,6 +103,8 @@ export const AFTER_RUN_PROMPTS = {
     ];
     return parts.length ? `Stopped. ${parts.join(" and ")}.` : "Stopped.";
   },
+  /** After integrate lost its step part-way (counts from `countPendingFacts`). */
+  pendingAfterLost: (n: number): string => `${count(n, "fact")} still pending integration.`,
   continueWith: (cmd: string) => `Continue: ${cmd}`,
   continueOnceFixed: (cmd: string) => `Once the cause above is fixed, continue: ${cmd}`,
   linesWaiting: (n: number, cmd: string) =>
@@ -183,6 +185,11 @@ export function afterRunLines(
     // moves run to run is not logged again.
     const plain = stepsBusyLines(busy);
     counted.forEach((text, i) => lines.push({ kind: "busy", text, momentKey: `busy:${plain[i] ?? text}` }));
+    // Integrate lost its step part-way: what still waits, measured; no
+    // command (another run holds integrate).
+    if (busy.some((b) => b.step === "integrate" && b.reason === "lost") && pendingFacts > 0) {
+      lines.push({ kind: "waiting", text: AFTER_RUN_PROMPTS.pendingAfterLost(pendingFacts) });
+    }
   } else if (result.skipped && skips.length === 0 && result.skipReason && result.skipReason !== budgetSentence) {
     lines.push({ kind: "busy", text: result.skipReason });
   }

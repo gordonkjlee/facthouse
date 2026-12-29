@@ -41,7 +41,7 @@ import {
   pathFreeCli,
   storeCommand,
 } from "../identity.js";
-import { EXTRACT_CAP_EVENTS } from "../intelligence/steps.js";
+import { EXTRACT_CAP_EVENTS, INTEGRATE_BATCH_FACTS } from "../intelligence/steps.js";
 import {
   DEFAULT_READ_SCOPE,
   READ_SCOPES,
@@ -820,11 +820,11 @@ export const INIT_PROMPTS = {
   progressPerStep: "Reading comes first, then integrating; each step shows its own time left.",
   /**
    * Terminal only. Ctrl+C kills the in-flight model call; there is no confirm.
-   * Extract keeps what it finished per conversation; integrate is one unit and
-   * runs again next time.
+   * Extract keeps what it finished per conversation; integrate keeps its
+   * committed batches, and only the batch in hand runs again next time.
    */
   progressStopHint:
-    "Ctrl+C stops the run. Finished conversations are kept; integrating starts over.",
+    "Ctrl+C stops the run. Finished conversations and integrated batches are kept.",
   /** Terminal only: Ctrl+C while a history window is being recorded (about a second). */
   progressRecordingChoice: "Recording your choice; stopping after it (about a second).",
   /** Terminal only. In some terminals Ctrl+C copies a selection; in others it stops. */
@@ -837,12 +837,14 @@ export const INIT_PROMPTS = {
     reconcile: "Checking for duplicates",
     supersede: "Checking for replaced facts",
     summarise: "Summarising conversations",
+    /** A run of several integrate batches: one run-level count. */
+    batches: `Integrating facts, ${INTEGRATE_BATCH_FACTS} at a time`,
     embedCheck: "Checking embeddings",
     embed: "Embedding facts",
   },
   /**
    * A run you started waits for an automatic run to hand a step over (the
-   * chunk or pass in hand). The live line on a terminal; one stderr line
+   * chunk or batch in hand). The live line on a terminal; one stderr line
    * when piped or `--json`. Wording: the busy-step owner (`steps-busy.ts`).
    */
   progressStepWait: stepWaitLine,
@@ -850,6 +852,12 @@ export const INIT_PROMPTS = {
   progressLeft: (etaMs: number) => `~${formatEta(etaMs)} left in this step`,
   /** Piped output with no milestone for a while: the run is alive. */
   progressStillWorking: (label: string, clock: string) => `${label}: still working (${clock})`,
+  /** Piped output, a run of several integrate batches: the count goes with it. */
+  progressStillWorkingCount: (label: string, done: number, total: number, clock: string) =>
+    `${label}: ${done} of ${total}, still working (${clock})`,
+  /** Piped output while the run waits for another run to hand a step over. */
+  progressStillWaiting: (waitLine: string, clock: string) =>
+    `${waitLine.replace(/…$/, "")}: still waiting (${clock})`,
   /** Piped output: one plain line per 10% of a step. No ANSI, no clock. */
   progressMilestone: (label: string, done: number, total: number) =>
     `${label}: ${done} of ${total} (${Math.floor((done / total) * 100)}%)`,

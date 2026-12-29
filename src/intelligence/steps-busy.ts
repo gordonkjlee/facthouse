@@ -8,7 +8,8 @@
  * left every model step to a run the person started, said in one sentence
  * built only from that run (when it started and what it does), so moments
  * that asked for different steps say the same thing. `handed-over`: this run
- * gave its step to the person's run after the chunk or pass in hand.
+ * gave its step to the person's run after the chunk or batch in hand. `lost`:
+ * another run took integrate after this run had committed a batch.
  */
 
 import type { HolderBy, Step, StepBusy } from "../db/consolidation-lock.js";
@@ -84,8 +85,11 @@ export function stepsBusyLines(busy: readonly StepBusy[], found = 0): string[] {
     lines.push(
       b.step === "extract"
         ? "Handed extract to the consolidate run you started, after the chunk in hand."
-        : "Handed integrate to the consolidate run you started, after the pass in hand.",
+        : "Handed integrate to the consolidate run you started, after the batch in hand.",
     );
+  }
+  if (busy.some((b) => b.reason === "lost")) {
+    lines.push("Integrate lost its step to another run and stopped; the batches it committed are kept.");
   }
   const stood = busy.find((b) => b.reason === "stood-down");
   if (stood) {
@@ -102,5 +106,5 @@ export function stepWaitLine(holder: Pick<StepBusy, "step" | "by">): string {
   const who = holderName(holder.by);
   return holder.step === "extract"
     ? `Waiting for ${who} to finish the chunk it is reading…`
-    : `Waiting for ${who} to finish its integrate pass…`;
+    : `Waiting for ${who} to hand integrate over…`;
 }

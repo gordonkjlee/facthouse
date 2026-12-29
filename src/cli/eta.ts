@@ -55,6 +55,12 @@ export class RateEta {
     private readonly size = 20,
     private readonly minEvents = 5,
     private readonly minMs = 20_000,
+    /**
+     * Measure the rate up to the last event, not up to now: for units that
+     * land rarely and in a lump (an integrate batch), so the estimate holds
+     * still between them instead of climbing until the next one.
+     */
+    private readonly untilLastEvent = false,
   ) {}
 
   note(done: number, at: number = Date.now()): void {
@@ -75,7 +81,7 @@ export class RateEta {
     const first = this.window[0];
     const last = this.window[this.window.length - 1];
     const units = last.done - first.done;
-    const span = now - first.at;
+    const span = (this.untilLastEvent ? last.at : now) - first.at;
     if (!(units > 0) || !(span > 0)) return null;
     return Math.round((left * span) / units);
   }

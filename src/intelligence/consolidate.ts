@@ -103,6 +103,7 @@ import { attachBackingSources } from "./backing.js";
 import { hasText, storableText, storableTextOrNull } from "../db/stored-text.js";
 import {
   claimForConsolidation,
+  compareSaidOrder,
   countClaimedFacts,
   countPendingFacts,
   getClaimedFacts,
@@ -214,8 +215,10 @@ import {
 import {
   ALL_STEPS,
   EXTRACT_CAP_EVENTS,
+  INTEGRATE_BATCH_FACTS,
   type ConsolidateSteps,
 } from "./steps.js";
+import { count } from "../cli/plural.js";
 import type { EmbeddingProvider, EmbeddingResult } from "../embedding/types.js";
 import {
   countFactsMissingEmbeddings,
@@ -319,7 +322,7 @@ export interface ConsolidateCaller {
   onExtractTimeout?: () => void;
   /**
    * A run the person started is waiting for an automatic run to hand a step
-   * over (after the chunk or pass in hand). Once per wait; observation only.
+   * over (after the chunk or batch in hand). Once per wait; observation only.
    */
   onStepWait?: (holder: StepBusy) => void;
   onEmbedStart?: () => void;
@@ -331,8 +334,11 @@ export interface ConsolidateCaller {
   onEmbedEnd?: () => void;
 }
 
-/** Integrate loops that report progress, in the order they run. */
-export type IntegrateProgressStep = "reconcile" | "supersede" | "summarise";
+/**
+ * Integrate loops that report progress, in the order they run; `batches` is
+ * the one run-level count a run of several batches reports instead.
+ */
+export type IntegrateProgressStep = "reconcile" | "supersede" | "summarise" | "batches";
 
 export interface ConsolidationRelation {
   kind: FactRelationKind;
@@ -556,6 +562,21 @@ function pickUtteredByPerson(persons: Entity[], speakerName: string): Entity | n
 // ---------------------------------------------------------------------------
 // Pipeline
 // ---------------------------------------------------------------------------
+
+/** What an integrate run's committed batches hold, summed. */
+type CommittedCounts = Pick<
+  ConsolidationResult,
+  | "factsIn"
+  | "factsIntegrated"
+  | "factsRejected"
+  | "entitiesCreated"
+  | "entitiesLinked"
+  | "entitiesSkipped"
+  | "supersessions"
+  | "keptAlongside"
+  | "corroborations"
+  | "relations"
+>;
 
 /** Tries at the run's last spend-row write while another process holds the store. */
 const SPEND_SETTLE_ATTEMPTS = 3;
@@ -827,24 +848,27 @@ async function consolidateRun(
   let extractPending: ExtractPending[] = [];
   let prefixCommitted = false;
 
-  let phaseDCommitted = false;
-  // Facts the rules classified or gave no entities, read once the integrate
+  // Integrate's batches (see the loop at integrate's gate). The batch in hand
+  // claims under `batchId`; only it is released on an exit before its commit.
+  let batchId = consolidationId;
+  let batchCommitted = false;
+  let batchesCommitted = 0;
+  // The run's scope (facts waiting at its first claim) and what is left of it.
+  let scope = 0;
+  let scopeLeft = 0;
+  // More than one batch in scope: progress is one run-level count.
+  let severalBatches = false;
+  // Facts claimed by committed batches (the run-level progress count).
+  let claimedCommitted = 0;
+  // Each committed batch's one conversation, or null when it had several.
+  const batchSessions: Array<string | null> = [];
+  let lastSummary: { text: string | null; threads: string[] } = { text: null, threads: [] };
+  // Facts the rules classified or gave no entities, read once an integrate
   // batch is committed: before then a stop sends those facts back to pending.
   let committedFallback: RulesFallback | null = null;
-  // Counts the committed consolidations row holds; a stop after the commit reports them.
-  let committedCounts: Pick<
-    ConsolidationResult,
-    | "factsIn"
-    | "factsIntegrated"
-    | "factsRejected"
-    | "entitiesCreated"
-    | "entitiesLinked"
-    | "entitiesSkipped"
-    | "supersessions"
-    | "keptAlongside"
-    | "corroborations"
-    | "relations"
-  > | null = null;
+  // Counts the committed consolidations rows hold, summed over the run's
+  // batches; a stop after a commit reports them.
+  let committedCounts = null as CommittedCounts | null;
   // Extract's result, once it has returned (a stop during integrate reads it).
   let extractReturned: ExtractResult | undefined;
   // Set when the token budget stopped the run part-way, and where.
@@ -1121,6 +1145,13 @@ async function consolidateRun(
     });
   };
 
+  /** Integrate went to another run after this run committed a batch. */
+  const lostIntegrate = (): StepBusy => ({
+    step: "integrate",
+    by: "other",
+    since: new Date().toISOString(),
+    reason: "lost",
+  });
   /**
    * Take `step` for this run. A person's run that meets an automatic holder
    * waits for the hand-over (saying so once); anything else that is busy is
@@ -1388,8 +1419,9 @@ async function consolidateRun(
     const effectiveWatermark = await extractWatermark(db);
 
     // One check, before integrate starts. A batch that already crossed the
-    // cap leaves its session facts unclaimed. Once integrate begins it runs
-    // to completion, even if that step itself crosses the cap.
+    // cap leaves its session facts unclaimed. Once integrate begins it
+    // integrates its scope (what waited at its first claim), batch by batch,
+    // even if that crosses the cap.
     if (integrateNow && parsedBudget) {
       // Same coverage as the start gate: every billed provider integrate calls.
       const refusal = latestClearingRefusal(
@@ -1405,8 +1437,9 @@ async function consolidateRun(
       }
     }
 
-    // The disk budget, checked once before integrate's one claim: refused,
-    // nothing is claimed and the facts stay pending. Once claimed it finishes.
+    // The disk budget, checked once before integrate's first claim: refused,
+    // nothing is claimed and the facts stay pending. Once begun, integrate
+    // finishes its scope.
     if (integrateNow && !(await factsAllowed(db))) {
       integrateNow = false;
       diskBudget = await ceilingFacts();
@@ -1423,25 +1456,57 @@ async function consolidateRun(
       }
     }
 
+    // Integrate works in batches: each claims at most INTEGRATE_BATCH_FACTS
+    // waiting facts in said order, is committed with its own row, and has its
+    // conversations' summaries written, before the next is claimed. A stop
+    // loses only the batch in hand. The run's scope is fixed at its first
+    // claim: as many facts as wait then.
+    for (let batchNo = 0; ; batchNo++) {
     if (integrateNow) {
       throwIfAborted(caller.abort);
-      // Last check before integrate. Once integrate starts it is not split.
+      // Each batch has its own claim id, which is its row id: a batch whose
+      // run died before its commit has no row, and any engine's
+      // `releaseStrandedClaims` frees it. The first batch is the run's id.
+      batchId = batchNo === 0 ? consolidationId : randomUUID();
+      batchCommitted = false;
       // Ownership, recovery and claim in one transaction: a run that slept
       // between them must not release a live run's claims and take them.
       // Recovery first, so a crashed run's claims are this run's work.
       const claimed = await withTransaction(db, async () => {
         if (!(await integrateFence())) return null;
-        recoveredClaims = await releaseStrandedClaims(db, consolidationId);
-        return await claimForConsolidation(db, consolidationId);
+        if (batchNo === 0) {
+          recoveredClaims = await releaseStrandedClaims(db, batchId);
+          scopeLeft = scope = await countPendingFacts(db);
+        }
+        if (scopeLeft <= 0) return 0;
+        return await claimForConsolidation(db, batchId, Math.min(INTEGRATE_BATCH_FACTS, scopeLeft));
       });
-      if (claimed === null) return await finish(await skipLost());
-      caller.onIntegrateStart?.(claimed);
+      if (claimed === null) {
+        // The step went to another run; the committed batches stay.
+        if (batchesCommitted > 0) {
+          holdsIntegrate = false;
+          stepsBusy.push(lostIntegrate());
+          break;
+        }
+        return await finish(await skipLost());
+      }
+      scopeLeft -= claimed;
+      if (batchNo === 0) {
+        // A run of several batches reports one run-level count; a run of one
+        // batch reports its steps.
+        severalBatches = scope > INTEGRATE_BATCH_FACTS;
+        if (severalBatches) caller.onIntegrateProgress?.(0, scope, "batches");
+        else caller.onIntegrateStart?.(claimed);
+      }
     }
     const sessionFacts = integrateNow
-      ? await getClaimedFacts(db, consolidationId)
+      ? await getClaimedFacts(db, batchId)
       : [];
+    const stepProgress = severalBatches ? undefined : caller.onIntegrateProgress;
 
     if (sessionFacts.length === 0) {
+      // Nothing left in scope after a committed batch: the run is done.
+      if (batchesCommitted > 0) break;
       // Only record an empty run when this run examined events and the
       // watermark actually advances. Integrate-only with nothing pending is
       // a PreCompact no-op — do not spam rows or pretend D was read.
@@ -1722,7 +1787,7 @@ async function consolidateRun(
       const domainFacts = await getDomainFacts(cf.domain);
       const decision = await intelligence.reconcile(sessionFact, domainFacts);
       integrateDone += 1;
-      caller.onIntegrateProgress?.(integrateDone, classified.length);
+      stepProgress?.(integrateDone, classified.length);
 
       if (decision.kind === "noop") {
         if (displacedId) seenBatchContent.set(normalised, displacedId);
@@ -1732,7 +1797,11 @@ async function consolidateRun(
             projectOf(sessionFact.session_id),
             projectOf(twin.session_id),
           );
-          if (relation === "different") {
+          // A restatement from another project corroborates the stored fact;
+          // so does an explicit capture of it from anywhere: the capture is
+          // evidence, and its own weight cannot move to an immutable fact (an
+          // earlier batch may have stored its extracted twin first).
+          if (relation === "different" || sessionFact.source_origin === "explicit") {
             absorbedTwins.push({
               factId: twin.id,
               sessionFactId: sessionFact.id,
@@ -1839,15 +1908,13 @@ async function consolidateRun(
     const runFacts: Fact[] = []; // facts this run will write, in said order, under their candidate ids
     const runFactIds = new Set<string>();
     // Said order, not extract order: "earlier" must mean earlier in the
-    // conversation. A line with no said time keeps its row time.
-    const saidMs = (sessionFactId: string): number => {
-      const row = sessionFactMap.get(sessionFactId);
-      const ms = Date.parse(row?.said_at ?? row?.created_at ?? "");
-      return Number.isNaN(ms) ? Number.POSITIVE_INFINITY : ms;
-    };
-    const saidOrder = toIntegrate.map((item, index) => ({ item, index, ms: saidMs(item.sessionFactId) }));
-    saidOrder.sort((a, b) => (a.ms === b.ms ? a.index - b.index : a.ms < b.ms ? -1 : 1));
-    toIntegrate.splice(0, toIntegrate.length, ...saidOrder.map((entry) => entry.item));
+    // conversation. The one order the claim uses too (`compareSaidOrder`), so
+    // a batch's cut never reorders facts said at the same time.
+    // Insertion order is the claimed facts' read position (getClaimedFacts
+    // reads them by creation time, then rowid).
+    const readPosition = new Map(sessionFacts.map((f, i) => [f.id, i]));
+    const ordered = (id: string) => ({ ...sessionFactMap.get(id)!, seq: readPosition.get(id)! });
+    toIntegrate.sort((a, b) => compareSaidOrder(ordered(a.sessionFactId), ordered(b.sessionFactId)));
     // Wordings the user denied. A repeat of one may not retire another fact:
     // it is kept alongside as uncertain, so both stay current until the user
     // settles it.
@@ -1999,7 +2066,7 @@ async function consolidateRun(
       // One provider call per fact (or per batch) once anything is
       // comparable: a long run must still stop when asked.
       throwIfAborted(caller.abort);
-      caller.onIntegrateProgress?.(supersedeSeen, toIntegrate.length, "supersede");
+      stepProgress?.(supersedeSeen, toIntegrate.length, "supersede");
       supersedeSeen += 1;
       const sessionFact = sessionFactMap.get(item.sessionFactId);
       const stored = await getDomainFacts(item.domain);
@@ -2204,13 +2271,15 @@ async function consolidateRun(
       }
     }
     if (toIntegrate.length > 0) {
-      caller.onIntegrateProgress?.(toIntegrate.length, toIntegrate.length, "supersede");
+      stepProgress?.(toIntegrate.length, toIntegrate.length, "supersede");
     }
     let supersessionCount = supersessionMap.size;
 
     const integratedFacts: Fact[] = [];
 
-    // Phase D: Write results in a transaction
+    // Phase D: Write results in a transaction. A later batch that finds its
+    // step gone at the fence writes nothing and ends the loop; the committed
+    // batches stay (the first batch's loss is a skip, in the catch below).
     const writeResults = await withTransaction(db, async () => {
       // Fence. Everything above was decided against a snapshot of K. If this
       // run lost the lock, or another run took its claims, writing now would
@@ -2218,7 +2287,7 @@ async function consolidateRun(
       // the transaction, so the batch is written whole or not at all.
       if (
         !(await integrateFence()) ||
-        (await countClaimedFacts(db, consolidationId)) !== sessionFacts.length
+        (await countClaimedFacts(db, batchId)) !== sessionFacts.length
       ) {
         throw new IntegrateLockLostError();
       }
@@ -2437,7 +2506,7 @@ async function consolidateRun(
         if (!factId) continue;
         const relatedFactId = storedId(rel.relatedFactId);
         const written = await insertFactRelation(db, {
-          consolidationId,
+          consolidationId: batchId,
           factId,
           relatedFactId,
           sessionFactId: rel.sessionFactId,
@@ -2467,7 +2536,7 @@ async function consolidateRun(
         const holder = await currentHeadOf(db, storedId(clash.targetId));
         if (!factId || !holder || holder === factId) continue;
         const written = await insertFactRelation(db, {
-          consolidationId,
+          consolidationId: batchId,
           factId,
           relatedFactId: holder,
           sessionFactId: clash.sessionFactId,
@@ -2497,7 +2566,7 @@ async function consolidateRun(
         reason: string;
       }) => {
         const written = await insertFactRelation(db, {
-          consolidationId,
+          consolidationId: batchId,
           factId: row.factId,
           relatedFactId: null,
           sessionFactId: row.sessionFactId,
@@ -2556,7 +2625,7 @@ async function consolidateRun(
           summary, open_threads, last_event_sequence, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
-        consolidationId,
+        batchId,
         recordSessionId,
         sessionFacts.length,
         toIntegrate.length,
@@ -2571,28 +2640,42 @@ async function consolidateRun(
       );
 
       return { entitiesCreated, entitiesLinked, entitiesSkipped, relations };
+    }).catch((err: unknown) => {
+      if (err instanceof IntegrateLockLostError && batchesCommitted > 0) return null;
+      throw err;
     });
-    phaseDCommitted = true;
-    // Classify and entities ran before the commit (Phase C): the meter holds them all.
-    committedFallback = meter.rulesFallback();
-    // What the consolidations row now holds: a stop after this point reports it.
-    committedCounts = {
-      factsIn: sessionFacts.length,
-      factsIntegrated: toIntegrate.length,
-      factsRejected: rejected,
-      entitiesCreated: writeResults.entitiesCreated,
-      entitiesLinked: writeResults.entitiesLinked,
-      entitiesSkipped: writeResults.entitiesSkipped,
-      supersessions: supersessionCount,
-      keptAlongside,
-      corroborations: writeResults.relations.filter((row) => row.kind === "corroborated_by").length,
-      relations: writeResults.relations,
-    };
-    // One counts-only line per run, from here so every surface (CLI, init,
-    // the server's moments, MCP) says it without a caller deciding.
-    if (writeResults.entitiesSkipped > 0) {
-      console.error(`${LOG_PREFIX} ${entitySkipLine(writeResults.entitiesSkipped)}`);
+    if (writeResults === null) {
+      await db.prepare(
+        `UPDATE session_facts SET consolidation_id = NULL WHERE consolidation_id = ?`,
+      ).run(batchId);
+      holdsIntegrate = false;
+      stepsBusy.push(lostIntegrate());
+      break;
     }
+    batchCommitted = true;
+    batchesCommitted += 1;
+    // Classify and entities ran before the commit (Phase C): the meter holds
+    // them all, this batch's and every committed batch's before it.
+    committedFallback = meter.rulesFallback();
+    // What the committed rows now hold, summed over this run's batches: every
+    // exit after this point reports it.
+    const before = committedCounts as CommittedCounts | null;
+    committedCounts = {
+      factsIn: (before?.factsIn ?? 0) + sessionFacts.length,
+      factsIntegrated: (before?.factsIntegrated ?? 0) + toIntegrate.length,
+      factsRejected: (before?.factsRejected ?? 0) + rejected,
+      entitiesCreated: (before?.entitiesCreated ?? 0) + writeResults.entitiesCreated,
+      entitiesLinked: (before?.entitiesLinked ?? 0) + writeResults.entitiesLinked,
+      entitiesSkipped: (before?.entitiesSkipped ?? 0) + writeResults.entitiesSkipped,
+      supersessions: (before?.supersessions ?? 0) + supersessionCount,
+      keptAlongside: (before?.keptAlongside ?? 0) + keptAlongside,
+      corroborations:
+        (before?.corroborations ?? 0) +
+        writeResults.relations.filter((row) => row.kind === "corroborated_by").length,
+      relations: [...(before?.relations ?? []), ...writeResults.relations],
+    };
+    claimedCommitted += sessionFacts.length;
+    batchSessions.push(recordSessionId);
 
     // Generate summaries (non-critical — don't lose a successful consolidation
     // on failure). One conversation updates the run row. Several conversations
@@ -2614,7 +2697,9 @@ async function consolidateRun(
       facts: SessionFact[],
       integrated: Fact[],
     ): Promise<{ summary: string; openThreads: string[]; given: TopicSegment[] }> => {
-      const prior = await latestSessionSummaryRow(db, sessionId, consolidationId);
+      // The conversation's newest summary other than this batch's own row: an
+      // earlier batch's, so each batch builds on the one before it.
+      const prior = await latestSessionSummaryRow(db, sessionId, batchId);
       const given = await closedGistsSince(db, sessionId);
       const gists = given.map((s) => s.gist);
       // The summary is built from stored pieces: a closed topic's gist from
@@ -2638,9 +2723,9 @@ async function consolidateRun(
     let threads: string[] = [];
     if (recordSessionId) {
       try {
-        caller.onIntegrateProgress?.(0, 1, "summarise");
+        stepProgress?.(0, 1, "summarise");
         const summaryResult = await summaryOf(recordSessionId, withText, integratedFacts);
-        caller.onIntegrateProgress?.(1, 1, "summarise");
+        stepProgress?.(1, 1, "summarise");
         await fencedWrite(db, integrateFence, async () => {
           await lockExtractCommit(db);
           const situation = await summarySituation(db, recordSessionId, summaryResult.given);
@@ -2655,7 +2740,7 @@ async function consolidateRun(
             situation?.now_start_sequence ?? null,
             situation?.now_referents ?? null,
             situation?.segments ?? null,
-            consolidationId,
+            batchId,
           );
         });
         summaryText = summaryResult.summary;
@@ -2668,7 +2753,7 @@ async function consolidateRun(
     } else {
       let summarised = 0;
       for (const sessionId of uniqueSessionIds) {
-        caller.onIntegrateProgress?.(summarised, uniqueSessionIds.size, "summarise");
+        stepProgress?.(summarised, uniqueSessionIds.size, "summarise");
         summarised += 1;
         const factsFor = withText.filter((f) => f.session_id === sessionId);
         const integratedFor = integratedFacts.filter(
@@ -2707,8 +2792,42 @@ async function consolidateRun(
         }
       }
       if (uniqueSessionIds.size > 0) {
-        caller.onIntegrateProgress?.(uniqueSessionIds.size, uniqueSessionIds.size, "summarise");
+        stepProgress?.(uniqueSessionIds.size, uniqueSessionIds.size, "summarise");
       }
+    }
+    lastSummary = { text: summaryText, threads };
+    if (severalBatches) caller.onIntegrateProgress?.(claimedCommitted, scope, "batches");
+
+    // Between batches. The scope is done; or a stop the summary catch may
+    // have swallowed is honoured before another claim; or the step went to
+    // another run; or an automatic run gives it to the person's run that
+    // wants it (or stands down for one), as extract does after a chunk.
+    if (scopeLeft <= 0) break;
+    throwIfAborted(caller.abort);
+    const state = await slotState(db, consolidationId, "integrate", by);
+    if (state === "lost") {
+      holdsIntegrate = false;
+      stepsBusy.push(lostIntegrate());
+      break;
+    }
+    if (state === "yield") {
+      const released = await giveBack("integrate");
+      holdsIntegrate = false;
+      const why = released.handedTo ?? (await standingDownFor(db, consolidationId, "integrate"));
+      if (why) {
+        stepsBusy.push(why);
+        break;
+      }
+      // Nobody took it (the run that wanted it withdrew): take it back and go on.
+      holdsIntegrate = await takeOwnStep("integrate");
+      if (!holdsIntegrate) break;
+    }
+    }
+
+    // One counts-only line per run, from here so every surface (CLI, init,
+    // the server's moments, MCP) says it without a caller deciding.
+    if (committedCounts && committedCounts.entitiesSkipped > 0) {
+      console.error(`${LOG_PREFIX} ${entitySkipLine(committedCounts.entitiesSkipped)}`);
     }
 
     // The summaries are written: integrate's step goes (to a run that wants
@@ -2741,25 +2860,18 @@ async function consolidateRun(
       tokenBreach,
       stoppedForBudget,
     );
+    // A summary is the run's only when every batch was one conversation.
+    const oneConversation =
+      batchSessions.length > 0 && batchSessions.every((id) => id !== null && id === batchSessions[0]);
     return await finish({
       consolidationId,
       extractionDegraded,
-      factsIn: sessionFacts.length,
-      factsIntegrated: toIntegrate.length,
-      factsRejected: rejected,
-      entitiesCreated: writeResults.entitiesCreated,
-      entitiesLinked: writeResults.entitiesLinked,
-      entitiesSkipped: writeResults.entitiesSkipped,
-      supersessions: supersessionCount,
-      keptAlongside,
-      corroborations: writeResults.relations.filter((row) => row.kind === "corroborated_by")
-        .length,
-      relations: writeResults.relations,
+      ...committedCounts!,
       eventsCopied,
       eventsRemaining,
       embedding,
-      summary: summaryText,
-      openThreads: threads,
+      summary: oneConversation ? lastSummary.text : null,
+      openThreads: oneConversation ? lastSummary.threads : [],
       skipped: false,
       ...(budgetSkipped.length ? { budgetSkipped } : {}),
       examinedThrough: effectiveWatermark,
@@ -2768,19 +2880,28 @@ async function consolidateRun(
     });
   } catch (err) {
     if (err instanceof IntegrateLockLostError) {
-      // Phase D rolled back. Release only this run's own claims (any another
-      // run took carry its id, not ours) and report a skip, not a crash.
+      // The first batch's commit rolled back (a later batch's loss ends the
+      // loop instead). Release only this batch's own claims (any another run
+      // took carry its id, not ours) and report a skip, not a crash.
       await db.prepare(
         `UPDATE session_facts SET consolidation_id = NULL WHERE consolidation_id = ?`,
-      ).run(consolidationId);
+      ).run(batchId);
       return await finish(await skipLost());
     }
-    // Only unclaim if Phase D hasn't committed — otherwise the facts are
-    // already integrated and unclaiming would cause re-processing on the next run.
-    if (!phaseDCommitted) {
+    // Only unclaim the batch in hand, and only if it has not committed:
+    // committed batches are integrated, and unclaiming them would cause
+    // re-processing on the next run.
+    if (!batchCommitted) {
       await db.prepare(
         `UPDATE session_facts SET consolidation_id = NULL WHERE consolidation_id = ?`,
-      ).run(consolidationId);
+      ).run(batchId);
+    }
+    // An error after committed batches: say what they kept, measured, on the
+    // log every surface's operator reads (the error itself follows).
+    if (!(err instanceof ConsolidateAbortError) && batchesCommitted > 0 && committedCounts) {
+      console.error(
+        `${LOG_PREFIX} integrate kept ${count(committedCounts.factsIntegrated, "fact")} from the batches it committed before this error.`,
+      );
     }
     // Every step this run holds is given back by consolidate()'s finally.
     // Spend first and unconditionally: a read below may throw.
@@ -2807,7 +2928,7 @@ async function consolidateRun(
             keptAlongside: 0,
             corroborations: 0,
             relations: [],
-            ...(phaseDCommitted && committedCounts ? committedCounts : {}),
+            ...(committedCounts ?? {}),
             eventsCopied,
             eventsRemaining,
             summary: null,
