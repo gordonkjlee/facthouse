@@ -28,9 +28,16 @@ const runnable = existsSync(SERVER) && existsSync(CLI);
 
 let root: string | undefined;
 const clients: Client[] = [];
+/** One per server started: settles when that child has ended and its pipes have closed. */
+const exits: Array<Promise<void>> = [];
 
 afterEach(async () => {
   for (const c of clients.splice(0)) await c.close().catch(() => undefined);
+  // The client's close returns once it has sent the last of its stop signals,
+  // not when the server has gone (it waits at most 2 s per step). Windows
+  // refuses to remove a file a live process holds open (EPERM), so the folder
+  // goes only after every server this test started has ended.
+  await Promise.all(exits.splice(0));
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -51,10 +58,15 @@ async function connect(dataDir: string, log?: string[]): Promise<Client> {
     stderr: log ? "pipe" : "ignore",
   });
   if (log) transport.stderr?.on("data", (chunk) => log.push(`stderr:${String(chunk)}`));
+  // The transport calls onclose on the child's "close" event; the client keeps
+  // this handler and runs its own after it.
+  exits.push(new Promise<void>((resolve) => (transport.onclose = resolve)));
   const client = new Client({ name: "store-modes", version: "1.0.0" }, { capabilities: {} });
+  // Registered for closing before the handshake: a server still starting when
+  // a test fails is stopped too, not only waited on.
+  clients.push(client);
   await client.connect(transport);
   log?.push("connected");
-  clients.push(client);
   return client;
 }
 
