@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.1](https://github.com/gordonkjlee/facthouse/compare/v0.62.0...v0.62.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **server:** say only what is true while the store is not ready yet ([#495](https://github.com/gordonkjlee/facthouse/issues/495)) ([cda6fbb](https://github.com/gordonkjlee/facthouse/commit/cda6fbb4319176af4852b63b8192d0fe26b61320))
+
 ## [0.62.0](https://github.com/gordonkjlee/facthouse/compare/v0.61.6...v0.62.0) (2026-12-29)
 
 
