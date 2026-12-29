@@ -39,10 +39,11 @@ const {
   newUpgradeRecord,
   namedCopy,
   StoreUpgradeBusyError,
+  DEFERRED_UPGRADE_START_LINE,
 } = await import("../../src/db/store-open.js");
 const { isStoreBusyError } = await import("../../src/db/connection.js");
 const { CLI_NAME } = await import("../../src/identity.js");
-const { UPGRADING_MESSAGE } = await import("../../src/tools/store-gate.js");
+const { UPGRADING_MESSAGE, STOPPING_MESSAGE } = await import("../../src/tools/store-gate.js");
 const { openPgliteDatabase } = await import("../helpers/pglite-store.js");
 
 let dir: string;
@@ -466,6 +467,7 @@ describe("what a tool may say", () => {
       mcpStoreMessage(new Error("something else")),
       STORE_BUSY_MESSAGE,
       UPGRADING_MESSAGE,
+      STOPPING_MESSAGE,
       guard.storeTooNewMessage(meta, "0.52.0", "read"),
       guard.storeTooNewMessage(meta, "0.52.0", "refused"),
       guard.transitionLine("0.52.0"),
@@ -474,6 +476,13 @@ describe("what a tool may say", () => {
     // The terminal forms do carry the command: the check above can fail.
     expect(backupFailedMessage(dir, "no space left")).toContain(`${CLI_NAME} upgrade`);
     expect(upgradeNeededMessage(dir, 35)).toContain(`${CLI_NAME} upgrade`);
+  });
+
+  it("the deferred server's start line says the upgrade starts and promises nothing about tools", () => {
+    // The loop it starts can end refused, and a tool's wait is bounded: a
+    // promise about waiting to the end would be false in those runs.
+    expect(DEFERRED_UPGRADE_START_LINE).toBe("Upgrading this store.");
+    expect(DEFERRED_UPGRADE_START_LINE).not.toMatch(/wait|tool/i);
   });
 
   it("says busy, not broken, when another app held the lock", () => {

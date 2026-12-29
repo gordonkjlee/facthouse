@@ -7,7 +7,7 @@
 import { describe, it, expect } from "vitest";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-const { createStoreGate, gateServer, UPGRADING_MESSAGE, WRITE_TOOLS } = await import(
+const { createStoreGate, gateServer, UPGRADING_MESSAGE, STOPPING_MESSAGE, WRITE_TOOLS } = await import(
   "../../src/tools/store-gate.js"
 );
 const { STORE_GUARD_MESSAGE } = await import("../../src/db/store-guard.js");
@@ -60,13 +60,54 @@ describe("store gate", () => {
     expect(ran).toBe(true);
   });
 
-  it("says the store is upgrading when the wait runs out", async () => {
+  it("says the store is not ready yet when the wait runs out", async () => {
     const gate = createStoreGate("upgrading");
     const { server, tools } = fakeServer();
     gateServer(server, gate, async () => READ_ONLY, 10);
     server.tool("search_knowledge", "d", {}, async () => ({ content: [{ type: "text", text: "hit" }] }));
     const result = await tools.get("search_knowledge")!();
     expect(text(result)).toContain(UPGRADING_MESSAGE);
+  });
+
+  it("a resource read whose wait runs out is told the same", async () => {
+    const gate = createStoreGate("upgrading");
+    const { server, resources } = fakeServer();
+    gateServer(server, gate, async () => READ_ONLY, 10);
+    server.registerResource("briefing", "memory://briefing", {}, async () => ({ contents: [] }));
+    const err = await resources.get("briefing")!().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe(UPGRADING_MESSAGE);
+  });
+
+  // The pending gate is shown while the server's upgrade loop runs: the upgrade
+  // itself, a busy retry before it, or a busy write after it. So the sentence
+  // names no cause, and keeps "try again" (the loop settles the gate).
+  it("words the pending answer without claiming an upgrade, and the stop answer without claiming one either", () => {
+    expect(UPGRADING_MESSAGE).toBe("Facthouse is not ready to use this store yet; try again in a moment.");
+    expect(UPGRADING_MESSAGE).not.toMatch(/upgrad/i);
+    expect(UPGRADING_MESSAGE).toContain("try again");
+    expect(STOPPING_MESSAGE).toBe("Facthouse is stopping, so memory is unavailable here.");
+    expect(STOPPING_MESSAGE).not.toMatch(/upgrad|try again|next start/i);
+  });
+
+  it("answers a tool already waiting with the stop sentence when the gate settles refused", async () => {
+    const gate = createStoreGate("upgrading");
+    const { server, tools } = fakeServer();
+    gateServer(server, gate, async () => READ_ONLY, 30_000);
+    server.tool("capture_fact", "d", {}, async () => ({ content: [{ type: "text", text: "saved" }] }));
+    let answered: unknown = undefined;
+    const call = tools.get("capture_fact")!().then((r) => (answered = r));
+    await new Promise((r) => setImmediate(r));
+    expect(answered).toBeUndefined();
+    const t0 = Date.now();
+    expect(STOPPING_MESSAGE).toBeTypeOf("string");
+    gate.settle("refused", STOPPING_MESSAGE);
+    await call;
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(JSON.parse(text(answered))).toEqual({ error: STOPPING_MESSAGE });
   });
 
   it("lets reads through and refuses writes on a store it may only read", async () => {

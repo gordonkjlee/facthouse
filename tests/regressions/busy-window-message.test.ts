@@ -1,6 +1,8 @@
 /**
  * fix/busy-window-message: what a tool says once the server has stopped
- * waiting for a busy store.
+ * waiting for a busy store. fix/busy-window-lines: what it says while that
+ * wait runs (the upgrade may already be done), when the server stops inside
+ * it, and the start line on stderr.
  *
  * The server upgrades an older store after the handshake and retries while
  * another app holds the store's write lock. Once that window runs out the
@@ -28,7 +30,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
-import { STORE_BUSY_MESSAGE } from "../../src/db/store-open.js";
+import { DEFERRED_UPGRADE_START_LINE, STORE_BUSY_MESSAGE } from "../../src/db/store-open.js";
+import { STOPPING_MESSAGE, UPGRADING_MESSAGE } from "../../src/tools/store-gate.js";
 
 const { openDatabase, closeDatabase, pragmaWrite } = await import("../../src/db/connection.js");
 const { MIGRATIONS } = await import("../../src/db/schema.js");
@@ -44,6 +47,8 @@ const JUMP_MS = 121_000;
 
 let root: string | undefined;
 const children: ChildProcess[] = [];
+/** Write locks this process holds as "another app"; released after each test. */
+const holders: DatabaseSync[] = [];
 
 /** Kill a server and wait until it has gone: on Windows its open store blocks removing the folder until then. */
 async function stop(c: ChildProcess): Promise<void> {
@@ -54,6 +59,10 @@ async function stop(c: ChildProcess): Promise<void> {
 }
 
 afterEach(async () => {
+  for (const h of holders.splice(0)) {
+    h.exec("ROLLBACK");
+    h.close();
+  }
   for (const c of children.splice(0)) await stop(c);
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
@@ -109,17 +118,69 @@ async function makeStore(kind: "older" | "none"): Promise<{ file: string; env: R
   return { file, env };
 }
 
-/** Test-only seam: `Date.now()` reads `JUMP_MS` ahead from the moment `trigger` exists. */
-function clockJumpPreload(trigger: string): string {
+/**
+ * Test-only seam: `Date.now()` reads `JUMP_MS` ahead from the moment `trigger`
+ * exists. With `pauseSelfEntity`, the first time the server prepares its
+ * self-entity insert (after the upgrade has finished) it writes
+ * `pauseSelfEntity.reached` and blocks until `pauseSelfEntity.resume` exists,
+ * so the test can take the store's write lock at exactly that point: the
+ * insert then meets a real busy store. With `stop`, a stdin chunk carrying a
+ * `tools/call` writes `stop.callRead` before the server handles it, and the
+ * server is sent Ctrl+C (`process.emit`, as Windows delivers none) once
+ * `stop.trigger` exists.
+ */
+function clockJumpPreload(
+  trigger: string,
+  opts: { pauseSelfEntity?: { reached: string; resume: string }; stop?: { trigger: string; callRead: string } } = {},
+): string {
   const preload = path.join(root!, "clock-jump.mjs");
+  const { pauseSelfEntity, stop } = opts;
+  const pause = pauseSelfEntity
+    ? `import { DatabaseSync } from "node:sqlite";\n` +
+      `const realPrepare = DatabaseSync.prototype.prepare;\n` +
+      `let paused = false;\n` +
+      `DatabaseSync.prototype.prepare = function (sql, ...rest) {\n` +
+      `  if (!paused && /INSERT INTO entities/.test(String(sql))) {\n` +
+      `    paused = true;\n` +
+      `    writeFileSync(${JSON.stringify(pauseSelfEntity.reached)}, "");\n` +
+      `    const cell = new Int32Array(new SharedArrayBuffer(4));\n` +
+      `    const until = realNow() + ${CEILING_MS};\n` +
+      `    while (!existsSync(${JSON.stringify(pauseSelfEntity.resume)}) && realNow() < until) Atomics.wait(cell, 0, 0, 20);\n` +
+      `  }\n` +
+      `  return realPrepare.call(this, sql, ...rest);\n` +
+      `};\n`
+    : "";
+  const stopper = stop
+    ? `const realOn = process.stdin.on.bind(process.stdin);\n` +
+      `process.stdin.on = (event, listener) => event === "data"\n` +
+      `  ? realOn(event, (chunk) => { if (String(chunk).includes('"tools/call"')) writeFileSync(${JSON.stringify(stop.callRead)}, ""); return listener(chunk); })\n` +
+      `  : realOn(event, listener);\n` +
+      `const stopPoll = setInterval(() => { if (existsSync(${JSON.stringify(stop.trigger)})) { clearInterval(stopPoll); process.emit("SIGINT", "SIGINT"); } }, 20);\n` +
+      `stopPoll.unref();\n`
+    : "";
   writeFileSync(
     preload,
-    `import { existsSync } from "node:fs";\n` +
+    `import { existsSync, writeFileSync } from "node:fs";\n` +
       `const realNow = Date.now;\n` +
       `let jumped = false;\n` +
-      `Date.now = () => { if (!jumped && existsSync(${JSON.stringify(trigger)})) jumped = true; return realNow() + (jumped ? ${JUMP_MS} : 0); };\n`,
+      `Date.now = () => { if (!jumped && existsSync(${JSON.stringify(trigger)})) jumped = true; return realNow() + (jumped ? ${JUMP_MS} : 0); };\n` +
+      pause +
+      stopper,
   );
   return pathToFileURL(preload).href;
+}
+
+/** The deferred server's start line is a whole stderr line, and no line promises how tools wait. */
+function expectStartLine(stderr: string): void {
+  const lines = stderr.split(/\r?\n/);
+  expect(lines).toContain(`[facthouse] ${DEFERRED_UPGRADE_START_LINE}`);
+  expect(lines.filter((l) => /wait/i.test(l))).toEqual([]);
+}
+
+async function waitFor(check: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + CEILING_MS;
+  while (!check() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  expect(check(), what).toBe(true);
 }
 
 type RpcReply = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
@@ -196,6 +257,8 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
       const second = await capture();
       expect(second.result?.isError).toBe(true);
       expect(JSON.parse(second.result?.content?.[0]?.text ?? "{}")).toEqual({ error: STORE_BUSY_MESSAGE });
+      // The start line said only that the upgrade starts; the window ended refused.
+      expectStartLine(server.stderr());
     } finally {
       if (!released) {
         holder.exec("ROLLBACK");
@@ -205,6 +268,73 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
     for (const c of children.splice(0)) await stop(c);
     expect(storeFormat(file)).toBe(35);
   }, 90_000);
+
+  /**
+   * Starts a server on an older store, lets the upgrade finish, and pauses it
+   * at its self-entity write; this process then holds the store's write lock,
+   * so that write meets a busy store and the server retries it.
+   */
+  async function upgradedThenBusy(name: string) {
+    const { file, env } = await makeStore("older");
+    const trigger = path.join(root!, "window-over");
+    const reached = path.join(root!, "self-entity-reached");
+    const resume = path.join(root!, "self-entity-resume");
+    const stopper = { trigger: path.join(root!, "stop-now"), callRead: path.join(root!, "call-read") };
+    const server = rawServer(env, clockJumpPreload(trigger, { pauseSelfEntity: { reached, resume }, stop: stopper }));
+    const init = await server.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name, version: "1.0.0" },
+    });
+    expect(init.result).toBeDefined();
+    server.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    // The upgrade runs unhindered and finishes; the server is about to write its self entity.
+    await waitFor(() => existsSync(reached), "the server reached its self-entity write");
+    expect(server.stderr()).toMatch(/Store upgraded/);
+    expect(storeFormat(file)).toBeGreaterThan(35);
+    // Another app takes the write lock now, so that write meets a busy store.
+    const holder = new DatabaseSync(file);
+    holder.exec("BEGIN IMMEDIATE");
+    holders.push(holder);
+    writeFileSync(resume, "");
+    const capture = () =>
+      server.request("tools/call", { name: "capture_fact", arguments: { content: "The user prefers green tea." } });
+    return { file, server, trigger, capture, stopper };
+  }
+
+  it("upgrade finished, self-entity write busy: a waiting tool is told the store is not ready, not that it is upgrading", async () => {
+    const { server, trigger, capture } = await upgradedThenBusy("busy-self-entity");
+
+    // Inside the window: the tool waits its while, then is told to try again.
+    const during = await capture();
+    expect(during.result?.isError, server.stderr()).toBe(true);
+    const duringText = JSON.parse(during.result?.content?.[0]?.text ?? "{}") as { error?: string };
+    expect(UPGRADING_MESSAGE).toBeTypeOf("string");
+    expect(duringText).toEqual({ error: UPGRADING_MESSAGE });
+    expect(duringText.error).not.toMatch(/upgrad/i);
+
+    // The window runs out: refused for the server's life.
+    writeFileSync(trigger, "");
+    const after = await capture();
+    expect(JSON.parse(after.result?.content?.[0]?.text ?? "{}")).toEqual({ error: STORE_BUSY_MESSAGE });
+    expectStartLine(server.stderr());
+  }, 120_000);
+
+  it("upgrade finished, self-entity write busy, then the server stops: the waiting tool is told it stopped, not that an upgrade is left", async () => {
+    const { file, server, capture, stopper } = await upgradedThenBusy("busy-self-entity-stop");
+    const waiting = capture();
+    // Stop only once the server has read the call, so it is waiting on the gate.
+    await waitFor(() => existsSync(stopper.callRead), "the server read the tool call");
+    writeFileSync(stopper.trigger, "");
+    const answered = await waiting;
+    expect(answered.result?.isError, server.stderr()).toBe(true);
+    const text = JSON.parse(answered.result?.content?.[0]?.text ?? "{}") as { error?: string };
+    expect(STOPPING_MESSAGE).toBeTypeOf("string");
+    expect(text).toEqual({ error: STOPPING_MESSAGE });
+    expect(text.error).not.toMatch(/upgrad/i);
+    // State pin: the upgrade had finished before the stop.
+    expect(storeFormat(file)).toBeGreaterThan(35);
+  }, 120_000);
 
   it("a new store another app holds while the server starts: the same sentence, and it stays true", async () => {
     const { file, env } = await makeStore("none");
