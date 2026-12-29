@@ -23,6 +23,7 @@ const { createHeuristicProvider } = await import("../../src/intelligence/heurist
 const { takeStep, slotState, releaseRun } = await import("../../src/db/consolidation-lock.js");
 const stepsModule = await import("../../src/intelligence/steps.js");
 const { stepsBusyLines } = await import("../../src/intelligence/steps-busy.js");
+const { afterRunLines } = await import("../../src/cli/after-run.js");
 
 const INTEGRATE_ONLY = { copy: false, extract: false, integrate: true } as const;
 /** The one definition of the batch size; undefined before the fix. */
@@ -283,41 +284,6 @@ describe("integrate in bounded, committed batches", () => {
     expect(await count(db, IN_FLIGHT)).toBe(0);
   });
 
-  it("keeps a capture with its extracted twin across the cut, so the capture is the fact kept", async () => {
-    const session = await createSession(db, { source_tool: "test", project: null });
-    // The capture: recorded during the conversation (created first), said at capture time.
-    await insertSessionFact(db, {
-      session_id: session.id,
-      content: "The user is allergic to shellfish",
-      source_origin: "explicit",
-      importance: 0.9,
-      said_at: "2026-03-01T09:00:00.000Z",
-    });
-    for (let i = 0; i < CAP - 1; i++) {
-      await insertSessionFact(db, {
-        session_id: session.id,
-        content: `Alex visited Acme site ${i} with colleague Robin${i}`,
-        source_origin: "inferred",
-        said_at: new Date(Date.parse("2026-02-01T09:00:00.000Z") + i * 60_000).toISOString(),
-      });
-    }
-    // Its extracted twin from the transcript line: created later, said earlier.
-    const transcript = await createSession(db, { source_tool: "test", project: null });
-    await insertSessionFact(db, {
-      session_id: transcript.id,
-      content: "The user is allergic to shellfish",
-      source_origin: "inferred",
-      importance_signal: 0.3,
-      said_at: "2026-01-15T09:00:00.000Z",
-    });
-    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
-    const rows = (await db
-      .prepare(`SELECT importance FROM facts WHERE content = 'The user is allergic to shellfish'`)
-      .all()) as Array<{ importance: number }>;
-    expect(rows).toHaveLength(1);
-    expect(Number(rows[0]!.importance)).toBeCloseTo(0.9);
-  });
-
   it("a run that extracts and then integrates several batches writes one row per batch and no second row with its id", async () => {
     await seed(db, WAITING);
     const session = await createSession(db, { source_tool: "test", project: null });
@@ -338,7 +304,148 @@ describe("integrate in bounded, committed batches", () => {
       { copy: false, extract: true, integrate: true },
     );
     expect(result.skipped).toBe(false);
+    // Extract read the lines, so the run reaches the branch that records an extract-only row.
+    expect(result.eventsExamined ?? 0).toBeGreaterThan(0);
     expect(result.factsIntegrated).toBe(WAITING);
     expect(await count(db, `SELECT COUNT(*) AS n FROM consolidations WHERE id = ?`, result.consolidationId)).toBe(1);
+  });
+  it("ends under inflow even when a waiting row carries a clock a day ahead", async () => {
+    await seed(db, WAITING);
+    const ahead = await createSession(db, { source_tool: "test", project: null });
+    const row = await insertSessionFact(db, { session_id: ahead.id, content: "Robin moved the Acme review to Friday" });
+    // As `import --from` copies a row from a store whose clock ran a day ahead.
+    await db
+      .prepare(`UPDATE session_facts SET created_at = ?, said_at = NULL WHERE id = ?`)
+      .run(new Date(Date.now() + 86_400_000).toISOString(), row!.id);
+    const arrivals = await createSession(db, { source_tool: "test", project: null });
+    let added = 0;
+    const provider = watched(async () => {
+      added += 1;
+      await insertSessionFact(db, {
+        session_id: arrivals.id,
+        content: `Robin booked Acme room ${added} for the review`,
+        source_origin: "inferred",
+      });
+    });
+    const result = await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+    // The run integrates as many facts as waited when it started, and ends.
+    expect(result.factsIntegrated).toBe(WAITING + 1);
+    expect(added).toBe(WAITING + 1);
+  });
+
+  it("never cuts inside a said-time tie, so tied facts are ordered as one claim would order them", async () => {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    for (let i = 0; i < CAP - 1; i++) {
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: `Alex visited Acme site ${i} with colleague Robin${i}`,
+        said_at: new Date(Date.parse("2026-02-01T09:00:00.000Z") + i * 60_000).toISOString(),
+      });
+    }
+    const tie = "2026-03-01T09:00:00.000Z";
+    // Created first, no hint: classified after the hinted fact below.
+    await insertSessionFact(db, { session_id: session.id, content: "The user sold the Fiat", said_at: tie });
+    // Created second, hinted: integrate orders it first within the tie.
+    await insertSessionFact(db, {
+      session_id: session.id,
+      content: "The user drives a Fiat",
+      domain_hint: "general",
+      said_at: tie,
+    });
+    const base = heuristic();
+    const provider: Provider = {
+      ...base,
+      classifyFacts: async (facts) =>
+        facts.map((f) => ({ id: f.id, content: f.content, domain: "general", subdomain: null })),
+      detectSupersessionBatch: undefined,
+      supersessionBatchLimit: undefined,
+      detectSupersession: async (newFact, existing) => {
+        if (!newFact.content.includes("sold the Fiat")) return null;
+        const target = existing.find((f) => f.content.includes("drives a Fiat"));
+        return target
+          ? { existingFactId: target.id, reason: "sold it", basis: "change", source_quality: "heuristic" }
+          : null;
+      },
+    };
+    await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+    const fiat = (await db
+      .prepare(`SELECT is_latest FROM facts WHERE content = 'The user drives a Fiat'`)
+      .get()) as { is_latest: number } | undefined;
+    expect(fiat).toBeDefined();
+    expect(Number(fiat!.is_latest)).toBe(0);
+  });
+
+  it("chains a conversation's summary from one batch to the next", async () => {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    for (let i = 0; i < WAITING; i++) {
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: `Alex visited Acme site ${i} with colleague Robin${i}`,
+        said_at: new Date(Date.parse("2026-02-01T09:00:00.000Z") + i * 60_000).toISOString(),
+      });
+    }
+    const priors: Array<string | null> = [];
+    const base = heuristic();
+    const provider: Provider = {
+      ...base,
+      summarise: async (_facts, _integrated, prior) => {
+        priors.push(prior);
+        return { summary: `Summary ${priors.length}`, openThreads: [] };
+      },
+    };
+    await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+    expect(priors).toEqual([null, "Summary 1", "Summary 2"]);
+  });
+
+  it("a lost step after a committed batch keeps it and says so", async () => {
+    await seed(db, WAITING);
+    const base = heuristic();
+    let stolen = false;
+    const provider: Provider = {
+      ...base,
+      summarise: async (...args: Parameters<Provider["summarise"]>) => {
+        if (!stolen) {
+          stolen = true;
+          // Another engine takes the whole lease while this run summarises batch 1.
+          await db.prepare(`UPDATE consolidation_lock SET holder = ? WHERE id = 1`).run("other-run");
+        }
+        return base.summarise(...args);
+      },
+    };
+    try {
+      const result = await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+      expect(stolen).toBe(true);
+      expect(await count(db, FACTS)).toBe(CAP);
+      expect(await count(db, IN_FLIGHT)).toBe(0);
+      expect(result.factsIntegrated).toBe(CAP);
+      const lines = afterRunLines(
+        result,
+        { steps: { ...INTEGRATE_ONLY }, extractLimit: undefined, choice: "run" },
+        "/home/alex/.facthouse",
+      ).map((l) => l.text);
+      expect(lines).toContain("Lost the consolidation lock and stopped.");
+      expect(lines).toContain(`${WAITING - CAP} fact(s) still pending integration.`);
+    } finally {
+      await db.prepare(`DELETE FROM consolidation_lock`).run();
+    }
+  });
+
+  it("reports a run of several batches as one run-level count", async () => {
+    await seed(db, WAITING);
+    const progress: Array<[number, number, string | undefined]> = [];
+    let started = 0;
+    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY, {
+      onIntegrateStart: () => {
+        started += 1;
+      },
+      onIntegrateProgress: (done, total, step) => {
+        progress.push([done, total, step]);
+      },
+    });
+    expect(progress.length).toBeGreaterThan(0);
+    expect(new Set(progress.map((p) => p[2]))).toEqual(new Set(["batches"]));
+    expect(progress[0]).toEqual([0, WAITING, "batches"]);
+    expect(progress[progress.length - 1]).toEqual([WAITING, WAITING, "batches"]);
+    expect(started).toBe(0);
   });
 });

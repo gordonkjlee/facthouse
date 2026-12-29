@@ -211,6 +211,17 @@ describe("session facts", () => {
     expect((await getUnconsolidatedFacts(db)).map((f: any) => f.content)).toEqual(["No said time"]);
   });
 
+  it("claimForConsolidation with a limit takes the whole said-time tie at its cut", async () => {
+    const tie = "2026-03-01T09:00:00.000Z";
+    await insertSessionFact(db, { session_id: sessionId, content: "Before the tie", said_at: "2026-02-01T09:00:00.000Z" });
+    await insertSessionFact(db, { session_id: sessionId, content: "Tied one", said_at: tie });
+    await insertSessionFact(db, { session_id: sessionId, content: "Tied two", said_at: "2026-03-01T10:00:00+01:00" });
+    await insertSessionFact(db, { session_id: sessionId, content: "After the tie", said_at: "2026-03-02T09:00:00.000Z" });
+
+    expect(await claimForConsolidation(db, "batch-1", 2)).toBe(3);
+    expect((await getUnconsolidatedFacts(db)).map((f: any) => f.content)).toEqual(["After the tie"]);
+  });
+
   it("getClaimedFacts returns only facts with matching consolidation_id", async () => {
     await insertSessionFact(db, { session_id: sessionId, content: "Batch A" });
     await insertSessionFact(db, { session_id: sessionId, content: "Batch B" });

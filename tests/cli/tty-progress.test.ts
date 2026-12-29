@@ -326,6 +326,10 @@ describe("piped liveness", () => {
     p.stop();
   });
 
+  it("labels a run of several integrate batches with the batch size", () => {
+    expect(INIT_PROMPTS.progressStep.batches).toBe("Integrating facts, 50 at a time");
+  });
+
   it("says it is still waiting when the wait is the first step (integrate only)", () => {
     const o = fakeOut(false);
     const e = fakeOut(false);
