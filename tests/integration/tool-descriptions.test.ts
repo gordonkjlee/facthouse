@@ -23,6 +23,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -44,6 +45,7 @@ const runnable = existsSync(SERVER) && existsSync(CLI);
 
 let root: string;
 let client: Client;
+const servers = new StdioServers();
 let tools: Array<{ name: string; description?: string }> = [];
 
 beforeAll(async () => {
@@ -63,13 +65,13 @@ beforeAll(async () => {
     stderr: "ignore",
   });
   client = new Client({ name: "desc-audit", version: "1.0.0" }, { capabilities: {} });
-  await client.connect(transport);
+  await servers.connect(client, transport);
   tools = (await client.listTools()).tools;
 }, 60_000);
 
 afterAll(async () => {
   if (!runnable) return;
-  await client?.close().catch(() => {});
+  await servers.closeAll();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -282,6 +284,7 @@ describe.skipIf(!runnable)(
   () => {
     let pullRoot: string;
     let pullClient: Client;
+    const pullServers = new StdioServers();
     let pullTools: Array<{ name: string; description?: string }> = [];
 
     const copySources = [
@@ -315,12 +318,12 @@ describe.skipIf(!runnable)(
         { name: "desc-audit-pull", version: "1.0.0" },
         { capabilities: {} },
       );
-      await pullClient.connect(transport);
+      await pullServers.connect(pullClient, transport);
       pullTools = (await pullClient.listTools()).tools;
     }, 60_000);
 
     afterAll(async () => {
-      await pullClient?.close().catch(() => {});
+      await pullServers.closeAll();
       if (pullRoot) rmSync(pullRoot, { recursive: true, force: true });
     });
 
@@ -339,6 +342,7 @@ describe.skipIf(!runnable)(
   () => {
     let biRoot: string;
     let biClient: Client;
+    const biServers = new StdioServers();
     let biTools: Array<{
       name: string;
       description?: string;
@@ -368,12 +372,12 @@ describe.skipIf(!runnable)(
         { name: "desc-audit-bi", version: "1.0.0" },
         { capabilities: {} },
       );
-      await biClient.connect(transport);
+      await biServers.connect(biClient, transport);
       biTools = (await biClient.listTools()).tools;
     }, 60_000);
 
     afterAll(async () => {
-      await biClient?.close().catch(() => {});
+      await biServers.closeAll();
       if (biRoot) rmSync(biRoot, { recursive: true, force: true });
     });
 

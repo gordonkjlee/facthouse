@@ -30,6 +30,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { stopChild } from "../helpers/stdio-servers.js";
 import { DEFERRED_UPGRADE_START_LINE, STORE_BUSY_MESSAGE } from "../../src/db/store-open.js";
 import { STOPPING_MESSAGE, UPGRADING_MESSAGE } from "../../src/tools/store-gate.js";
 
@@ -50,20 +51,12 @@ const children: ChildProcess[] = [];
 /** Write locks this process holds as "another app"; released after each test. */
 const holders: DatabaseSync[] = [];
 
-/** Kill a server and wait until it has gone: on Windows its open store blocks removing the folder until then. */
-async function stop(c: ChildProcess): Promise<void> {
-  if (c.exitCode !== null || c.signalCode !== null) return;
-  const gone = new Promise<void>((resolve) => c.once("exit", () => resolve()));
-  c.kill("SIGKILL");
-  await gone;
-}
-
 afterEach(async () => {
   for (const h of holders.splice(0)) {
     h.exec("ROLLBACK");
     h.close();
   }
-  for (const c of children.splice(0)) await stop(c);
+  for (const c of children.splice(0)) await stopChild(c);
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -288,7 +281,7 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
         holder.close();
       }
     }
-    for (const c of children.splice(0)) await stop(c);
+    for (const c of children.splice(0)) await stopChild(c);
     expect(storeFormat(file)).toBe(35);
   }, 90_000);
 
@@ -395,7 +388,7 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
     expect(JSON.parse(answered.result?.content?.[0]?.text ?? "{}")).toEqual({ error: STOPPING_MESSAGE });
     // State pin: the stop came before any attempt, so nothing was said and the store is unchanged.
     expect(facthouseLines(server.stderr())).toEqual([]);
-    for (const c of children.splice(0)) await stop(c);
+    for (const c of children.splice(0)) await stopChild(c);
     expect(storeFormat(file)).toBe(35);
   }, 90_000);
 

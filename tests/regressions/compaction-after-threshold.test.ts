@@ -36,6 +36,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 import { BRIEFING_URI } from "../../src/tools/resources.js";
 
 const SERVER = path.resolve(fileURLToPath(new URL("../../dist/index.js", import.meta.url)));
@@ -46,6 +47,7 @@ let root: string;
 let store: string;
 let env: Record<string, string>;
 let client: Client | null = null;
+const servers = new StdioServers();
 
 function count(sql: string): number {
   const db = new DatabaseSync(path.join(store, "memory.db"), { readOnly: true });
@@ -97,7 +99,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (!runnable) return;
-  await client?.close().catch(() => undefined);
+  await servers.closeAll();
   client = null;
   rmSync(root, { recursive: true, force: true });
 });
@@ -139,7 +141,7 @@ describe.skipIf(!runnable)("notify compaction after notify threshold (built serv
     });
     const runEnded = (n: number) =>
       ended >= n ? Promise.resolve() : new Promise<void>((resolve) => waiters.push({ n, resolve }));
-    await client.connect(transport);
+    await servers.connect(client, transport);
     await client.subscribeResource({ uri: BRIEFING_URI });
 
     // The notify listener starts after the handshake: the first delivered

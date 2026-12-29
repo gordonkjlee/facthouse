@@ -101,14 +101,26 @@ async function stores(facts = FACTS): Promise<{ from: string; data: string }> {
  * turn after the chunk ends (a MessagePort message, like a signal, wakes the
  * loop through libuv), never in the timers phase.
  *
+ * With `secondPress: "after-window"` as well, the held chunk carries no
+ * press. Instead, the timer of `holdPastMs` set while the first press is
+ * handled runs as set (the hold has made it due), and the second press is
+ * made in an immediate the preload queues after that timer's callback, so
+ * behind anything the callback queued: the window has elapsed and the loop
+ * has been free since. It is handled in the poll phase of the next turn,
+ * while the merge still has a yield to come back from.
+ *
  * With `withholdWindowMs` instead, any timer of that length set while the
  * first press is handled is withheld (a timer that never fires, as if no time
  * passed), and the second press is made at the first free turn after the
  * first and handled at the next: the loop has been free, the window has not
  * elapsed.
  */
-function ctrlCPreload(ready: string, opts: { holdPastMs?: number; withholdWindowMs?: number } = {}): string {
+function ctrlCPreload(
+  ready: string,
+  opts: { holdPastMs?: number; secondPress?: "in-hold" | "after-window"; withholdWindowMs?: number } = {},
+): string {
   const { holdPastMs, withholdWindowMs } = opts;
+  const afterWindow = holdPastMs !== undefined && opts.secondPress === "after-window";
   const file = path.join(root, "ctrl-c.mjs");
   writeFileSync(
     file,
@@ -143,6 +155,17 @@ function ctrlCPreload(ready: string, opts: { holdPastMs?: number; withholdWindow
           `  return realSetTimeout(fn, ms, ...rest);\n` +
           `};\n`
         : "") +
+      (afterWindow
+        ? `const realSetTimeout = globalThis.setTimeout;\n` +
+          `globalThis.setTimeout = function (fn, ms, ...rest) {\n` +
+          `  if (!pressing || ms !== ${holdPastMs}) return realSetTimeout(fn, ms, ...rest);\n` +
+          `  process.stderr.write("[test] window timer set\\n");\n` +
+          `  return realSetTimeout(function (...args) {\n` +
+          `    fn.apply(this, args);\n` +
+          `    setImmediate(() => { process.stderr.write("[test] window passed at " + performance.now() + "\\n"); port2.postMessage("press"); });\n` +
+          `  }, ms, ...rest);\n` +
+          `};\n`
+        : "") +
       (holdPastMs !== undefined
         ? // Every write chunk begins with BEGIN IMMEDIATE (Db.transaction).
           `let held = false;\n` +
@@ -152,7 +175,7 @@ function ctrlCPreload(ready: string, opts: { holdPastMs?: number; withholdWindow
             `  if (!held && firstAt !== null && sql === "BEGIN IMMEDIATE") {\n` +
             `    held = true;\n` +
             `    process.stderr.write("[test] chunk held at " + performance.now() + "\\n");\n` +
-            `    port2.postMessage("press");\n` +
+            (afterWindow ? "" : `    port2.postMessage("press");\n`) +
             `    const cell = new Int32Array(new SharedArrayBuffer(4));\n` +
             `    let left;\n` +
             `    while ((left = firstAt + ${holdPastMs} - performance.now()) >= 0) Atomics.wait(cell, 0, 0, Math.ceil(left) + 1);\n` +
@@ -254,6 +277,35 @@ describe("import --from <store>: Ctrl+C", () => {
     expect(await count(data, `SELECT COUNT(*) AS n FROM facts`)).toBe(FACTS);
     expect(await count(data, `SELECT COUNT(*) AS n FROM consolidation_lock`)).toBe(0);
     expect(workFolders()).toEqual([]);
+  });
+
+  it("while writing: a second press after the same-press window, once the loop has been free, quits at once", async () => {
+    // The first write chunk after the first press is held past the window, so
+    // the window has really elapsed; its timer then runs, the loop is free for
+    // the rest of that turn, and the second press is made then and handled at
+    // the next turn, while the merge is still writing.
+    const { from, data } = await stores();
+    const r = cli(
+      ["import", "--from", from, "--data", data],
+      ctrlCPreload(WHILE_WRITING(path.join(data, BACKUPS_DIR)), {
+        holdPastMs: ABORT_SECOND_KEYPRESS_MS,
+        secondPress: "after-window",
+      }),
+    );
+    const at = (what: string) => Number(new RegExp(`\\[test\\] ${what} at ([\\d.]+)`).exec(r.stderr)?.[1]);
+    // Precondition: one window timer set by the first press; a chunk held past
+    // the window; the second press made after the hold and the window timer,
+    // and handled after that.
+    expect(r.stderr.split("[test] window timer set").length - 1, r.stderr).toBe(1);
+    expect(at("ctrl-c 1 handled"), r.stderr).toBeGreaterThan(0);
+    expect(at("chunk released") - at("ctrl-c 1 handled"), r.stderr).toBeGreaterThan(ABORT_SECOND_KEYPRESS_MS);
+    expect(at("window passed"), r.stderr).toBeGreaterThanOrEqual(at("chunk released"));
+    expect(at("ctrl-c 2"), r.stderr).toBeGreaterThanOrEqual(at("window passed"));
+    expect(r.status, r.stderr).toBe(130);
+    expect(r.stderr.split(MERGE_PROMPTS.finishing).length - 1).toBe(1);
+    // Quit at once: the merge never reached its report or its last write.
+    expect(r.stdout).not.toContain("Merged ");
+    expect(await count(data, `SELECT COUNT(*) AS n FROM facts`)).toBeLessThan(FACTS);
   });
 
   it("while writing: a second press after the loop has been free, but inside the same-press window, does not quit", async () => {

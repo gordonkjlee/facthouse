@@ -31,6 +31,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { StdioServers, stopChild } from "../helpers/stdio-servers.js";
 import { bindLoopback } from "../../src/loopback.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
@@ -56,11 +57,11 @@ const FACTS = [
 let root: string | undefined;
 let host: Server | null = null;
 const children: ChildProcess[] = [];
-const clients: Client[] = [];
+const servers = new StdioServers();
 
 afterEach(async () => {
-  for (const c of clients.splice(0)) await c.close().catch(() => undefined);
-  for (const c of children.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
+  await servers.closeAll();
+  for (const c of children.splice(0)) await stopChild(c);
   if (host) await new Promise<void>((r) => host!.close(() => r()));
   host = null;
   if (root) rmSync(root, { recursive: true, force: true });
@@ -373,8 +374,7 @@ describe.skipIf(!runnable)("the server when its client closes the connection", (
     });
     const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
     const client = new Client({ name: "shutdown-close-next", version: "1.0.0" }, { capabilities: {} });
-    await client.connect(transport);
-    clients.push(client);
+    await servers.connect(client, transport);
 
     // The start-of-session run is asynchronous: wait on the store state the
     // reader sees, with a ceiling.

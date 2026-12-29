@@ -9,6 +9,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 import { mkdtempSync, rmSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -24,7 +25,7 @@ const runnable = existsSync(SERVER);
 const FACT =
   "In project facthouse-first-run, Alex keeps the kestrel note on the status page.";
 
-let clients: Client[] = [];
+const servers = new StdioServers();
 let roots: string[] = [];
 
 function childEnv(home: string, dataDir?: string): Record<string, string> {
@@ -50,8 +51,7 @@ async function connect(name: string, env: Record<string, string>): Promise<Clien
     stderr: "ignore",
   });
   const client = new Client({ name, version: "1.0.0" }, { capabilities: {} });
-  await client.connect(transport);
-  clients.push(client);
+  await servers.connect(client, transport);
   return client;
 }
 
@@ -104,8 +104,7 @@ async function saveAndFind(client: Client): Promise<void> {
 }
 
 afterEach(async () => {
-  await Promise.all(clients.map((client) => client.close().catch(() => undefined)));
-  clients = [];
+  await servers.closeAll();
   for (const root of roots) rmSync(root, { recursive: true, force: true });
   roots = [];
 });

@@ -23,13 +23,14 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { StdioServers, stopChild } from "../helpers/stdio-servers.js";
 
 const { SCHEMA_VERSION } = await import("../../src/db/schema-version.js");
 const { SQLITE_BUSY_TIMEOUT_MS } = await import("../../src/db/connection.js");
@@ -42,7 +43,9 @@ const runnable = existsSync(SERVER) && existsSync(CLI);
 const CLIENT_NAME = "no-session-client";
 
 let root: string | undefined;
-const clients: Client[] = [];
+const servers = new StdioServers();
+/** Servers a test spawned itself: stopped and waited on before the folder goes, even after a timeout. */
+const children: ChildProcess[] = [];
 const locks: DatabaseSync[] = [];
 
 afterEach(async () => {
@@ -54,7 +57,8 @@ afterEach(async () => {
       // already closed
     }
   }
-  for (const c of clients.splice(0)) await c.close().catch(() => undefined);
+  await servers.closeAll();
+  for (const c of children.splice(0)) await stopChild(c);
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -112,8 +116,7 @@ async function connectAndFailStart(env: Record<string, string>): Promise<{ clien
     });
   });
   const client = new Client({ name: CLIENT_NAME, version: "1.0.0" }, { capabilities: {} });
-  await client.connect(transport);
-  clients.push(client);
+  await servers.connect(client, transport);
   await failed;
   return { client, failedAt: Date.now() };
 }
@@ -223,7 +226,7 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
     let waited = false;
     for (let attempt = 0; attempt < 3 && !waited; attempt++) {
       if (attempt > 0) {
-        for (const c of clients.splice(0)) await c.close().catch(() => undefined);
+        await servers.closeAll();
         for (const l of locks.splice(0)) l.close();
         rmSync(root!, { recursive: true, force: true });
       }
@@ -231,8 +234,7 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
       const raw = holdWriteLock(data);
       const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
       const client = new Client({ name: CLIENT_NAME, version: "1.0.0" }, { capabilities: {} });
-      await client.connect(transport);
-      clients.push(client);
+      await servers.connect(client, transport);
       // The start at connect is waiting on the lock; free the store a second later.
       await new Promise((r) => setTimeout(r, 1_000));
       const rollbackAt = Date.now();
@@ -266,8 +268,7 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
 
     const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
     const client = new Client({ name: CLIENT_NAME, version: "1.0.0" }, { capabilities: {} });
-    await client.connect(transport);
-    clients.push(client);
+    await servers.connect(client, transport);
 
     // The gate's sentence, as capture_fact gets it.
     const gate = errorOf(
@@ -281,6 +282,7 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
   it("a client that has not said it is ready is told the session has not started, and to tell the person if it keeps happening", async () => {
     const { env } = setUp();
     const child = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "ignore"] });
+    children.push(child);
     try {
       let buffer = "";
       const replies = new Map<number, unknown>();
@@ -320,10 +322,7 @@ describe.skipIf(!runnable)("MCP tools after the session could not be started", (
           "This line was not saved. If this keeps happening, tell the person; restarting the AI tool may help.",
       );
     } finally {
-      // Wait for the exit: on Windows the store's files stay locked until then.
-      const exited = new Promise<void>((r) => child.once("exit", () => r()));
-      child.kill();
-      await exited;
+      await stopChild(child);
     }
   }, 60_000);
 });
