@@ -301,6 +301,15 @@ export function upgradeStartLine(info: { from: number; to: number; backupDir: st
     : `Upgrading this store (format ${info.from} to ${info.to}) without a copy; there is no way back to the old format.`;
 }
 
+/**
+ * The line the deferred server prints when it starts its upgrade loop. It
+ * says only that the upgrade starts: the loop can end with the store upgraded,
+ * upgraded by another Facthouse meanwhile, refused while another app holds it,
+ * or stopped, and a tool waits a bounded while each call. So it promises
+ * nothing about how tools wait or how the loop ends.
+ */
+export const DEFERRED_UPGRADE_START_LINE = "Upgrading this store.";
+
 /** Paths in human output use forward slashes, as the printed commands do. */
 export function humanPath(p: string): string {
   return p.replace(/\\/g, "/");
