@@ -33,8 +33,8 @@ NPM = "https://www.npmjs.com/package/@facthouse/mcp"
 # Visible landing lede is the README; do not paste this into the hero.
 # MCP Registry server.json description maxLength is 100 characters.
 PITCH = (
-    "Local AI memory: neuroscience-inspired "
-    "Data→Information→Knowledge in SQLite you own."
+    "Neuroscience-inspired memory that learns "
+    "your facts as they evolve, across your AI agents."
 )
 # Public IndexNow host-verification key (not a credential). Served at /{key}.txt.
 INDEXNOW_KEY = "a88a795220f4450e97a5f2486a4426f8"

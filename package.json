@@ -2,7 +2,7 @@
   "name": "@facthouse/mcp",
   "version": "0.61.6",
   "mcpName": "io.github.gordonkjlee/facthouse",
-  "description": "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.",
+  "description": "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.",
   "type": "module",
   "license": "MIT",
   "author": "Gordon Lee",

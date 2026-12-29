@@ -1,7 +1,7 @@
 {
   "name": "facthouse",
   "displayName": "Facthouse",
-  "description": "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.",
+  "description": "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.",
   "version": "0.61.6",
   "author": {
     "name": "Gordon Lee"

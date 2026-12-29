@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.gordonkjlee/facthouse",
   "title": "Facthouse",
-  "description": "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.",
+  "description": "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.",
   "repository": {
     "url": "https://github.com/gordonkjlee/facthouse",
     "source": "github"

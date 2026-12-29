@@ -1,6 +1,6 @@
 # Facthouse
 
-Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.
+Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.
 
 Cursor plugin and Claude Code plugin for the local `@facthouse/mcp` server. Grok Build reads the Claude Code manifest. This version has no hook.
 

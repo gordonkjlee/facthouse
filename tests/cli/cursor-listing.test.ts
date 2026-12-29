@@ -66,7 +66,7 @@ describe("cursor directory listing — one definition", () => {
   it("description tells Directory users Add to Cursor is enough for a record store", () => {
     expect(listing.description.startsWith(LOCKUP)).toBe(true);
     expect(LOCKUP).toBe(
-      "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.",
+      "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.",
     );
     expect(listing.description).not.toContain("A local memory engine any AI tool can use.");
     expect(listing.description).toMatch(/In Cursor/);

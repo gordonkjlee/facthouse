@@ -23,7 +23,7 @@ export const GITHUB_REPO = "gordonkjlee/facthouse";
 export const HOMEPAGE = "https://facthouse.dev";
 /** Listings, npm, and server.json. README first prose is longer; do not paste this into the README lede. */
 export const LOCKUP =
-  "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.";
+  "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.";
 export const DEFAULT_DATA_DIRNAME = ".facthouse";
 export const ENV_PREFIX = "FACTHOUSE";
 export const LOG_PREFIX = "[facthouse]";

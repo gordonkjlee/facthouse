@@ -12,8 +12,8 @@ import build_pages
 
 ROOT = Path(__file__).resolve().parents[2]
 SHORT_PITCH = (
-    "Local AI memory: neuroscience-inspired "
-    "Data→Information→Knowledge in SQLite you own."
+    "Neuroscience-inspired memory that learns "
+    "your facts as they evolve, across your AI agents."
 )
 REJECTED_PITCH = "A local memory engine any AI tool can use."
 README_PITCH = (
@@ -230,16 +230,16 @@ def test_listing_description_is_approved_neuroscience_pitch():
     assert server["description"] != REJECTED_PITCH
     assert REJECTED_PITCH not in SHORT_PITCH
     assert SHORT_PITCH == (
-        "Local AI memory: neuroscience-inspired "
-        "Data→Information→Knowledge in SQLite you own."
+        "Neuroscience-inspired memory that learns "
+        "your facts as they evolve, across your AI agents."
     )
-    assert len(SHORT_PITCH) == 84
+    assert len(SHORT_PITCH) == 90
     assert len(SHORT_PITCH) <= 100
     assert_no_rival_copy(SHORT_PITCH, "SHORT_PITCH")
     assert_no_rival_copy(pkg["description"], "package.json description")
     assert_no_rival_copy(server["description"], "server.json description")
     assert "neuroscience" in SHORT_PITCH.lower()
-    assert "you own" in SHORT_PITCH.lower()
+    assert "across your ai agents" in SHORT_PITCH.lower()
     assert "Wisdom" not in SHORT_PITCH
     assert "FactMem" not in SHORT_PITCH
     for manifest in (

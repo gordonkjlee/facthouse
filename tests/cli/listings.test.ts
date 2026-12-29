@@ -19,10 +19,10 @@ describe("listing surfaces — one inventory", () => {
       description: string;
     };
     const approved =
-      "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.";
+      "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.";
     const rejected = "A local memory engine any AI tool can use.";
     expect(LOCKUP).toBe(approved);
-    expect(LOCKUP.length).toBe(84);
+    expect(LOCKUP.length).toBe(90);
     expect(LOCKUP.length).toBeLessThanOrEqual(100);
     expect(pkg.description).toBe(LOCKUP);
     expect(server.description).toBe(LOCKUP);
@@ -33,10 +33,10 @@ describe("listing surfaces — one inventory", () => {
       path.join(ROOT, ".github/scripts/build_pages.py"),
       "utf8",
     );
-    expect(pages).toContain("Local AI memory: neuroscience-inspired");
-    expect(pages).toContain("Data→Information→Knowledge in SQLite you own.");
+    expect(pages).toContain("Neuroscience-inspired memory that learns");
+    expect(pages).toContain("your facts as they evolve, across your AI agents.");
     expect(pages).not.toContain(rejected);
-    expect(LOCKUP).toMatch(/SQLite you own/);
+    expect(LOCKUP).toMatch(/across your AI agents/);
     expect(LOCKUP).not.toMatch(/you own the file/i);
     const pagesMeta = LISTING_SURFACES.find((s) => s.id === "pages-meta");
     expect(pagesMeta?.dump).toMatch(/SHORT_PITCH/);

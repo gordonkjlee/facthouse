@@ -36,9 +36,9 @@ describe("identity", () => {
     expect(pkg.description).toBe(LOCKUP);
     expect(HOMEPAGE).toBe("https://facthouse.dev");
     expect(LOCKUP).toBe(
-      "Local AI memory: neuroscience-inspired Data→Information→Knowledge in SQLite you own.",
+      "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.",
     );
-    expect(LOCKUP.length).toBe(84);
+    expect(LOCKUP.length).toBe(90);
     expect(LOCKUP.length).toBeLessThanOrEqual(100);
     expect(pkg.description).not.toBe("A local memory engine any AI tool can use.");
     expect(LOCKUP).not.toBe("A local memory engine any AI tool can use.");
