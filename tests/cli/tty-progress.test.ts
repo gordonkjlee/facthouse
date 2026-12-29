@@ -320,6 +320,24 @@ describe("piped liveness", () => {
     expect(o.text()).toContain(
       "Waiting for a Facthouse server on this store to hand integrate over: still waiting (0:02:40)",
     );
+    // Not repeated on stdout, and no doubled ellipsis.
+    expect(o.text()).not.toContain("over……");
+    expect(o.text()).not.toContain(`${INIT_PROMPTS.progressStepWait(holder)}\n`);
+    p.stop();
+  });
+
+  it("says it is still waiting when the wait is the first step (integrate only)", () => {
+    const o = fakeOut(false);
+    const e = fakeOut(false);
+    const c = clock();
+    const p = createTtyProgress({ out: o.out, err: e.out, now: c.now, tickMs: 0, quietMs: 150_000 });
+    p.start({ models: { integrate: "cli/sonnet" }, dataDir: STORE });
+    p.onStepWait({ step: "integrate", by: "server", since: "2026-12-22T14:02:00.000Z", reason: "held" });
+    c.advance(160_000);
+    p.tick();
+    expect(o.text()).toContain(
+      "Waiting for a Facthouse server on this store to hand integrate over: still waiting (0:02:40)",
+    );
     p.stop();
   });
 });

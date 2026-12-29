@@ -241,4 +241,104 @@ describe("integrate in bounded, committed batches", () => {
       await releaseRun(db, "person-run");
     }
   });
+  it("integrates only what waited when it started; facts arriving meanwhile wait for the next run", async () => {
+    await seed(db, WAITING);
+    const arrivals = await createSession(db, { source_tool: "test", project: null });
+    let added = 0;
+    const provider = watched(async () => {
+      added += 1;
+      // As capture_fact, or another server's extract, would while this run integrates.
+      await insertSessionFact(db, {
+        session_id: arrivals.id,
+        content: `Robin booked Acme room ${added} for the review`,
+        source_origin: "inferred",
+      });
+    });
+    const result = await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+    expect(result.factsIntegrated).toBe(WAITING);
+    expect(added).toBe(WAITING);
+    expect(await count(db, PENDING)).toBe(added);
+  });
+
+  it("a stop during a batch's summaries claims no further batch", async () => {
+    await seed(db, WAITING);
+    const stop = new AbortController();
+    const base = heuristic();
+    const provider: Provider = {
+      ...base,
+      summarise: async (...args: Parameters<Provider["summarise"]>) => {
+        stop.abort();
+        return base.summarise(...args);
+      },
+    };
+    let thrown: unknown;
+    try {
+      await consolidate(db, provider, undefined, null, INTEGRATE_ONLY, { abort: stop.signal });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(ConsolidateAbortError);
+    expect(await count(db, FACTS)).toBe(CAP);
+    expect(await count(db, PENDING)).toBe(WAITING - CAP);
+    expect(await count(db, IN_FLIGHT)).toBe(0);
+  });
+
+  it("keeps a capture with its extracted twin across the cut, so the capture is the fact kept", async () => {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    // The capture: recorded during the conversation (created first), said at capture time.
+    await insertSessionFact(db, {
+      session_id: session.id,
+      content: "The user is allergic to shellfish",
+      source_origin: "explicit",
+      importance: 0.9,
+      said_at: "2026-03-01T09:00:00.000Z",
+    });
+    for (let i = 0; i < CAP - 1; i++) {
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: `Alex visited Acme site ${i} with colleague Robin${i}`,
+        source_origin: "inferred",
+        said_at: new Date(Date.parse("2026-02-01T09:00:00.000Z") + i * 60_000).toISOString(),
+      });
+    }
+    // Its extracted twin from the transcript line: created later, said earlier.
+    const transcript = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: transcript.id,
+      content: "The user is allergic to shellfish",
+      source_origin: "inferred",
+      importance_signal: 0.3,
+      said_at: "2026-01-15T09:00:00.000Z",
+    });
+    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    const rows = (await db
+      .prepare(`SELECT importance FROM facts WHERE content = 'The user is allergic to shellfish'`)
+      .all()) as Array<{ importance: number }>;
+    expect(rows).toHaveLength(1);
+    expect(Number(rows[0]!.importance)).toBeCloseTo(0.9);
+  });
+
+  it("a run that extracts and then integrates several batches writes one row per batch and no second row with its id", async () => {
+    await seed(db, WAITING);
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const { insertEvent } = await import("../../src/db/sessions.js");
+    for (let i = 0; i < 3; i++) {
+      await insertEvent(db, {
+        mcp_session_id: session.id,
+        event_type: "message",
+        role: "user",
+        content: `Alex said the Acme review number ${i} went well`,
+      });
+    }
+    const result = await consolidate(
+      db,
+      heuristic(),
+      { extraction: { enabled: true } } as never,
+      null,
+      { copy: false, extract: true, integrate: true },
+    );
+    expect(result.skipped).toBe(false);
+    expect(result.factsIntegrated).toBe(WAITING);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM consolidations WHERE id = ?`, result.consolidationId)).toBe(1);
+  });
 });
