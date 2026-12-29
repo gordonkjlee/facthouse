@@ -127,11 +127,15 @@ async function makeStore(kind: "older" | "none"): Promise<{ file: string; env: R
  * insert then meets a real busy store. With `stop`, a stdin chunk carrying a
  * `tools/call` writes `stop.callRead` before the server handles it, and the
  * server is sent Ctrl+C (`process.emit`, as Windows delivers none) once
- * `stop.trigger` exists.
+ * `stop.trigger` exists — or, with `stop.afterCall`, one `setImmediate` turn
+ * after that chunk (before the upgrade the call starts has run its first turn).
  */
 function clockJumpPreload(
   trigger: string,
-  opts: { pauseSelfEntity?: { reached: string; resume: string }; stop?: { trigger: string; callRead: string } } = {},
+  opts: {
+    pauseSelfEntity?: { reached: string; resume: string };
+    stop?: { trigger: string; callRead: string; afterCall?: boolean };
+  } = {},
 ): string {
   const preload = path.join(root!, "clock-jump.mjs");
   const { pauseSelfEntity, stop } = opts;
@@ -153,7 +157,13 @@ function clockJumpPreload(
   const stopper = stop
     ? `const realOn = process.stdin.on.bind(process.stdin);\n` +
       `process.stdin.on = (event, listener) => event === "data"\n` +
-      `  ? realOn(event, (chunk) => { if (String(chunk).includes('"tools/call"')) writeFileSync(${JSON.stringify(stop.callRead)}, ""); return listener(chunk); })\n` +
+      `  ? realOn(event, (chunk) => {\n` +
+      `      if (String(chunk).includes('"tools/call"')) {\n` +
+      `        writeFileSync(${JSON.stringify(stop.callRead)}, "");\n` +
+      (stop.afterCall ? `        setImmediate(() => process.emit("SIGINT", "SIGINT"));\n` : "") +
+      `      }\n` +
+      `      return listener(chunk);\n` +
+      `    })\n` +
       `  : realOn(event, listener);\n` +
       `const stopPoll = setInterval(() => { if (existsSync(${JSON.stringify(stop.trigger)})) { clearInterval(stopPoll); process.emit("SIGINT", "SIGINT"); } }, 20);\n` +
       `stopPoll.unref();\n`
@@ -170,11 +180,19 @@ function clockJumpPreload(
   return pathToFileURL(preload).href;
 }
 
-/** The deferred server's start line is a whole stderr line, and no line promises how tools wait. */
-function expectStartLine(stderr: string): void {
-  const lines = stderr.split(/\r?\n/);
-  expect(lines).toContain(`[facthouse] ${DEFERRED_UPGRADE_START_LINE}`);
-  expect(lines.filter((l) => /wait/i.test(l))).toEqual([]);
+/** The server's own stderr lines, in order (Node's warnings and the like left out). */
+function facthouseLines(stderr: string): string[] {
+  return stderr.split(/\r?\n/).filter((l) => l.startsWith("[facthouse]"));
+}
+
+/** Resolves to "timeout" after `ms`: a request that is never answered fails with a name, not at the test's own timeout. */
+async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function waitFor(check: () => boolean, what: string): Promise<void> {
@@ -257,8 +275,13 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
       const second = await capture();
       expect(second.result?.isError).toBe(true);
       expect(JSON.parse(second.result?.content?.[0]?.text ?? "{}")).toEqual({ error: STORE_BUSY_MESSAGE });
-      // The start line said only that the upgrade starts; the window ended refused.
-      expectStartLine(server.stderr());
+      // Everything the server said: the upgrade starts, then the busy store. No line
+      // promises how tools wait.
+      expect(DEFERRED_UPGRADE_START_LINE).toBeTypeOf("string");
+      expect(facthouseLines(server.stderr())).toEqual([
+        `[facthouse] ${DEFERRED_UPGRADE_START_LINE}`,
+        "[facthouse] database is locked",
+      ]);
     } finally {
       if (!released) {
         holder.exec("ROLLBACK");
@@ -317,7 +340,12 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
     writeFileSync(trigger, "");
     const after = await capture();
     expect(JSON.parse(after.result?.content?.[0]?.text ?? "{}")).toEqual({ error: STORE_BUSY_MESSAGE });
-    expectStartLine(server.stderr());
+    expect(DEFERRED_UPGRADE_START_LINE).toBeTypeOf("string");
+    expect(facthouseLines(server.stderr())).toEqual([
+      `[facthouse] ${DEFERRED_UPGRADE_START_LINE}`,
+      expect.stringMatching(/^\[facthouse\] Store upgraded; a copy from before is at \S+\.db\.$/),
+      "[facthouse] database is locked",
+    ]);
   }, 120_000);
 
   it("upgrade finished, self-entity write busy, then the server stops: the waiting tool is told it stopped, not that an upgrade is left", async () => {
@@ -326,7 +354,9 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
     // Stop only once the server has read the call, so it is waiting on the gate.
     await waitFor(() => existsSync(stopper.callRead), "the server read the tool call");
     writeFileSync(stopper.trigger, "");
-    const answered = await waiting;
+    const reply = await within(waiting, CEILING_MS);
+    expect(reply, "the waiting tool call was not answered after the stop").not.toBe("timeout");
+    const answered = reply as RpcReply;
     expect(answered.result?.isError, server.stderr()).toBe(true);
     const text = JSON.parse(answered.result?.content?.[0]?.text ?? "{}") as { error?: string };
     expect(STOPPING_MESSAGE).toBeTypeOf("string");
@@ -335,6 +365,39 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
     // State pin: the upgrade had finished before the stop.
     expect(storeFormat(file)).toBeGreaterThan(35);
   }, 120_000);
+
+  it("a stop before the upgrade's first turn: the tool that started it is told the server is stopping", async () => {
+    const { file, env } = await makeStore("older");
+    const callRead = path.join(root!, "call-read");
+    const server = rawServer(
+      env,
+      clockJumpPreload(path.join(root!, "window-over"), {
+        stop: { trigger: path.join(root!, "never"), callRead, afterCall: true },
+      }),
+    );
+    const init = await server.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "stop-before-upgrade", version: "1.0.0" },
+    });
+    expect(init.result).toBeDefined();
+    // No `initialized`: the call is what starts the upgrade, and the stop lands
+    // one turn later, before the upgrade's first turn.
+    const reply = await within(
+      server.request("tools/call", { name: "capture_fact", arguments: { content: "The user prefers green tea." } }),
+      CEILING_MS,
+    );
+    expect(reply, "the tool call was not answered after the stop").not.toBe("timeout");
+    const answered = reply as RpcReply;
+    expect(existsSync(callRead)).toBe(true);
+    expect(answered.result?.isError, server.stderr()).toBe(true);
+    expect(STOPPING_MESSAGE).toBeTypeOf("string");
+    expect(JSON.parse(answered.result?.content?.[0]?.text ?? "{}")).toEqual({ error: STOPPING_MESSAGE });
+    // State pin: the stop came before any attempt, so nothing was said and the store is unchanged.
+    expect(facthouseLines(server.stderr())).toEqual([]);
+    for (const c of children.splice(0)) await stop(c);
+    expect(storeFormat(file)).toBe(35);
+  }, 90_000);
 
   it("a new store another app holds while the server starts: the same sentence, and it stays true", async () => {
     const { file, env } = await makeStore("none");
