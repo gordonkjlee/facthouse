@@ -1,0 +1,244 @@
+/**
+ * Integrate makes bounded, committed progress. A run claims at most
+ * INTEGRATE_BATCH_FACTS waiting session facts at a time (oldest said first),
+ * commits them, and claims the next batch; a stop keeps every committed
+ * batch and returns only the batch in hand; the next run carries on from
+ * there. An automatic run hands integrate to a waiting person's run at the
+ * next batch boundary.
+ *
+ * Synthetic fixtures only — Alex / Robin / Acme.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import type { Db } from "../../src/db/connection.js";
+import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
+
+const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
+const { applySchema } = await import("../../src/db/schema.js");
+const { createSession } = await import("../../src/db/sessions.js");
+const { insertSessionFact } = await import("../../src/db/session-facts.js");
+const { consolidate } = await import("../../src/intelligence/consolidate.js");
+const { ConsolidateAbortError } = await import("../../src/intelligence/abort.js");
+const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
+const { takeStep, slotState, releaseRun } = await import("../../src/db/consolidation-lock.js");
+const stepsModule = await import("../../src/intelligence/steps.js");
+const { stepsBusyLines } = await import("../../src/intelligence/steps-busy.js");
+
+const INTEGRATE_ONLY = { copy: false, extract: false, integrate: true } as const;
+/** The one definition of the batch size; undefined before the fix. */
+const CAP = (stepsModule as { INTEGRATE_BATCH_FACTS?: number }).INTEGRATE_BATCH_FACTS as number;
+/** More waiting facts than two batches, fewer than three (not derived from CAP, so the test runs before the fix). */
+const WAITING = 130;
+/** A reconcile call inside the second batch (not derived from CAP, for the same reason). */
+const STOP_AT = 60;
+
+type Provider = ReturnType<typeof createHeuristicProvider>;
+
+function heuristic(): Provider {
+  return createHeuristicProvider(PERSONAL_VOCABULARY);
+}
+
+async function count(db: Db, sql: string, ...params: unknown[]): Promise<number> {
+  const row = (await db.prepare(sql).get(...params)) as Record<string, number | string | bigint>;
+  return Number(Object.values(row)[0]);
+}
+
+/** Session facts a run has claimed and not committed (no consolidations row). */
+const IN_FLIGHT = `SELECT COUNT(*) AS n FROM session_facts sf
+  WHERE sf.consolidation_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM consolidations c WHERE c.id = sf.consolidation_id)`;
+const PENDING = `SELECT COUNT(*) AS n FROM session_facts WHERE consolidation_id IS NULL`;
+const FACTS = `SELECT COUNT(*) AS n FROM facts`;
+
+/** `n` distinct facts, 20 per conversation, said one minute apart in creation order. */
+async function seed(db: Db, n: number): Promise<void> {
+  let sessionId = "";
+  const start = Date.parse("2026-03-01T09:00:00.000Z");
+  for (let i = 0; i < n; i++) {
+    if (i % 20 === 0) sessionId = (await createSession(db, { source_tool: "test", project: null })).id;
+    await insertSessionFact(db, {
+      session_id: sessionId,
+      content: `Alex visited Acme site ${i} with colleague Robin${i}`,
+      said_at: new Date(start + i * 60_000).toISOString(),
+    });
+  }
+}
+
+/** A provider whose reconcile reports each call (and may act at a given call). */
+function watched(onReconcile: (call: number) => Promise<void> | void): Provider {
+  const base = heuristic();
+  let calls = 0;
+  return {
+    ...base,
+    reconcile: async (...args: Parameters<Provider["reconcile"]>) => {
+      calls += 1;
+      await onReconcile(calls);
+      return base.reconcile(...args);
+    },
+  };
+}
+
+describe("integrate in bounded, committed batches", () => {
+  let db: Db;
+  beforeEach(async () => {
+    db = await openDatabase(":memory:");
+    await applySchema(db);
+  });
+  afterEach(async () => {
+    if (db) await closeDatabase(db);
+  });
+
+  it("claims at most INTEGRATE_BATCH_FACTS waiting facts at a time and integrates them all", async () => {
+    await seed(db, WAITING);
+    let mostInFlight = 0;
+    const provider = watched(async () => {
+      mostInFlight = Math.max(mostInFlight, await count(db, IN_FLIGHT));
+    });
+    const result = await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+
+    expect(mostInFlight).toBeGreaterThan(0);
+    expect(mostInFlight).toBeLessThan(WAITING);
+    expect(mostInFlight).toBeLessThanOrEqual(CAP);
+    expect(result.factsIntegrated).toBe(WAITING);
+    expect(await count(db, FACTS)).toBe(WAITING);
+    expect(await count(db, PENDING)).toBe(0);
+    // One committed row per batch.
+    expect(await count(db, `SELECT COUNT(*) AS n FROM consolidations WHERE facts_in > 0`)).toBe(
+      Math.ceil(WAITING / CAP),
+    );
+  });
+
+  it("a stop mid-backlog keeps every committed batch and returns only the batch in hand", async () => {
+    await seed(db, WAITING);
+    const stop = new AbortController();
+    const provider = watched((call) => {
+      // Inside the second batch.
+      if (call === STOP_AT) stop.abort();
+    });
+    let thrown: unknown;
+    try {
+      await consolidate(db, provider, undefined, null, INTEGRATE_ONLY, { abort: stop.signal });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(ConsolidateAbortError);
+    expect(await count(db, FACTS)).toBeGreaterThan(0);
+    expect(STOP_AT).toBeGreaterThan(CAP);
+    expect(await count(db, FACTS)).toBe(CAP);
+    expect(await count(db, PENDING)).toBe(WAITING - CAP);
+    expect(await count(db, IN_FLIGHT)).toBe(0);
+    const partial = (thrown as InstanceType<typeof ConsolidateAbortError>).partial;
+    expect(partial?.factsIntegrated).toBe(CAP);
+    expect(partial?.pendingFacts).toBe(WAITING - CAP);
+  });
+
+  it("the next run carries on from where a stopped run ended", async () => {
+    await seed(db, WAITING);
+    const stop = new AbortController();
+    await expect(
+      consolidate(db, watched((call) => { if (call === STOP_AT) stop.abort(); }), undefined, null, INTEGRATE_ONLY, {
+        abort: stop.signal,
+      }),
+    ).rejects.toBeInstanceOf(ConsolidateAbortError);
+    expect(await count(db, FACTS)).toBeGreaterThan(0);
+    expect(await count(db, FACTS)).toBe(CAP);
+
+    let calls = 0;
+    const next = await consolidate(db, watched(() => { calls += 1; }), undefined, null, INTEGRATE_ONLY);
+    expect(calls).toBe(WAITING - CAP);
+    expect(next.factsIntegrated).toBe(WAITING - CAP);
+    expect(await count(db, FACTS)).toBe(WAITING);
+    expect(await count(db, `SELECT COUNT(DISTINCT content) AS n FROM facts`)).toBe(WAITING);
+  });
+
+  it("recovers a stopped engine's claim on every waiting fact, then takes it in batches", async () => {
+    await seed(db, WAITING);
+    // An older engine's pass claimed everything and its server stopped: no run row.
+    await db.prepare(`UPDATE session_facts SET consolidation_id = 'stopped-older-run'`).run();
+    expect(await count(db, PENDING)).toBe(0);
+    let mostInFlight = 0;
+    const provider = watched(async () => {
+      mostInFlight = Math.max(mostInFlight, await count(db, IN_FLIGHT));
+    });
+    const result = await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+    expect(mostInFlight).toBeLessThan(WAITING);
+    expect(mostInFlight).toBeLessThanOrEqual(CAP);
+    expect(result.recoveredClaims).toBe(WAITING);
+    expect(await count(db, FACTS)).toBe(WAITING);
+  });
+
+  it("takes the oldest said first across batches, so a later replacement still replaces", async () => {
+    // Created first, said last.
+    const session = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: session.id,
+      content: "The user sold the Fiat",
+      said_at: "2026-03-10T09:00:00.000Z",
+    });
+    for (let i = 0; i < CAP - 1; i++) {
+      await insertSessionFact(db, {
+        session_id: session.id,
+        content: `Alex visited Acme site ${i} with colleague Robin${i}`,
+        said_at: new Date(Date.parse("2026-02-01T09:00:00.000Z") + i * 60_000).toISOString(),
+      });
+    }
+    // Created last, said first.
+    await insertSessionFact(db, {
+      session_id: session.id,
+      content: "The user drives a Fiat",
+      said_at: "2026-01-01T09:00:00.000Z",
+    });
+    expect(await count(db, PENDING)).toBe(CAP + 1);
+
+    const base = heuristic();
+    const provider: Provider = {
+      ...base,
+      detectSupersessionBatch: undefined,
+      supersessionBatchLimit: undefined,
+      detectSupersession: async (newFact, existing) => {
+        if (!newFact.content.includes("sold the Fiat")) return null;
+        const target = existing.find((f) => f.content.includes("drives a Fiat"));
+        return target
+          ? { existingFactId: target.id, reason: "sold it", basis: "change", source_quality: "heuristic" }
+          : null;
+      },
+    };
+    await consolidate(db, provider, undefined, null, INTEGRATE_ONLY);
+
+    const fiat = (await db
+      .prepare(`SELECT is_latest, superseded_by FROM facts WHERE content = 'The user drives a Fiat'`)
+      .get()) as { is_latest: number; superseded_by: string | null } | undefined;
+    expect(fiat).toBeDefined();
+    expect(fiat!.superseded_by).not.toBeNull();
+    expect(Number(fiat!.is_latest)).toBe(0);
+  });
+
+  it("an automatic run hands integrate to a waiting person's run at the next batch boundary", async () => {
+    await seed(db, WAITING);
+    let posted = false;
+    const provider = watched(async () => {
+      if (posted) return;
+      posted = true;
+      // The person's run asks while the server's run integrates its first batch.
+      const asked = await takeStep(db, "person-run", "integrate", "cli");
+      expect("wait" in asked).toBe(true);
+    });
+    try {
+      const result = await consolidate(db, provider, undefined, null, INTEGRATE_ONLY, { trigger: "scheduler" });
+      expect(posted).toBe(true);
+      expect(result.factsIntegrated).toBeLessThan(WAITING);
+      expect(result.factsIntegrated).toBe(CAP);
+      expect(result.stepsBusy).toEqual(
+        expect.arrayContaining([expect.objectContaining({ step: "integrate", reason: "handed-over" })]),
+      );
+      expect(stepsBusyLines(result.stepsBusy ?? [])).toContain(
+        "Handed integrate to the consolidate run you started, after the batch in hand.",
+      );
+      expect(await count(db, FACTS)).toBe(CAP);
+      expect(await count(db, PENDING)).toBe(WAITING - CAP);
+      expect(await slotState(db, "person-run", "integrate", "cli")).toBe("own");
+    } finally {
+      await releaseRun(db, "person-run");
+    }
+  });
+});

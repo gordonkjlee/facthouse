@@ -302,6 +302,26 @@ describe("piped liveness", () => {
     expect(o.text()).toBe(before);
     p.stop();
   });
+
+  it("names the wait, not the step before it, while the run waits for another run's step", () => {
+    const o = fakeOut(false);
+    const e = fakeOut(false);
+    const c = clock();
+    const p = createTtyProgress({ out: o.out, err: e.out, now: c.now, tickMs: 0, quietMs: 150_000 });
+    p.start({ models: MODELS, dataDir: STORE });
+    p.onExtractProgress(5, 5);
+    const holder = { step: "integrate" as const, by: "server" as const, since: "2026-12-22T14:02:00.000Z", reason: "held" as const };
+    p.onStepWait(holder);
+    // Said once, on stderr (stdout stays the result).
+    expect(e.text()).toContain(INIT_PROMPTS.progressStepWait(holder));
+    c.advance(160_000);
+    p.tick();
+    expect(o.text()).not.toContain("Reading lines: still working");
+    expect(o.text()).toContain(
+      "Waiting for a Facthouse server on this store to hand integrate over: still waiting (0:02:40)",
+    );
+    p.stop();
+  });
 });
 
 describe("timing", () => {
@@ -356,7 +376,7 @@ describe("header models", () => {
   });
 
   it("the Ctrl+C lines match what is kept and do not promise Ctrl+C never copies", () => {
-    expect(INIT_PROMPTS.progressStopHint).toContain("Finished conversations are kept; integrating starts over.");
+    expect(INIT_PROMPTS.progressStopHint).toContain("Finished conversations and integrated batches are kept.");
     expect(INIT_PROMPTS.progressCopyHint).toMatch(/may stop the run/);
   });
 });
@@ -425,6 +445,6 @@ describe("the waiting line on a terminal", () => {
 
   it("names the assistant's run as a consolidate call", () => {
     const line = INIT_PROMPTS.progressStepWait({ step: "integrate", by: "assistant" });
-    expect(line).toBe("Waiting for a consolidate call from your assistant to finish its integrate pass…");
+    expect(line).toBe("Waiting for a consolidate call from your assistant to hand integrate over…");
   });
 });

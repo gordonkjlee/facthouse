@@ -190,6 +190,27 @@ describe("session facts", () => {
     expect(unclaimed).toHaveLength(0);
   });
 
+  it("claimForConsolidation with a limit claims the oldest said first, at most that many", async () => {
+    // Created in this order; said in the reverse order. "Said first" is
+    // 20:00 UTC on 1 March written with an offset, so it sorts after "Said
+    // second" as text: the order is by time, not by the string. One has no
+    // said time and counts from its row time (now), so it is the newest.
+    await insertSessionFact(db, { session_id: sessionId, content: "Said third", said_at: "2026-03-03T09:00:00.000Z" });
+    await insertSessionFact(db, { session_id: sessionId, content: "Said second", said_at: "2026-03-01T23:00:00.000Z" });
+    await insertSessionFact(db, { session_id: sessionId, content: "No said time" });
+    await insertSessionFact(db, { session_id: sessionId, content: "Said first", said_at: "2026-03-02T01:00:00+05:00" });
+
+    expect(await claimForConsolidation(db, "batch-1", 1)).toBe(1);
+    expect((await getClaimedFacts(db, "batch-1")).map((f: any) => f.content)).toEqual(["Said first"]);
+    expect(await claimForConsolidation(db, "batch-2", 2)).toBe(2);
+    expect((await getClaimedFacts(db, "batch-2")).map((f: any) => f.content).sort()).toEqual([
+      "Said second",
+      "Said third",
+    ]);
+    // Nothing claimed twice; the rest still waits.
+    expect((await getUnconsolidatedFacts(db)).map((f: any) => f.content)).toEqual(["No said time"]);
+  });
+
   it("getClaimedFacts returns only facts with matching consolidation_id", async () => {
     await insertSessionFact(db, { session_id: sessionId, content: "Batch A" });
     await insertSessionFact(db, { session_id: sessionId, content: "Batch B" });
