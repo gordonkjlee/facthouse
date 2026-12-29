@@ -32,6 +32,7 @@ import { randomUUID, createHash } from "node:crypto";
 import type { Db } from "../../src/db/connection.js";
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { openPgliteDatabase } from "../helpers/pglite-store.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 import type { HttpFetcher } from "../../src/intelligence/http.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
@@ -72,7 +73,9 @@ function scratch(): string {
   scratchDirs.push(dir);
   return dir;
 }
+const servers = new StdioServers();
 afterEach(async () => {
+  await servers.closeAll();
   for (const db of open.splice(0)) await closeDatabase(db);
   for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -921,7 +924,7 @@ describe.runIf(existsSync(SERVER))("capture_fact over stdio, the built server (s
     env.FACTHOUSE_PROVIDER = "heuristic";
     const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
     const client = new Client({ name: "nul-test", version: "1.0.0" }, { capabilities: {} });
-    await client.connect(transport);
+    await servers.connect(client, transport);
     try {
       const r = (await client.callTool({ name: "capture_fact", arguments: { content: FACT_NUL, capture_context: CONTEXT_NUL } })) as {
         content: Array<{ text: string }>;

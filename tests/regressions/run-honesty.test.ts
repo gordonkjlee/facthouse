@@ -37,6 +37,7 @@ import type { IntelligenceUsage, StoredIntelligenceRun } from "../../src/intelli
 import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
 import { ownedByOneRun } from "../helpers/run-meter.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
@@ -71,6 +72,7 @@ const WEEK = 7 * DAY;
 
 let db: Db;
 let scratch: string;
+const servers = new StdioServers();
 const prevProvider = process.env.FACTHOUSE_PROVIDER;
 
 beforeEach(async () => {
@@ -86,6 +88,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   if (prevProvider === undefined) delete process.env.FACTHOUSE_PROVIDER;
   else process.env.FACTHOUSE_PROVIDER = prevProvider;
+  await servers.closeAll();
   rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -705,7 +708,7 @@ describe.skipIf(!serverRunnable)("v5 the MCP consolidate tool description", () =
     Object.assign(env, { HOME: scratch, USERPROFILE: scratch, FACTHOUSE_DATA: root, FACTHOUSE_PROVIDER: "heuristic" });
     const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env, stderr: "ignore" });
     const client = new Client({ name: "desc-audit", version: "1.0.0" }, { capabilities: {} });
-    await client.connect(transport);
+    await servers.connect(client, transport);
     try {
       const tools = (await client.listTools()).tools;
       const tool = tools.find((t) => t.name === "consolidate");

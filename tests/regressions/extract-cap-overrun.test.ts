@@ -25,6 +25,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withoutStoreEnv } from "../helpers/cli-env.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 import { BRIEFING_URI } from "../../src/tools/resources.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
@@ -40,10 +41,10 @@ const CEILING_MS = 30_000;
 const UNKEYED = EXTRACT_CAP_EVENTS + 10;
 
 let root: string | undefined;
-const clients: Client[] = [];
+const servers = new StdioServers();
 
 afterEach(async () => {
-  for (const c of clients.splice(0)) await c.close().catch(() => undefined);
+  await servers.closeAll();
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -170,7 +171,6 @@ describe.skipIf(!runnable)("extract cap on lines with no conversation", () => {
       stderr: "pipe",
     });
     const client = new Client({ name: "cap-overrun", version: "0" });
-    clients.push(client);
     // The server sends `resources/updated` to subscribers once per finished
     // run, after its commit: the end of the run is the signal, not a settled
     // count (extract can write its progress in more than one transaction).
@@ -182,7 +182,7 @@ describe.skipIf(!runnable)("extract cap on lines with no conversation", () => {
       markEnded();
     });
     const { held, release } = holdInitialized(transport);
-    const connecting = client.connect(transport);
+    const connecting = servers.connect(client, transport);
     await held;
     await client.subscribeResource({ uri: BRIEFING_URI });
     release();

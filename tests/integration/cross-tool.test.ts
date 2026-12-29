@@ -16,6 +16,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioServers } from "../helpers/stdio-servers.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,7 +34,7 @@ const CLI = path.resolve(
 const runnable = existsSync(SERVER) && existsSync(CLI);
 
 let root: string;
-let clients: Client[] = [];
+const servers = new StdioServers();
 
 /** Spawn the built server as a separate process and connect a client to it. */
 async function connect(name: string, dataDir: string): Promise<Client> {
@@ -51,8 +52,7 @@ async function connect(name: string, dataDir: string): Promise<Client> {
     stderr: "ignore",
   });
   const client = new Client({ name, version: "1.0.0" }, { capabilities: {} });
-  await client.connect(transport);
-  clients.push(client);
+  await servers.connect(client, transport);
   return client;
 }
 
@@ -135,8 +135,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (!runnable) return;
-  await Promise.all(clients.map((c) => c.close().catch(() => {})));
-  clients = [];
+  await servers.closeAll();
   rmSync(root, { recursive: true, force: true });
 });
 
