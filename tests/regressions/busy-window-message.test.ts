@@ -178,6 +178,16 @@ function facthouseLines(stderr: string): string[] {
   return stderr.split(/\r?\n/).filter((l) => l.startsWith("[facthouse]"));
 }
 
+/**
+ * The server's stderr lines once at least `n` have arrived. Stderr is its own
+ * pipe: a line the server wrote before a stdout reply, or before a marker file,
+ * can still be on its way to this process when that reply or file is seen.
+ */
+async function linesOnce(stderr: () => string, n: number): Promise<string[]> {
+  await waitFor(() => facthouseLines(stderr()).length >= n, `the server's first ${n} stderr lines`);
+  return facthouseLines(stderr());
+}
+
 /** Resolves to "timeout" after `ms`: a request that is never answered fails with a name, not at the test's own timeout. */
 async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
   let timer: NodeJS.Timeout | undefined;
@@ -271,7 +281,7 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
       // Everything the server said: the upgrade starts, then the busy store. No line
       // promises how tools wait.
       expect(DEFERRED_UPGRADE_START_LINE).toBeTypeOf("string");
-      expect(facthouseLines(server.stderr())).toEqual([
+      expect(await linesOnce(server.stderr, 2)).toEqual([
         `[facthouse] ${DEFERRED_UPGRADE_START_LINE}`,
         "[facthouse] database is locked",
       ]);
@@ -306,13 +316,17 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
     server.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
     // The upgrade runs unhindered and finishes; the server is about to write its self entity.
     await waitFor(() => existsSync(reached), "the server reached its self-entity write");
-    expect(server.stderr()).toMatch(/Store upgraded/);
+    // State pin, read from the store itself: the upgrade has finished.
     expect(storeFormat(file)).toBeGreaterThan(35);
     // Another app takes the write lock now, so that write meets a busy store.
     const holder = new DatabaseSync(file);
     holder.exec("BEGIN IMMEDIATE");
     holders.push(holder);
     writeFileSync(resume, "");
+    // The server said so before the pause, but stderr is its own pipe: the line
+    // can reach this process after the marker file, and a write still queued in
+    // the server finishes only once its thread runs again (after the resume).
+    await waitFor(() => /Store upgraded/.test(server.stderr()), "the server said the store was upgraded");
     const capture = () =>
       server.request("tools/call", { name: "capture_fact", arguments: { content: "The user prefers green tea." } });
     return { file, server, trigger, capture, stopper };
@@ -334,7 +348,7 @@ describe.skipIf(!runnable)("a busy store after the server stopped waiting for it
     const after = await capture();
     expect(JSON.parse(after.result?.content?.[0]?.text ?? "{}")).toEqual({ error: STORE_BUSY_MESSAGE });
     expect(DEFERRED_UPGRADE_START_LINE).toBeTypeOf("string");
-    expect(facthouseLines(server.stderr())).toEqual([
+    expect(await linesOnce(server.stderr, 3)).toEqual([
       `[facthouse] ${DEFERRED_UPGRADE_START_LINE}`,
       expect.stringMatching(/^\[facthouse\] Store upgraded; a copy from before is at \S+\.db\.$/),
       "[facthouse] database is locked",
