@@ -14,6 +14,7 @@ const {
   getProjectsForSessions,
   insertEvent,
   getEventById,
+  personLineIds,
   getEvents,
   getEventCount,
   conversationRef,
@@ -541,3 +542,16 @@ describe("withTransaction", () => {
     expect(source).not.toMatch(/db\.exec\("BEGIN"\)/);
   });
 });
+
+describe("personLineIds", () => {
+  it("keeps only ids the store holds as a line a person said", async () => {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const said = await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "user", content: "Alex starts at Acme on Monday" });
+    const echoed = await insertEvent(db, { mcp_session_id: session.id, event_type: "message", role: "assistant", content: "Noted: Alex starts at Acme" });
+    const tool = await insertEvent(db, { mcp_session_id: session.id, event_type: "tool_result", role: "tool", content: "Acme start date: Monday" });
+    const held = await personLineIds(db, [said.id, echoed.id, tool.id, "no-such-line", said.id]);
+    expect([...held]).toEqual([said.id]);
+    expect((await personLineIds(db, [])).size).toBe(0);
+  });
+});
+

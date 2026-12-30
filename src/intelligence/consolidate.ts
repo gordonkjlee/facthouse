@@ -61,7 +61,7 @@ import {
   usableHintPair,
   usableSubdomain,
 } from "./stage-shapes.js";
-import { getProjectsForSessions, wholeLines } from "../db/sessions.js";
+import { getProjectsForSessions, personLineIds, wholeLines } from "../db/sessions.js";
 import { insertFactRelation } from "../db/fact-relations.js";
 import { projectKey, projectRelation } from "../sources/resolve.js";
 import {
@@ -1769,11 +1769,18 @@ async function consolidateRun(
     }
     // Captures that repeated a fact the store holds, or one this batch keeps:
     // written as `restated`, whose one effect is when the fact was last heard.
-    // Only a capture that names the line it came from: a capture with no line
-    // may be the assistant echoing a fact it just read, which is not the fact
-    // being heard again (a plain duplicate, no row).
+    // Only a capture that names a line the store holds, spoken by a person:
+    // a capture with no line, a line the store does not hold, or the
+    // assistant's or a tool's own line may be the assistant echoing a fact it
+    // just read, which is not the fact being heard again (a plain duplicate,
+    // no row). Read from the stored lines at integrate, so a capture stored
+    // by an older engine follows the same rule.
+    const personLines = await personLineIds(
+      db,
+      withText.flatMap((f) => (f.source_origin === "explicit" && f.source_event_id ? [f.source_event_id] : [])),
+    );
     const captureNamesItsLine = (sf: SessionFact): boolean =>
-      sf.source_origin === "explicit" && Boolean(sf.source_event_id);
+      sf.source_origin === "explicit" && !!sf.source_event_id && personLines.has(sf.source_event_id);
     const restatements: Array<{
       factId: string | null;
       winnerSessionFactId: string | null;

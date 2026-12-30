@@ -24,8 +24,9 @@ const RELATION_LOOKUP_CHUNK = 500;
 /**
  * Every kind, named once outside the declaration in `types/data.ts` so a
  * kind that nothing can write is visible to the dormant-declaration check.
- * `corroborated_by` is written when a restatement from another project is
- * recognised; `restated` when a capture repeats a fact the store holds.
+ * `corroborated_by` is written when a repeat from another project is
+ * recognised; `restated` when a capture naming a line a person said repeats
+ * a fact the store holds.
  */
 const KIND_RECORDED: Record<FactRelationKind, true> = {
   "supersedes": true,
