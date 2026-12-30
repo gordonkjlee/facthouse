@@ -1,6 +1,6 @@
 {
   "name": "@facthouse/mcp",
-  "version": "0.62.1",
+  "version": "0.62.2",
   "mcpName": "io.github.gordonkjlee/facthouse",
   "description": "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.",
   "type": "module",
