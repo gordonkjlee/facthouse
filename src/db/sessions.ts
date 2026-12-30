@@ -377,27 +377,26 @@ async function writeEvent(
   return result;
 }
 
-/** Look up one event by id, read as the line write stores it (`wholeLines`). */
 /**
  * Of these line ids, the ones the store holds as a line a person said (role
- * `user`). One read, in chunks of 500. An id the store does not hold, or a
- * line by the assistant, a tool or the system, is left out.
+ * `user`), returned as given. An id the store does not hold, or a line by the
+ * assistant, a tool or the system, is left out. Each id is bound through
+ * `lookupId` (on Postgres an id holding a NUL names nothing) and checked on
+ * its own, so the answer is the caller's id, never a row's id as read back
+ * (node:sqlite can read an older NUL id cut).
  */
 export async function personLineIds(db: Db, ids: readonly string[]): Promise<Set<string>> {
   const out = new Set<string>();
-  const unique = [...new Set(ids)];
-  for (let i = 0; i < unique.length; i += 500) {
-    const chunk = unique.slice(i, i + 500);
-    const rows = (await db
-      .prepare(
-        `SELECT id FROM session_events WHERE role = 'user' AND id IN (${chunk.map(() => "?").join(", ")})`,
-      )
-      .all(...chunk)) as Array<{ id: string }>;
-    for (const row of rows) out.add(row.id);
+  const held = db.prepare(`SELECT 1 AS hit FROM session_events WHERE role = 'user' AND id = ? LIMIT 1`);
+  for (const id of new Set(ids)) {
+    const bound = lookupId(db, id);
+    if (bound === null) continue;
+    if (await held.get(bound)) out.add(id);
   }
   return out;
 }
 
+/** Look up one event by id, read as the line write stores it (`wholeLines`). */
 export async function getEventById(db: Db, id: string): Promise<SessionEvent | null> {
   const row = (await db
     .prepare(`SELECT * FROM session_events WHERE id = ?`)

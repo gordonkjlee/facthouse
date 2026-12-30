@@ -555,3 +555,45 @@ describe("personLineIds", () => {
   });
 });
 
+describe("personLineIds with an id holding a NUL", () => {
+  async function nulIds(database: Db): Promise<void> {
+    const session = await createSession(database, { source_tool: "test", project: null });
+    const said = await insertEvent(database, {
+      mcp_session_id: session.id,
+      event_type: "message",
+      role: "user",
+      content: "Alex starts at Acme on Monday",
+    });
+    // A client can name any id; one holding a NUL names no line, and never throws.
+    const held = await personLineIds(database, [said.id, `${said.id}\u0000tail`, "\u0000"]);
+    expect([...held]).toEqual([said.id]);
+  }
+
+  it("names no line on SQLite", async () => {
+    await nulIds(db);
+  });
+
+  it("names no line on Postgres", async () => {
+    const pg = await openPgliteDatabase();
+    try {
+      await nulIds(pg);
+    } finally {
+      await closeDatabase(pg);
+    }
+  }, 60_000);
+
+  it("finds a line an older SQLite store holds under an id with a NUL, by the id given", async () => {
+    const session = await createSession(db, { source_tool: "test", project: null });
+    const said = await insertEvent(db, {
+      mcp_session_id: session.id,
+      event_type: "message",
+      role: "user",
+      content: "Robin works at Acme",
+    });
+    const older = `line\u0000${said.id}`;
+    await db.prepare(`UPDATE session_events SET id = ? WHERE id = ?`).run(older, said.id);
+    const held = await personLineIds(db, [older, "line"]);
+    expect([...held]).toEqual([older]);
+  });
+});
+
