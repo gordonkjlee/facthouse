@@ -486,6 +486,58 @@ describe("integrate in bounded, committed batches", () => {
     expect((await lastHeardByFactId(db, [fact.id])).has(fact.id)).toBe(false);
   });
 
+  it("a capture counts as naming its line only when the store holds that line and a person said it", async () => {
+    const imported = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: imported.id,
+      content: "Alex is allergic to shellfish",
+      source_origin: "inferred",
+      said_at: "2025-06-01T09:00:00.000Z",
+    });
+    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    const fact = (await db.prepare(`SELECT id FROM facts WHERE content = 'Alex is allergic to shellfish'`).get()) as {
+      id: string;
+    };
+    const live = await createSession(db, { source_tool: "test", project: null });
+    const assistantLine = await insertEvent(db, {
+      mcp_session_id: live.id,
+      event_type: "message",
+      role: "assistant",
+      content: "Noted: Alex is allergic to shellfish",
+    });
+    const capture = async (sourceEventId: string, at: string): Promise<void> => {
+      await insertSessionFact(db, {
+        session_id: (await createSession(db, { source_tool: "test", project: null })).id,
+        content: "Alex is allergic to shellfish",
+        source_origin: "explicit",
+        source_event_id: sourceEventId,
+        said_at: at,
+      });
+      await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    };
+    const restated = () =>
+      count(db, `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ? AND kind = 'restated'`, fact.id);
+
+    // A line the store does not hold: no row, and the fact is not heard again.
+    await capture("no-such-line", "2026-12-20T09:00:00.000Z");
+    expect(await restated()).toBe(0);
+    expect((await lastHeardByFactId(db, [fact.id])).has(fact.id)).toBe(false);
+    // The assistant's own line: no row.
+    await capture(assistantLine.id, "2026-12-21T09:00:00.000Z");
+    expect(await restated()).toBe(0);
+    expect((await lastHeardByFactId(db, [fact.id])).has(fact.id)).toBe(false);
+    // A line the user said: one row.
+    const userLine = await insertEvent(db, {
+      mcp_session_id: live.id,
+      event_type: "message",
+      role: "user",
+      content: "I am allergic to shellfish",
+    });
+    await capture(userLine.id, "2026-12-22T09:00:00.000Z");
+    expect(await restated()).toBe(1);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM facts WHERE content = 'Alex is allergic to shellfish'`)).toBe(1);
+  });
+
   it("the same restatement rule holds inside one batch and across a cut", async () => {
     // Inside one claim: the extracted fact was written first and wins; the
     // capture of the same sentence is its restatement.
