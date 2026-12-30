@@ -2,7 +2,7 @@
   "name": "facthouse",
   "displayName": "Facthouse",
   "description": "Neuroscience-inspired memory that learns your facts as they evolve, across your AI agents.",
-  "version": "0.62.1",
+  "version": "0.62.2",
   "author": {
     "name": "Gordon Lee"
   },

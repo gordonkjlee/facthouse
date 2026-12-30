@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.2](https://github.com/gordonkjlee/facthouse/compare/v0.62.1...v0.62.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **intelligence:** integrate in committed batches so a backlog drains ([#497](https://github.com/gordonkjlee/facthouse/issues/497)) ([0002b6d](https://github.com/gordonkjlee/facthouse/commit/0002b6d5b63ada754836ba43568614fff8832014))
+
 ## [0.62.1](https://github.com/gordonkjlee/facthouse/compare/v0.62.0...v0.62.1) (2026-12-29)
 
 
