@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.3](https://github.com/gordonkjlee/facthouse/compare/v0.62.2...v0.62.3) (2026-12-30)
+
+
+### Performance
+
+* **intelligence:** trim claude -p's fixed prompt and check the budget before every integrate batch ([#500](https://github.com/gordonkjlee/facthouse/issues/500)) ([5587149](https://github.com/gordonkjlee/facthouse/commit/5587149f614a2af4c70589f6b508733cc3428cdc))
+
 ## [0.62.2](https://github.com/gordonkjlee/facthouse/compare/v0.62.1...v0.62.2) (2026-12-30)
 
 
