@@ -553,6 +553,48 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(again.map((p) => [p.older.id, p.newer.id].sort())).toContainEqual([a, b].sort());
     });
 
+    /** A capture repeating `factId`, as integrate records it (recency only). */
+    async function restatedOn(factId: string, at: string): Promise<void> {
+      const session = await createSession(db, { source_tool: "test", project: null });
+      const sf = await insertSessionFact(db, { session_id: session.id, content: `repeat ${factId} ${at}` });
+      const row = await insertFactRelation(db, {
+        consolidationId: "run-2",
+        factId,
+        relatedFactId: null,
+        sessionFactId: sf!.id,
+        kind: "restated",
+        contextVerdict: "not_comparable",
+        factProject: null,
+        candidateProject: null,
+        basis: null,
+        reason: "capture_repeat",
+        decidedBy: null,
+      });
+      await db.prepare(`UPDATE fact_relations SET created_at = ? WHERE id = ?`).run(at, row.id);
+    }
+
+    it("a capture repeating the unsure side does not list the pair again", async () => {
+      const a = await firmFact("The user lives in Leeds");
+      const b = await firmFact("The user lives in York");
+      await conflictBetween(a, b, "2026-01-01T00:00:00.000Z");
+      await recordFactCheck(db, { factId: a, answer: "unsure" });
+      expect(await briefingConflictPairs(db)).toHaveLength(0);
+      await restatedOn(a, "2099-01-01T00:00:00.000Z");
+      await restatedOn(b, "2099-01-01T00:00:00.000Z");
+      expect(await briefingConflictPairs(db)).toHaveLength(0);
+    });
+
+    it("repeated captures leave a search hit's relations as they were", async () => {
+      const a = await firmFact("The user lives in Leeds");
+      const before = (await hybridSearch(db, "Leeds")).results.find((r) => r.fact.id === a);
+      expect(before).toBeDefined();
+      for (let i = 0; i < 40; i += 1) await restatedOn(a, `2026-02-01T00:00:${String(i).padStart(2, "0")}.000Z`);
+      const after = (await hybridSearch(db, "Leeds")).results.find((r) => r.fact.id === a);
+      expect(after).toBeDefined();
+      expect(after!.relations).toEqual(before!.relations);
+      expect(JSON.stringify(after)).not.toContain("restated");
+    });
+
     it("never shows a conflict line without its legend, at any budget", async () => {
       const a = await firmFact("The user lives in Bath and commutes to the Acme office by train");
       const b = await firmFact("The user lives in Bristol and commutes to the Acme office by bike");

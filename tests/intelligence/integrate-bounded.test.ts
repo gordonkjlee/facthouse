@@ -15,7 +15,7 @@ import { PERSONAL_VOCABULARY } from "../fixtures/vocabulary.js";
 
 const { openDatabase, closeDatabase } = await import("../../src/db/connection.js");
 const { applySchema } = await import("../../src/db/schema.js");
-const { createSession } = await import("../../src/db/sessions.js");
+const { createSession, insertEvent } = await import("../../src/db/sessions.js");
 const { insertSessionFact } = await import("../../src/db/session-facts.js");
 const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { ConsolidateAbortError } = await import("../../src/intelligence/abort.js");
@@ -415,12 +415,20 @@ describe("integrate in bounded, committed batches", () => {
     const fact = (await db
       .prepare(`SELECT id, confidence FROM facts WHERE content = 'Alex is allergic to shellfish'`)
       .get()) as { id: string; confidence: number };
-    // The live capture of the same sentence, said in December.
+    // The live capture of the same sentence, said in December, naming the
+    // line it came from.
     const live = await createSession(db, { source_tool: "test", project: null });
+    const line = await insertEvent(db, {
+      mcp_session_id: live.id,
+      event_type: "message",
+      role: "user",
+      content: "I am allergic to shellfish",
+    });
     await insertSessionFact(db, {
       session_id: live.id,
       content: "Alex is allergic to shellfish",
       source_origin: "explicit",
+      source_event_id: line.id,
       importance: 0.95,
       said_at: "2026-12-20T09:00:00.000Z",
     });
@@ -428,13 +436,43 @@ describe("integrate in bounded, committed batches", () => {
     expect(await count(db, `SELECT COUNT(*) AS n FROM facts WHERE content = 'Alex is allergic to shellfish'`)).toBe(1);
     expect(await count(db, `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ? AND kind = 'restated'`, fact.id)).toBe(1);
     expect(await count(db, `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ? AND kind = 'corroborated_by'`, fact.id)).toBe(0);
+    // A reason that cannot be read as corroboration.
+    const reason = (await db.prepare(`SELECT reason FROM fact_relations WHERE kind = 'restated'`).get()) as { reason: string };
+    expect(reason.reason).toBe("capture_repeat");
     expect(result.corroborations).toBe(0);
+    // Recency only: not a decision a reader lists.
+    expect(result.relations.map((r) => r.kind)).not.toContain("restated");
     // Not evidence: the score is what it was.
     const after = (await db.prepare(`SELECT confidence FROM facts WHERE id = ?`).get(fact.id)) as { confidence: number };
     expect(Number(after.confidence)).toBeCloseTo(Number(fact.confidence));
     // Heard again: when it was last heard is the capture's said time.
     const heard = await lastHeardByFactId(db, [fact.id]);
     expect(heard.get(fact.id)).toBe("2026-12-20T09:00:00.000Z");
+  });
+
+  it("a capture that names no line and repeats a stored fact writes no row (an echo is not hearing it again)", async () => {
+    const imported = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: imported.id,
+      content: "Alex is allergic to shellfish",
+      source_origin: "inferred",
+      said_at: "2025-06-01T09:00:00.000Z",
+    });
+    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    const fact = (await db.prepare(`SELECT id FROM facts WHERE content = 'Alex is allergic to shellfish'`).get()) as {
+      id: string;
+    };
+    const echo = await createSession(db, { source_tool: "test", project: null });
+    await insertSessionFact(db, {
+      session_id: echo.id,
+      content: "Alex is allergic to shellfish",
+      source_origin: "explicit",
+      said_at: "2026-12-20T09:00:00.000Z",
+    });
+    await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM facts WHERE content = 'Alex is allergic to shellfish'`)).toBe(1);
+    expect(await count(db, `SELECT COUNT(*) AS n FROM fact_relations WHERE fact_id = ?`, fact.id)).toBe(0);
+    expect((await lastHeardByFactId(db, [fact.id])).has(fact.id)).toBe(false);
   });
 
   it("the same restatement rule holds inside one batch and across a cut", async () => {
@@ -448,10 +486,17 @@ describe("integrate in bounded, committed batches", () => {
       said_at: "2026-03-01T09:00:00.000Z",
     });
     const two = await createSession(db, { source_tool: "test", project: null });
+    const line = await insertEvent(db, {
+      mcp_session_id: two.id,
+      event_type: "message",
+      role: "user",
+      content: "Robin works at Acme now",
+    });
     await insertSessionFact(db, {
       session_id: two.id,
       content: "Robin works at Acme",
       source_origin: "explicit",
+      source_event_id: line.id,
       said_at: "2026-03-01T10:00:00.000Z",
     });
     await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);

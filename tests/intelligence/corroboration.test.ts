@@ -135,20 +135,19 @@ describe("restatement in one batch", () => {
   });
 
   it("writes no corroboration when a project is null or only numeric", async () => {
-    // Projects that cannot be compared are never corroboration. The second
-    // capture of the same wording is a restatement of the kept fact (heard
-    // again, not evidence).
+    // Projects that cannot be compared are never corroboration, and a capture
+    // that names no line is not a restatement either.
     await stage(db, null, "explicit", "2020-01-01T00:00:00.000Z");
     await stage(db, "C--dev-home", "explicit", "2024-06-01T00:00:00.000Z");
     const first = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));
     expect(first.corroborations).toBe(0);
-    expect((await relationRows(db)).map((r) => r.kind)).toEqual(["restated"]);
+    expect(await relationRows(db)).toHaveLength(0);
 
     await stage(db, "12345", "explicit", "2020-01-02T00:00:00.000Z", "Robin keeps the staging key.");
     await stage(db, "C--dev-home", "explicit", "2024-07-01T00:00:00.000Z", "Robin keeps the staging key.");
     const second = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));
     expect(second.corroborations).toBe(0);
-    expect((await relationRows(db)).map((r) => r.kind)).toEqual(["restated", "restated"]);
+    expect(await relationRows(db)).toHaveLength(0);
   });
 });
 
