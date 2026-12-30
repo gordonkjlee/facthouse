@@ -707,7 +707,9 @@ export function createFactManager(
             `budget_stop is present when the token budget stopped this run: step ` +
             `"extract" means extract stopped after the batch that reached the cap ` +
             `(events_unexamined wait); step "integrate" means integrate did not ` +
-            `start, and steps_skipped carries the same refusal. Tell the user once, ` +
+            `start, and steps_skipped carries the same refusal, or, when ` +
+            `facts_waiting is set, that integrate stopped between batches: what ` +
+            `it committed is kept and facts_waiting facts wait. Tell the user once, ` +
             `with resets_at. skip_reason is set only when the whole run was ` +
             `skipped; on a partial run it is null and steps_skipped says what did ` +
             `not run.\n\n` +
@@ -818,6 +820,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     cap_name: string;
     resets_at: string | null;
     events_unexamined: number;
+    facts_waiting?: number;
     unmetered?: boolean;
   } | null;
   steps_skipped: Array<{
@@ -894,6 +897,7 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
           cap_name: result.budgetStop.capName,
           resets_at: result.budgetStop.resetsAt,
           events_unexamined: result.budgetStop.eventsUnexamined,
+          ...(result.budgetStop.factsWaiting !== undefined ? { facts_waiting: result.budgetStop.factsWaiting } : {}),
           ...(result.budgetStop.unmetered ? { unmetered: true } : {}),
         }
       : null,
