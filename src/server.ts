@@ -414,7 +414,7 @@ async function main() {
     briefingTokens,
     readScopeOf(config),
     stageModelLabel(config.intelligence, "extract"),
-    resolveIntegrateBatchFacts(config.integrate?.batch_facts),
+    resolveIntegrateBatchFacts(config.integrate),
   );
 
   // What a person is told after each moment's run: the after-run owner, once

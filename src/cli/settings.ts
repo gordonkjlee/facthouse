@@ -450,7 +450,5 @@ export async function askSourcesEdit(
  * the settings walk does not ask it.
  */
 export function integrateDumpJson(doc: Record<string, unknown>): { batch_facts: number } {
-  const block = doc.integrate;
-  const raw = block && typeof block === "object" ? (block as Record<string, unknown>).batch_facts : undefined;
-  return { batch_facts: resolveIntegrateBatchFacts(raw) };
+  return { batch_facts: resolveIntegrateBatchFacts(doc.integrate) };
 }

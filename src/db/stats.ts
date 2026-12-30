@@ -62,13 +62,13 @@ export interface KnowledgeStats {
    * which applies, waiting for the user's answer. Present only when any.
    */
   open_conflicts?: number;
+  /** Integrate settings in force: waiting facts claimed per batch (`integrate.batch_facts`). */
+  integrate?: { batch_facts: number };
   /**
    * The session-start briefing: its approximate size (characters / 4) against
    * `briefing.max_tokens` (0 = off), and how many facts it shows (key facts
    * first, by importance) of the current facts stored.
    */
-  /** Integrate settings in force: waiting facts claimed per batch (`integrate.batch_facts`). */
-  integrate?: { batch_facts: number };
   briefing?: {
     max_tokens: number;
     tokens_estimate: number;

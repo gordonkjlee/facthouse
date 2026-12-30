@@ -7,9 +7,12 @@
  * when that fact is in what the call showed for it. So "every labelled pair
  * was found" means the pipeline surfaced the pair; a miss is a retrieval miss.
  *
- * Reported input tokens are `CLAUDE_FIXED_TOKENS` (the client's own prompt,
- * measured at about 30k per call on the owner's machine) plus the prompt's
- * bytes / 4 (a rough English-and-JSON rate; the bytes are logged too).
+ * Reported input tokens are `CLAUDE_FIXED_TOKENS` (the client's own prompt:
+ * about 33k per call untrimmed, measured; about 3.5k with the trim flags, so
+ * this figure models an untrimmed client) plus the prompt's bytes / 4 (a
+ * rough English-and-JSON rate; the bytes are logged too). Output tokens are
+ * not modelled. A call item's `compare` list, when present, is read as that
+ * item's own list (no stage sends one yet; it anticipates per-item lists).
  */
 
 import { writeFileSync, readFileSync, existsSync } from "node:fs";

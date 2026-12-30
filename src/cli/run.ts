@@ -652,7 +652,7 @@ async function runInit() {
               integrate: true,
             }),
             dataDir: dir,
-            batchFacts: resolveIntegrateBatchFacts(loadConfig(dir).integrate?.batch_facts),
+            batchFacts: resolveIntegrateBatchFacts(loadConfig(dir).integrate),
           });
           const r = await consolidateStore(
             dir,
@@ -1009,7 +1009,7 @@ async function runStatsCmd() {
       {
         readScope: readScopeOf(config),
         extractModel: stageModelLabel(config.intelligence, "extract"),
-        integrateBatchFacts: resolveIntegrateBatchFacts(config.integrate?.batch_facts),
+        integrateBatchFacts: resolveIntegrateBatchFacts(config.integrate),
       },
     ),
     "read",
@@ -1336,7 +1336,7 @@ async function runConsolidate() {
       progress.start({
         models: progressModels(loadConfig(dataDir).intelligence, steps),
         dataDir,
-        batchFacts: resolveIntegrateBatchFacts(loadConfig(dataDir).integrate?.batch_facts),
+        batchFacts: resolveIntegrateBatchFacts(loadConfig(dataDir).integrate),
       });
     }
     const result = await consolidateStore(dataDir, steps, {

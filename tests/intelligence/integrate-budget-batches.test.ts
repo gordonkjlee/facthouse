@@ -87,5 +87,60 @@ describe("token budget before every integrate batch", () => {
     // No command for a step the budget refuses.
     expect(text).not.toMatch(/consolidate --integrate/);
     expect(result.budgetStop?.factsWaiting).toBe(10);
+    // The part-way stop is its own, with integrate's provider.
+    expect(result.integrateBudgetStop?.provider).toBe("cli");
+    expect(result.integrateBudgetStop?.factsWaiting).toBe(10);
   }, 300_000);
 });
+
+describe("after-run lines for budget stops", () => {
+  const scope = { steps: { copy: false, extract: true, integrate: true }, extractLimit: undefined, choice: "run" as const };
+  const stop = (over: Record<string, unknown>) => ({
+    stopped: true as const,
+    step: "extract" as const,
+    provider: "cli",
+    scale: "week" as const,
+    used: 12_000,
+    cap: 10_000,
+    capName: "CLI weekly cap",
+    resetsAt: null,
+    eventsUnexamined: 1000,
+    ...over,
+  });
+  const base = { eventsRemaining: 1000, skipped: false, pendingFacts: 1200 };
+
+  it("an extract stop on one provider and integrate stopped part-way on another: both said, each with its own figures, no command", () => {
+    const extractStop = stop({ provider: "sampling", capName: "sampling weekly cap" });
+    const integrateStop = stop({ step: "integrate", provider: "cli", eventsUnexamined: 1000, factsWaiting: 1200 });
+    const lines = afterRunLines(
+      { ...base, budgetStop: extractStop, integrateBudgetStop: integrateStop } as never,
+      scope,
+      "C:/dev/app/.facthouse",
+    );
+    const text = lines.map((l) => l.text).join("\n");
+    const stopLines = lines.filter((l) => l.kind === "budget-stop").map((l) => l.text);
+    expect(stopLines).toHaveLength(2);
+    expect(stopLines[0]).toMatch(/^Stopped at the token budget\..*1,000 lines still unexamined\.$/);
+    expect(stopLines[0]).not.toMatch(/Integrate/);
+    expect(stopLines[1]).toMatch(/^Integrate stopped part-way at the token budget\..*CLI weekly cap.*1,200 facts still waiting\.$/);
+    expect(text).not.toMatch(/consolidate --integrate/);
+    expect(text).not.toMatch(/consolidate --extract/);
+  });
+
+  it("an integrate stop whose provider could not be checked does not claim the token budget was reached", () => {
+    const lines = afterRunLines(
+      {
+        ...base,
+        budgetStop: stop({ step: "integrate", factsWaiting: 3, unmetered: true }),
+        integrateBudgetStop: stop({ step: "integrate", factsWaiting: 3, unmetered: true }),
+      } as never,
+      scope,
+      "C:/dev/app/.facthouse",
+    );
+    const line = lines.find((l) => l.kind === "budget-stop")!.text;
+    expect(line).toMatch(/^Integrate stopped part-way\. /);
+    expect(line).not.toMatch(/^Integrate stopped part-way at the token budget/);
+    expect(line).toMatch(/3 facts still waiting\.$/);
+  });
+});
+

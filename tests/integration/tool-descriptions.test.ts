@@ -265,6 +265,9 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
       'budget_stop is present when the token budget stopped this run: step "extract" means extract stopped after the batch that reached the cap',
     );
     expect(consolidate).toContain('step "integrate" means integrate did not start, and steps_skipped carries the same refusal');
+    expect(consolidate).toContain(
+      "or, when facts_waiting is set, that integrate stopped between batches: what it committed is kept and facts_waiting facts wait",
+    );
     expect(consolidate).toContain("skip_reason is set only when the whole run was skipped");
     const stats = tools.find((t) => t.name === "get_stats")?.description ?? "";
     expect(stats).toContain("consolidate skips each step whose own provider is refused");

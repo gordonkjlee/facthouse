@@ -117,9 +117,7 @@ export function formatBudgetStopLine(
   const partWay = stop.factsWaiting !== undefined;
   const waiting = partWay
     ? `${count(stop.factsWaiting!, "fact")} still waiting`
-    : stop.eventsUnexamined === 1
-      ? "1 line still unexamined"
-      : `${stop.eventsUnexamined} lines still unexamined`;
+    : `${count(stop.eventsUnexamined, "line")} still unexamined`;
   const lead = partWay ? "Integrate stopped part-way at the token budget." : "Stopped at the token budget.";
   if (stop.unmetered && isBilledProvider(stop.provider)) {
     const sentence = tokenBudgetBreachMessage(
@@ -135,7 +133,8 @@ export function formatBudgetStopLine(
       },
       now,
     );
-    return partWay ? `${lead} ${sentence} ${waiting}.` : `${sentence} ${waiting}.`;
+    // The provider could not be checked: no "at the token budget" claim.
+    return partWay ? `Integrate stopped part-way. ${sentence} ${waiting}.` : `${sentence} ${waiting}.`;
   }
   const copy = tokenBudgetUsageLead({
     provider: stop.provider,

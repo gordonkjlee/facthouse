@@ -897,7 +897,10 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
           cap_name: result.budgetStop.capName,
           resets_at: result.budgetStop.resetsAt,
           events_unexamined: result.budgetStop.eventsUnexamined,
-          ...(result.budgetStop.factsWaiting !== undefined ? { facts_waiting: result.budgetStop.factsWaiting } : {}),
+          // Only an integrate stop between batches leaves facts waiting.
+          ...(result.budgetStop.step === "integrate" && result.budgetStop.factsWaiting !== undefined
+            ? { facts_waiting: result.budgetStop.factsWaiting }
+            : {}),
           ...(result.budgetStop.unmetered ? { unmetered: true } : {}),
         }
       : null,

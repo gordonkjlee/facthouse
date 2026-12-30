@@ -16,7 +16,11 @@ import { insertSessionFact } from "../../src/db/session-facts.js";
 import { getStats } from "../../src/db/stats.js";
 import { consolidate } from "../../src/intelligence/consolidate.js";
 import { createHeuristicProvider } from "../../src/intelligence/heuristic.js";
-import { INTEGRATE_BATCH_FACTS, resolveIntegrateBatchFacts } from "../../src/intelligence/steps.js";
+import {
+  INTEGRATE_BATCH_FACTS,
+  resolveIntegrateBatchFacts,
+  resetIntegrateBatchNotice,
+} from "../../src/intelligence/steps.js";
 import { runSettings } from "../../src/cli/settings.js";
 import { INIT_PROMPTS } from "../../src/cli/init-knobs.js";
 
@@ -33,23 +37,44 @@ afterEach(async () => {
 });
 
 describe("resolveIntegrateBatchFacts", () => {
-  it("omitted or null is the shipped default; a whole number in range is kept", () => {
+  beforeEach(() => resetIntegrateBatchNotice());
+
+  it("an omitted block or value, or null, is the shipped default; a whole number in range is kept", () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(INTEGRATE_BATCH_FACTS).toBe(50);
     expect(resolveIntegrateBatchFacts(undefined)).toBe(50);
     expect(resolveIntegrateBatchFacts(null)).toBe(50);
-    expect(resolveIntegrateBatchFacts(1)).toBe(1);
-    expect(resolveIntegrateBatchFacts(20)).toBe(20);
-    expect(resolveIntegrateBatchFacts(1000)).toBe(1000);
+    expect(resolveIntegrateBatchFacts({})).toBe(50);
+    expect(resolveIntegrateBatchFacts({ batch_facts: null })).toBe(50);
+    expect(resolveIntegrateBatchFacts({ batch_facts: 1 })).toBe(1);
+    expect(resolveIntegrateBatchFacts({ batch_facts: 20 })).toBe(20);
+    expect(resolveIntegrateBatchFacts({ batch_facts: 1000 })).toBe(1000);
+    // Nothing invalid was given: nothing said.
+    expect(err).not.toHaveBeenCalled();
   });
 
-  it("refuses nonsense (0, negative, fractional, a string, too large) with the default and one notice", () => {
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    for (const bad of [0, -5, 2.5, "20", 1001, Number.NaN, {}]) {
-      expect(resolveIntegrateBatchFacts(bad), String(bad)).toBe(50);
-    }
-    const said = err.mock.calls.map((c) => String(c[0])).filter((t) => t.includes("integrate.batch_facts"));
-    expect(said.length).toBeLessThanOrEqual(1);
-  });
+  for (const bad of [0, -5, 2.5, "20", 1001, Number.NaN, {}]) {
+    it(`batch_facts ${JSON.stringify(bad)} keeps the default and says so once`, () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      expect(resolveIntegrateBatchFacts({ batch_facts: bad })).toBe(50);
+      expect(resolveIntegrateBatchFacts({ batch_facts: bad })).toBe(50);
+      const said = err.mock.calls.map((c) => String(c[0]));
+      expect(said).toEqual([
+        "[facthouse] config.json: integrate.batch_facts must be a whole number from 1 to 1000; using 50.",
+      ]);
+    });
+  }
+
+  for (const bad of [7, "x", [20], true]) {
+    it(`an integrate block that is not an object (${JSON.stringify(bad)}) keeps the default and says so once`, () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      expect(resolveIntegrateBatchFacts(bad)).toBe(50);
+      expect(resolveIntegrateBatchFacts(bad)).toBe(50);
+      expect(err.mock.calls.map((c) => String(c[0]))).toEqual([
+        "[facthouse] config.json: integrate must be an object; using 50.",
+      ]);
+    });
+  }
 });
 
 describe("integrate.batch_facts in a run", () => {
