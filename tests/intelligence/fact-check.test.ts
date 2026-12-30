@@ -46,6 +46,7 @@ const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { hybridSearch } = await import("../../src/search/index.js");
 const { getTopicContext } = await import("../../src/search/entity.js");
+const { loadGraphPayload } = await import("../../src/cli/inspect-payload.js");
 const { evidenceScore, assertAs, recomputeConfidence, ROUTE_PRIOR, DENIED_REPEAT_CAP, HEDGE_AT } =
   await import("../../src/intelligence/credence.js");
 const { CHECK_FACT_DESCRIPTION, checkFactPayload } = await import(
@@ -593,6 +594,21 @@ function suite(name: string, open: () => Promise<Db>) {
       expect(after).toBeDefined();
       expect(after!.relations).toEqual(before!.relations);
       expect(JSON.stringify(after)).not.toContain("restated");
+    });
+
+    it("repeated captures are left out of inspect's relations and a topic's decisions", async () => {
+      const a = await firmFact("Robin works at Acme");
+      const b = await firmFact("Robin works at Acme on Mondays");
+      await conflictBetween(a, b);
+      const acme = await createEntity(db, { type: "organisation", name: "Acme" });
+      await linkFactEntity(db, a, acme.id, "about");
+      await linkFactEntity(db, b, acme.id, "about");
+      for (let i = 0; i < 3; i += 1) await restatedOn(a, `2026-02-01T00:00:0${i}.000Z`);
+      const graph = await loadGraphPayload(db, { cap: 100, all: true });
+      expect(graph.fact_relations.map((r) => r.kind)).toEqual(["kept_alongside"]);
+      const topic = await getTopicContext(db, "Acme");
+      expect(JSON.stringify(topic)).not.toContain("restated");
+      expect(JSON.stringify(topic)).toContain("kept_alongside");
     });
 
     it("never shows a conflict line without its legend, at any budget", async () => {
