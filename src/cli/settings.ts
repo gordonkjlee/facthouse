@@ -40,6 +40,7 @@ import {
   type InitWizardDeps,
 } from "./init-wizard.js";
 import { collectSettingsWebAnswers } from "./web.js";
+import { resolveIntegrateBatchFacts } from "../intelligence/steps.js";
 
 export interface RunSettingsOpts {
   dataDir: string;
@@ -187,7 +188,13 @@ export async function runSettings(opts: RunSettingsOpts): Promise<number> {
       writeLine(
         stdout,
         JSON.stringify(
-          { data_dir: opts.dataDir, sources: doc.sources ?? [], more: moreDumpJson(shown) },
+          {
+            data_dir: opts.dataDir,
+            sources: doc.sources ?? [],
+            more: moreDumpJson(shown),
+            // Advanced keys this walk does not ask: shown resolved (omitted = default).
+            integrate: integrateDumpJson(doc),
+          },
           null,
           2,
         ),
@@ -435,4 +442,13 @@ export async function askSourcesEdit(
     }
     io.write(SETTINGS_PROMPTS.sourcesAskInvalid);
   }
+}
+
+/**
+ * The `integrate` block as the engine resolves it: each key's value in
+ * force (omitted or invalid = its default). Hand-edited in config.json;
+ * the settings walk does not ask it.
+ */
+export function integrateDumpJson(doc: Record<string, unknown>): { batch_facts: number } {
+  return { batch_facts: resolveIntegrateBatchFacts(doc.integrate) };
 }

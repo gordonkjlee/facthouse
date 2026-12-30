@@ -6,6 +6,7 @@
 import type { Db } from "../db/connection.js";
 import type { IntelligenceConfig } from "../types/config.js";
 import type { StageUsage, StoredIntelligenceRun } from "./usage.js";
+import { count } from "../cli/plural.js";
 
 const bound = new WeakMap<object, ParsedTokenBudget>();
 
@@ -93,7 +94,12 @@ export function tokenBudgetUsageLead(opts: {
   };
 }
 
-/** One sentence for a run that stopped because the cap was reached. */
+/**
+ * One sentence for a run that stopped because the cap was reached. An
+ * extract stop counts the lines still unexamined; an integrate stop between
+ * batches (`factsWaiting` set) says integrate stopped part-way and counts the
+ * facts still waiting.
+ */
 export function formatBudgetStopLine(
   stop: {
     provider: string;
@@ -102,15 +108,17 @@ export function formatBudgetStopLine(
     cap: number;
     resetsAt: string | null;
     eventsUnexamined: number;
+    factsWaiting?: number;
     unmetered?: boolean;
     legacy?: boolean;
   },
   now = new Date(),
 ): string {
-  const waiting =
-    stop.eventsUnexamined === 1
-      ? "1 line still unexamined"
-      : `${stop.eventsUnexamined} lines still unexamined`;
+  const partWay = stop.factsWaiting !== undefined;
+  const waiting = partWay
+    ? `${count(stop.factsWaiting!, "fact")} still waiting`
+    : `${count(stop.eventsUnexamined, "line")} still unexamined`;
+  const lead = partWay ? "Integrate stopped part-way at the token budget." : "Stopped at the token budget.";
   if (stop.unmetered && isBilledProvider(stop.provider)) {
     const sentence = tokenBudgetBreachMessage(
       {
@@ -125,7 +133,8 @@ export function formatBudgetStopLine(
       },
       now,
     );
-    return `${sentence} ${waiting}.`;
+    // The provider could not be checked: no "at the token budget" claim.
+    return partWay ? `Integrate stopped part-way. ${sentence} ${waiting}.` : `${sentence} ${waiting}.`;
   }
   const copy = tokenBudgetUsageLead({
     provider: stop.provider,
@@ -136,7 +145,7 @@ export function formatBudgetStopLine(
     resets_at: stop.resetsAt,
     now,
   });
-  return `Stopped at the token budget. ${copy.lead}. ${copy.detail}. ${waiting}.`;
+  return `${lead} ${copy.lead}. ${copy.detail}. ${waiting}.`;
 }
 
 const SUFFIX: Record<string, number> = { k: 1_000, m: 1_000_000, g: 1_000_000_000 };

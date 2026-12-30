@@ -162,12 +162,15 @@ export interface AttemptReach {
   started: boolean;
   /** Tokens from the last `type:"result"` line's `usage`; empty when it has none. */
   tokens: { input_tokens?: number; output_tokens?: number };
+  /** `claude_code_version` from the `system` / `init` line, when the client sent one. */
+  version?: string;
 }
 
 /** Read an attempt's stdout for `AttemptReach`. One definition: every outcome goes through here. */
 export function readAttemptReach(stdout: string): AttemptReach {
   let started = false;
   let lastResult: Record<string, unknown> | undefined;
+  let version: string | undefined;
   for (const raw of stdout.split(/\r?\n/)) {
     const line = raw.trim();
     if (line.length === 0) continue;
@@ -181,8 +184,11 @@ export function readAttemptReach(stdout: string): AttemptReach {
     if (obj === null || typeof obj !== "object" || Array.isArray(obj)) continue;
     const rec = obj as Record<string, unknown>;
     if (rec.type === "result") lastResult = rec;
+    if (rec.type === "system" && rec.subtype === "init" && typeof rec.claude_code_version === "string") {
+      version = rec.claude_code_version;
+    }
   }
-  return { started, tokens: parseEnvelopeUsage(lastResult) };
+  return { started, tokens: parseEnvelopeUsage(lastResult), ...(version ? { version } : {}) };
 }
 
 interface SubprocessResult {
@@ -204,11 +210,15 @@ interface SubprocessFailure {
   watchdog?: "idle" | "hard";
   /** Non-zero exit because this `claude` does not know `--effort` (full stderr, not the slice). */
   effortRejected?: boolean;
+  /** Non-zero exit because this `claude` does not know a `CLI_STAGE_TRIM_ARGS` flag. */
+  trimRejected?: boolean;
   reach?: AttemptReach;
 }
 
 /** Commander's rejection of a flag it does not know. */
 const EFFORT_REJECTED = /unknown option ['"]?--effort\b/i;
+/** The same rejection of either trim flag. */
+const TRIM_REJECTED = /unknown option ['"]?--(?:tools|strict-mcp-config)\b/i;
 
 /**
  * The `claude` binary reads this variable and it beats `--effort`. Forwarded
@@ -228,7 +238,8 @@ export const CLI_HARD_TIMEOUT_MS = 15 * 60 * 1000;
 /**
  * New facts judged per replaced-fact call. Every `claude -p` call pays a
  * fixed cost before it reads a byte of ours (the client's own system prompt,
- * about 30k input tokens, and a process start), so one call per new fact
+ * about 3.5k input tokens with `CLI_STAGE_TRIM_ARGS`, about 33k without, and
+ * a process start), so one call per new fact
  * spends most of a large import on overhead. Several per call amortise it;
  * a handful keeps each judgment a small part of the prompt.
  */
@@ -317,6 +328,36 @@ export function isEffortFlagRejected(result: SubprocessResult | SubprocessFailur
   return "error" in result && result.error === "non-zero-exit" && result.effortRejected === true;
 }
 
+/**
+ * Every stage call runs with no built-in tools and no MCP servers of the
+ * user's: a stage only reads its prompt and answers to its JSON schema, and
+ * the client's own prompt otherwise carries every tool's definition (and the
+ * user's MCP servers, which `--setting-sources user` loads) into every call.
+ * Measured on claude 2.1.358 with synthetic prompts: reconcile 35.9k → 6.6k
+ * input tokens, supersede 37.1k → 7.7k, extract 35.7k → 6.3k, replies and
+ * decisions unchanged. The two go together: `--tools ""` alone raised a
+ * reconcile call to 64.2k.
+ */
+export const CLI_STAGE_TRIM_ARGS: readonly string[] = ["--tools", "", "--strict-mcp-config"];
+
+/**
+ * The first Claude Code release the trim is used with. Its changelog fixed
+ * "made-up tool calls and test results when all tools are turned off with
+ * `--tools \"\"`"; earlier releases run untrimmed (known from the version the
+ * client reports on its first call's init line; unknown keeps the trim).
+ */
+export const CLI_TRIM_MIN_VERSION = "2.1.353";
+
+/** True when `version` (x.y.z) is older than `CLI_TRIM_MIN_VERSION`; false when it cannot be read. */
+export function claudeBelowTrimVersion(version: string | undefined): boolean {
+  const parse = (v: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(v.trim())?.slice(1, 4).map(Number);
+  const got = version ? parse(version) : undefined;
+  const min = parse(CLI_TRIM_MIN_VERSION)!;
+  if (!got) return false;
+  for (let i = 0; i < 3; i++) if (got[i] !== min[i]) return got[i]! < min[i]!;
+  return false;
+}
+
 /** Child env for one stage call. With a pinned effort, the user's override variable goes. */
 function stageEnv(effort: CliEffort | undefined): NodeJS.ProcessEnv {
   const env = subprocessGuardEnv();
@@ -330,6 +371,7 @@ async function invokeClaude(
   command: string[],
   opts: Required<Omit<CliProviderOpts, "abort">> & { abort?: AbortSignal },
   effort?: CliEffort,
+  trim = true,
 ): Promise<SubprocessResult | SubprocessFailure> {
   const cmd = command[0];
   // Prompt goes on stdin, not argv. Windows CreateProcess caps the command
@@ -350,6 +392,7 @@ async function invokeClaude(
     "--setting-sources",
     "user",
     "--no-session-persistence",
+    ...(trim ? CLI_STAGE_TRIM_ARGS : []),
     "--model",
     opts.model,
     // Pinned per step (`cliEffortForStage`). Without it `--setting-sources
@@ -502,6 +545,7 @@ async function invokeClaude(
           exitCode: code,
           stderr: stderr.slice(0, CLI_FAILURE_SLICE),
           ...(effort && EFFORT_REJECTED.test(stderr) ? { effortRejected: true } : {}),
+          ...(trim && TRIM_REJECTED.test(stderr) ? { trimRejected: true } : {}),
         });
       }
       let envelope: Record<string, unknown>;
@@ -926,11 +970,15 @@ export function createCliProvider(
 
   // Per provider, not per module: the router builds one CLI provider per model.
   let effortUnsupported = false;
+  let trimUnsupported = false;
 
   /**
-   * One stage call at that stage's pinned effort. An old `claude` that rejects
-   * the flag is retried at once without it; that rejected spawn made no model
-   * call, so it is not recorded and does not spend the stage's transient retry.
+   * One stage call at that stage's pinned effort, trimmed (`CLI_STAGE_TRIM_ARGS`).
+   * An old `claude` that rejects `--effort` or a trim flag is retried at once
+   * without that flag (each said once per provider); a rejected spawn made no
+   * model call, so it is not recorded and does not spend the stage's
+   * transient retry. A client that reports a version older than
+   * `CLI_TRIM_MIN_VERSION` runs untrimmed from its next call.
    */
   async function attemptStage(
     stageName: string,
@@ -940,16 +988,35 @@ export function createCliProvider(
   ): Promise<SubprocessResult | SubprocessFailure> {
     // The run that owns this call, taken before anything is spent: no run, no call.
     const meter = requireRunMeter();
-    if (!effortUnsupported) {
-      const effort = cliEffortForStage(canonicalStage(stageName));
-      const result = await invokeClaude(prompt, schema, getCommand(), callOpts, effort);
-      if (!isEffortFlagRejected(result)) {
+    // At most three spawns: each rejection turns one flag off for good.
+    for (;;) {
+      const effort = effortUnsupported ? undefined : cliEffortForStage(canonicalStage(stageName));
+      const trim = !trimUnsupported;
+      const result = await invokeClaude(prompt, schema, getCommand(), callOpts, effort, trim);
+      const rejectedTrim = trim && "error" in result && result.error === "non-zero-exit" && result.trimRejected === true;
+      const rejectedEffort = effort !== undefined && isEffortFlagRejected(result);
+      if (!rejectedTrim && !rejectedEffort) {
         recordAttempt(meter, stageName, result, effort);
+        if (trim && !trimUnsupported && claudeBelowTrimVersion(result.reach?.version)) {
+          trimUnsupported = true;
+          console.error(
+            `[facthouse cli-provider] this claude (${result.reach?.version}) is older than ` +
+              `${CLI_TRIM_MIN_VERSION}; later calls run with its own tools and your MCP servers loaded. ` +
+              `Update Claude Code to trim them.`,
+          );
+        }
         return result;
       }
       // Log on the transition only: calls already in flight when the first
       // rejection lands are rejected too, and must not repeat the line.
-      if (!effortUnsupported) {
+      if (rejectedTrim && !trimUnsupported) {
+        trimUnsupported = true;
+        console.error(
+          "[facthouse cli-provider] this claude does not accept --tools or --strict-mcp-config; " +
+            "running with its own tools and your MCP servers loaded. Update Claude Code to trim them.",
+        );
+      }
+      if (rejectedEffort && !effortUnsupported) {
         effortUnsupported = true;
         console.error(
           "[facthouse cli-provider] this claude does not accept --effort; " +
@@ -957,9 +1024,6 @@ export function createCliProvider(
         );
       }
     }
-    const result = await invokeClaude(prompt, schema, getCommand(), callOpts);
-    recordAttempt(meter, stageName, result, undefined);
-    return result;
   }
 
   /**

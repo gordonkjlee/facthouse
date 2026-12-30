@@ -350,6 +350,93 @@ describe("mcpConsolidatePayload", () => {
     expect(body.budget_stop).toBeNull();
   });
 
+  const stopFixture = (budgetStop: Record<string, unknown>) =>
+    mcpConsolidatePayload({
+      consolidationId: "c1",
+      factsIn: 1,
+      factsIntegrated: 1,
+      factsRejected: 0,
+      entitiesCreated: 0,
+      entitiesLinked: 0,
+      supersessions: 0,
+      keptAlongside: 0,
+      corroborations: 0,
+      relations: [],
+      eventsCopied: 0,
+      eventsRemaining: 0,
+      summary: null,
+      openThreads: [],
+      skipped: false,
+      examinedThrough: 0,
+      budgetStop: {
+        stopped: true,
+        provider: "cli",
+        scale: "week",
+        used: 50_000,
+        cap: 40_000,
+        capName: "CLI weekly cap",
+        resetsAt: "2027-01-06T00:00:00.000Z",
+        eventsUnexamined: 0,
+        ...budgetStop,
+      },
+    } as never);
+
+  it("an integrate stop between batches carries facts_waiting, and nothing as skipped", () => {
+    const body = stopFixture({ step: "integrate", factsWaiting: 7 });
+    expect(body.budget_stop?.step).toBe("integrate");
+    expect(body.budget_stop?.facts_waiting).toBe(7);
+    expect(body.steps_skipped).toEqual([]);
+  });
+
+  it("both stops reach MCP: the extract stop as budget_stop, integrate's own as integrate_budget_stop", () => {
+    const body = mcpConsolidatePayload({
+      consolidationId: "c1",
+      factsIn: 1,
+      factsIntegrated: 50,
+      factsRejected: 0,
+      entitiesCreated: 0,
+      entitiesLinked: 0,
+      supersessions: 0,
+      keptAlongside: 0,
+      corroborations: 0,
+      relations: [],
+      eventsCopied: 0,
+      eventsRemaining: 3,
+      summary: null,
+      openThreads: [],
+      skipped: false,
+      examinedThrough: 0,
+      budgetStop: {
+        stopped: true, step: "extract", provider: "sampling", scale: "week", used: 9_000, cap: 8_000,
+        capName: "sampling weekly cap", resetsAt: null, eventsUnexamined: 3,
+      },
+      integrateBudgetStop: {
+        stopped: true, step: "integrate", provider: "cli", scale: "day", used: 60_000, cap: 40_000,
+        capName: "CLI daily cap", resetsAt: "2027-01-01T00:00:00.000Z", eventsUnexamined: 3, factsWaiting: 12,
+      },
+    } as never);
+    expect(body.budget_stop?.provider).toBe("sampling");
+    expect(body.budget_stop).not.toHaveProperty("facts_waiting");
+    expect(body.integrate_budget_stop).toEqual({
+      step: "integrate",
+      provider: "cli",
+      scale: "day",
+      used: 60_000,
+      cap: 40_000,
+      cap_name: "CLI daily cap",
+      resets_at: "2027-01-01T00:00:00.000Z",
+      facts_waiting: 12,
+    });
+    // Absent when integrate did not stop part-way.
+    expect(stopFixture({ step: "extract" })).not.toHaveProperty("integrate_budget_stop");
+  });
+
+  it("an extract stop never carries facts_waiting", () => {
+    expect(stopFixture({ step: "extract" }).budget_stop).not.toHaveProperty("facts_waiting");
+    // Even a stray count on an extract stop is not said as facts waiting.
+    expect(stopFixture({ step: "extract", factsWaiting: 7 }).budget_stop).not.toHaveProperty("facts_waiting");
+  });
+
   it("carries a mid-run budget stop", () => {
     const body = mcpConsolidatePayload({
       consolidationId: "c1",

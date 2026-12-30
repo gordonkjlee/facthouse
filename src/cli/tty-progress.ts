@@ -43,6 +43,8 @@ export interface ProgressStart {
   models: { extract?: string; integrate?: string };
   /** Store the run works on: tips name it in any command they show. */
   dataDir: string;
+  /** Waiting facts per integrate batch, as the store resolves it (`integrate.batch_facts`). */
+  batchFacts?: number;
 }
 
 export interface TtyProgress {
@@ -151,6 +153,8 @@ export function createTtyProgress(
   // Holders a plain (piped or --json) wait line has named: said once each.
   const waitsSaid = new Set<string>();
   let tips: string[] = [];
+  // Waiting facts per integrate batch for the "batches" label; the default until start() says.
+  let batchFacts: number | undefined;
   let region: LiveRegion | null = null;
   let timer: ReturnType<typeof setInterval> | undefined;
   let onResize: (() => void) | undefined;
@@ -317,6 +321,7 @@ export function createTtyProgress(
 
   return {
     start(info) {
+      batchFacts = info.batchFacts;
       if (silent) return;
       startedAt = now();
       lastPlainAt = startedAt;
@@ -345,7 +350,9 @@ export function createTtyProgress(
       repaint();
     },
     onIntegrateProgress(d, t, which = "reconcile") {
-      enterStep(which, INIT_PROMPTS.progressStep[which], t);
+      const label =
+        which === "batches" ? INIT_PROMPTS.progressStep.batches(batchFacts) : INIT_PROMPTS.progressStep[which];
+      enterStep(which, label, t);
       advance(d);
     },
     onEmbedStart() {

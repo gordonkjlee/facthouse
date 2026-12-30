@@ -837,8 +837,11 @@ export const INIT_PROMPTS = {
     reconcile: "Checking for duplicates",
     supersede: "Checking for replaced facts",
     summarise: "Summarising conversations",
-    /** A run of several integrate batches: one run-level count. */
-    batches: `Integrating facts, ${INTEGRATE_BATCH_FACTS} at a time`,
+    /**
+     * A run of several integrate batches: one run-level count, with the
+     * store's batch size (`integrate.batch_facts`, default `INTEGRATE_BATCH_FACTS`).
+     */
+    batches: (perBatch: number = INTEGRATE_BATCH_FACTS) => `Integrating facts, ${perBatch} at a time`,
     embedCheck: "Checking embeddings",
     embed: "Embedding facts",
   },

@@ -46,6 +46,8 @@ export function registerReadTools(
   readScope?: ReadScope,
   /** The model extract uses now, for get_stats' backlog estimate. */
   extractModel?: string,
+  /** Waiting facts per integrate batch (`integrate.batch_facts`), reported by get_stats. */
+  integrateBatchFacts?: number,
 ): void {
   const bitemporal = temporal?.mode === "bitemporal";
   // -----------------------------------------------------------------
@@ -410,7 +412,9 @@ export function registerReadTools(
       `count; that provider is refused until the later of unmetered_until and ` +
       `each refusing window's resets_at. A Claude CLI attempt that never started ` +
       `a session is not recorded. A run already underway stops after the current extract ` +
-      `batch and does not start integrate. Local HTTP extract is not billed and ` +
+      `batch and does not start integrate, or, once integrate has started, stops ` +
+      `before its next batch of facts (integrate.batch_facts in the output is the ` +
+      `batch size). Local HTTP extract is not billed and ` +
       `does not trip that stop.\n\n` +
       `\`store.limit\` is present only when a disk budget is set ` +
       `(retention.disk_budget). lines_refused true means new conversation lines ` +
@@ -422,7 +426,7 @@ export function registerReadTools(
       // Shared with `facthouse stats` so the tool and the CLI can't disagree.
       return {
         content: [
-          { type: "text" as const, text: JSON.stringify(await getStats(db, semanticIntent ?? null, briefingTokens, { readScope, extractModel })) },
+          { type: "text" as const, text: JSON.stringify(await getStats(db, semanticIntent ?? null, briefingTokens, { readScope, extractModel, integrateBatchFacts })) },
         ],
       };
     },

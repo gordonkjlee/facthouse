@@ -55,6 +55,7 @@ export type AfterRunResult = Partial<Pick<ConsolidationResult, "waitingFound">> 
   | "pendingFacts"
   | "budgetSkipped"
   | "budgetStop"
+  | "integrateBudgetStop"
   | "extractionDegraded"
   | "extractPaused"
   | "extractStop"
@@ -147,6 +148,10 @@ export function afterRunLines(
   const stop = result.budgetStop;
   const refused = new Set<"extract" | "integrate">(skips.map((s) => s.step));
   if (stop?.step === "extract") refused.add("extract");
+  // Integrate stopped between batches at a cap (its own provider's, which
+  // may not be extract's): no command for it either.
+  const integrateStop = result.integrateBudgetStop;
+  if (integrateStop) refused.add("integrate");
   const extractRefused = refused.has("extract");
   const aborted = result.aborted === true;
   const degraded = result.extractionDegraded === true;
@@ -204,6 +209,9 @@ export function afterRunLines(
   // 3. The token budget: the stop, then each refusal once.
   if (stop?.step === "extract") {
     lines.push({ kind: "budget-stop", text: formatBudgetStopLine(stop) });
+  }
+  if (integrateStop) {
+    lines.push({ kind: "budget-stop", text: formatBudgetStopLine(integrateStop) });
   }
   if (skips.length > 0) {
     const stopProvider = stop?.step === "extract" ? stop.provider : undefined;

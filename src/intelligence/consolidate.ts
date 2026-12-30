@@ -217,7 +217,7 @@ import {
 import {
   ALL_STEPS,
   EXTRACT_CAP_EVENTS,
-  INTEGRATE_BATCH_FACTS,
+  resolveIntegrateBatchFacts,
   type ConsolidateSteps,
 } from "./steps.js";
 import { count } from "../cli/plural.js";
@@ -432,6 +432,13 @@ export interface ConsolidationResult {
    */
   budgetStop?: ConsolidationBudgetStop;
   /**
+   * Set when the token budget stopped integrate between batches: its own
+   * provider and window, and the facts left waiting (`factsWaiting`). Also
+   * `budgetStop` when nothing stopped earlier; beside an extract stop on
+   * another provider, both are set and both are said.
+   */
+  integrateBudgetStop?: ConsolidationBudgetStop & { step: "integrate"; factsWaiting: number };
+  /**
    * Steps the token budget refused in this run (at the start, or integrate at
    * the check before it), once per step, with the provider that clears last.
    * Absent when none was refused.
@@ -527,9 +534,17 @@ export interface ConsolidationBudgetStop {
   stopped: true;
   /**
    * Where the budget stopped the run: `extract` stopped after the batch that
-   * reached the cap; `integrate` did not start (and is in `budgetSkipped`).
+   * reached the cap; `integrate` either did not start (and is in
+   * `budgetSkipped`) or stopped between batches (`factsWaiting` set, and the
+   * same stop is `integrateBudgetStop`).
    */
   step: "extract" | "integrate";
+  /**
+   * Set only on an integrate stop between batches: its committed batches
+   * stay, and this many waiting facts were left for a later run. Never on
+   * an extract stop.
+   */
+  factsWaiting?: number;
   provider: string;
   scale: TokenWindow;
   used: number;
@@ -873,6 +888,12 @@ async function consolidateRun(
   let committedCounts = null as CommittedCounts | null;
   // Extract's result, once it has returned (a stop during integrate reads it).
   let extractReturned: ExtractResult | undefined;
+  // Waiting facts claimed per integrate batch (`integrate.batch_facts`).
+  const batchFacts = resolveIntegrateBatchFacts(config?.integrate);
+  // Set only by the check between integrate batches: the refusal that
+  // stopped integrate part-way (its own provider and window) and the facts
+  // it left waiting. Independent of an extract stop on another provider.
+  let integratePartWay: { breach: TokenBudgetBreach; factsWaiting: number } | null = null;
   // Set when the token budget stopped the run part-way, and where.
   let tokenBreach: TokenBudgetBreach | null = null;
   let stoppedForBudget = false;
@@ -1115,6 +1136,28 @@ async function consolidateRun(
       eventsUnexamined,
       ...(breach.unmetered ? { unmetered: true } : {}),
       ...(breach.unmetered && breach.legacy ? { legacy: true } : {}),
+    };
+  };
+
+  // The run's budget stops: the extract stop (or integrate refused at its
+  // start), and integrate stopped between batches, each with its own breach.
+  // `budgetStop` is the first of them that happened; `integrateBudgetStop`
+  // is the part-way stop whenever there was one.
+  const budgetStopsFor = (
+    eventsUnexamined: number,
+  ): Pick<ConsolidationResult, "budgetStop" | "integrateBudgetStop"> => {
+    const first = budgetStopFor(eventsUnexamined, tokenBreach, stoppedForBudget);
+    const partWay = integratePartWay
+      ? {
+          ...budgetStopFor(eventsUnexamined, integratePartWay.breach, true)!,
+          step: "integrate" as const,
+          factsWaiting: integratePartWay.factsWaiting,
+        }
+      : undefined;
+    const budgetStop = first ?? partWay;
+    return {
+      ...(budgetStop ? { budgetStop } : {}),
+      ...(partWay ? { integrateBudgetStop: partWay } : {}),
     };
   };
 
@@ -1427,10 +1470,9 @@ async function consolidateRun(
     // marks as it goes; the run row audits the global MIN through.
     const effectiveWatermark = await extractWatermark(db);
 
-    // One check, before integrate starts. A batch that already crossed the
-    // cap leaves its session facts unclaimed. Once integrate begins it
-    // integrates its scope (what waited at its first claim), batch by batch,
-    // even if that crosses the cap.
+    // The token budget, before integrate starts (and again before every
+    // further batch, below). Refused here, nothing is claimed and the facts
+    // stay pending.
     if (integrateNow && parsedBudget) {
       // Same coverage as the start gate: every billed provider integrate calls.
       const refusal = latestClearingRefusal(
@@ -1465,12 +1507,12 @@ async function consolidateRun(
       }
     }
 
-    // Integrate works in batches: each claims at most INTEGRATE_BATCH_FACTS
+    // Integrate works in batches: each claims at most `batchFacts`
     // waiting facts in said order, is committed with its own row, and has its
     // conversations' summaries written, before the next is claimed. A stop
     // loses only the batch in hand. The run's scope is fixed at its first
     // claim: as many facts as wait then, unless it hands integrate over,
-    // loses it, or is stopped.
+    // loses it, is stopped, or the token budget refuses the next batch.
     for (let batchNo = 0; ; batchNo++) {
     if (integrateNow) {
       throwIfAborted(caller.abort);
@@ -1489,7 +1531,7 @@ async function consolidateRun(
           scopeLeft = scope = await countPendingFacts(db);
         }
         if (scopeLeft <= 0) return 0;
-        return await claimForConsolidation(db, batchId, Math.min(INTEGRATE_BATCH_FACTS, scopeLeft));
+        return await claimForConsolidation(db, batchId, Math.min(batchFacts, scopeLeft));
       });
       if (claimed === null) {
         // The step went to another run; the committed batches stay.
@@ -1504,7 +1546,7 @@ async function consolidateRun(
       if (batchNo === 0) {
         // A run of several batches reports one run-level count; a run of one
         // batch reports its steps.
-        severalBatches = scope > INTEGRATE_BATCH_FACTS;
+        severalBatches = scope > batchFacts;
         if (severalBatches) caller.onIntegrateProgress?.(0, scope, "batches");
         else caller.onIntegrateStart?.(claimed);
       }
@@ -1556,11 +1598,7 @@ async function consolidateRun(
 
       const extractedCount = extractPending.reduce((n, p) => n + p.facts.length, 0);
       const eventsRemaining = await remainingEvents();
-      const budgetStop = budgetStopFor(
-        eventsRemaining,
-        tokenBreach,
-        stoppedForBudget,
-      );
+      const budgetStops = budgetStopsFor(eventsRemaining);
       return await finish({
         consolidationId,
         extractionDegraded,
@@ -1583,7 +1621,7 @@ async function consolidateRun(
         examinedThrough: effectiveWatermark,
         prefixCommitted,
         ...(embedding ? { embedding } : {}),
-        ...(budgetStop ? { budgetStop } : {}),
+        ...budgetStops,
       });
     }
 
@@ -2889,6 +2927,18 @@ async function consolidateRun(
     // stands down for one), as extract does after a chunk. A stop the
     // summary catch swallowed is honoured at the next claim's abort check.
     if (scopeLeft <= 0) break;
+    // The token budget, before every further batch: a drain of many batches
+    // stops at the first boundary after the cap is reached (at most one
+    // batch past it). Committed batches stay; nothing more is claimed.
+    if (parsedBudget) {
+      const refusal = latestClearingRefusal(
+        await Promise.all(integrateProviders.map((p) => liveBreach(p))),
+      );
+      if (refusal) {
+        integratePartWay = { breach: refusal, factsWaiting: await countPendingFacts(db) };
+        break;
+      }
+    }
     const state = await slotState(db, consolidationId, "integrate", by);
     if (state === "lost") {
       holdsIntegrate = false;
@@ -2940,11 +2990,7 @@ async function consolidateRun(
     );
 
     const eventsRemaining = await remainingEvents();
-    const budgetStop = budgetStopFor(
-      eventsRemaining,
-      tokenBreach,
-      stoppedForBudget,
-    );
+    const budgetStops = budgetStopsFor(eventsRemaining);
     // A summary is the run's only when every batch was one conversation.
     const oneConversation =
       batchSessions.length > 0 && batchSessions.every((id) => id !== null && id === batchSessions[0]);
@@ -2961,7 +3007,7 @@ async function consolidateRun(
       ...(budgetSkipped.length ? { budgetSkipped } : {}),
       examinedThrough: effectiveWatermark,
       prefixCommitted,
-      ...(budgetStop ? { budgetStop } : {}),
+      ...budgetStops,
     });
   } catch (err) {
     if (err instanceof IntegrateLockLostError) {
@@ -2999,7 +3045,9 @@ async function consolidateRun(
       // built, the original stop is rethrown without it.
       try {
         const eventsRemaining = await remainingEvents();
-        const budgetStop = budgetStopFor(eventsRemaining, tokenBreach, stoppedForBudget);
+        // Both stops, as the run's normal finish carries them: a stop after
+        // integrate stopped part-way must not lose that stop.
+        const budgetStops = budgetStopsFor(eventsRemaining);
         err.partial = await finish(
           {
             consolidationId,
@@ -3021,7 +3069,7 @@ async function consolidateRun(
             skipped: false,
             aborted: true,
             ...(budgetSkipped.length ? { budgetSkipped } : {}),
-            ...(budgetStop ? { budgetStop } : {}),
+            ...budgetStops,
             extractionDegraded,
             prefixCommitted,
             examinedThrough: await extractWatermark(db),

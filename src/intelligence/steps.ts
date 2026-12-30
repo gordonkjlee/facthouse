@@ -77,14 +77,61 @@ export function consolidateFlags(
 export const EXTRACT_CAP_EVENTS = 50;
 
 /**
- * Integrate claims at most this many waiting session facts at a time, oldest
+ * Integrate claims at most this many waiting session facts at a time (the
+ * shipped default; a store sets its own with `integrate.batch_facts`), oldest
  * said first, and commits them before it claims more. A run integrates as many
  * facts as waited when it started, unless it hands integrate over, loses it,
- * or is stopped; this bounds what a stop loses (one batch) and how long a
- * person's run waits for an automatic one to hand integrate over (to the end
- * of the batch in hand).
+ * is stopped, or the token budget refuses the next batch; this bounds what a
+ * stop loses (one batch), how far a run can go past the token budget (the
+ * batch in hand) and how long a person's run waits for an automatic one to
+ * hand integrate over (to the end of the batch in hand).
  */
 export const INTEGRATE_BATCH_FACTS = 50;
+/** The range `integrate.batch_facts` accepts. */
+export const MIN_INTEGRATE_BATCH_FACTS = 1;
+export const MAX_INTEGRATE_BATCH_FACTS = 1000;
+
+let invalidBatchNoticeShown = false;
+
+/** Tests only: say the invalid-value notice again. */
+export function resetIntegrateBatchNotice(): void {
+  invalidBatchNoticeShown = false;
+}
+
+/**
+ * The batch size a store asked for: the `integrate` block of config.json,
+ * its `batch_facts`. An omitted block, or an omitted or null value, is the
+ * shipped default, `INTEGRATE_BATCH_FACTS`. A block that is not an object,
+ * or a value that is not a whole number from 1 to 1,000, keeps the default
+ * and says so once on stderr: 0 or a negative number would claim nothing
+ * and never drain, and a huge one would make a stop lose a huge batch.
+ */
+export function resolveIntegrateBatchFacts(block: unknown): number {
+  if (block === undefined || block === null) return INTEGRATE_BATCH_FACTS;
+  if (typeof block !== "object" || Array.isArray(block)) {
+    return invalidBatch("integrate must be an object");
+  }
+  const value = (block as Record<string, unknown>).batch_facts;
+  if (value === undefined || value === null) return INTEGRATE_BATCH_FACTS;
+  const ok =
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= MIN_INTEGRATE_BATCH_FACTS &&
+    value <= MAX_INTEGRATE_BATCH_FACTS;
+  if (ok) return value;
+  return invalidBatch(
+    `integrate.batch_facts must be a whole number from ${MIN_INTEGRATE_BATCH_FACTS} to ` +
+      MAX_INTEGRATE_BATCH_FACTS.toLocaleString("en-GB"),
+  );
+}
+
+function invalidBatch(what: string): number {
+  if (!invalidBatchNoticeShown) {
+    invalidBatchNoticeShown = true;
+    console.error(`[facthouse] config.json: ${what}; using ${INTEGRATE_BATCH_FACTS}.`);
+  }
+  return INTEGRATE_BATCH_FACTS;
+}
 
 /** Init historic confirm gate: selection line count. One definition. */
 export const HISTORIC_CONFIRM_LINES = 500;
