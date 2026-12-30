@@ -1768,7 +1768,12 @@ async function consolidateRun(
       if (!storedWording.has(key)) storedWording.set(key, { id: fact.id, session_id: fact.session_id });
     }
     // Captures that repeated a fact the store holds, or one this batch keeps:
-    // written as `restated` (heard again, never corroboration).
+    // written as `restated`, whose one effect is when the fact was last heard.
+    // Only a capture that names the line it came from: a capture with no line
+    // may be the assistant echoing a fact it just read, which is not the fact
+    // being heard again (a plain duplicate, no row).
+    const captureNamesItsLine = (sf: SessionFact): boolean =>
+      sf.source_origin === "explicit" && Boolean(sf.source_event_id);
     const restatements: Array<{
       factId: string | null;
       winnerSessionFactId: string | null;
@@ -1779,8 +1784,9 @@ async function consolidateRun(
     }> = [];
     /**
      * A candidate a stored fact already says: nothing new to integrate. From
-     * another project it corroborates that fact; an explicit capture from the
-     * same (or no) project is a restatement of it; anything else leaves no row.
+     * another project it corroborates that fact; a capture that names its line,
+     * from the same (or no) project, is a restatement of it (recency only);
+     * anything else leaves no row.
      */
     const recordStoredTwin = async (
       twin: { id: string; session_id: string | null },
@@ -1800,7 +1806,7 @@ async function consolidateRun(
         candidateProject: projectOf(sessionFact.session_id),
       };
       if (verdict === "different") absorbedTwins.push({ ...row, reason: "restatement" });
-      else if (sessionFact.source_origin === "explicit") restatements.push({ ...row, winnerSessionFactId: null });
+      else if (captureNamesItsLine(sessionFact)) restatements.push({ ...row, winnerSessionFactId: null });
     };
 
     let integrateDone = 0;
@@ -1837,7 +1843,7 @@ async function consolidateRun(
               winnerSessionFactId: incumbentId,
               loserSessionFactId: sessionFact.id,
             });
-          } else if (sessionFact.source_origin === "explicit") {
+          } else if (captureNamesItsLine(sessionFact)) {
             // The same rule as a capture of a stored fact: a restatement of
             // the fact this batch keeps.
             restatements.push({
@@ -2652,12 +2658,15 @@ async function consolidateRun(
         });
       }
       for (const twin of absorbedTwins) await writeCorroboration(twin);
-      // A capture that repeated a fact: heard again, never corroboration (no
-      // confidence, no corroboration count; it moves when the fact was last heard).
+      // A capture that named its line and repeated a fact: its one effect is
+      // when the fact was last heard. Not evidence (no confidence, no
+      // corroboration count), and not a decision a reader lists (kept out of
+      // the run's relations, search, entity and inspect payloads, and the
+      // conflict briefing's last-touched).
       for (const r of restatements) {
         const factId = r.factId ?? (r.winnerSessionFactId ? factIdBySessionFact.get(r.winnerSessionFactId) : undefined);
         if (!factId) continue;
-        const written = await insertFactRelation(db, {
+        await insertFactRelation(db, {
           consolidationId: batchId,
           factId,
           relatedFactId: null,
@@ -2667,15 +2676,8 @@ async function consolidateRun(
           factProject: r.factProject,
           candidateProject: r.candidateProject,
           basis: null,
-          reason: "restatement",
+          reason: "capture_repeat",
           decidedBy: null,
-        });
-        relations.push({
-          kind: "restated",
-          fact_id: factId,
-          related_fact_id: null,
-          context_verdict: r.verdict,
-          reason: written.reason,
         });
       }
 

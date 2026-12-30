@@ -238,8 +238,10 @@ export async function briefingConflictPairs(db: Db): Promise<OpenConflictPair[]>
     const marks = chunk.map(() => "?").join(",");
     const rows = (await db
       .prepare(
+        // A capture repeating a fact (`restated`) is recency only: it is not
+        // something new about the fact, so it never reopens an unsure pair.
         `SELECT fact_id, related_fact_id, created_at FROM fact_relations
-         WHERE fact_id IN (${marks}) OR related_fact_id IN (${marks})`,
+         WHERE (fact_id IN (${marks}) OR related_fact_id IN (${marks})) AND kind <> 'restated'`,
       )
       .all(...chunk, ...chunk)) as Array<{
       fact_id: string;

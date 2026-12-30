@@ -239,8 +239,10 @@ export async function getFactRelationsFor(
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = (await db
       .prepare(
+        // Decisions a reader is shown. `restated` (a capture repeating the
+        // fact) is recency only and is read by `lastHeardByFactId` alone.
         `SELECT * FROM fact_relations
-          WHERE fact_id IN (${placeholders})
+          WHERE fact_id IN (${placeholders}) AND kind <> 'restated'
           ORDER BY created_at, id`,
       )
       .all(...chunk)) as FactRelation[];
