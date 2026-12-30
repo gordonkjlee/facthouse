@@ -166,6 +166,9 @@ export function createTtyProgress(
   let band = 0;
   const chunkEta = new ChunkEta();
   const rateEta = new RateEta();
+  // Integrate batches: from the second report (the first finished batch) on,
+  // over the span between reports, so it holds still inside a long batch.
+  const batchEta = new RateEta(20, 2, 0, true);
 
   const elapsedMs = () => (startedAt === null ? undefined : now() - startedAt);
   const elapsedOrZero = () => elapsedMs() ?? 0;
@@ -212,7 +215,9 @@ export function createTtyProgress(
     const ms =
       step === "extract" || step === "embed"
         ? chunkEta.etaMs(left)
-        : rateEta.etaMs(left, now());
+        : step === "batches"
+          ? batchEta.etaMs(left, now())
+          : rateEta.etaMs(left, now());
     return ms == null ? INIT_PROMPTS.progressEstimating : INIT_PROMPTS.progressLeft(ms);
   };
 
@@ -247,7 +252,14 @@ export function createTtyProgress(
   const quietCheck = () => {
     if (tty || silent || stopped || step === null) return;
     if (now() - lastPlainAt < quietMs) return;
-    plain(INIT_PROMPTS.progressStillWorking(label, formatClock(elapsedOrZero())));
+    const clock = formatClock(elapsedOrZero());
+    plain(
+      step === "wait"
+        ? INIT_PROMPTS.progressStillWaiting(label, clock)
+        : step === "batches"
+          ? INIT_PROMPTS.progressStillWorkingCount(label, done, total, clock)
+          : INIT_PROMPTS.progressStillWorking(label, clock),
+    );
   };
 
   const tick = () => {
@@ -279,7 +291,9 @@ export function createTtyProgress(
       done = 0;
       band = 0;
       rateEta.reset();
-      if (!tty && !silent && nextTotal === 0 && next !== "extract") {
+      batchEta.reset();
+      // The waiting line is said once on stderr (onStepWait), not again here.
+      if (!tty && !silent && nextTotal === 0 && next !== "extract" && next !== "wait") {
         plain(`${nextLabel}…`);
       }
     }
@@ -289,7 +303,8 @@ export function createTtyProgress(
     // A lower count for the same step is a late or repeated report, not news.
     if (nextDone < done) return;
     done = nextDone;
-    if (step !== "extract" && step !== "embed") rateEta.note(done, now());
+    if (step === "batches") batchEta.note(done, now());
+    else if (step !== "extract" && step !== "embed") rateEta.note(done, now());
     if (!tty && !silent && total > 0) {
       const nextBand = Math.floor((done / total) * 10);
       if (nextBand > band) {
@@ -348,8 +363,10 @@ export function createTtyProgress(
     },
     onStepWait(holder) {
       const text = INIT_PROMPTS.progressStepWait(holder);
+      // The wait is the step now, on every screen, so a still-working line
+      // names it (piped: said once on stderr below, never on stdout).
+      enterStep("wait", text, 0);
       if (tty) {
-        enterStep("wait", text, 0);
         repaint();
         return;
       }

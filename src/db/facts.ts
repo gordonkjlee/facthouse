@@ -120,6 +120,20 @@ export function currencyClause(
   };
 }
 
+/**
+ * Every currently true fact's id, wording and conversation, in every domain:
+ * what integrate compares a new fact's wording with, so one wording is one
+ * current fact whatever domain each copy is classified into.
+ */
+export async function listCurrentFactWordings(
+  db: Db,
+): Promise<Array<{ id: string; content: string; session_id: string | null }>> {
+  const currency = currencyClause("");
+  return (await db
+    .prepare(`SELECT id, content, session_id FROM facts WHERE ${currency.sql} ORDER BY created_at, id`)
+    .all(...currency.params)) as Array<{ id: string; content: string; session_id: string | null }>;
+}
+
 /** Thrown by supersedeFact when the target exists but is no longer active. */
 export class FactNotActiveError extends Error {
   constructor(readonly factId: string) {

@@ -275,18 +275,71 @@ export async function getUnconsolidatedSessionFacts(
 }
 
 /**
- * Atomically claim all unclaimed session facts for a consolidation run.
- * Caller must hold the consolidation lock — see consolidation-lock.ts.
- * Returns the number of facts claimed.
+ * When a session fact was said, for ordering: its said time, else its row
+ * time; a time that does not parse sorts last. Compared as instants, never
+ * as text (an offset changes the text, not the instant).
+ */
+export function saidOrderMs(row: { said_at?: string | null; created_at: string }): number {
+  const ms = Date.parse(row.said_at ?? row.created_at ?? "");
+  return Number.isNaN(ms) ? Number.POSITIVE_INFINITY : ms;
+}
+
+/**
+ * Said order: the one order integrate takes waiting facts in, both when it
+ * claims a batch and inside the batch. Said time, then creation time, then
+ * insertion order (`seq`: the row's `rowid`, or its position when read in
+ * creation-then-rowid order), so facts said at the same instant (a copied
+ * file's lines share one time) are ordered the same way whether a batch's
+ * cut falls among them or not, and as they were written.
+ */
+export function compareSaidOrder(
+  a: { said_at?: string | null; created_at: string; seq: number },
+  b: { said_at?: string | null; created_at: string; seq: number },
+): number {
+  const am = saidOrderMs(a);
+  const bm = saidOrderMs(b);
+  if (am !== bm) return am < bm ? -1 : 1;
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+  return a.seq - b.seq;
+}
+
+/**
+ * Claim waiting session facts for one integrate batch: the first `limit` in
+ * said order (`compareSaidOrder`), or every waiting fact when `limit` is null
+ * (how older engines claimed; kept for tests that stand in for one). Caller
+ * must hold the integrate step — see consolidation-lock.ts — and runs this in
+ * the transaction that checks it. Returns the number of facts claimed.
  */
 export async function claimForConsolidation(
   db: Db,
   consolidationId: string,
+  limit: number | null,
 ): Promise<number> {
-  const result = await db.prepare(
-    `UPDATE session_facts SET consolidation_id = ? WHERE consolidation_id IS NULL`,
-  ).run(consolidationId);
-  return Number(result.changes);
+  if (limit === null) {
+    const result = await db.prepare(
+      `UPDATE session_facts SET consolidation_id = ? WHERE consolidation_id IS NULL`,
+    ).run(consolidationId);
+    return Number(result.changes);
+  }
+  if (limit <= 0) return 0;
+  const rows = (await db
+    .prepare(`SELECT id, said_at, created_at, rowid AS seq FROM session_facts WHERE consolidation_id IS NULL`)
+    .all()) as Array<{ id: string; said_at: string | null; created_at: string; seq: number | string | bigint }>;
+  const waiting = rows.map((row) => ({ ...row, seq: Number(row.seq) }));
+  waiting.sort(compareSaidOrder);
+  const ids = waiting.slice(0, limit).map((row) => row.id);
+  let claimed = 0;
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const result = await db
+      .prepare(
+        `UPDATE session_facts SET consolidation_id = ?
+         WHERE consolidation_id IS NULL AND id IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .run(consolidationId, ...chunk);
+    claimed += Number(result.changes);
+  }
+  return claimed;
 }
 
 /**
@@ -348,7 +401,7 @@ export async function getClaimedFacts(
 ): Promise<SessionFact[]> {
   const rows = (await db
     .prepare(
-      `SELECT * FROM session_facts WHERE consolidation_id = ? ORDER BY created_at ASC`,
+      `SELECT * FROM session_facts WHERE consolidation_id = ? ORDER BY created_at ASC, rowid ASC`,
     )
     .all(consolidationId)) as unknown as SessionFact[];
   const whole = await wholeSqliteText(db, "session_facts", OLDER_TEXT_COLUMNS, "consolidation_id = ?", [consolidationId]);

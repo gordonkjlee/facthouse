@@ -24,13 +24,16 @@ const RELATION_LOOKUP_CHUNK = 500;
 /**
  * Every kind, named once outside the declaration in `types/data.ts` so a
  * kind that nothing can write is visible to the dormant-declaration check.
- * `corroborated_by` is written when a restatement is recognised.
+ * `corroborated_by` is written when a repeat from another project is
+ * recognised; `restated` when a capture naming a line a person said repeats
+ * a fact the store holds.
  */
 const KIND_RECORDED: Record<FactRelationKind, true> = {
   "supersedes": true,
   "kept_alongside": true,
   "corroborated_by": true,
   "overlap_noted": true,
+  "restated": true,
 };
 
 export interface FactRelation {
@@ -123,8 +126,8 @@ function repeatSaidAt(saidAt: string | null, recordedAt: string): string {
 
 /**
  * When the store last heard each of these facts, beyond the day it was
- * recorded: the latest time it was said again (a `corroborated_by` relation)
- * or the user confirmed it. Facts with neither are absent. With `asOf`, only
+ * recorded: the latest time it was said again (a `corroborated_by` or
+ * `restated` relation) or the user confirmed it. Facts with neither are absent. With `asOf`, only
  * what had happened by that instant.
  *
  * The assistant or a tool repeating a fact is an echo of the store, not the
@@ -152,7 +155,7 @@ export async function lastHeardByFactId(
         `SELECT r.fact_id AS fact_id, r.created_at AS at, sf.said_at AS said_at
          FROM fact_relations r
          JOIN session_facts sf ON sf.id = r.session_fact_id
-         WHERE r.kind = 'corroborated_by' AND r.fact_id IN (${marks}) ${untilSaid}
+         WHERE r.kind IN ('corroborated_by', 'restated') AND r.fact_id IN (${marks}) ${untilSaid}
            AND (sf.speaker_role IS NULL OR sf.speaker_role NOT IN ('assistant', 'tool'))`,
       )
       .all(...chunk, ...extra)) as Array<{ fact_id: string; at: string; said_at: string | null }>;
@@ -237,8 +240,10 @@ export async function getFactRelationsFor(
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = (await db
       .prepare(
+        // Decisions a reader is shown. `restated` (a capture repeating the
+        // fact) is recency only and is read by `lastHeardByFactId` alone.
         `SELECT * FROM fact_relations
-          WHERE fact_id IN (${placeholders})
+          WHERE fact_id IN (${placeholders}) AND kind <> 'restated'
           ORDER BY created_at, id`,
       )
       .all(...chunk)) as FactRelation[];

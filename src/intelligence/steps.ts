@@ -76,6 +76,16 @@ export function consolidateFlags(
  */
 export const EXTRACT_CAP_EVENTS = 50;
 
+/**
+ * Integrate claims at most this many waiting session facts at a time, oldest
+ * said first, and commits them before it claims more. A run integrates as many
+ * facts as waited when it started, unless it hands integrate over, loses it,
+ * or is stopped; this bounds what a stop loses (one batch) and how long a
+ * person's run waits for an automatic one to hand integrate over (to the end
+ * of the batch in hand).
+ */
+export const INTEGRATE_BATCH_FACTS = 50;
+
 /** Init historic confirm gate: selection line count. One definition. */
 export const HISTORIC_CONFIRM_LINES = 500;
 

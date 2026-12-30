@@ -404,14 +404,17 @@ export type HolderBy = RunBy | "other";
 /**
  * A step this run did not do, and why: `held` another run is doing it now;
  * `stood-down` a run the person started is active, so this automatic run does
- * no model step; `handed-over` this run gave its step to that run.
+ * no model step; `handed-over` this run gave its step to that run; `lost`
+ * another run took integrate from this run after it had committed a batch
+ * (the committed batches stay; `by` and `since` name that run as the slot
+ * does, or `other` and the moment of finding when it cannot be read).
  */
 export interface StepBusy {
   step: Step;
   by: HolderBy;
   /** When the holder took the step (held), or the person's run started. ISO. */
   since: string;
-  reason: "held" | "stood-down" | "handed-over";
+  reason: "held" | "stood-down" | "handed-over" | "lost";
   /** Stood down: the steps the person's run asked for (what it does). */
   holderSteps?: Step[];
   /**
@@ -960,7 +963,8 @@ export type WaitForStep = { held: true } | { held: false; busy: StepBusy } | { h
 
 /**
  * A person's run waits for a step an automatic run holds: the holder hands it
- * over at its next release (after the chunk in hand, or its claimed pass).
+ * over at its next release (after the chunk or integrate batch in hand; an
+ * older engine's integrate, after its whole claimed pass).
  * Also taken when the holder dies (its entry goes stale, or its process is
  * gone on this machine). An abort withdraws the want and returns.
  */
@@ -1049,7 +1053,7 @@ export type SlotState = "own" | "yield" | "lost";
 /**
  * Read only: does this run still hold `step`, and should it yield it? `yield`:
  * a person's run wants it, or this automatic run sees a person's run active;
- * a yielding run finishes the chunk (or claimed pass) in hand, commits it and
+ * a yielding run finishes the chunk (or integrate batch) in hand, commits it and
  * releases. `lost`: another run, or a plain holder, has the step.
  */
 export async function slotState(db: Db, runId: string, step: Step, by: RunBy): Promise<SlotState> {
@@ -1060,6 +1064,17 @@ export async function slotState(db: Db, runId: string, step: Step, by: RunBy): P
   if (want && want.id !== runId) return "yield";
   if (by !== "cli" && otherPerson(view.doc, runId)) return "yield";
   return "own";
+}
+
+/**
+ * Read only: who holds `step` now, and since when; a plain holder (an older
+ * engine or import) is `other`. Null when no live run holds it.
+ */
+export async function stepHolder(db: Db, step: Step): Promise<{ by: HolderBy; since: string } | null> {
+  const view = await readView(db);
+  if (view.plain) return { by: "other", since: view.plain.since };
+  const slot = view.doc.steps[step];
+  return slot ? { by: slot.by, since: slot.since } : null;
 }
 
 /**

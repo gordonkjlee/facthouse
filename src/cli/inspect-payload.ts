@@ -700,8 +700,9 @@ async function loadFactRelations(
         .prepare(
           `SELECT fact_id, related_fact_id, kind, context_verdict, basis, reason
              FROM fact_relations
-            WHERE fact_id IN (${placeholders})
-               OR related_fact_id IN (${placeholders})`,
+            WHERE (fact_id IN (${placeholders})
+               OR related_fact_id IN (${placeholders}))
+              AND kind <> 'restated'`,
         )
         .all(...slice, ...slice)) as InspectRelationRow[];
       out.push(...rows);

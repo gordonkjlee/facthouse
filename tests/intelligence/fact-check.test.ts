@@ -46,6 +46,7 @@ const { consolidate } = await import("../../src/intelligence/consolidate.js");
 const { createHeuristicProvider } = await import("../../src/intelligence/heuristic.js");
 const { hybridSearch } = await import("../../src/search/index.js");
 const { getTopicContext } = await import("../../src/search/entity.js");
+const { loadGraphPayload } = await import("../../src/cli/inspect-payload.js");
 const { evidenceScore, assertAs, recomputeConfidence, ROUTE_PRIOR, DENIED_REPEAT_CAP, HEDGE_AT } =
   await import("../../src/intelligence/credence.js");
 const { CHECK_FACT_DESCRIPTION, checkFactPayload } = await import(
@@ -551,6 +552,63 @@ function suite(name: string, open: () => Promise<Db>) {
       await conflictBetween(a, c, "2099-01-01T00:00:00.000Z");
       const again = await briefingConflictPairs(db);
       expect(again.map((p) => [p.older.id, p.newer.id].sort())).toContainEqual([a, b].sort());
+    });
+
+    /** A capture repeating `factId`, as integrate records it (recency only). */
+    async function restatedOn(factId: string, at: string): Promise<void> {
+      const session = await createSession(db, { source_tool: "test", project: null });
+      const sf = await insertSessionFact(db, { session_id: session.id, content: `repeat ${factId} ${at}` });
+      const row = await insertFactRelation(db, {
+        consolidationId: "run-2",
+        factId,
+        relatedFactId: null,
+        sessionFactId: sf!.id,
+        kind: "restated",
+        contextVerdict: "not_comparable",
+        factProject: null,
+        candidateProject: null,
+        basis: null,
+        reason: "capture_repeat",
+        decidedBy: null,
+      });
+      await db.prepare(`UPDATE fact_relations SET created_at = ? WHERE id = ?`).run(at, row.id);
+    }
+
+    it("a capture repeating the unsure side does not list the pair again", async () => {
+      const a = await firmFact("The user lives in Leeds");
+      const b = await firmFact("The user lives in York");
+      await conflictBetween(a, b, "2026-01-01T00:00:00.000Z");
+      await recordFactCheck(db, { factId: a, answer: "unsure" });
+      expect(await briefingConflictPairs(db)).toHaveLength(0);
+      await restatedOn(a, "2099-01-01T00:00:00.000Z");
+      await restatedOn(b, "2099-01-01T00:00:00.000Z");
+      expect(await briefingConflictPairs(db)).toHaveLength(0);
+    });
+
+    it("repeated captures leave a search hit's relations as they were", async () => {
+      const a = await firmFact("The user lives in Leeds");
+      const before = (await hybridSearch(db, "Leeds")).results.find((r) => r.fact.id === a);
+      expect(before).toBeDefined();
+      for (let i = 0; i < 40; i += 1) await restatedOn(a, `2026-02-01T00:00:${String(i).padStart(2, "0")}.000Z`);
+      const after = (await hybridSearch(db, "Leeds")).results.find((r) => r.fact.id === a);
+      expect(after).toBeDefined();
+      expect(after!.relations).toEqual(before!.relations);
+      expect(JSON.stringify(after)).not.toContain("restated");
+    });
+
+    it("repeated captures are left out of inspect's relations and a topic's decisions", async () => {
+      const a = await firmFact("Robin works at Acme");
+      const b = await firmFact("Robin works at Acme on Mondays");
+      await conflictBetween(a, b);
+      const acme = await createEntity(db, { type: "organisation", name: "Acme" });
+      await linkFactEntity(db, a, acme.id, "about");
+      await linkFactEntity(db, b, acme.id, "about");
+      for (let i = 0; i < 3; i += 1) await restatedOn(a, `2026-02-01T00:00:0${i}.000Z`);
+      const graph = await loadGraphPayload(db, { cap: 100, all: true });
+      expect(graph.fact_relations.map((r) => r.kind)).toEqual(["kept_alongside"]);
+      const topic = await getTopicContext(db, "Acme");
+      expect(JSON.stringify(topic)).not.toContain("restated");
+      expect(JSON.stringify(topic)).toContain("kept_alongside");
     });
 
     it("never shows a conflict line without its legend, at any budget", async () => {

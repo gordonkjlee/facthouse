@@ -134,7 +134,9 @@ describe("restatement in one batch", () => {
     expect(await relationRows(db)).toHaveLength(0);
   });
 
-  it("writes no row when a project is null or only numeric", async () => {
+  it("writes no corroboration when a project is null or only numeric", async () => {
+    // Projects that cannot be compared are never corroboration, and a capture
+    // that names no line is not a restatement either.
     await stage(db, null, "explicit", "2020-01-01T00:00:00.000Z");
     await stage(db, "C--dev-home", "explicit", "2024-06-01T00:00:00.000Z");
     const first = await consolidate(db, createHeuristicProvider(PERSONAL_VOCABULARY));

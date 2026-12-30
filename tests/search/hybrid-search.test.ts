@@ -263,7 +263,7 @@ describe("pending (unconsolidated) facts", () => {
     await capture("The user prefers dark roast coffee");
     expect((await searchMod.hybridSearch(db, "coffee")).pending).toHaveLength(1);
 
-    await claimForConsolidation(db, "some-consolidation-id");
+    await claimForConsolidation(db, "some-consolidation-id", null);
 
     expect((await searchMod.hybridSearch(db, "coffee")).pending).toHaveLength(0);
   });

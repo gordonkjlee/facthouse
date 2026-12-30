@@ -377,6 +377,25 @@ async function writeEvent(
   return result;
 }
 
+/**
+ * Of these line ids, the ones the store holds as a line a person said (role
+ * `user`), returned as given. An id the store does not hold, or a line by the
+ * assistant, a tool or the system, is left out. Each id is bound through
+ * `lookupId` (on Postgres an id holding a NUL names nothing) and checked on
+ * its own, so the answer is the caller's id, never a row's id as read back
+ * (node:sqlite can read an older NUL id cut).
+ */
+export async function personLineIds(db: Db, ids: readonly string[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  const held = db.prepare(`SELECT 1 AS hit FROM session_events WHERE role = 'user' AND id = ? LIMIT 1`);
+  for (const id of new Set(ids)) {
+    const bound = lookupId(db, id);
+    if (bound === null) continue;
+    if (await held.get(bound)) out.add(id);
+  }
+  return out;
+}
+
 /** Look up one event by id, read as the line write stores it (`wholeLines`). */
 export async function getEventById(db: Db, id: string): Promise<SessionEvent | null> {
   const row = (await db
