@@ -1995,3 +1995,51 @@ describe("createCliProvider — extract calls side by side", () => {
     expect(lastKillSignals.length).toBeGreaterThan(0);
   });
 });
+
+describe("createCliProvider — every stage runs trimmed", () => {
+  /** The trim as the child receives it: `--tools ""` and `--strict-mcp-config`, together. */
+  function expectTrimmed(args: string[] | undefined, stage: string): void {
+    expect(args, stage).toBeDefined();
+    const at = args!.indexOf("--tools");
+    expect(at, `${stage}: --tools`).toBeGreaterThanOrEqual(0);
+    expect(args![at + 1], `${stage}: --tools value`).toBe("");
+    // `--tools ""` alone was measured to make a call larger, not smaller.
+    expect(args, `${stage}: --strict-mcp-config with --tools`).toContain("--strict-mcp-config");
+    // The effort pin and the user's settings source are unchanged.
+    expect(args!.slice(-2)[0], stage).toBe("--effort");
+    expect(args![args!.indexOf("--setting-sources") + 1], stage).toBe("user");
+  }
+
+  const fact = (id: string, content: string) =>
+    ({ id, content, domain: "home", status: "active", is_latest: true }) as any;
+
+  it("extract, classify, entities, reconcile, supersede and summarise each pass the trim", async () => {
+    const provider = createCliProvider();
+    nextMockChildBehaviour = respondWith({ is_error: false, structured_output: { facts: [] } });
+    await provider.extractFactsFromEvents([{ id: "e1", role: "user", content: "Alex lives in Leeds", sequence: 1 } as any], []);
+    expectTrimmed(lastSpawnArgs?.args, "extract");
+
+    nextMockChildBehaviour = respondWith({ is_error: false, structured_output: { classifications: [] } });
+    await provider.classifyFacts([{ id: "s1", content: "Alex lives in Leeds" } as any]);
+    expectTrimmed(lastSpawnArgs?.args, "classify");
+
+    nextMockChildBehaviour = respondWith({ is_error: false, structured_output: { facts: [] } });
+    await provider.extractEntities([{ id: "s1", content: "Alex lives in Leeds" } as any]);
+    expectTrimmed(lastSpawnArgs?.args, "entities");
+
+    nextMockChildBehaviour = respondWith({ is_error: false, structured_output: { decisions: [{ id: "s1", decision: "add" }] } });
+    await provider.reconcile({ id: "s1", content: "Alex lives in Leeds" } as any, [fact("f1", "Alex likes tea")]);
+    expectTrimmed(lastSpawnArgs?.args, "reconcile");
+
+    nextMockChildBehaviour = respondWith({ is_error: false, structured_output: { supersessions: [] } });
+    await provider.detectSupersession(
+      { id: "n1", content: "Alex moved to York", domain: "home", subdomain: null },
+      [fact("f1", "Alex lives in Leeds")],
+    );
+    expectTrimmed(lastSpawnArgs?.args, "supersede");
+
+    nextMockChildBehaviour = respondWith({ is_error: false, structured_output: { summary: "s", openThreads: [] } });
+    await provider.summarise([{ id: "s1", content: "x" } as any], [fact("f1", "Alex moved to York")], null, []);
+    expectTrimmed(lastSpawnArgs?.args, "summarise");
+  });
+});

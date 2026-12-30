@@ -228,7 +228,8 @@ export const CLI_HARD_TIMEOUT_MS = 15 * 60 * 1000;
 /**
  * New facts judged per replaced-fact call. Every `claude -p` call pays a
  * fixed cost before it reads a byte of ours (the client's own system prompt,
- * about 30k input tokens, and a process start), so one call per new fact
+ * about 3.5k input tokens with `CLI_STAGE_TRIM_ARGS`, about 33k without, and
+ * a process start), so one call per new fact
  * spends most of a large import on overhead. Several per call amortise it;
  * a handful keeps each judgment a small part of the prompt.
  */
@@ -317,6 +318,18 @@ export function isEffortFlagRejected(result: SubprocessResult | SubprocessFailur
   return "error" in result && result.error === "non-zero-exit" && result.effortRejected === true;
 }
 
+/**
+ * Every stage call runs with no built-in tools and no MCP servers of the
+ * user's: a stage only reads its prompt and answers to its JSON schema, and
+ * the client's own prompt otherwise carries every tool's definition (and the
+ * user's MCP servers, which `--setting-sources user` loads) into every call.
+ * Measured on claude 2.1.358 with synthetic prompts: reconcile 35.9k → 6.6k
+ * input tokens, supersede 37.1k → 7.7k, extract 35.7k → 6.3k, replies and
+ * decisions unchanged. The two go together: `--tools ""` alone raised a
+ * reconcile call to 64.2k.
+ */
+export const CLI_STAGE_TRIM_ARGS: readonly string[] = ["--tools", "", "--strict-mcp-config"];
+
 /** Child env for one stage call. With a pinned effort, the user's override variable goes. */
 function stageEnv(effort: CliEffort | undefined): NodeJS.ProcessEnv {
   const env = subprocessGuardEnv();
@@ -350,6 +363,7 @@ async function invokeClaude(
     "--setting-sources",
     "user",
     "--no-session-persistence",
+    ...CLI_STAGE_TRIM_ARGS,
     "--model",
     opts.model,
     // Pinned per step (`cliEffortForStage`). Without it `--setting-sources
