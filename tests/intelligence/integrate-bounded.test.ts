@@ -26,6 +26,7 @@ const { stepsBusyLines } = await import("../../src/intelligence/steps-busy.js");
 const { afterRunLines } = await import("../../src/cli/after-run.js");
 const { mcpConsolidatePayload } = await import("../../src/tools/fact-manager.js");
 const { lastHeardByFactId } = await import("../../src/db/fact-relations.js");
+const { recomputeConfidence } = await import("../../src/intelligence/credence.js");
 
 const INTEGRATE_ONLY = { copy: false, extract: false, integrate: true } as const;
 /** The one definition of the batch size; undefined before the fix. */
@@ -403,12 +404,15 @@ describe("integrate in bounded, committed batches", () => {
   });
 
   it("a capture that restates a fact a previous run stored is recorded as a restatement, never as corroboration", async () => {
-    // A history import said in 2025, integrated first.
+    // A history import said in 2025, integrated first. Said by the assistant,
+    // so a capture of the user's line would count as another person were it
+    // ever read as evidence.
     const imported = await createSession(db, { source_tool: "test", project: null });
     await insertSessionFact(db, {
       session_id: imported.id,
       content: "Alex is allergic to shellfish",
       source_origin: "inferred",
+      speaker_role: "assistant",
       said_at: "2025-06-01T09:00:00.000Z",
     });
     await consolidate(db, heuristic(), undefined, null, INTEGRATE_ONLY);
@@ -429,6 +433,7 @@ describe("integrate in bounded, committed batches", () => {
       content: "Alex is allergic to shellfish",
       source_origin: "explicit",
       source_event_id: line.id,
+      speaker_role: "user",
       importance: 0.95,
       said_at: "2026-12-20T09:00:00.000Z",
     });
@@ -442,9 +447,15 @@ describe("integrate in bounded, committed batches", () => {
     expect(result.corroborations).toBe(0);
     // Recency only: not a decision a reader lists.
     expect(result.relations.map((r) => r.kind)).not.toContain("restated");
-    // Not evidence: the score is what it was.
+    // Not evidence: the score is what it was, and stays so when it is
+    // recomputed from the evidence rows later.
     const after = (await db.prepare(`SELECT confidence FROM facts WHERE id = ?`).get(fact.id)) as { confidence: number };
     expect(Number(after.confidence)).toBeCloseTo(Number(fact.confidence));
+    await recomputeConfidence(db, [fact.id]);
+    const recomputed = (await db.prepare(`SELECT confidence FROM facts WHERE id = ?`).get(fact.id)) as {
+      confidence: number;
+    };
+    expect(Number(recomputed.confidence)).toBeCloseTo(Number(fact.confidence));
     // Heard again: when it was last heard is the capture's said time.
     const heard = await lastHeardByFactId(db, [fact.id]);
     expect(heard.get(fact.id)).toBe("2026-12-20T09:00:00.000Z");
