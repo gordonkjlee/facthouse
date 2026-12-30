@@ -46,6 +46,8 @@ export function registerReadTools(
   readScope?: ReadScope,
   /** The model extract uses now, for get_stats' backlog estimate. */
   extractModel?: string,
+  /** Waiting facts per integrate batch (`integrate.batch_facts`), reported by get_stats. */
+  integrateBatchFacts?: number,
 ): void {
   const bitemporal = temporal?.mode === "bitemporal";
   // -----------------------------------------------------------------
@@ -422,7 +424,7 @@ export function registerReadTools(
       // Shared with `facthouse stats` so the tool and the CLI can't disagree.
       return {
         content: [
-          { type: "text" as const, text: JSON.stringify(await getStats(db, semanticIntent ?? null, briefingTokens, { readScope, extractModel })) },
+          { type: "text" as const, text: JSON.stringify(await getStats(db, semanticIntent ?? null, briefingTokens, { readScope, extractModel, integrateBatchFacts })) },
         ],
       };
     },

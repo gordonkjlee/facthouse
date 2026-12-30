@@ -541,6 +541,14 @@ export interface ServerConfig {
   briefing: { max_tokens: number };
 
   /**
+   * Integrate tuning. Optional and omitted from shipped defaults: each key
+   * omitted (or null) is its default. `batch_facts`: waiting facts claimed
+   * and committed per integrate batch (default `INTEGRATE_BATCH_FACTS`,
+   * 1–1,000; resolved by `resolveIntegrateBatchFacts`, src/intelligence/steps.ts).
+   */
+  integrate?: { batch_facts?: number | null };
+
+  /**
    * Named capture sources to copy into `session_events`. Default `[]` — copy
    * is off until the user names a source. Replaced (not merged) like every
    * other config array: a user-supplied list is the whole list.

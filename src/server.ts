@@ -65,7 +65,7 @@ import { startScheduler, type Scheduler } from "./scheduler.js";
 import { loadShippedStoreConfig, ensureBitemporalSince } from "./config.js";
 import { startNotifyListener, type NotifyListener } from "./ipc/scheduler-ipc.js";
 import { createCopyHeartbeat } from "./sources/copy.js";
-import { MOMENT_POLICY } from "./intelligence/steps.js";
+import { MOMENT_POLICY, resolveIntegrateBatchFacts } from "./intelligence/steps.js";
 import { afterRunLines, createMomentLog } from "./cli/after-run.js";
 
 // ---------------------------------------------------------------------------
@@ -414,6 +414,7 @@ async function main() {
     briefingTokens,
     readScopeOf(config),
     stageModelLabel(config.intelligence, "extract"),
+    resolveIntegrateBatchFacts(config.integrate?.batch_facts),
   );
 
   // What a person is told after each moment's run: the after-run owner, once

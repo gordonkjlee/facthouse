@@ -77,7 +77,8 @@ export function consolidateFlags(
 export const EXTRACT_CAP_EVENTS = 50;
 
 /**
- * Integrate claims at most this many waiting session facts at a time, oldest
+ * Integrate claims at most this many waiting session facts at a time (the
+ * shipped default; a store sets its own with `integrate.batch_facts`), oldest
  * said first, and commits them before it claims more. A run integrates as many
  * facts as waited when it started, unless it hands integrate over, loses it,
  * or is stopped; this bounds what a stop loses (one batch) and how long a
@@ -85,6 +86,36 @@ export const EXTRACT_CAP_EVENTS = 50;
  * of the batch in hand).
  */
 export const INTEGRATE_BATCH_FACTS = 50;
+/** The range `integrate.batch_facts` accepts. */
+export const MIN_INTEGRATE_BATCH_FACTS = 1;
+export const MAX_INTEGRATE_BATCH_FACTS = 1000;
+
+let invalidBatchNoticeShown = false;
+
+/**
+ * The batch size a store asked for (`integrate.batch_facts` in config.json).
+ * Omitted or null is the shipped default, `INTEGRATE_BATCH_FACTS`. Anything
+ * that is not a whole number from 1 to 1,000 keeps the default and says so
+ * once on stderr: 0 or a negative number would claim nothing and never
+ * drain, and a huge one would make a stop lose a huge batch.
+ */
+export function resolveIntegrateBatchFacts(value: unknown): number {
+  if (value === undefined || value === null) return INTEGRATE_BATCH_FACTS;
+  const ok =
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= MIN_INTEGRATE_BATCH_FACTS &&
+    value <= MAX_INTEGRATE_BATCH_FACTS;
+  if (ok) return value;
+  if (!invalidBatchNoticeShown) {
+    invalidBatchNoticeShown = true;
+    console.error(
+      `[facthouse] config.json: integrate.batch_facts must be a whole number from ` +
+        `${MIN_INTEGRATE_BATCH_FACTS} to ${MAX_INTEGRATE_BATCH_FACTS}; using ${INTEGRATE_BATCH_FACTS}.`,
+    );
+  }
+  return INTEGRATE_BATCH_FACTS;
+}
 
 /** Init historic confirm gate: selection line count. One definition. */
 export const HISTORIC_CONFIRM_LINES = 500;

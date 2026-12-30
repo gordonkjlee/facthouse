@@ -10,6 +10,7 @@ import { countCopySkips } from "./copy-skips.js";
 import { getSchemaVersion } from "./schema.js";
 import { packageVersion } from "../package-version.js";
 import { composeBriefing, DEFAULT_BRIEFING_TOKENS, estimateTokens } from "../tools/briefing.js";
+import { INTEGRATE_BATCH_FACTS } from "../intelligence/steps.js";
 import { checkCounts } from "./fact-checks.js";
 import { openConflictCount } from "./open-conflicts.js";
 import type { Db } from "./connection.js";
@@ -66,6 +67,8 @@ export interface KnowledgeStats {
    * `briefing.max_tokens` (0 = off), and how many facts it shows (key facts
    * first, by importance) of the current facts stored.
    */
+  /** Integrate settings in force: waiting facts claimed per batch (`integrate.batch_facts`). */
+  integrate?: { batch_facts: number };
   briefing?: {
     max_tokens: number;
     tokens_estimate: number;
@@ -278,6 +281,8 @@ export interface StatsOptions {
   readScope?: ReadScope;
   /** The model extract uses now (`stageModelLabel(intel, "extract")`), for the estimate. */
   extractModel?: string;
+  /** Waiting facts per integrate batch in force (`integrate.batch_facts`). */
+  integrateBatchFacts?: number;
 }
 
 /** `extract.skipped_by_choice` and `extract.backlog`. The count is live; the date is the cache's. */
@@ -410,6 +415,7 @@ export async function getStats(
     intelligence: rollupRuns(await listIntelligenceRuns(db)),
     ...(await tokenBudgetStats(db)),
     briefing: await briefingStats(db, briefingTokens),
+    integrate: { batch_facts: opts.integrateBatchFacts ?? INTEGRATE_BATCH_FACTS },
   };
 }
 

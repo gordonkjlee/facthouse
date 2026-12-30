@@ -217,7 +217,7 @@ import {
 import {
   ALL_STEPS,
   EXTRACT_CAP_EVENTS,
-  INTEGRATE_BATCH_FACTS,
+  resolveIntegrateBatchFacts,
   type ConsolidateSteps,
 } from "./steps.js";
 import { count } from "../cli/plural.js";
@@ -879,6 +879,8 @@ async function consolidateRun(
   let committedCounts = null as CommittedCounts | null;
   // Extract's result, once it has returned (a stop during integrate reads it).
   let extractReturned: ExtractResult | undefined;
+  // Waiting facts claimed per integrate batch (`integrate.batch_facts`).
+  const batchFacts = resolveIntegrateBatchFacts(config?.integrate?.batch_facts);
   // Facts left waiting when the budget stopped integrate between batches.
   let integrateWaitingAtStop: number | null = null;
   // Set when the token budget stopped the run part-way, and where.
@@ -1473,7 +1475,7 @@ async function consolidateRun(
       }
     }
 
-    // Integrate works in batches: each claims at most INTEGRATE_BATCH_FACTS
+    // Integrate works in batches: each claims at most `batchFacts`
     // waiting facts in said order, is committed with its own row, and has its
     // conversations' summaries written, before the next is claimed. A stop
     // loses only the batch in hand. The run's scope is fixed at its first
@@ -1497,7 +1499,7 @@ async function consolidateRun(
           scopeLeft = scope = await countPendingFacts(db);
         }
         if (scopeLeft <= 0) return 0;
-        return await claimForConsolidation(db, batchId, Math.min(INTEGRATE_BATCH_FACTS, scopeLeft));
+        return await claimForConsolidation(db, batchId, Math.min(batchFacts, scopeLeft));
       });
       if (claimed === null) {
         // The step went to another run; the committed batches stay.
@@ -1512,7 +1514,7 @@ async function consolidateRun(
       if (batchNo === 0) {
         // A run of several batches reports one run-level count; a run of one
         // batch reports its steps.
-        severalBatches = scope > INTEGRATE_BATCH_FACTS;
+        severalBatches = scope > batchFacts;
         if (severalBatches) caller.onIntegrateProgress?.(0, scope, "batches");
         else caller.onIntegrateStart?.(claimed);
       }

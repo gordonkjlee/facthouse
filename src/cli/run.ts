@@ -106,6 +106,7 @@ import {
   NOTIFIABLE_MOMENTS,
   isNotifiableMoment,
   stepsFromFlags,
+  resolveIntegrateBatchFacts,
   type ConsolidateSteps,
   type NotifiableMoment,
 } from "../intelligence/steps.js";
@@ -651,6 +652,7 @@ async function runInit() {
               integrate: true,
             }),
             dataDir: dir,
+            batchFacts: resolveIntegrateBatchFacts(loadConfig(dir).integrate?.batch_facts),
           });
           const r = await consolidateStore(
             dir,
@@ -1007,6 +1009,7 @@ async function runStatsCmd() {
       {
         readScope: readScopeOf(config),
         extractModel: stageModelLabel(config.intelligence, "extract"),
+        integrateBatchFacts: resolveIntegrateBatchFacts(config.integrate?.batch_facts),
       },
     ),
     "read",
@@ -1333,6 +1336,7 @@ async function runConsolidate() {
       progress.start({
         models: progressModels(loadConfig(dataDir).intelligence, steps),
         dataDir,
+        batchFacts: resolveIntegrateBatchFacts(loadConfig(dataDir).integrate?.batch_facts),
       });
     }
     const result = await consolidateStore(dataDir, steps, {

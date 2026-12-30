@@ -327,7 +327,8 @@ describe("piped liveness", () => {
   });
 
   it("labels a run of several integrate batches with the batch size", () => {
-    expect(INIT_PROMPTS.progressStep.batches).toBe("Integrating facts, 50 at a time");
+    expect(INIT_PROMPTS.progressStep.batches()).toBe("Integrating facts, 50 at a time");
+    expect(INIT_PROMPTS.progressStep.batches(20)).toBe("Integrating facts, 20 at a time");
   });
 
   it("piped: a run of several batches says its count in every still-working line", () => {
