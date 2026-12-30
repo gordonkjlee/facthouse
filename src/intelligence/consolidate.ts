@@ -1598,11 +1598,7 @@ async function consolidateRun(
 
       const extractedCount = extractPending.reduce((n, p) => n + p.facts.length, 0);
       const eventsRemaining = await remainingEvents();
-      const budgetStop = budgetStopFor(
-        eventsRemaining,
-        tokenBreach,
-        stoppedForBudget,
-      );
+      const budgetStops = budgetStopsFor(eventsRemaining);
       return await finish({
         consolidationId,
         extractionDegraded,
@@ -1625,7 +1621,7 @@ async function consolidateRun(
         examinedThrough: effectiveWatermark,
         prefixCommitted,
         ...(embedding ? { embedding } : {}),
-        ...(budgetStop ? { budgetStop } : {}),
+        ...budgetStops,
       });
     }
 
@@ -3049,7 +3045,9 @@ async function consolidateRun(
       // built, the original stop is rethrown without it.
       try {
         const eventsRemaining = await remainingEvents();
-        const budgetStop = budgetStopFor(eventsRemaining, tokenBreach, stoppedForBudget);
+        // Both stops, as the run's normal finish carries them: a stop after
+        // integrate stopped part-way must not lose that stop.
+        const budgetStops = budgetStopsFor(eventsRemaining);
         err.partial = await finish(
           {
             consolidationId,
@@ -3071,7 +3069,7 @@ async function consolidateRun(
             skipped: false,
             aborted: true,
             ...(budgetSkipped.length ? { budgetSkipped } : {}),
-            ...(budgetStop ? { budgetStop } : {}),
+            ...budgetStops,
             extractionDegraded,
             prefixCommitted,
             examinedThrough: await extractWatermark(db),

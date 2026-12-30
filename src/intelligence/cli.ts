@@ -1001,7 +1001,8 @@ export function createCliProvider(
           trimUnsupported = true;
           console.error(
             `[facthouse cli-provider] this claude (${result.reach?.version}) is older than ` +
-              `${CLI_TRIM_MIN_VERSION}; later calls run with its own tools. Update Claude Code to trim them.`,
+              `${CLI_TRIM_MIN_VERSION}; later calls run with its own tools and your MCP servers loaded. ` +
+              `Update Claude Code to trim them.`,
           );
         }
         return result;
@@ -1012,7 +1013,7 @@ export function createCliProvider(
         trimUnsupported = true;
         console.error(
           "[facthouse cli-provider] this claude does not accept --tools or --strict-mcp-config; " +
-            "running with its own tools. Update Claude Code to trim them.",
+            "running with its own tools and your MCP servers loaded. Update Claude Code to trim them.",
         );
       }
       if (rejectedEffort && !effortUnsupported) {

@@ -21,6 +21,7 @@ import { createCliProvider } from "../../src/intelligence/cli.js";
 import { createHeuristicProvider } from "../../src/intelligence/heuristic.js";
 import { INTEGRATE_BATCH_FACTS } from "../../src/intelligence/steps.js";
 import { afterRunLines } from "../../src/cli/after-run.js";
+import { ConsolidateAbortError } from "../../src/intelligence/abort.js";
 import { oracleClaude } from "../helpers/oracle-claude.js";
 
 let db: Db;
@@ -93,6 +94,63 @@ describe("token budget before every integrate batch", () => {
   }, 300_000);
 });
 
+describe("a stop after integrate stopped part-way", () => {
+  it("Ctrl+C during embedding keeps the part-way stop: no integrate command is offered", async () => {
+    await insertFact(db, { content: "Alex prefers oat milk in coffee.", domain: "preferences", source_type: "conversation" });
+    const session = await createSession(db, { source_tool: "test-client", project: "app" });
+    const waiting = INTEGRATE_BATCH_FACTS + 10;
+    for (let i = 0; i < waiting; i++) {
+      await insertSessionFact(
+        db,
+        {
+          session_id: session.id,
+          content: `Alex mentioned detail number ${i} about the Acme project plan.`,
+          domain_hint: "preferences",
+          said_at: new Date(Date.UTC(2026, 0, 1, 9, i)).toISOString(),
+        } as never,
+        new Set(["preferences"]),
+      );
+    }
+    const claude = oracleClaude(mkdtempSync(path.join(scratch, "claude-")), {});
+    const provider = createCliProvider({ command: claude.command, timeoutMs: 120_000 }, createHeuristicProvider());
+    const config = {
+      extraction: { enabled: true, batch_size: 1 },
+      intelligence: { provider: "cli", api_key: null, token_budget: { cli: { week: 40_000 } } },
+    } as never;
+    // An embedding provider, so the run reaches embedding after integrate.
+    const embedder = {
+      model: "synthetic-embed",
+      dimensions: 4,
+      async embed(texts: string[]) {
+        return { vectors: texts.map(() => Float32Array.from([1, 0, 0, 0])), model: "synthetic-embed", dimensions: 4 };
+      },
+    };
+    const stop = new AbortController();
+    let caught: unknown;
+    try {
+      await consolidate(db, provider as never, config, embedder as never, { copy: false, extract: false, integrate: true }, {
+        trigger: "manual",
+        abort: stop.signal,
+        onEmbedStart: () => stop.abort(),
+      } as never);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ConsolidateAbortError);
+    const partial = (caught as ConsolidateAbortError).partial!;
+    expect(partial.integrateBudgetStop?.factsWaiting).toBe(10);
+    expect(partial.budgetStop?.step).toBe("integrate");
+    const lines = afterRunLines(
+      { ...partial, pendingFacts: await pendingCount() } as never,
+      { steps: { copy: false, extract: false, integrate: true }, extractLimit: undefined, choice: "run" },
+      scratch,
+    );
+    const text = lines.map((l) => l.text).join("\n");
+    expect(text).toMatch(/Integrate stopped part-way at the token budget/);
+    expect(text).not.toMatch(/consolidate --integrate/);
+  }, 300_000);
+});
+
 describe("after-run lines for budget stops", () => {
   const scope = { steps: { copy: false, extract: true, integrate: true }, extractLimit: undefined, choice: "run" as const };
   const stop = (over: Record<string, unknown>) => ({
@@ -110,8 +168,17 @@ describe("after-run lines for budget stops", () => {
   const base = { eventsRemaining: 1000, skipped: false, pendingFacts: 1200 };
 
   it("an extract stop on one provider and integrate stopped part-way on another: both said, each with its own figures, no command", () => {
-    const extractStop = stop({ provider: "sampling", capName: "sampling weekly cap" });
-    const integrateStop = stop({ step: "integrate", provider: "cli", eventsUnexamined: 1000, factsWaiting: 1200 });
+    const extractStop = stop({ provider: "sampling", capName: "sampling weekly cap", used: 9_000, cap: 8_000 });
+    const integrateStop = stop({
+      step: "integrate",
+      provider: "cli",
+      scale: "day",
+      capName: "CLI daily cap",
+      used: 60_000,
+      cap: 40_000,
+      eventsUnexamined: 1000,
+      factsWaiting: 1200,
+    });
     const lines = afterRunLines(
       { ...base, budgetStop: extractStop, integrateBudgetStop: integrateStop } as never,
       scope,
@@ -120,9 +187,10 @@ describe("after-run lines for budget stops", () => {
     const text = lines.map((l) => l.text).join("\n");
     const stopLines = lines.filter((l) => l.kind === "budget-stop").map((l) => l.text);
     expect(stopLines).toHaveLength(2);
-    expect(stopLines[0]).toMatch(/^Stopped at the token budget\..*1,000 lines still unexamined\.$/);
-    expect(stopLines[0]).not.toMatch(/Integrate/);
-    expect(stopLines[1]).toMatch(/^Integrate stopped part-way at the token budget\..*CLI weekly cap.*1,200 facts still waiting\.$/);
+    expect(stopLines[0]).toMatch(/^Stopped at the token budget\..*9.0k used.*8.0k sampling weekly cap.*1,000 lines still unexamined\.$/);
+    expect(stopLines[0]).not.toMatch(/Integrate|CLI/);
+    expect(stopLines[1]).toMatch(/^Integrate stopped part-way at the token budget\..*60k used.*40k CLI daily cap.*1,200 facts still waiting\.$/);
+    expect(stopLines[1]).not.toMatch(/sampling/);
     expect(text).not.toMatch(/consolidate --integrate/);
     expect(text).not.toMatch(/consolidate --extract/);
   });

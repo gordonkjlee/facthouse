@@ -120,7 +120,8 @@ export function resolveIntegrateBatchFacts(block: unknown): number {
     value <= MAX_INTEGRATE_BATCH_FACTS;
   if (ok) return value;
   return invalidBatch(
-    `integrate.batch_facts must be a whole number from ${MIN_INTEGRATE_BATCH_FACTS} to ${MAX_INTEGRATE_BATCH_FACTS}`,
+    `integrate.batch_facts must be a whole number from ${MIN_INTEGRATE_BATCH_FACTS} to ` +
+      MAX_INTEGRATE_BATCH_FACTS.toLocaleString("en-GB"),
   );
 }
 

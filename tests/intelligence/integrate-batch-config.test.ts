@@ -60,7 +60,7 @@ describe("resolveIntegrateBatchFacts", () => {
       expect(resolveIntegrateBatchFacts({ batch_facts: bad })).toBe(50);
       const said = err.mock.calls.map((c) => String(c[0]));
       expect(said).toEqual([
-        "[facthouse] config.json: integrate.batch_facts must be a whole number from 1 to 1000; using 50.",
+        "[facthouse] config.json: integrate.batch_facts must be a whole number from 1 to 1,000; using 50.",
       ]);
     });
   }

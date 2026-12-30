@@ -268,10 +268,16 @@ describe.skipIf(!runnable)("tool descriptions are an instruction layer", () => {
     expect(consolidate).toContain(
       "or, when facts_waiting is set, that integrate stopped between batches: what it committed is kept and facts_waiting facts wait",
     );
+    expect(consolidate).toContain(
+      "integrate_budget_stop is present whenever integrate stopped between batches, with its own provider and facts_waiting, also when budget_stop is an extract stop on another provider; then tell the user about both stops",
+    );
     expect(consolidate).toContain("skip_reason is set only when the whole run was skipped");
     const stats = tools.find((t) => t.name === "get_stats")?.description ?? "";
     expect(stats).toContain("consolidate skips each step whose own provider is refused");
     expect(stats).toContain("a refused provider that is only a fallback is simply not used");
+    expect(stats).toContain(
+      "or, once integrate has started, stops before its next batch of facts (integrate.batch_facts in the output is the batch size)",
+    );
     // Neither names a command.
     expect(`${consolidate}\n${stats}`).not.toMatch(/facthouse consolidate|--all|--limit/);
   });

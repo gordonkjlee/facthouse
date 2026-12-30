@@ -709,7 +709,11 @@ export function createFactManager(
             `(events_unexamined wait); step "integrate" means integrate did not ` +
             `start, and steps_skipped carries the same refusal, or, when ` +
             `facts_waiting is set, that integrate stopped between batches: what ` +
-            `it committed is kept and facts_waiting facts wait. Tell the user once, ` +
+            `it committed is kept and facts_waiting facts wait. ` +
+            `integrate_budget_stop is present whenever integrate stopped between ` +
+            `batches, with its own provider and facts_waiting, also when ` +
+            `budget_stop is an extract stop on another provider; then tell the ` +
+            `user about both stops. Tell the user once, ` +
             `with resets_at. skip_reason is set only when the whole run was ` +
             `skipped; on a partial run it is null and steps_skipped says what did ` +
             `not run.\n\n` +
@@ -823,6 +827,17 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
     facts_waiting?: number;
     unmetered?: boolean;
   } | null;
+  integrate_budget_stop?: {
+    step: "integrate";
+    provider: string;
+    scale: string;
+    used: number;
+    cap: number;
+    cap_name: string;
+    resets_at: string | null;
+    facts_waiting: number;
+    unmetered?: boolean;
+  };
   steps_skipped: Array<{
     step: "extract" | "integrate";
     provider: string;
@@ -904,6 +919,22 @@ export function mcpConsolidatePayload(result: ConsolidationResult): {
           ...(result.budgetStop.unmetered ? { unmetered: true } : {}),
         }
       : null,
+    // Present only when integrate stopped between batches.
+    ...(result.integrateBudgetStop
+      ? {
+          integrate_budget_stop: {
+            step: "integrate" as const,
+            provider: result.integrateBudgetStop.provider,
+            scale: result.integrateBudgetStop.scale,
+            used: result.integrateBudgetStop.used,
+            cap: result.integrateBudgetStop.cap,
+            cap_name: result.integrateBudgetStop.capName,
+            resets_at: result.integrateBudgetStop.resetsAt,
+            facts_waiting: result.integrateBudgetStop.factsWaiting,
+            ...(result.integrateBudgetStop.unmetered ? { unmetered: true } : {}),
+          },
+        }
+      : {}),
     steps_skipped: (result.budgetSkipped ?? []).map((s) => ({
       step: s.step,
       provider: s.provider,
